@@ -142,6 +142,7 @@ const size_t planAnalysisFieldCount = sizeof planAnalysisFields / sizeof planAna
 void planSetArenaLevel(Expr *e, int v) {
     if (!e) return;
     NodeResults *s = resultsAs(e, true, RKIND_EXPR, __LINE__);
+    if (s->arenaLevel != v) resultsNoteMutation();
     s->arenaLevel = v; resultsSetBit(s, PLAN_ARENA_LEVEL);
 }
 /**
@@ -157,6 +158,7 @@ void planSetArenaLevel(Expr *e, int v) {
 void planSetZoneLevel(Expr *e, int v) {
     if (!e) return;
     NodeResults *s = resultsAs(e, true, RKIND_EXPR, __LINE__);
+    if (s->zoneLevel != v) resultsNoteMutation();
     s->zoneLevel = v; resultsSetBit(s, PLAN_ZONE_LEVEL);
 }
 /**
@@ -169,6 +171,7 @@ void planSetZoneLevel(Expr *e, int v) {
 void planSetArenaArg(Expr *e, int v) {
     if (!e) return;
     NodeResults *s = resultsAs(e, true, RKIND_EXPR, __LINE__);
+    if (s->arenaArg != v) resultsNoteMutation();
     s->arenaArg = v; resultsSetBit(s, PLAN_ARENA_ARG);
 }
 /**
@@ -180,6 +183,7 @@ void planSetArenaArg(Expr *e, int v) {
 void planSetNeedTemp(Expr *e, bool v) {
     if (!e) return;
     NodeResults *s = resultsAs(e, true, RKIND_EXPR, __LINE__);
+    if (s->needTemp != v) resultsNoteMutation();
     s->needTemp = v; resultsSetBit(s, PLAN_NEED_TEMP);
 }
 
@@ -192,6 +196,7 @@ void planSetNeedTemp(Expr *e, bool v) {
 void planSetUsesHome(FuncDef *f, bool v) {
     if (!f) return;
     NodeResults *s = resultsAs(f, true, RKIND_FUNC, __LINE__);
+    if (s->usesHome != v) resultsNoteMutation();
     s->usesHome = v; resultsSetBit(s, PLAN_USES_HOME);
 }
 /**
@@ -203,6 +208,7 @@ void planSetUsesHome(FuncDef *f, bool v) {
 void planSetMayUseArena(FuncDef *f, bool v) {
     if (!f) return;
     NodeResults *s = resultsAs(f, true, RKIND_FUNC, __LINE__);
+    if (s->mayUseArena != v) resultsNoteMutation();
     s->mayUseArena = v; resultsSetBit(s, PLAN_MAY_USE_ARENA);
 }
 /**
@@ -214,6 +220,7 @@ void planSetMayUseArena(FuncDef *f, bool v) {
 void planSetMakesPool(FuncDef *f, bool v) {
     if (!f) return;
     NodeResults *s = resultsAs(f, true, RKIND_FUNC, __LINE__);
+    if (s->makesPool != v) resultsNoteMutation();
     s->makesPool = v; resultsSetBit(s, PLAN_MAKES_POOL);
 }
 /**
@@ -267,6 +274,7 @@ int planRetBorrowField(const FuncDef *f) {
 void planSetCondAllocs(Stmt *st, bool v) {
     if (!st) return;
     NodeResults *s = resultsAs(st, true, RKIND_STMT, __LINE__);
+    if (s->condAllocs != v) resultsNoteMutation();
     s->condAllocs = v; resultsSetBit(s, PLAN_COND_ALLOCS);
 }
 
@@ -279,6 +287,7 @@ void planSetCondAllocs(Stmt *st, bool v) {
 void planSetIsCoro(FuncDef *f, bool v) {
     if (!f) return;
     NodeResults *s = resultsAs(f, true, RKIND_FUNC, __LINE__);
+    if (s->isCoro != v) resultsNoteMutation();
     s->isCoro = v; resultsSetBit(s, PLAN_IS_CORO);
 }
 /**
@@ -290,6 +299,7 @@ void planSetIsCoro(FuncDef *f, bool v) {
 void planSetYieldType(FuncDef *f, Type *v) {
     if (!f) return;
     NodeResults *s = resultsAs(f, true, RKIND_FUNC, __LINE__);
+    if (s->yieldType != v) resultsNoteMutation();
     s->yieldType = v; resultsSetBit(s, PLAN_YIELD_TYPE);
 }
 /**
@@ -301,6 +311,7 @@ void planSetYieldType(FuncDef *f, Type *v) {
 void planSetCoroFrameType(FuncDef *f, Type *v) {
     if (!f) return;
     NodeResults *s = resultsAs(f, true, RKIND_FUNC, __LINE__);
+    if (s->coroFrameType != v) resultsNoteMutation();
     s->coroFrameType = v; resultsSetBit(s, PLAN_CORO_FRAME_TYPE);
 }
 /**
@@ -312,6 +323,7 @@ void planSetCoroFrameType(FuncDef *f, Type *v) {
 void planSetCoroNeedsZone(FuncDef *f, bool v) {
     if (!f) return;
     NodeResults *s = resultsAs(f, true, RKIND_FUNC, __LINE__);
+    if (s->coroNeedsZone != v) resultsNoteMutation();
     s->coroNeedsZone = v; resultsSetBit(s, PLAN_CORO_NEEDS_ZONE);
 }
 /**
@@ -355,6 +367,7 @@ void planSetTemplate(FuncDef *f, FuncDef *tmpl) {
 void planSetCoroProto(FuncDef *f, int v) {
     if (!f) return;
     NodeResults *s = resultsAs(f, true, RKIND_FUNC, __LINE__);
+    if (s->coroProto != v) resultsNoteMutation();
     s->coroProto = v; resultsSetBit(s, PLAN_CORO_PROTO);
 }
 
@@ -371,6 +384,7 @@ void planSetCoroProto(FuncDef *f, int v) {
 void planSetCoroBoxed(FuncDef *f, bool v) {
     if (!f) return;
     NodeResults *s = resultsAs(f, true, RKIND_FUNC, __LINE__);
+    if (s->coroBoxed != v) resultsNoteMutation();
     s->coroBoxed = v; resultsSetBit(s, PLAN_CORO_BOXED);
 }
 
@@ -541,6 +555,7 @@ void planSetBuiltinHolder(StructDef *sd, bool v) {
     if (!sd) return;
     NodeResults *r = resultsAs(sd, true, RKIND_OTHER, __LINE__);
     if (!r) return;
+    if (r->builtinHolder != v) resultsNoteMutation();
     r->builtinHolder = v; resultsSetBit(r, PLAN_BUILTIN_HOLDER);
 }
 
@@ -891,6 +906,7 @@ void planInheritFuncFacts(FuncDef *in, const FuncDef *tmpl) {
         if (!f) return;                                                    \
         NodeResults *r = resultsAs(f, true, RKIND_FUNC, __LINE__);         \
         if (!r) return;                                                    \
+        if (r->field != v) resultsNoteMutation();                          \
         r->field = v; resultsSetBit(r, bit);                                 \
     }
 
@@ -971,6 +987,7 @@ void planSetDynTable(FuncDef *f, bool v) {
     if (!f) return;
     NodeResults *r = resultsAs(f, true, RKIND_FUNC, __LINE__);
     if (!r) return;
+    if (r->dynTable != v) resultsNoteMutation();
     r->dynTable = v; resultsSetBit(r, PLAN_DYN_TABLE);
 }
 /**
@@ -1023,6 +1040,7 @@ void planSetCoroKind(FuncDef *f, int v) {
     if (!f) return;
     NodeResults *r = resultsAs(f, true, RKIND_FUNC, __LINE__);
     if (!r) return;
+    if (r->coroKind != v) resultsNoteMutation();
     r->coroKind = v; resultsSetBit(r, PLAN_CORO_KIND);
 }
 /**
@@ -1133,6 +1151,7 @@ PLF_SET(planSetParOwner, FuncDef *, parOwner, PLAN_PAR_OWNER)
         if (!node) return;                                                 \
         NodeResults *r = resultsAs(node, true, RKIND_EXPR, __LINE__);      \
         if (!r) return;                                                    \
+        if (r->an.field != v) resultsNoteMutation();                       \
         r->an.field = v; resultsSetBit(r, bit);                              \
     }
 #define AN_B_GET(fn, field, bit, dflt)                                     \
@@ -1145,6 +1164,7 @@ PLF_SET(planSetParOwner, FuncDef *, parOwner, PLAN_PAR_OWNER)
         if (!node) return;                                                 \
         NodeResults *r = resultsAs(node, true, RKIND_EXPR, __LINE__);      \
         if (!r) return;                                                    \
+        if (r->an.field != v) resultsNoteMutation();                       \
         r->an.field = v; resultsSetBit(r, bit);                              \
     }
 /**
@@ -1221,6 +1241,7 @@ AN_B_SET(anSetQualified, qualified, AN_QUALIFIED)
         if (!e) return;                                                    \
         NodeResults *r = resultsAs(e, true, RKIND_EXPR, __LINE__);         \
         if (!r) return;                                                    \
+        if (r->field != v) resultsNoteMutation();                          \
         r->field = v; resultsSetBit(r, bit);                                 \
     }
 
@@ -1404,7 +1425,21 @@ void planSetNewAsBuffer(Expr *e, bool v) {
     resultsSetBit(r, PLAN_NEW_AS_BUFFER);
 }
 PLAN_GET(planPadKind, PlanPadKind, padKind, PLAN_PAD_KIND, PLAN_PAD_NONE)
-PLAN_SET(planSetPadKind, PlanPadKind, padKind, PLAN_PAD_KIND)
+
+/**
+ * @brief Record how far a `@padding` annotation asks codegen to pad an expression.
+ *
+ * @param e  The expression the annotation sits on.
+ * @param v  The padding kind.
+ */
+void planSetPadKind(Expr *e, PlanPadKind v) {
+    if (!e) return;
+    NodeResults *r = resultsAs(e, true, RKIND_EXPR, __LINE__);
+    if (!r) return;
+    if (r->padKind != (int)v) resultsNoteMutation();
+    r->padKind = (int)v;
+    resultsSetBit(r, PLAN_PAD_KIND);
+}
 
 /* `storedAt` is the one field of this group whose **unset value is not the type's zero**:
  * "has this value been seen being published?" is answered `-1` (not yet) or a level `>= 0`
@@ -1452,6 +1487,7 @@ void anSetStoredAt(void *node, int v) {
         if (!node) return;                                                 \
         NodeResults *r = resultsAs(node, true, RKIND_EXPR, __LINE__);      \
         if (!r) return;                                                    \
+        if (r->an.field != v) resultsNoteMutation();                       \
         r->an.field = v; resultsSetBit(r, bit);                              \
     }
 AN_D_GET(anRefDepth, refDepth, AN_REF_DEPTH, 0)
@@ -1513,6 +1549,7 @@ void planSetDomNew(Expr *e, bool v) {
     if (!e) return;
     NodeResults *r = resultsAs(e, true, RKIND_EXPR, __LINE__);
     if (!r) return;
+    if (r->domNew != v) resultsNoteMutation();
     r->domNew = v; resultsSetBit(r, PLAN_DOM_NEW);
 }
 
@@ -1539,6 +1576,7 @@ void planSetViewOf(Expr *e, bool v) {
     if (!e) return;
     NodeResults *r = resultsAs(e, true, RKIND_EXPR, __LINE__);
     if (!r) return;
+    if (r->viewOf != v) resultsNoteMutation();
     r->viewOf = v; resultsSetBit(r, PLAN_VIEW_OF);
 }
 
@@ -1612,6 +1650,7 @@ void planSetUsedDyn(TraitDef *tr, bool v) {
     if (!tr) return;
     NodeResults *r = resultsAs(tr, true, RKIND_OTHER, __LINE__);
     if (!r) return;
+    if (r->usedDyn != v) resultsNoteMutation();
     r->usedDyn = v; resultsSetBit(r, PLAN_USED_DYN);
 }
 
@@ -1637,6 +1676,7 @@ void planSetUsesDyn(Module *m, bool v) {
     if (!m) return;
     NodeResults *r = resultsAs(m, true, RKIND_OTHER, __LINE__);
     if (!r) return;
+    if (r->usesDyn != v) resultsNoteMutation();
     r->usesDyn = v; resultsSetBit(r, PLAN_USES_DYN);
 }
 
@@ -1688,6 +1728,7 @@ static size_t gInstUsesCap;
  * @param recvName   The receiver type instance's name; NULL ignores this call.
  */
 void planSetInstUsed(const FuncDef *m, const char *recvName) {
+    resultsNoteMutation();
     if (!m || !recvName) return;
     for (size_t i = 0; i < gInstUsesLen; i++)
         if (gInstUses[i].m == m && strcmp(gInstUses[i].recv, recvName) == 0) return;
@@ -1905,6 +1946,7 @@ int planSiteCycleGroup(const Expr *e) {
  * @param g  The group number (starting at 1).
  */
 void planSetSiteCycleGroup(Expr *e, int g) {
+    resultsNoteMutation();
     if (!e) return;
     NodeResults *s = resultsAs(e, true, RKIND_EXPR, __LINE__);
     if (s) s->cycleGroup = g;
@@ -1929,6 +1971,7 @@ bool planFnCrossSiteCycle(const FuncDef *f) {
  * @param v  The conclusion.
  */
 void planSetFnCrossSiteCycle(FuncDef *f, bool v) {
+    resultsNoteMutation();
     if (!f) return;
     NodeResults *s = resultsAs(f, true, RKIND_FUNC, __LINE__);
     if (s) s->fnCrossSiteCycle = v;
@@ -2006,6 +2049,7 @@ void anSetAcyclicWhy(FuncDef *f, const char *why) {
  * @param callee     The function definition resolved inside that enclosing body.
  */
 void planSetAltCallee(Expr *e, FuncDef *enclosing, const Type *inst, FuncDef *callee) {
+    resultsNoteMutation();
     if (!e || (!enclosing && !inst)) return;
     for (size_t i = 0; i < g_altLen; i++) {
         AltCallee *a = &g_alt[i];
@@ -2100,6 +2144,7 @@ int planArenaArg(const Expr *e) {
  * @param v  true when it still waits for the final round.
  */
 void planSetArenaArgPending(Expr *e, bool v) {
+    resultsNoteMutation();
     if (e) e->arenaArgPending = v;
 }
 
@@ -2182,6 +2227,7 @@ bool planCondAllocs(const Stmt *st) {
 void planSetVarInitOutOfFrame(Stmt *st, bool v) {
     if (!st) return;
     NodeResults *s = resultsAs(st, true, RKIND_STMT, __LINE__);
+    if (s->varInitOO != v) resultsNoteMutation();
     s->varInitOO = v; resultsSetBit(s, PLAN_VAR_INIT_OO);
 }
 /**

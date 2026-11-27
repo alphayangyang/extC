@@ -11,8 +11,10 @@
 #include "dbg.h"
 #include "check_internal.h"
 #include "plan.h"          /* Plan and analysis products of the checking passes, read here through their accessors. */
+#include <stdint.h>
 #include <stdlib.h>
 #include <stdio.h>
+#include <string.h>
 
 /* Defined further down, but the value-position rule that calls it comes first. */
 static bool rejectNoCopy(Checker *c, Expr *e, Type *t);
@@ -492,7 +494,7 @@ int valDepthForStore(Checker *c, Expr *e) {
  */
 static int poolCallDepth(Checker *c, Expr *e, int d) {
     (void)c;
-    if (getenv("EXTC_DBG_ZONE"))
+    if (dbgOn("EXTC_DBG_ZONE"))
         fprintf(stderr, "[zone] call=%s makesPool=%d zoneLevel=%d d=%d\n",
                 planCallee(e) && planCallee(e)->name ? planCallee(e)->name : "-",
                 planCallee(e) ? (int)planMakesPool(planCallee(e)) : -1, planZoneLevel(e), d);
@@ -801,6 +803,9 @@ static void settleBorrowDepth(Checker *c, Expr *e, int d) {
 
 static bool borrowResultDepth(Checker *c, Expr *e, int *out) {
     if (!c || !e || !out) return false;
+    /* A builtin scalar result borrows nothing and carries nothing: answer without the
+     * type walks below. This is the common case for arithmetic in a checked body. */
+    if (e->type && e->type->kind == TY_BUILTIN) return false;
     /* Views and references always borrow, and so does a by-value result whose type owns bytes
      * (`pool::atDense` hands back a `string` that lives in the pool). The recorded source is what
      * decides; a result the callee built itself has no record and falls through to the old path. */
@@ -832,77 +837,160 @@ static bool borrowResultDepth(Checker *c, Expr *e, int *out) {
  */
 bool borrowDepthOf(Checker *c, Expr *e, int *out) { return borrowResultDepth(c, e, out); }
 
-/**
- * @brief Deepest borrow found anywhere inside a value, not just at its top.
- *
- * A store moves **bytes**, and a struct literal, an array literal, a `??` arm or an operator
- * result can carry another expression's borrowed bytes even though the node itself was built
- * here. Asking only the top of the tree let `pool_a.insert(holder { s = pool_b.atDense(0) })`
- * through while `pool_a.insert(pool_b.atDense(0))` was refused -- one question, two answers, and
- * the accepted one was a use-after-free.
- *
- * @param c    Checker, providing the plan table.
- * @param e    Expression to walk; nested expressions are visited without recursing into callees.
- * @param out  Receives the largest depth found (0 when nothing borrows).
- * @return     True when any part of the value borrows existing storage.
- */
-static bool borrowDepthWalk(Checker *c, Expr *e, int *out, int hops);
-
-/** @brief State of one `borrowDepthWalk` descent. */
+/** Deepest borrow carried by one value: the answer of one `borrowInfo` call. */
 typedef struct {
-    Checker *c;
-    int *out;   /* largest depth found so far */
-    int hops;   /* recursion budget, so a cyclic tree cannot loop forever */
-    bool any;   /* some part of the value borrows */
-} BorrowWalk;
+    bool any;    /* some part of the value borrows storage */
+    int  depth;  /* deepest depth found; only meaningful when `any` */
+} BorrowInfo;
 
-/**
- * @brief Visit one child of the value being walked, and keep descending through it.
- *
- * The descent is driven by `astWalkExprChildren`, so a new expression kind is covered by
- * construction -- that is the whole point: this walk replaced a hand-written switch, and the
- * hand-written one is what missed the shapes that made the struct-literal store a use-after-free.
- *
- * @param ctx  `BorrowWalk *` for the current descent.
- * @param e    Child expression to visit.
- * @return     True to continue walking.
- */
-static bool borrowDepthVisit(void *ctx, Expr *e) {
-    BorrowWalk *w = (BorrowWalk *)ctx;
-    if (!e || w->hops > 24) return true;
-    int d = 0;
-    if (borrowDepthOf(w->c, e, &d)) {
-        if (d > *w->out) *w->out = d;
-        w->any = true;
+/* The walk is memoized per top-level query (see `BorrowMemo` in check_internal.h). The table
+ * starts small and doubles; it is reset by bumping `bmemoGen`, never by clearing entries. */
+#define BORROW_MEMO_MIN 2048
+
+/** @brief Hash of one memo key. Pointers are 8-byte aligned; the low bits would be noise. */
+static size_t borrowMemoHash(Expr *e, int hops, int phase) {
+    size_t h = (size_t)(((uintptr_t)e) >> 4) * (size_t)0x9E3779B97F4A7C15ull;
+    h ^= (size_t)(unsigned)hops * (size_t)0x85EBCA6Bull;
+    h ^= (size_t)(unsigned)phase * (size_t)0xC2B2AE35ull;
+    return h;
+}
+
+/** @brief Double the memo table, keeping the entries of the current walk. */
+static void borrowMemoGrow(Checker *c) {
+    size_t cap = c->bmemoCap ? c->bmemoCap * 2 : BORROW_MEMO_MIN;
+    BorrowMemo *t = (BorrowMemo *)calloc(cap, sizeof *t);
+    if (!t) return;   /* out of memory: the walk still finishes, just without the memo */
+    size_t mask = cap - 1;
+    for (size_t i = 0; i < c->bmemoCap; i++) {
+        BorrowMemo *m = &c->bmemo[i];
+        if (!m->site || m->gen != c->bmemoGen) continue;
+        size_t j = borrowMemoHash(m->site, m->hops, (int)m->phase) & mask;
+        while (t[j].site) j = (j + 1) & mask;
+        t[j] = *m;
     }
-    if (e->kind == EX_IDENT) {
-        /* A binding carries no storage of its own: ask the expression it came from. */
-        Sym *sy = identBindOf(e);
-        if (sy && sy->origin && sy->origin != e) {
-            if (borrowDepthWalk(w->c, sy->origin, w->out, w->hops + 1)) w->any = true;
+    free(c->bmemo);
+    c->bmemo = t;
+    c->bmemoCap = cap;
+}
+
+/** @brief Start a new top-level walk: old entries become unreachable without being cleared. */
+static void borrowMemoReset(Checker *c) {
+    if (c->bmemoGen == 0xffffffffu) {
+        if (c->bmemo) memset(c->bmemo, 0, c->bmemoCap * sizeof *c->bmemo);
+        c->bmemoLen = 0;
+        c->bmemoGen = 1;
+        return;
+    }
+    c->bmemoGen++;
+}
+
+/** @brief Entry for one key, or NULL when the current walk has not computed it yet. */
+static BorrowMemo *borrowMemoFind(Checker *c, Expr *e, int hops, int phase) {
+    if (!c->bmemo || c->bmemoCap == 0) return NULL;
+    size_t mask = c->bmemoCap - 1;
+    size_t i = borrowMemoHash(e, hops, phase) & mask;
+    for (size_t n = 0; n < c->bmemoCap; n++) {
+        BorrowMemo *m = &c->bmemo[i];
+        if (!m->site || m->gen != c->bmemoGen) return NULL;
+        if (m->site == e && m->hops == hops && (int)m->phase == phase) return m;
+        i = (i + 1) & mask;
+    }
+    return NULL;
+}
+
+/** @brief Store the answer of one key, growing the table when it is half full. */
+static void borrowMemoPut(Checker *c, Expr *e, int hops, int phase, bool any, int depth) {
+    if (!c->bmemo || c->bmemoCap == 0) borrowMemoGrow(c);
+    if (!c->bmemo) return;
+    if ((c->bmemoLen + 1) * 2 > c->bmemoCap) borrowMemoGrow(c);
+    if (!c->bmemo) return;
+    size_t mask = c->bmemoCap - 1;
+    size_t i = borrowMemoHash(e, hops, phase) & mask;
+    for (size_t n = 0; n < c->bmemoCap; n++) {
+        BorrowMemo *m = &c->bmemo[i];
+        if (!m->site || m->gen != c->bmemoGen) {
+            m->site = e;
+            m->gen = c->bmemoGen;
+            m->hops = hops;
+            m->phase = (unsigned char)phase;
+            m->any = (unsigned char)any;
+            m->depth = depth;
+            c->bmemoLen++;
+            return;
         }
+        if (m->site == e && m->hops == hops && (int)m->phase == phase) {
+            m->any = (unsigned char)any;
+            m->depth = depth;
+            return;
+        }
+        i = (i + 1) & mask;
     }
-    AstVisit v = { borrowDepthVisit, NULL, w };
-    BorrowWalk kids = { w->c, w->out, w->hops + 1, false };
-    v.ctx = &kids;
-    astWalkExprChildren(e, &v);
-    w->any = kids.any || w->any;
+}
+
+static BorrowInfo borrowInfo(Checker *c, Expr *e, int hops, int phase);
+
+/** @brief State of one child walk: the hop count its children are reached with. */
+typedef struct {
+    Checker   *c;
+    int        hops;
+    BorrowInfo acc;
+} BorrowChildWalk;
+
+/** @brief Visit one child of the value being walked and merge its answer. */
+static bool borrowChildVisit(void *ctx, Expr *e) {
+    BorrowChildWalk *w = (BorrowChildWalk *)ctx;
+    BorrowInfo r = borrowInfo(w->c, e, w->hops, 1);
+    if (r.any) {
+        w->acc.any = true;
+        if (r.depth > w->acc.depth) w->acc.depth = r.depth;
+    }
     return true;
 }
 
-/** @brief Walk one value and every expression inside it, collecting the deepest borrow. */
-static bool borrowDepthWalk(Checker *c, Expr *e, int *out, int hops) {
-    if (!e || !out || hops > 24) return false;
-    BorrowWalk w = { c, out, hops, false };
+/**
+ * @brief Deepest borrow carried by a value, and whether it carries one at all.
+ *
+ * The walk covers the value's own borrow record, the value its `EX_IDENT` bindings came from
+ * (a binding has no storage of its own), and every child expression. The hop count bounds the
+ * origin-chain descent at 24, exactly as the pre-memo walk did, so the answers do not change:
+ * only the number of visits does.
+ *
+ * @param c      Checker, providing the plan table and the memo.
+ * @param e      Value to inspect.
+ * @param hops   Origin hops above this value; the walk stops past 24.
+ * @param phase  0 for the value itself, 1 when it is one of another value's children.
+ * @return       The deepest borrow found inside the value.
+ */
+static BorrowInfo borrowInfo(Checker *c, Expr *e, int hops, int phase) {
+    BorrowInfo r = { false, 0 };
+    if (!c || !e || hops > 24) return r;
+    BorrowMemo *m = borrowMemoFind(c, e, hops, phase);
+    if (m) {
+        r.any = m->any != 0;
+        r.depth = m->depth;
+        return r;
+    }
     int d = 0;
-    if (borrowDepthOf(c, e, &d)) { if (d > *out) *out = d; w.any = true; }
+    if (borrowDepthOf(c, e, &d)) {
+        r.any = true;
+        r.depth = d;
+    }
     if (e->kind == EX_IDENT) {
         Sym *sy = identBindOf(e);
-        if (sy && sy->origin && sy->origin != e && borrowDepthWalk(c, sy->origin, out, hops + 1)) w.any = true;
+        if (sy && sy->origin && sy->origin != e) {
+            BorrowInfo o = borrowInfo(c, sy->origin, hops + 1, 0);
+            if (o.any) {
+                r.any = true;
+                if (o.depth > r.depth) r.depth = o.depth;
+            }
+        }
     }
-    AstVisit v = { borrowDepthVisit, NULL, &w };
+    BorrowChildWalk w = { c, phase ? hops + 1 : hops, r };
+    AstVisit v = { borrowChildVisit, NULL, &w };
     astWalkExprChildren(e, &v);
-    return w.any;
+    r = w.acc;
+    borrowMemoPut(c, e, hops, phase, r.any, r.depth);
+    return r;
 }
 
 /**
@@ -910,14 +998,16 @@ static bool borrowDepthWalk(Checker *c, Expr *e, int *out, int hops) {
  *
  * @param c    Checker.
  * @param e    Expression to inspect.
- * @param out  Receives the deepest borrowed depth.
- * @return     True when some part of the value borrows.
+ * @param out  Receives the deepest borrowed depth (0 when nothing borrows).
+ * @return     True when some part of the value borrows existing storage.
  */
 bool borrowDepthAnywhere(Checker *c, Expr *e, int *out) {
-    int d = 0;
-    bool any = borrowDepthWalk(c, e, &d, 0);
-    if (out) *out = d;
-    return any;
+    if (out) *out = 0;
+    if (!c || !e) return false;
+    borrowMemoReset(c);
+    BorrowInfo r = borrowInfo(c, e, 0, 0);
+    if (out) *out = r.depth;
+    return r.any;
 }
 
 /**
@@ -1375,7 +1465,7 @@ static bool exprBorrowed(Checker *c, Expr *e) {
 static bool lowerPoolSite(Expr *val, int at) {
     if (!calleeMakesPool(planCallee(val)) || planZoneLevel(val) == 0) return false;
     int want = (at == 0) ? ZONE_HOME : at;
-    if (getenv("EXTC_DBG_ZONE"))
+    if (dbgOn("EXTC_DBG_ZONE"))
         fprintf(stderr, "[promoted] node=%p %d -> %d (at=%d)\n", (void *)val, planZoneLevel(val), want, at);
     if (planZoneLevel(val) > want) planSetZoneLevel(val, want);
     if (anRefDepth(val) > at) anSetRefDepth(val, at);
@@ -1943,7 +2033,7 @@ static bool promoteInto2(Checker *c, Expr *val, int at, int hops) {
     }
 
     case EX_IDENT: {
-        if (getenv("EXTC_DBG_ZONE"))
+        if (dbgOn("EXTC_DBG_ZONE"))
             fprintf(stderr, "[promote] EX_IDENT %s src=%s typeRefs=%d at=%d\n",
                     val->u.ident.name ? val->u.ident.name : "-",
                     (lookup(c, val->u.ident.name) && lookup(c, val->u.ident.name)->origin) ? "yes" : "no",
@@ -1957,7 +2047,7 @@ static bool promoteInto2(Checker *c, Expr *val, int at, int hops) {
              * is empty for calls (it only recognises the shape of an allocation site). The pool is
              * different: its level is decided by the call site, so follow the pool site instead; the
              * next hop is the call arm, which knows that a pool-building call can be lifted. */
-            if (getenv("EXTC_DBG_ZONE"))
+            if (dbgOn("EXTC_DBG_ZONE"))
                 fprintf(stderr, "[promote] EX_IDENT %s -> poolSite %s\n",
                         val->u.ident.name ? val->u.ident.name : "-",
                         sy->poolSite->kind == EX_CALL ? "EX_CALL" :
@@ -2104,7 +2194,7 @@ static bool promoteInto2(Checker *c, Expr *val, int at, int hops) {
          * container: `outer.push(inner)` requires `inner` to live as long as `outer`. Other call
          * results stay unliftable: a `slice` view borrows someone else's storage, so it cannot be
          * lifted and the caller reports. */
-        if (getenv("EXTC_DBG_ZONE"))
+        if (dbgOn("EXTC_DBG_ZONE"))
             fprintf(stderr, "[gate] call=%s ptr=%p owner=%p mP=%d cmp=%d lvl=%d at=%d\n",
                     planCallee(val) && planCallee(val)->name ? planCallee(val)->name : "-",
                     (void *)planCallee(val), (void *)(planCallee(val) ? planCallee(val)->owner : NULL),
@@ -2152,7 +2242,7 @@ static bool promoteInto2(Checker *c, Expr *val, int at, int hops) {
             int cur = planArenaArg(val);
             bool longEnough = (cur == ARENA_HOME) || (cur >= 1 && cur <= want);
             if (!longEnough) {
-                if (getenv("EXTC_DBG_ZONE"))
+                if (dbgOn("EXTC_DBG_ZONE"))
                     fprintf(stderr, "[promoted-call] %s arenaArg %d -> %d (at=%d)\n",
                             planCallee(val)->name ? planCallee(val)->name : "-", cur, want, at);
                 planSetArenaArg(val, want);
@@ -2195,6 +2285,11 @@ void recordLvlFact(Checker *c, Expr *val, int at) {
      * that `at == 0` case; without it, the replay after the closure has no such record and a
      * container returned by the function can never reach the caller's level. */
     if (!c || !val || at < 0) return;
+    /* Never record while the solver is running: the solve re-enters this function, and
+     * recording there would grow the fact table without bound. Checking this **first** also
+     * keeps the replay cheap: resolving an identifier to its origin costs a name lookup, and
+     * the answer would be thrown away here anyway. */
+    if (c->lvlSolving) return;
     /* Recorded on the **site**, not on the binding: the final replay runs after every body
      * has been checked, and by then `lookup` cannot find the local bindings of that time
      * (the symbol table is per function / per scope), so a record on a binding would be a chain
@@ -2208,19 +2303,16 @@ void recordLvlFact(Checker *c, Expr *val, int at) {
         Sym *sy = lookup(c, val->u.ident.name);
         if (sy && sy->origin) val = sy->origin;
         else if (sy && sy->poolSite) val = sy->poolSite;
-        if (getenv("EXTC_DBG_ZONE"))
+        if (dbgOn("EXTC_DBG_ZONE"))
             fprintf(stderr, "[fact-sy] %s sy=%p origin=%p poolSite=%p\n",
                     nm, (void *)sy,
                     sy ? (void *)sy->origin : NULL, sy ? (void *)sy->poolSite : NULL);
     }
-    /* Never record while the solver is running: the solve re-enters this function, and
-     * recording there would grow the fact table without bound. */
-    if (c->lvlSolving) return;
     LvlFact *f = (LvlFact *)arenaAllocZero(c->arena, sizeof(LvlFact));
     f->val = val;
     f->at  = at;
     *(LvlFact **)vecPush(&c->lvlFacts) = f;
-    if (getenv("EXTC_DBG_ZONE"))
+    if (dbgOn("EXTC_DBG_ZONE"))
         fprintf(stderr, "[fact] kind=%d name=%s -> kind=%d at=%d\n", (int)f->val->kind,
                 f->val->kind == EX_IDENT && f->val->u.ident.name ? f->val->u.ident.name : "-",
                 (int)val->kind, at);
@@ -2357,9 +2449,15 @@ bool checkStoreEscape(Checker *c, Expr *val, Expr *target, int line) {
      * left alone: promoting it would report success while the pool stays where it was born, and the
      * field would hold a handle to freed bytes (the same misuse as `borrowDepthAnywhere` fixes in
      * `checkCallRefArgs`). Fresh allocations still promote as before. */
-    {
+    /* A scalar carries no bytes that could be borrowed: the walk below can only report that
+     * nothing is borrowed for it, and promotion stays safe (it moves allocation *sites* inside the
+     * expression, never the storage a borrow points at). Skipping the walk here is what keeps an
+     * ordinary `x = a * 3` from paying for a whole-tree borrow analysis. */
+    if (!val->type || val->type->kind != TY_BUILTIN) {
         int bd = 0;
         if (!borrowDepthAnywhere(c, val, &bd)) promoteInto(c, val, atStore);
+    } else {
+        promoteInto(c, val, atStore);
     }
     bool bad = checkEscapeDefer(c, val, at, line, "this assignment", target);
     /* When the value's origin traces to a parameter, accept the store and leave the lifetime to
@@ -2572,8 +2670,12 @@ static bool checkEscapeImpl(Checker *c, Expr *val, int at, int line, const char 
         /* Same rule as `checkStoreEscape`: promotion moves a **site**, so it can never make borrowed
          * bytes live longer than their pool. A value that borrows (a pool read handing back the
          * pool's own bytes) is compared as it is; only fresh allocations promote. */
-        int bd = 0;
-        if (!borrowDepthAnywhere(c, val, &bd)) promoteInto(c, val, at);
+        if (!val->type || val->type->kind != TY_BUILTIN) {
+            int bd = 0;
+            if (!borrowDepthAnywhere(c, val, &bd)) promoteInto(c, val, at);
+        } else {
+            promoteInto(c, val, at);
+        }
     }
     int d = targetDepth(c, val);
     if (d <= at) return false;

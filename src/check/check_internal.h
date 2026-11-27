@@ -387,6 +387,21 @@ typedef struct {
     size_t    cap;     /* how many `items` can hold */
 } LiveViews;
 
+/** One memo entry of the borrow-depth walk (see `borrowDepthAnywhere`).
+ *
+ * The walk follows every `EX_IDENT` back to the expression that produced its value, so the
+ * same subexpression is reached once per reference to it. In a body that keeps updating a
+ * variable (`x = x * 3 + j`) that is an exponential number of visits for a linear tree; the
+ * memo makes it one visit per (expression, hop count, phase). */
+typedef struct {
+    Expr        *site;   /* value the entry describes; NULL in an unused slot */
+    unsigned     gen;    /* `Checker.bmemoGen` of the walk that filled the slot */
+    int          hops;   /* hop count the value was reached with (part of the key) */
+    int          depth;  /* deepest borrow found inside the value */
+    unsigned char phase; /* 0 = the value itself, 1 = one of its children */
+    unsigned char any;   /* some part of the value borrows */
+} BorrowMemo;
+
 typedef struct Checker {
     /* How many enclosing blocks will reclaim their own storage (codegen brackets them with
      * `zoneEnter`/`zoneLeaveTo` + `arena_release`). A `yield` inside one of them is a compile
@@ -440,6 +455,13 @@ typedef struct Checker {
     Vec        funcInsts;   /* FuncDef*, with tmpl/targs/instName filled in */
     Vec        globals;     /* Sym* for module-level bindings (depth 0). They are not in
                              * `scopes`; see the comment in `lookup` */
+    /* Name index over `globals`, kept in step by `globalsInsert`. `lookup` runs
+     * hundreds of thousands of times per module and the module-level table holds every
+     * prelude binding plus every import, so a linear scan there was the hottest compare
+     * loop in the checker. Open addressing; the first declaration of a name wins, which
+     * is what the forward scan it replaces did too. */
+    Sym      **gsymSlots;
+    size_t     gsymCap, gsymLen;
     /* Every binding the checker has declared, appended by `declare`.
      *
      * The self-check mode walks this list to verify that the `refDepth` of a binding
@@ -503,6 +525,13 @@ typedef struct Checker {
     /* Borrow results whose storage reached a depth (see `BorrowSettled`): a view-returning call
      * keeps that answer even when re-deriving it from the argument's records would answer higher. */
     Vec        borrowSettled;  /* BorrowSettled* */
+    /* Memo table of the borrow-depth walk. Keyed by (expression, hop count, phase) and
+     * reset by bumping `bmemoGen`: the walk is pure within one top-level query, so the
+     * entries do not have to be cleared. Grows by doubling and is never shrunk. */
+    BorrowMemo *bmemo;
+    size_t      bmemoCap;   /* power of two; 0 before the first walk */
+    size_t      bmemoLen;
+    unsigned    bmemoGen;
     /* Merging of candidate regions for "possible cycles" (see `CycleMerge`): the allocation sites a
  * possible-cycle heap reference write's host binding may point at are collected after the DFA
  * (while `lookup` still works) and merged after the global level solve. */
@@ -635,6 +664,13 @@ typedef struct Checker {
      * direction is to include too many names: that costs memory, while missing one would
      * let a live pointer dangle. */
     Vec        escapees;    /* const char* */
+    /* Name-hash mirror of `escapees`: the escape fixed point asks "is this name in E?" for
+     * every name occurrence on every round, and the linear scan behind that question was one
+     * of the hottest loops in the checker. Same contents, open addressing keyed by FNV-1a of
+     * the spelling; `escapees` stays the ordered record (diagnostics print it, the driver
+     * compares lengths). NULL until the first insertion. */
+    const char **escSlots;
+    size_t     escCap, escLen;
 
     Vec        narrowMarks; /* size_t: length of `narrow` when each scope was entered;
                              * popping the scope truncates `narrow` back to it */
@@ -1119,6 +1155,14 @@ void warnSharedReturn(Checker *c, Expr *e, Type *t);
  * @return      The innermost binding of that name; NULL when there is none.
  */
  Sym *lookup (Checker *c, const char *name);
+
+/**
+ * @brief Add a module-level binding to the name index behind `lookup`.
+ *
+ * Call this for every `Sym` pushed onto `c->globals`; the linear scan in `lookup`
+ * stays as a fallback, so a missed call costs speed, never correctness.
+ */
+void globalsInsert(Checker *c, Sym *s);
 
 /** A view bound in a block, tracked so growth underneath it can be rejected. */
 

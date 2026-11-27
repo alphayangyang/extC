@@ -3951,6 +3951,7 @@ static void pMarkGlobal(Checker *c, Stmt *s, Sym *sym) {
      * global to this table cannot affect its module-level duplicate check (that one compares names,
      * while `isGlobalSym` compares symbol pointers). */
     *(Sym **)vecPush(&c->globals) = sym;
+    globalsInsert(c, sym);
 }
 
 /**
@@ -4699,7 +4700,7 @@ void checkStmt(Checker *c, Stmt *s) {
             if (sym && !sym->addressed && s->u.var.init && s->u.var.init->kind != EX_NULL)
             {
                 sym->poolSite = s->u.var.init;
-                if (getenv("EXTC_DBG_ZONE"))
+                if (dbgOn("EXTC_DBG_ZONE"))
                     fprintf(stderr, "[decl] %s kind=%d poolSite=%p\n", sym->name ? sym->name : "-",
                             (int)s->u.var.init->kind, (void *)sym->poolSite);
             }

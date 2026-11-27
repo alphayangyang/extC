@@ -1348,7 +1348,7 @@ bool computeEffectsTransitive(Checker *c, FuncDef *f) {
             anSetEffState(n, EFF_DONE);
         }
         if (i == 0) complete = done;
-        if (getenv("EXTC_DUMP_EFFECTS"))
+        if (dbgOn("EXTC_DUMP_EFFECTS"))
             fprintf(stderr, "[effects-closed] %-20s complete=%d toParam[Addr=0x%llx Cont=0x%llx] toHome[Addr=0x%llx Cont=0x%llx] other=0x%llx\n",
                     FN(n), (int)done, (unsigned long long)anAddrMask(n), (unsigned long long)anContMask(n),
                     (unsigned long long)anHomeAddrMask(n), (unsigned long long)anHomeContMask(n), (unsigned long long)anOtherMask(n));
@@ -1499,7 +1499,7 @@ void checkCallRefArgs(Checker *c, FuncDef *callee, Vec *args, Vec *params, int h
     bool complete = callee && computeEffectsTransitive(c, callee);
     /* The summary this check is about to use -- the switch that answers "why was this call
      * site rejected / why did it pass". Same shape as `EXTC_DBG_ZONE` / `EXTC_DUMP_EFFECTS`. */
-    if (getenv("EXTC_DBG_REFARGS"))
+    if (dbgOn("EXTC_DBG_REFARGS"))
         fprintf(stderr, "[refargs] %-16s mod=%-8s line=%-5d complete=%d"
                         " addr=0x%llx cont=0x%llx other=0x%llx homeAddr=0x%llx homeCont=0x%llx homeDepth=%d\n",
                 fname, callee && callee->modName ? callee->modName : "-", callee ? callee->line : -1,
@@ -2452,10 +2452,65 @@ static void collectFreshLocals(Arena *a, Vec *fresh, Stmt *s) {
  * @param n  Binding name.
  * @return   True when it is in E (its contents may leave this frame).
  */
-bool isEscapeeName(Checker *c, const char *n) {
-    if (!n) return false;
+/**
+ * @brief FNV-1a over a name, for the escape-set mirror.
+ *
+ * The set is keyed by spelling, not by pointer identity: the same binding reaches this code as
+ * several different `Sym` strings (scopes, imports).
+ *
+ * @param s  The NUL-terminated name.
+ * @return   The hash value.
+ */
+static size_t escHash(const char *s) {
+    size_t h = 1469598103934665603ull;
+    for (; *s; s++) { h ^= (unsigned char)*s; h *= 1099511628211ull; }
+    return h;
+}
+/**
+ * @brief Put a name into an already sized slot array, probing for a free slot.
+ *
+ * @param slots  The slot array; `cap` entries, all initialized to NULL.
+ * @param cap    The number of slots, a power of two.
+ * @param n      The name; it must outlive the array (names live in the arena).
+ */
+static void escPlace(const char **slots, size_t cap, const char *n) {
+    size_t i = escHash(n) & (cap - 1);
+    while (slots[i] && strcmp(slots[i], n) != 0) i = (i + 1) & (cap - 1);
+    slots[i] = n;
+}
+/**
+ * @brief Rebuild the escape-set mirror from `c->escapees`.
+ *
+ * `c->escapees` is the record of truth (it is what the fixed point iterates over); the mirror is
+ * only an index into it, so a resize rebuilds the mirror and leaves the vector alone.
+ *
+ * @param c    The checker; `escSlots` / `escCap` / `escLen` are replaced.
+ * @param cap  The new slot count, a power of two.
+ */
+static void escRehash(Checker *c, size_t cap) {
+    const char **ns = calloc(cap, sizeof *ns);
+    if (!ns) { fputs("extc: out of memory", stderr); fputc(10, stderr); exit(1); }
     for (size_t i = 0; i < c->escapees.len; i++)
-        if (strcmp(*(const char **)vecAt(&c->escapees, i), n) == 0) return true;
+        escPlace(ns, cap, *(const char **)vecAt(&c->escapees, i));
+    free(c->escSlots);
+    c->escSlots = ns;
+    c->escCap = cap;
+    c->escLen = c->escapees.len;
+}
+/**
+ * @brief Tell whether a name is in the escape set E, through the mirror.
+ *
+ * @param c  The checker; the mirror lives in `escSlots`.
+ * @param n  The binding name; may be NULL.
+ * @return   True when it is a known escapee.
+ */
+bool isEscapeeName(Checker *c, const char *n) {
+    if (!n || !c->escCap) return false;
+    size_t i = escHash(n) & (c->escCap - 1);
+    while (c->escSlots[i]) {
+        if (strcmp(c->escSlots[i], n) == 0) return true;
+        i = (i + 1) & (c->escCap - 1);
+    }
     return false;
 }
 /**
@@ -2468,6 +2523,12 @@ bool isEscapeeName(Checker *c, const char *n) {
 static bool addEscapee(Checker *c, const char *n) {
     if (!n || isEscapeeName(c, n)) return false;
     *(const char **)vecPush(&c->escapees) = n;
+    if (!c->escCap || (c->escLen + 1) * 10 >= c->escCap * 7)
+        escRehash(c, c->escCap ? c->escCap * 2 : 128);
+    else {
+        escPlace(c->escSlots, c->escCap, n);
+        c->escLen = c->escapees.len;
+    }
     return true;
 }
 
@@ -2682,7 +2743,11 @@ static void computeEscapes(Checker *c, FuncDef *f);
  */
 static void computeEscapesMode(Checker *c, FuncDef *f, bool unionMode) {
     if (!c->escapees.arena) vecInit(&c->escapees, c->arena, sizeof(const char *));
-    if (!unionMode) c->escapees.len = 0;     /* union mode: keep the names already collected */
+    if (!unionMode) {                        /* union mode: keep the names already collected */
+        c->escapees.len = 0;
+        if (c->escSlots) memset(c->escSlots, 0, c->escCap * sizeof *c->escSlots);
+        c->escLen = 0;
+    }
     if (unionMode) {
         /* Union mode: iterate until the set stops growing. `isEscapeeName` reports a name
          * that is already in E as present, so the loop has to run round after round until
@@ -2693,7 +2758,7 @@ static void computeEscapesMode(Checker *c, FuncDef *f, bool unionMode) {
         for (int round = 0; round < 32; round++)
             if (!markNamesInStmt(c, f, f->body)) break;   /* stop when the set stops growing */
     }
-    if (getenv("EXTC_DUMP_EFFECTS")) {
+    if (dbgOn("EXTC_DUMP_EFFECTS")) {
         fprintf(stderr, "[escapes] %-22s { ", FN(f));
         for (size_t i = 0; i < c->escapees.len; i++)
             fprintf(stderr, "%s ", *(const char **)vecAt(&c->escapees, i));
@@ -3644,12 +3709,12 @@ static void collectEffects(Checker *c, FuncDef *f) {
  * "already computed" key, and the field would be write-only (a dead field plus pointer truncation).
  * If memoization is really needed later, use a `FuncDef *` or `Sym *` field, not an address packed
  * into an integer. */
-    if (getenv("EXTC_DUMP_EFFECTS")) fprintf(stderr, "[escapes-for] %s\n", FN(f));
+    if (dbgOn("EXTC_DUMP_EFFECTS")) fprintf(stderr, "[escapes-for] %s\n", FN(f));
     Vec fresh; vecInit(&fresh, c->arena, sizeof(const char *));
     collectFreshLocals(c->arena, &fresh, f->body);
     anSetFreshCount(f, (unsigned)fresh.len);
     collectEffectsStmt(c, f, f->body, &fresh);
-    if (getenv("EXTC_DUMP_EFFECTS"))
+    if (dbgOn("EXTC_DUMP_EFFECTS"))
         fprintf(stderr, "[effects] %-22s toParam[Addr=0x%llx Cont=0x%llx Other=0x%llx] toHome[Addr=0x%llx Cont=0x%llx] localAddr=%d fresh=%u callees=%zu\n",
                 FN(f), (unsigned long long)anAddrMask(f), (unsigned long long)anContMask(f),
                 (unsigned long long)anOtherMask(f),
@@ -4420,7 +4485,7 @@ static void levelPass(Checker *c, FuncDef *f) {
             StoreSite *st = *(StoreSite **)vecAt(&c->stores, i);
             if (st && st->fn == f) c->fxTailRecords++;
         }
-        if (getenv("EXTC_DBG_FX_VERBOSE"))
+        if (dbgOn("EXTC_DBG_FX_VERBOSE"))
             fprintf(stderr, "[fx] %-24s tbl=%-5zu seen=%-9ld own=%-9ld symCmp=%-12ld"
                             " rounds=%ld/%ld moved=%ld\n",
                     f->name ? f->name : "?", ls.tbl.len, c->fxStoresSeen, c->fxStoresOwn,
@@ -5238,7 +5303,7 @@ static void checkFunc(Checker *c, FuncDef *f) {
         /* No `dfr`: the level solve reads its own table and runs before the write-back below (see
          * the note on `levelPass`). `EXTC_NO_LEVELPASS=1` skips it -- and, as `--help` now says,
          * that **changes the output**. */
-        if (!getenv("EXTC_NO_LEVELPASS")) levelPass(c, f);
+        if (!dbgOn("EXTC_NO_LEVELPASS")) levelPass(c, f);
         /* Ask the same question again with the numbers the passes settled on. Reporting
          * stays with the check; this is what makes the two answers comparable. */
         if (dbgOn("EXTC_DBG_DEFER")) recheckLevelRejections(c);
@@ -5456,6 +5521,7 @@ static void checkGlobals(Checker *c) {
         s->line  = g->line;
         s->modName = g->modName;          /* the module that declared it, for qualified names */
         *(Sym **)vecPush(&c->globals) = s;
+        globalsInsert(c, s);
     }
     c->tt->curModName = NULL;
 }
@@ -8573,7 +8639,7 @@ void computeFnAcyclic(Checker *c) {
         planSetFnAcyclic(f, ok);
         planSetFnRefsCounted(f, ivb[i]);
         planSetFnReclaimIdle(f, !info[i].idleBad);
-        if (getenv("EXTC_DBG_RCIDLE"))
+        if (dbgOn("EXTC_DBG_RCIDLE"))
             fprintf(stderr, "[rcidle] %s idle=%d reason=%s\n", f->name ? f->name : "?",
                     (int)!info[i].idleBad,
                     info[i].idleBad ? (info[i].idleWhy ? info[i].idleWhy : "not computed") : "ok");
@@ -8591,7 +8657,7 @@ void computeFnAcyclic(Checker *c) {
      * extern or a declaration only, which the backend does not need) or `unproven` (a generic
      * body, which blocks the sweep while it is used); the last line is the program-level
      * summary. */
-    if (getenv("EXTC_DBG_ACYCLIC")) {
+    if (dbgOn("EXTC_DBG_ACYCLIC")) {
         size_t nf = 0, na = 0, nskip = 0, nunproof = 0;
         bool hasMain = false;
         for (size_t i = 0; i < n; i++) {
@@ -9975,21 +10041,28 @@ bool checkModule(Ctx *ctx, Arena *arena, TypeTable *tt, Module *m) {
         int solveRounds = 0;
         c.lvlSolving = true;            /* no recording during replay: this really happened */
         size_t nFacts = c.lvlFacts.len;          /* snapshot: frozen while solving */
+        /* "Nothing changed" is read from the plan write counter, not from the return value of
+         * promoteInto: that value answers "every allocation inside this value could reach the
+         * level", which stays true forever once it holds and would keep the loop running its
+         * full 32 rounds on every module. A round that writes no plan result cannot change
+         * what a later round computes, so it is the fixed point. */
+        resultsCountMutations(true);
         for (int round = 0; round < 32; round++) {
-            bool changed = false;
+            long long writesBefore = resultsMutationCount();
             for (size_t i = 0; i < nFacts; i++) {
                 LvlFact *f = *(LvlFact **)vecAt(&c.lvlFacts, i);
                 if (!f || !f->val) continue;
-                if (getenv("EXTC_DBG_ZONE"))
+                if (dbgOn("EXTC_DBG_ZONE"))
                     fprintf(stderr, "[replay] kind=%d at=%d\n", (int)f->val->kind, f->at);
-                if (promoteInto(&c, f->val, f->at)) changed = true;
+                promoteInto(&c, f->val, f->at);
             }
             solveRounds++;
-            if (!changed) break;
+            if (resultsMutationCount() == writesBefore) break;
         }
+        resultsCountMutations(false);
         c.lvlSolving = false;
         if (c.fxOn) { c.fxReplayRounds += solveRounds; c.fxReplayFacts += (long)nFacts; }
-        if (getenv("EXTC_DUMP_LVL"))
+        if (dbgOn("EXTC_DUMP_LVL"))
             fprintf(stderr, "[lvl] %zu level facts, converged after %d round(s)\n",
                     c.lvlFacts.len, solveRounds);
 
@@ -10059,7 +10132,7 @@ bool checkModule(Ctx *ctx, Arena *arena, TypeTable *tt, Module *m) {
                 }
             }
         }
-        if (getenv("EXTC_DUMP_LVL"))
+        if (dbgOn("EXTC_DUMP_LVL"))
             fprintf(stderr, "[lvl] decided: %d sites in the home arena, %d kept at block level\n", fixed, keptBlock);
 
     /* ------------------------- the precise question a signature needs
@@ -10166,7 +10239,7 @@ bool checkModule(Ctx *ctx, Arena *arena, TypeTable *tt, Module *m) {
              * from a parameter or from a call result) are never relaxed. */
             rc->depth = solvedDepth(rc->val);
         }
-        if (getenv("EXTC_DUMP_OW"))
+        if (dbgOn("EXTC_DUMP_OW"))
             fprintf(stderr, "[arena] single source of truth: %d site(s) (`new` and call sites) placed in a home arena\n", fixed);
     }
 
@@ -10190,7 +10263,7 @@ bool checkModule(Ctx *ctx, Arena *arena, TypeTable *tt, Module *m) {
              * it was meant to feed is a constant for this pass's functions. */
             planSetOwLocal(f, true);
         }
-        if (getenv("EXTC_DUMP_OW"))
+        if (dbgOn("EXTC_DUMP_OW"))
             for (size_t i = 0; i < all.len; i++) {
                 FuncDef *f = *(FuncDef **)vecAt(&all, i);
                 if (planOwSites(f)) fprintf(stderr, "[ow] %-18s sites=%d local=%d\n",
@@ -10279,7 +10352,7 @@ bool checkModule(Ctx *ctx, Arena *arena, TypeTable *tt, Module *m) {
          * channels, so it lives in the shared function instead of in two copies. */
         int nd = callSiteMinDestDepth(&c, rec);
         int zwant = (nd <= 0) ? ZONE_HOME : nd;
-        if (getenv("EXTC_DBG_ZONE"))
+        if (dbgOn("EXTC_DBG_ZONE"))
             fprintf(stderr, "[zfix] call=%s nd=%d lvl=%d -> %d\n",
                     planCallee(rec->call)->name ? planCallee(rec->call)->name : "-",
                     nd, planZoneLevel(rec->call), zwant);
@@ -10294,15 +10367,17 @@ bool checkModule(Ctx *ctx, Arena *arena, TypeTable *tt, Module *m) {
      * `promoteInto` only lowers levels and the replay is monotone, so the extra pass adds nothing new
      * -- it just lands the promotions that should have landed. */
     c.lvlSolving = true;
+    resultsCountMutations(true);
     for (int round = 0; round < 32; round++) {
-        bool changed2 = false;
+        long long writesBefore = resultsMutationCount();
         for (size_t i = 0; i < c.lvlFacts.len; i++) {
             LvlFact *f = *(LvlFact **)vecAt(&c.lvlFacts, i);
             if (!f || !f->val) continue;
-            if (promoteInto(&c, f->val, f->at)) changed2 = true;
+            promoteInto(&c, f->val, f->at);
         }
-        if (!changed2) break;
+        if (resultsMutationCount() == writesBefore) break;
     }
+    resultsCountMutations(false);
     c.lvlSolving = false;
 
     if (getenv("EXTC_DUMP_POOL")) {
@@ -10936,7 +11011,7 @@ static void coroFrameLay(Checker *c, FuncDef *f) {
         }
     }
 
-    if (getenv("EXTC_DBG_CORO")) {
+    if (dbgOn("EXTC_DBG_CORO")) {
         fprintf(stderr, "[coro] %s: frame = pc, ret%s", f->name,
                 planMakesPool(f) ? ", zone" : "");
         for (size_t i = 0; i < f->coroFrame.len; i++) {

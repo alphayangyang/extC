@@ -63,6 +63,75 @@ static bool inList(const char **list, const char *s, size_t n) {
     return false;
 }
 
+/* Identifier-to-reserved-word lookup.
+ *
+ * `inList` costs a `strlen` plus a `memcmp` per table entry, which for ~50k identifiers times
+ * 31 entries was the largest single block of time in the front end. The reserved words are a
+ * fixed set, so hash them once into a 64-slot table: one FNV-1a pass over the identifier and
+ * one probe answer the same question, and the probe only compares when the hash matches. */
+#define WORD_SLOTS 64
+typedef struct { const char *text; size_t hash; TokenKind kind; } WordSlot;
+static WordSlot wordSlots[WORD_SLOTS];
+static bool wordsReady;
+/**
+ * @brief Hash a spelling with FNV-1a, for the reserved-word table.
+ *
+ * @param s  Bytes to hash; need not be NUL-terminated.
+ * @param n  Byte count.
+ * @return   The hash value.
+ */
+static size_t wordHash(const char *s, size_t n) {
+    size_t h = 1469598103934665603ull;
+    for (size_t i = 0; i < n; i++) { h ^= (unsigned char)s[i]; h *= 1099511628211ull; }
+    return h;
+}
+/**
+ * @brief Put one spelling into the reserved-word table, probing for a free slot.
+ *
+ * The table is filled once at start-up from two fixed lists and never grows, so it cannot fill
+ * up; the spelling must outlive the process, which holds for the static lists.
+ *
+ * @param w  The spelling.
+ * @param h  Its hash, from `wordHash`.
+ * @param k  The token kind the spelling lexes to.
+ */
+static void wordPut(const char *w, size_t h, TokenKind k) {
+    size_t i = h & (WORD_SLOTS - 1);
+    while (wordSlots[i].text) i = (i + 1) & (WORD_SLOTS - 1);
+    wordSlots[i].text = w;
+    wordSlots[i].hash = h;
+    wordSlots[i].kind = k;
+}
+/**
+ * @brief Fill the reserved-word table from `KEYWORDS` and `BUILTIN_TYPES`.
+ */
+static void wordsInit(void) {
+    for (size_t i = 0; KEYWORDS[i]; i++) wordPut(KEYWORDS[i], wordHash(KEYWORDS[i], strlen(KEYWORDS[i])), TK_KEYWORD);
+    for (size_t i = 0; BUILTIN_TYPES[i]; i++) wordPut(BUILTIN_TYPES[i], wordHash(BUILTIN_TYPES[i], strlen(BUILTIN_TYPES[i])), TK_TYPE);
+    wordsReady = true;
+}
+/**
+ * @brief The kind a spelling lexes to.
+ *
+ * @param s  Bytes to classify; need not be NUL-terminated.
+ * @param n  Byte count.
+ * @return   `TK_KEYWORD` for a reserved word, `TK_TYPE` for a builtin type name, and
+ *           `TK_IDENT` for anything else.
+ */
+static TokenKind wordKind(const char *s, size_t n) {
+    if (!wordsReady) wordsInit();
+    size_t h = wordHash(s, n);
+    size_t i = h & (WORD_SLOTS - 1);
+    while (wordSlots[i].text) {
+        if (wordSlots[i].hash == h) {
+            const char *w = wordSlots[i].text;
+            if (strlen(w) == n && memcmp(w, s, n) == 0) return wordSlots[i].kind;
+        }
+        i = (i + 1) & (WORD_SLOTS - 1);
+    }
+    return TK_IDENT;
+}
+
 /**
  * @brief Tell whether `s` is a reserved word (`fn`, `let`, `if`, ...).
  *
@@ -359,9 +428,7 @@ static void lexIdent(Lexer *lx, Vec *out, int line, int col) {
                  " implementation too), so a program may not use it.",
                  "identifiers starting with `__` are reserved for the compiler");
 
-    TokenKind kind = TK_IDENT;
-    if (inList(KEYWORDS, text, n))           kind = TK_KEYWORD;
-    else if (inList(BUILTIN_TYPES, text, n)) kind = TK_TYPE;
+    TokenKind kind = wordKind(text, n);
 
     lxPushAt(lx, out, kind, text, n, line, col);
 }

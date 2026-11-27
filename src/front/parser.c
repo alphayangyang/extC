@@ -191,7 +191,16 @@ static bool parseTypeTooDeep(Parser *p) {
 static bool at(Parser *p, const char *value) {
     Token *t = cur(p);
     if (t->kind == TK_STRING && lexIsPunct(value)) return false;
-    return strcmp(t->text, value) == 0;
+    /* Hand-rolled compare: this runs once per token per grammar alternative (millions of
+     * times), and the literals are one or two bytes, so a short loop beats the `strcmp` PLT
+     * call and its size dispatch. */
+    const char *s = t->text;
+    size_t i = 0;
+    while (s[i] == value[i]) {
+        if (!s[i]) return true;
+        i++;
+    }
+    return false;
 }
 
 /**

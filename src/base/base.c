@@ -15,19 +15,38 @@
  *
  * These switches sit in loops that run repeatedly over locals, candidates, and
  * levels, where `getenv` is a real cost. The environment does not change during a
- * compilation, so the answer is cached. The cache holds at most 16 names; once it
- * is full, later names keep consulting the environment, with the same result.
+ * compilation, so the answer is cached. Every call site passes a string literal,
+ * which lets the table key on the pointer first (one compare) and fall back to
+ * `strcmp` only for a non-literal call. The table is direct-mapped, so a
+ * collision only costs a repeated `getenv`, never a wrong answer. When no
+ * `EXTC_*` variable exists at all the whole thing is one branch.
  *
  * @param name  Switch name (the environment variable, e.g. `EXTC_DBG_ARENA`).
  * @return      `true` when the variable is set (its value does not matter).
  */
 bool dbgOn(const char *name) {
-    static struct { const char *name; int on; } cache[16];
-    static size_t n = 0;
-    for (size_t i = 0; i < n; i++)
-        if (strcmp(cache[i].name, name) == 0) return cache[i].on != 0;
+    if (!name) return false;
+    /* Fast path for the ordinary compile: when no `EXTC_*` variable exists at all, every
+     * switch is off and no name has to be hashed. The scan runs once per process, and the
+     * switches are asked about inside loops (promoteInto2 asks per value), so this single
+     * branch is what keeps a disabled switch free. */
+    static int anyExtc = -1;
+    if (anyExtc < 0) {
+        extern char **environ;
+        anyExtc = 0;
+        for (char **e = environ; e && *e; e++)
+            if (strncmp(*e, "EXTC_", 5) == 0) { anyExtc = 1; break; }
+    }
+    if (!anyExtc) return false;
+    /* Single-probe direct-mapped cache: one hash, one compare on a literal hit. A
+     * collision only costs a fresh `getenv`, never a wrong answer. */
+    static struct { const char *name; int on; } cache[1024];
+    size_t j = (size_t)((((uintptr_t)name >> 4) * 0x9E3779B97F4A7C15ull) >> 54);
+    if (cache[j].name && (cache[j].name == name || strcmp(cache[j].name, name) == 0))
+        return cache[j].on != 0;
     bool on = getenv(name) != NULL;
-    if (n < 16) { cache[n].name = name; cache[n].on = on ? 1 : 0; n++; }
+    cache[j].name = name;
+    cache[j].on = on ? 1 : 0;
     return on;
 }
 
@@ -296,16 +315,25 @@ void bufPuts(Buf *b, const char *s) {
  * @param fmt  Format string.
  */
 void bufPrintf(Buf *b, const char *fmt, ...) {
+    /* One `vsnprintf` per append, not two.
+     *
+     * The old shape asked `vsnprintf` for the length and then formatted again into the
+     * buffer, which is fine for the rare diagnostic and ruinous for code generation: a
+     * 20k-line output spends most of its time parsing format strings twice. Almost every
+     * emission here is short, so format into a stack scratch first and only fall back to
+     * the reserve-and-format path when it does not fit. */
+    char tmp[256];
     va_list ap;
     va_start(ap, fmt);
-    va_list ap2;
-    va_copy(ap2, ap);
-    int n = vsnprintf(NULL, 0, fmt, ap);
+    int n = vsnprintf(tmp, sizeof tmp, fmt, ap);
     va_end(ap);
+    if (n < 0) return;
+    if ((size_t)n < sizeof tmp) { bufPutn(b, tmp, (size_t)n); return; }
 
     bufReserve(b, (size_t)n);
-    vsnprintf(b->data + b->len, (size_t)n + 1, fmt, ap2);
-    va_end(ap2);
+    va_start(ap, fmt);
+    vsnprintf(b->data + b->len, (size_t)n + 1, fmt, ap);
+    va_end(ap);
     b->len += (size_t)n;
 }
 

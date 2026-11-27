@@ -7,6 +7,7 @@
  */
 
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include "dbg.h"
 #include "check_internal.h"
@@ -241,6 +242,74 @@ Sym *declare(Checker *c, const char *name, Type *t, bool mut,
 }
 
 /**
+ * @brief FNV-1a over a name, for the module-level binding index.
+ *
+ * @param s  The NUL-terminated name.
+ * @return   The hash value.
+ */
+static size_t nameHash(const char *s) {
+    size_t h = 1469598103934665603ull;
+    for (; *s; s++) {
+        h ^= (unsigned char)*s;
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+
+/**
+ * @brief Rebuild the module-level binding index at a new size.
+ *
+ * `c->globals` is the record of truth; this index is rebuilt from it, and the first declaration of
+ * a name wins, matching `lookup`'s linear fallback.
+ *
+ * @param c    The checker; `gsymSlots` / `gsymCap` / `gsymLen` are replaced.
+ * @param cap  The new slot count, a power of two.
+ */
+static void gsymRehash(Checker *c, size_t cap) {
+    Sym **old = c->gsymSlots;
+    size_t oldCap = c->gsymCap;
+    c->gsymSlots = calloc(cap, sizeof(Sym *));
+    if (!c->gsymSlots) {
+        fputs("extc: out of memory", stderr);
+        fputc(10, stderr);
+        exit(1);
+    }
+    c->gsymCap = cap;
+    c->gsymLen = 0;
+    for (size_t i = 0; i < oldCap; i++) {
+        if (!old[i]) continue;
+        size_t j = nameHash(old[i]->name) & (cap - 1);
+        while (c->gsymSlots[j]) j = (j + 1) & (cap - 1);
+        c->gsymSlots[j] = old[i];
+        c->gsymLen++;
+    }
+    free(old);
+}
+
+/**
+ * @brief Add a module-level binding to `c->globals` and its index.
+ *
+ * A name already present is left alone: the first declaration wins, as it did when `lookup` scanned
+ * `c->globals` linearly.
+ *
+ * @param c  Checker.
+ * @param s  The binding; must have a name.
+ */
+
+void globalsInsert(Checker *c, Sym *s) {
+    if (!c || !s || !s->name) return;
+    if (c->gsymCap == 0) gsymRehash(c, 512);
+    else if ((c->gsymLen + 1) * 10 >= c->gsymCap * 7) gsymRehash(c, c->gsymCap * 2);
+    size_t j = nameHash(s->name) & (c->gsymCap - 1);
+    while (c->gsymSlots[j]) {
+        if (strcmp(c->gsymSlots[j]->name, s->name) == 0) return; /* first declaration wins */
+        j = (j + 1) & (c->gsymCap - 1);
+    }
+    c->gsymSlots[j] = s;
+    c->gsymLen++;
+}
+
+/**
  * @brief Resolve a binding by name, searching the innermost scope first and module-level
  *        bindings last.
  *
@@ -265,6 +334,16 @@ Sym *lookup(Checker *c, const char *name) {
     /* Module-level bindings have depth 0 and are deliberately not kept in a scope: a
      * function body computes its depth from the number of open scopes, so a scope for
      * the globals would push every local one level deeper. */
+    if (c->gsymCap) {
+        size_t j = nameHash(name) & (c->gsymCap - 1);
+        while (c->gsymSlots[j]) {
+            if (strcmp(c->gsymSlots[j]->name, name) == 0) return c->gsymSlots[j];
+            j = (j + 1) & (c->gsymCap - 1);
+        }
+    }
+    /* Fallback scan: only reached for a name the index does not hold, so it cannot cost
+     * anything on the hot path, and it keeps lookup correct if a global is ever appended
+     * without globalsInsert. */
     for (size_t i = 0; i < c->globals.len; i++) {
         Sym *sym = *(Sym **)vecAt(&c->globals, i);
         if (strcmp(sym->name, name) == 0) return sym;
@@ -557,6 +636,9 @@ bool typeHoldsCountedRef(TypeTable *tt, Type *t) {
 static bool typeContainsRefAt(TypeTable *tt, Type *t, int depth) {
     if (depth > ZERO_VALUE_DEPTH_LIMIT) return true;   /* conservative */
     if (!t) return false;
+    /* A builtin scalar (`i64`, `f64`, `bool`, `u8`, `void`) has no parts: answering here
+     * keeps the common call-result type off the field walk below. */
+    if (t->kind == TY_BUILTIN) return false;
     if (t->kind == TY_REF) return true;
     /* A `dyn T` value is a handle into the object table of the place that built it: the pool has to
      * outlive the handle, exactly like a reference's source does. Saying "no reference" here let a

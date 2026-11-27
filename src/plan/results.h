@@ -355,6 +355,20 @@ bool resultsBit(const NodeResults *r, uint64_t bit);
 void resultsSetBit(NodeResults *r, uint64_t bit);
 
 /**
+ * @brief Turn result-write counting on or off.
+ *
+ * The level solve replays its fact table until a round changes nothing; counting writes during
+ * the replay is what tells it "nothing changed".
+ */
+void resultsCountMutations(bool on);
+
+/** @brief Number of result writes counted since the process started. */
+long long resultsMutationCount(void);
+
+/** @brief Note a write that does not go through `resultsSetBit`. */
+void resultsNoteMutation(void);
+
+/**
  * @brief Get a result slot by id.
  * @param id  The node id.
  * @return    The result slot; `NULL` when `id` is 0 or beyond the range handed out so far.

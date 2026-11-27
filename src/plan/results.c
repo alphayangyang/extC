@@ -49,11 +49,30 @@ bool resultsBit(const NodeResults *r, uint64_t bit) {
     return bit < 64 ? (r->loMask >> bit) & 1u : (r->hiMask >> (bit - 64)) & 1u;
 }
 
+/* Set while a level-solve replay is running: the solve stops as soon as a round writes no
+ * result, which is the fixed point it is after. Counting only while the flag is set keeps the
+ * hot path free (one predictable branch). */
+static int       g_countMut;
+static long long g_mutCount;
+
+void resultsCountMutations(bool on) { g_countMut = on ? 1 : 0; }
+long long resultsMutationCount(void) { return g_mutCount; }
+
+/**
+ * @brief Note that a solve just wrote a plan result, for the replay's convergence test.
+ *
+ * Only counts while `resultsCountMutations(true)` is in effect, so the hot path pays one
+ * predictable branch. A round that notes nothing means the replay reached its fixed point.
+ */
+void resultsNoteMutation(void) {
+    if (g_countMut) g_mutCount++;
+}
+
 /**
  * @brief Set bit `bit` of the mask.
  *
  * @param r    The result slot.
- * @param bit  Bit number.
+ * @param bit  Bit number, using the same constants as the reader.
  */
 void resultsSetBit(NodeResults *r, uint64_t bit) {
     if (!r) return;
@@ -65,6 +84,18 @@ static const void ***g_nodes;     /* block table: g_nodes[id / ID_BLOCK][id % ID
 static NodeResults **g_results;
 static size_t        g_len;       /* ids handed out so far */
 static size_t        g_cap;       /* ids the blocks can hold */
+
+/* A small direct-mapped cache in front of the pointer hash. The checker asks several
+ * results of the same node in a row (one per flag), and a probe here is one load plus
+ * one compare. Entry id 0 means "no id yet": creation overwrites the node's own slot,
+ * so a negative entry can never outlive the id it denies. */
+#define IDC_CACHE 4096
+static struct { const void *node; NodeId id; } g_idc[IDC_CACHE];
+
+/** @brief Cache slot of one node pointer: the low bits of the hash, which the blocks ignore. */
+static size_t idcSlot(const void *p) {
+    return (size_t)((((size_t)p >> 4) * 0x9E3779B97F4A7C15ull) >> 12) & (IDC_CACHE - 1);
+}
 
 static const void **h_keys;       /* pointer -> id hash */
 static NodeId      *h_vals;
@@ -136,13 +167,23 @@ static void growHash(void) {
  */
 NodeId nodeIdOf(const void *node, bool create) {
     if (!node) return 0;
+    size_t ci = idcSlot(node);
+    if (g_idc[ci].node == node && (!create || g_idc[ci].id != 0)) return g_idc[ci].id;
     if (h_cap == 0 || (create && (h_len + 1) * 10 >= h_cap * 7)) growHash();
     size_t j = hashPtr(node) & (h_cap - 1);
     while (h_keys[j]) {
-        if (h_keys[j] == node) return h_vals[j];
+        if (h_keys[j] == node) {
+            g_idc[ci].node = node;
+            g_idc[ci].id = h_vals[j];
+            return h_vals[j];
+        }
         j = (j + 1) & (h_cap - 1);
     }
-    if (!create) return 0;
+    if (!create) {
+        g_idc[ci].node = node;
+        g_idc[ci].id = 0;
+        return 0;
+    }
     if (g_len + 1 >= g_cap) growIds();
     NodeId id = (NodeId)(g_len + 1);        /* 0 stays "no id" */
     NODE_AT(id) = node;
@@ -150,6 +191,8 @@ NodeId nodeIdOf(const void *node, bool create) {
     h_keys[j] = node;
     h_vals[j] = id;
     h_len++;
+    g_idc[ci].node = node;
+    g_idc[ci].id = id;
     return id;
 }
 
@@ -219,6 +262,19 @@ NodeResults *resultsById(NodeId id) {
     return &SLOT_AT(id);
 }
 
+#define RC_CACHE 65536
+static struct { const void *node; NodeResults *r; } g_rcCache[RC_CACHE];
+
+/**
+ * @brief The direct-mapped cache index of a node pointer.
+ *
+ * @param p  The node.
+ * @return   An index in `[0, RC_CACHE)`.
+ */
+static size_t rcSlot(const void *p) {
+    return (size_t)((((size_t)p >> 4) * 0x9E3779B97F4A7C15ull) >> 20) & (RC_CACHE - 1);
+}
+
 /**
  * @brief Get `node`'s result slot.
  *
@@ -227,8 +283,18 @@ NodeResults *resultsById(NodeId id) {
  * @return        The result slot; `NULL` when there is none and none is created.
  */
 NodeResults *resultsOf(const void *node, bool create) {
+    if (!node) return NULL;
+    /* Direct-mapped cache from node to its slot: the slot is a fixed address once created,
+     * and this is the hottest accessor in the checker (millions of calls per module), so
+     * skipping the id lookup and the hash probe it does is worth 64K entries of BSS. */
+    size_t ci = rcSlot(node);
+    if (g_rcCache[ci].node == node) return g_rcCache[ci].r;
     NodeId id = nodeIdOf(node, create);
-    return id ? &SLOT_AT(id) : NULL;
+    if (!id) return NULL;
+    NodeResults *r = &SLOT_AT(id);
+    g_rcCache[ci].node = node;
+    g_rcCache[ci].r = r;
+    return r;
 }
 
 /**
