@@ -1,0 +1,18 @@
+// 回归：系数为负（`v[4 - k]`，下标随 k 递减）时第一个越界元素是 k=5 时的 -1。
+// 判据（tests/ops/run.sh）：`trap: index -1 out of range (length 5)`。
+// trap: trap: index -1 out of range (length 5)
+use std::io
+
+fn sumBack(v: slice<u8>) -> i64 {
+    var s: i64 = 0
+    for k in 0..8 {
+        s = s + i64(v[4 - k])
+    }
+    return s
+}
+
+fn main() -> i32 {
+    var v: mut slice<u8> = new u8[5]
+    io::cout << f"{sumBack(v[..])}\n"
+    return 0
+}

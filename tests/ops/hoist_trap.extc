@@ -1,0 +1,22 @@
+// 回归：前移后的入口检查必须报**第一个越界元素**的下标，而不是区间端点。
+// 逐元素检查在第 3 轮报 2；前移后的证明必须给同一个答案（区间端点是 9，那会是错的）。
+// 判据（tests/ops/run.sh）：`trap: index 2 out of range (length 2)`，且生成 C 里有 extc_checkSpan
+// （证明 trap 来自循环入口那一次检查，不是逐元素的）。
+// trap: trap: index 2 out of range (length 2)
+use std::io
+
+fn sumOver(v: slice<u8>) -> i64 {
+    var s: i64 = 0
+    for k in 0..10 {
+        s = s + i64(v[k])
+    }
+    return s
+}
+
+fn main() -> i32 {
+    var v: mut slice<u8> = new u8[2]
+    v[0] = u8(1)
+    v[1] = u8(2)
+    io::cout << f"{sumOver(v[..])}\n"
+    return 0
+}

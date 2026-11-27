@@ -1,0 +1,112 @@
+/* tests/ops/hoist_while.extc —— 手写计数循环的下标检查前移：形态判据
+ *
+ * 判据（`tests/ops/run.sh` 的「手写 while 循环的检查前移」一节）：
+ *   ① `while i < v.len`、`while i <= n`、`while k > 0`（降序）、`v[i + 2]`、`v[i * 2]`
+ *      五种形态都要前移：循环体里只有循环入口一次 `extc_checkSpan`
+ *   ② 步长不是 ±1 的 `i = i + 2` 不前移（端点推不出走过的元素）
+ *   ③ 循环体里有**会 trap 的转换** `u8(i)` 不前移（否则先 trap 的可能就变成范围检查）
+ *   ④ 入口不许 trap：不进入循环的调用（`wEmpty(v, -1)`）照常返回
+ *   ⑤ 语义不变：数值与逐元素检查时相同
+ */
+// expect: asc=36 incl=21 desc=20 off=18 scale=9 step2=9 conv=43 empty=0
+use std::io
+
+fn wAsc(v: slice<u8>) -> i64 {
+    var s: i64 = 0
+    var i: i64 = 0
+    while i < v.len {
+        s = s + i64(v[i])
+        i = i + 1
+    }
+    return s
+}
+
+fn wIncl(v: slice<u8>, n: i64) -> i64 {
+    var s: i64 = 0
+    var i: i64 = 0
+    while i <= n {
+        s = s + i64(v[i])
+        i = i + 1
+    }
+    return s
+}
+
+fn wDesc(v: slice<u8>, n: i64) -> i64 {
+    var s: i64 = 0
+    var k: i64 = n
+    while k > 0 {
+        s = s + i64(v[k])
+        k = k - 1
+    }
+    return s
+}
+
+fn wOff(v: slice<u8>, n: i64) -> i64 {
+    var s: i64 = 0
+    var i: i64 = 0
+    while i < n {
+        s = s + i64(v[i + 2])
+        i = i + 1
+    }
+    return s
+}
+
+fn wScale(v: slice<u8>, n: i64) -> i64 {
+    var s: i64 = 0
+    var i: i64 = 0
+    while i < n {
+        s = s + i64(v[i * 2])
+        i = i + 1
+    }
+    return s
+}
+
+fn wStep2(v: slice<u8>, n: i64) -> i64 {
+    var s: i64 = 0
+    var i: i64 = 0
+    while i < n {
+        s = s + i64(v[i])
+        i = i + 2
+    }
+    return s
+}
+
+fn wConv(v: slice<u8>, n: i64) -> i64 {
+    var s: i64 = 0
+    var i: i64 = 0
+    while i < n {
+        s = s + i64(u8(i) % u8(3))
+        s = s + i64(v[i])
+        i = i + 1
+    }
+    return s
+}
+
+fn wEmpty(v: slice<u8>, n: i64) -> i64 {
+    var s: i64 = 0
+    var i: i64 = 0
+    while i <= n {
+        s = s + i64(v[i])
+        i = i + 1
+    }
+    return s
+}
+
+fn main() -> i32 {
+    var v: mut slice<u8> = new u8[8]
+    var i: i64 = 0
+    while i < 8 {
+        v[i] = u8(i + 1)
+        i = i + 1
+    }
+    let asc: i64 = wAsc(v[..])
+    let incl: i64 = wIncl(v[..], 5)
+    let desc: i64 = wDesc(v[..], 5)
+    let off: i64 = wOff(v[..], 4)
+    let scale: i64 = wScale(v[..], 3)
+    let step2: i64 = wStep2(v[..], 5)
+    let conv: i64 = wConv(v[..], 8)
+    let empty: i64 = wEmpty(v[..], -1)
+    io::cout << f"asc={asc} incl={incl} desc={desc} off={off} scale={scale} step2={step2} conv={conv} empty={empty}\n"
+    return 0
+}

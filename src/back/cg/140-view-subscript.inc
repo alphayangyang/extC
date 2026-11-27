@@ -1,34 +1,56 @@
 /* --------------------------------------- view-subscript loop-entry check
  *
- * `a[i]` calls a checking primitive on every access (null pointer + bounds, trapping out of range)
- * and then returns a pointer. The check itself is cheap, but it is a **branch** inside an inner loop
- * body, which alone blocks vectorization of the whole loop; and the most common subscript in a
- * `for k in lo..hi` body is exactly affine in k (`a[r*n + c]`), with the loop's whole trip count
- * known before entry (the parser desugars the upper bound into an `__extc_hi` temporary, evaluated
- * once).
+ * a[i] calls a checking primitive on every access (null pointer + bounds, trapping out of range)
+ * and then returns a pointer. The check is cheap, but it is a **branch** inside an inner loop body:
+ * it blocks vectorization and costs a test per element. The most common subscript in a counting
+ * loop body is affine in the induction variable (a[r*n + c]), and for those the whole trip range is
+ * known before entry.
  *
- * Once that is recognized, the body's view subscripts affine in k are collected and one range check
- * per (view, coef, base) is emitted before the `while`, with the body switching to bare pointer
- * access: the checked range is the two endpoint values of `coef*k + base` over k in [lo, hi), and
- * run time compares which is larger. Out of range still traps, with the same message
- * `trap: index %lld out of range (length %lld)` -- it is just reported at loop entry.
+ * The analysis reads the trip range off the loop as it will actually run: the induction variable
+ * advances by one per round, the condition is '<', '<=', '>' or '>=' against a loop-invariant
+ * limit, so the trip is exactly [k, L-1], [k, L], [L+1, k] or [L, k]; one range check per
+ * (view, coef, base) is emitted before the loop and the body switches to bare pointer access. A
+ * hand-written "while i < n { ...; i = i + 1 }" and a desugared "for i in lo..hi" are the same
+ * shape here: the lowering makes the step the last statement of the body, and that is what is
+ * recognized, so the two need no separate rule.
  *
- * Only this conservative tier is done; when it cannot be proved the whole loop falls back to
+ * This is a proof, not a pattern match. An affine index is monotone in the induction variable, so
+ * its range over the trip is exactly the value at the two endpoints; extc_checkSpan evaluates both
+ * endpoints in __int128 and compares them with [0, len), so a partial overflow inside the index
+ * arithmetic cannot make the proof optimistic (that case traps instead of guessing). The guard
+ * around the check is the loop condition at entry, so an empty trip never traps. Out of range still
+ * traps with the same message "trap: index %lld out of range (length %lld)", reported at loop
+ * entry for the **first element the loop would have touched out of range** (the walk is followed
+ * to the crossing point), so a hoisted loop and a per-element one name the same index.
+ *
+ * Only this conservative tier is done; when anything cannot be proved the whole loop keeps its
  * per-element checks:
- *   - the body contains a call / allocation / trap / early exit / conditionally evaluated
- *     expression -- don't touch it;
- *   - the subscript is not affine scalar arithmetic, or the index type is not i64 (i32 wraps, so
- *     recomputing is not equivalent) -- not accepted;
- *   - a quantity in coef/base is assigned in the body -- not accepted;
+ *   - the body contains a call / allocation / trap / early exit, or the condition can call: the
+ *     entry check would run before the first round and could trap earlier (a checked conversion
+ *     traps too, unless its value is a literal that provably fits);
+ *   - the condition is '!=' or '==': the loop can run past the limit, so the trip is not an
+ *     interval;
+ *   - the step is not exactly +-1: a wider step puts the last value off the endpoints, and
+ *     rounding it would need a division per subscript;
+ *   - the subscript is not "[C *] k" plus one "+- B" with C and B loop-invariant: recomputing a
+ *     differently associated tree could wrap where the element access wraps;
+ *   - the index type is not i64, the limit is not a signed built-in integer (a lowering temporary
+ *     with no recorded type is allowed: the checker already required the range of a `for` to have
+ *     the induction variable's type, and that variable is checked to be a signed 64-bit one), or a
+ *     quantity read by coef/base/limit is assigned or declared in the body (the check is emitted
+ *     where a body-local name is not even in scope);
  *   - the view object is not a plain identifier, the view itself is rebound in the body, or the
- *     site is inside a conditional branch -- not accepted;
- *   - an `@unchecked` body (the author turned checks off) or a coroutine body (a state machine
- *     shape) -- don't touch it.
+ *     site is inside a conditional branch: not accepted;
+ *   - a write in the body goes through a reference or a dereference: its target cannot be named and
+ *     no aliasing is assumed, so the loop keeps its checks. Storing into element storage
+ *     ("v[i] = x") is not a rebinding and stays allowed;
+ *   - an @unchecked body (the author turned checks off) or a coroutine body (a state machine
+ *     shape): don't touch it.
  *
- * Bare access is recorded by node identity: `g->hoistedIdx` holds the `EX_INDEX` nodes already
- * covered, and `exIndex` consults the table to decide between the checking primitive and a bare
- * pointer. Nested loops append their own entries and truncate the length back to the entry `mark`
- * when leaving the body.
+ * Bare access is recorded by node identity: g->hoistedIdx holds the EX_INDEX nodes already covered,
+ * and exIndex consults the table to decide between the checking primitive and a bare pointer.
+ * Nested loops append their own entries and truncate the length back to the entry mark when leaving
+ * the body.
  */
 
 /** @brief One view-subscript site covered by a loop-entry check. */
@@ -40,11 +62,28 @@ typedef struct {
     Expr       *site;   /* the covered EX_INDEX node */
 } HoistedIdx;
 
-/** @brief The text form of `coef*k + base` (a coef of "0" means it does not depend on k). */
+/** @brief The certified shape of a view subscript: coef*k + base, both sides as C text. */
 typedef struct {
-    const char *coef;
-    const char *base;
+    const char *coef;     /* C text of the coefficient: "0", "1", "-1" or an invariant expression */
+    const char *base;     /* C text of the constant term (never NULL; "0" when there is none) */
+    bool        hasVar;   /* whether the value depends on the induction variable */
+    Expr       *scale;    /* the coefficient's expression (NULL for a literal coefficient) */
+    Expr       *baseExpr; /* the constant term's expression (NULL when it is 0) */
 } Affine;
+
+/**
+ * @brief The trip range of a unit-step counting loop, read off its condition.
+ *
+ * The induction variable runs from its value at loop entry to the last value by one per round. With
+ * a unit step the trip is exact: [k, L-1] and [k, L] when it grows, [L+1, k] and [L, k] when it
+ * shrinks, where L is the limit and inclusivity depends on the comparison. An empty trip is the
+ * case where the entry condition is already false.
+ */
+typedef struct {
+    Expr *limitExpr;   /* the condition's other operand, evaluated once at loop entry */
+    bool  ascending;   /* the induction variable grows */
+    bool  inclusive;   /* the limit itself belongs to the trip */
+} Trip;
 
 /**
  * @brief The C name of an identifier: when the checker renamed it (shadowing, or a suffix on
@@ -59,26 +98,15 @@ static const char *identCName(const Expr *e) {
 }
 
 /**
- * @brief Is this expression one whose "evaluating once more at loop entry" does not change the
- *        program's behavior: no call, no allocation, no assignment?
+ * @brief Does e contain an identifier whose C name is name?
  *
- * @param e  The expression to judge.
- */
-static bool hoistPureExpr(const Expr *e) {
-    if (!e) return false;
-    switch (e->kind) {
-    case EX_INT: case EX_FLOAT: case EX_BOOL: case EX_IDENT: return true;
-    case EX_BIN: return hoistPureExpr(e->u.bin.left) && hoistPureExpr(e->u.bin.right);
-    case EX_UN: return hoistPureExpr(e->u.un.operand);
-    default: return false;
-    }
-}
-
-/**
- * @brief Does `e` contain an identifier whose C name is `name`?
+ * Every node kind that carries a subexpression is looked through; a name reached through a
+ * conversion, a field, a subscript or a dereference still counts (missing one there would make
+ * "the limit does not mention the loop variable" wrongly true for i64(k)).
  *
- * @param e     The expression to search (only the node kinds a pure expression can have).
+ * @param e     The expression to search.
  * @param name  The C name to compare against.
+ * @return      true when the name occurs in the expression tree.
  */
 static bool exprHasIdent(const Expr *e, const char *name) {
     if (!e || !name) return false;
@@ -89,108 +117,207 @@ static bool exprHasIdent(const Expr *e, const char *name) {
     }
     case EX_BIN: return exprHasIdent(e->u.bin.left, name) || exprHasIdent(e->u.bin.right, name);
     case EX_UN: return exprHasIdent(e->u.un.operand, name);
+    case EX_CONV: return exprHasIdent(e->u.conv.operand, name);
+    case EX_FIELD: return exprHasIdent(e->u.field.obj, name);
+    case EX_INDEX: return exprHasIdent(e->u.index.obj, name) || exprHasIdent(e->u.index.index, name);
+    case EX_DEREF: return exprHasIdent(e->u.deref.operand, name);
+    case EX_SIGN: return exprHasIdent(e->u.sign.operand, name);
     default: return false;
     }
 }
 
 /**
- * @brief Try to split the expression into `coef*k + base`; returns false when it cannot be split.
+ * @brief Is this expression exactly the induction variable?
  *
- * `coef` and `base` are **text**: a subexpression independent of k is emitted as it is and evaluated
- * once at entry. Only scalar arithmetic (`+`, `-`, `*`, unary `-`) is recognized; no symbolic prover
- * is brought in.
- *
- * @param g    The generator (temporary text is allocated in its arena).
- * @param e    The subscript expression.
- * @param var  The loop variable's C name.
- * @param out  The split-out coefficient and constant term.
+ * @param e    The expression.
+ * @param var  The induction variable's C name.
+ * @return     true when e is a plain identifier named var.
  */
-static bool affineIn(CG *g, Expr *e, const char *var, Affine *out) {
-    if (!e || !var) return false;
-    /* a pure expression independent of k is used whole as the constant term: emitted as it is and
-     * evaluated once at loop entry. */
-    if (hoistPureExpr(e) && !exprHasIdent(e, var)) {
-        out->coef = "0";
-        out->base = genExpr(g, e);
-        return true;
-    }
-    if (e->kind == EX_IDENT) {
-        const char *cn = identCName(e);
-        if (cn && strcmp(cn, var) == 0) { out->coef = "1"; out->base = "0"; return true; }
-        return false;
-    }
-    if (e->kind == EX_BIN && e->u.bin.op) {
-        const char *op = e->u.bin.op;
-        if (strcmp(op, "+") == 0 || strcmp(op, "-") == 0) {
-            Affine l, r;
-            if (!affineIn(g, e->u.bin.left, var, &l)) return false;
-            if (!affineIn(g, e->u.bin.right, var, &r)) return false;
-            const bool sub = strcmp(op, "-") == 0;
-            if (strcmp(l.coef, "0") == 0 && strcmp(r.coef, "0") == 0) return false;
-            out->coef = arenaPrintf(g->arena, "(%s %s %s)", l.coef, sub ? "-" : "+", r.coef);
-            out->base = arenaPrintf(g->arena, "(%s %s %s)", l.base, sub ? "-" : "+", r.base);
-            return true;
-        }
-        if (strcmp(op, "*") == 0) {
-            /* only one side may contain k: the other side is multiplied across entirely. Both sides containing
-     * k is nonlinear and not accepted. */
-            const bool lk = exprHasIdent(e->u.bin.left, var);
-            const bool rk = exprHasIdent(e->u.bin.right, var);
-            if (lk == rk) return false;
-            Expr *kSide = lk ? e->u.bin.left : e->u.bin.right;
-            Expr *cSide = lk ? e->u.bin.right : e->u.bin.left;
-            Affine kk;
-            if (!affineIn(g, kSide, var, &kk)) return false;
-            const char *factor = genExpr(g, cSide);
-            out->coef = arenaPrintf(g->arena, "(%s * %s)", kk.coef, factor);
-            out->base = arenaPrintf(g->arena, "(%s * %s)", kk.base, factor);
-            return true;
-        }
-        return false;
-    }
+static bool isVarExpr(const Expr *e, const char *var) {
+    if (!e || !var || e->kind != EX_IDENT) return false;
+    const char *cn = identCName(e);
+    return cn && strcmp(cn, var) == 0;
+}
+
+/**
+ * @brief Is this type one of the signed built-in integers, the ones a comparison can be recomputed
+ *        in int64_t without changing its meaning?
+ *
+ * u64 is deliberately excluded: an (int64_t) cast would reinterpret values above INT64_MAX, so the
+ * entry check could disagree with the condition it replaces.
+ *
+ * @param g  The generator (needs subst for generic instances).
+ * @param t  The type to test (may be NULL).
+ * @return   true for i8, i16, i32 and i64.
+ */
+static bool isSignedIntType(CG *g, Type *t) {
+    t = t ? ttBase(subst(g, t)) : NULL;
+    if (!t || t->kind != TY_BUILTIN) return false;
+    return ttIs(t, "i8") || ttIs(t, "i16") || ttIs(t, "i32") || ttIs(t, "i64");
+}
+
+/**
+ * @brief Read an integer literal (a plain one or a negated one) as a value.
+ *
+ * @param e    The expression to read.
+ * @param out  The value read (written only on success).
+ * @return     true when e is an integer literal or a negation of one.
+ */
+static bool intLiteral(const Expr *e, long long *out) {
+    if (!e) return false;
+    if (e->kind == EX_INT) { *out = e->u.ival; return true; }
     if (e->kind == EX_UN && e->u.un.op && strcmp(e->u.un.op, "-") == 0) {
-        Affine kk;
-        if (!affineIn(g, e->u.un.operand, var, &kk)) return false;
-        out->coef = arenaPrintf(g->arena, "(-%s)", kk.coef);
-        out->base = arenaPrintf(g->arena, "(-%s)", kk.base);
+        long long v = 0;
+        if (!intLiteral(e->u.un.operand, &v)) return false;
+        *out = -v;
         return true;
     }
     return false;
 }
 
+
 /**
- * @brief Collect the C names of the identifiers in `e` other than the loop variable; returns false
- *        when one of them is not a built-in scalar type.
+ * @brief Is this conversion provably unable to trap?
  *
- * Only built-in scalars are let through: struct fields, views, references and "something a function
- * returns" cannot be hoisted as a constant term.
+ * A conversion the checker did not mark checked is a plain C cast. A checked one runs
+ * `extc_narrowI` / `extc_narrowU` / `extc_convFloat`, which trap when the value does not fit its
+ * target type -- and that trap happens inside a round of the loop, so hoisting the subscript check
+ * ahead of it would change which trap a failing program reports. A literal that already fits cannot
+ * make the check trap (the `u8(9)` in a comparison is the common shape), and a lossless conversion
+ * is a cast, so both stay pure. Anything else may trap and is treated like a call.
  *
- * @param g      The generator (needs `subst`).
- * @param e      The subscript expression.
- * @param var    The loop variable's C name (its type need not be a built-in scalar).
- * @param names  The collected result (`const char *`).
+ * @param e  The `EX_CONV` node.
+ * @return   true when evaluating the conversion can neither trap nor call anything.
  */
-static bool hoistCollectIdents(CG *g, const Expr *e, const char *var, Vec *names) {
+static bool convCannotTrap(const Expr *e) {
+    if (!planConvCheck(e)) return true;
+    Type *t = e->u.conv.type;
+    const Expr *x = e->u.conv.operand;
+    if (!t || t->kind != TY_BUILTIN || !x) return false;
+    long long v = 0;
+    if (!intLiteral(x, &v)) return false;
+    const int bits = ttIntBits(t);
+    if (bits <= 0 || bits > 64) return false;   /* not an integer: not a conversion this tier reads */
+    if (ttIntSigned(t)) {
+        if (bits == 64) return true;           /* i64 -> i64: nothing can be out of range */
+        const long long lim = 1LL << (bits - 1);
+        return v >= -lim && v < lim;
+    }
+    if (bits == 64) return v >= 0;              /* u64: every non-negative int64 fits */
+    return v >= 0 && (unsigned long long)v < (1ULL << bits);
+}
+/** @brief Does the body contain something that hoisting the check would change: a call, an
+ *         allocation, a trap, an early exit, a lambda... */
+static bool hoistForbiddenExpr(const Expr *e);
+
+/**
+ * @brief Read a subscript as coef*k + base, with the loop variable occurring exactly once, as a
+ *        whole factor, and everything else loop-invariant; false when it is not provable.
+ *
+ * The accepted shape is deliberately narrower than "any affine expression": one "[C *] k" with at
+ * most one "+- B" around it, where C and B are pure and loop-invariant. The reason is that the
+ * entry check recomputes coef*k + base, and that recomputation has to evaluate the same products
+ * and sums as the element access does. In a tree like (2*k + 3)*n the element access wraps at a
+ * different point than 2*(n*k) + 3*n would, so a proof about the endpoint values says nothing about
+ * what the wrapping C code computes; those shapes fall back to per-element checks, which is always
+ * correct, only slower.
+ *
+ * With this shape, and with extc_checkSpan proving that no intermediate product leaves int64_t, the
+ * recomputation is the exact integer value at both endpoints, and monotonicity of an affine
+ * function then covers every value the loop visits.
+ *
+ * @param g    The generator (temporary text is allocated in its arena).
+ * @param e    The subscript expression.
+ * @param var  The induction variable's C name.
+ * @param out  The split form of e (written only on success).
+ * @return     true when e has the certified shape.
+ */
+static bool certAffine(CG *g, Expr *e, const char *var, Affine *out) {
+    if (!g || !e || !var || !out) return false;
+    *out = (Affine){ "0", "0", false, NULL, NULL };
+    if (!exprHasIdent(e, var)) {
+        if (hoistForbiddenExpr(e)) return false;
+        out->base = genExpr(g, e);
+        out->baseExpr = e;
+        return true;
+    }
+    if (isVarExpr(e, var)) {
+        out->coef = "1";
+        out->hasVar = true;
+        return true;
+    }
+    if (e->kind != EX_BIN || !e->u.bin.op) return false;
+    Expr *l = e->u.bin.left, *r = e->u.bin.right;
+    if (!l || !r) return false;
+    const char *op = e->u.bin.op;
+    const bool lv = exprHasIdent(l, var), rv = exprHasIdent(r, var);
+    if (strcmp(op, "*") == 0) {
+        if (lv == rv) return false;
+        Expr *mul = lv ? l : r, *fac = lv ? r : l;
+        if (!isVarExpr(mul, var) || hoistForbiddenExpr(fac)) return false;
+        out->coef = genExpr(g, fac);
+        out->hasVar = true;
+        out->scale = fac;
+        return true;
+    }
+    if (strcmp(op, "+") != 0 && strcmp(op, "-") != 0) return false;
+    if (lv == rv) return false;
+    const bool varLeft = lv;
+    Expr *inv = varLeft ? r : l;
+    Expr *varSide = varLeft ? l : r;
+    if (hoistForbiddenExpr(inv)) return false;
+    Affine m;
+    if (!certAffine(g, varSide, var, &m)) return false;
+    if (!m.hasVar || m.scale != NULL || m.baseExpr != NULL) return false;
+    /* "B - C*k" negates the coefficient; "C*k - B" negates the constant term. */
+    const bool negateCoef = (!varLeft && strcmp(op, "-") == 0);
+    if (negateCoef) out->coef = m.scale ? arenaPrintf(g->arena, "(-%s)", m.coef) : "-1";
+    else out->coef = m.coef;
+    out->scale = m.scale;
+    out->hasVar = true;
+    const char *invText = genExpr(g, inv);
+    out->base = (varLeft && strcmp(op, "-") == 0) ? arenaPrintf(g->arena, "(-%s)", invText) : invText;
+    out->baseExpr = inv;
+    return true;
+}
+
+/**
+ * @brief Collect the C names a loop-invariant subexpression reads; false when it is not something
+ *        the entry check may evaluate once (a call, an allocation, a trap, a lambda).
+ *
+ * The caller compares every collected name with the body's writes and declarations. A pure
+ * expression re-evaluated at loop entry has the same value as in every round only while what it
+ * reads does not change, and a name the body declares is not in scope at entry at all.
+ *
+ * @param e      The expression (NULL counts as reading nothing).
+ * @param var    The induction variable's C name; reading it is not recorded, the trip range already
+ *               accounts for it.
+ * @param names  The collected result (const char *).
+ * @return       true when the expression may be evaluated once at loop entry.
+ */
+static bool hoistReadIdents(const Expr *e, const char *var, Vec *names) {
     if (!e) return true;
     switch (e->kind) {
-    case EX_INT: case EX_FLOAT: case EX_BOOL: return true;
+    case EX_INT: case EX_FLOAT: case EX_BOOL: case EX_STR: case EX_NULL: return true;
     case EX_IDENT: {
         const char *cn = identCName(e);
-        if (cn && var && strcmp(cn, var) == 0) return true;
-        Type *t = e->type ? ttBase(subst(g, e->type)) : NULL;
-        if (!t || t->kind != TY_BUILTIN) return false;
         if (!cn) return false;
+        if (var && strcmp(cn, var) == 0) return true;
         *(const char **)vecPush(names) = cn;
         return true;
     }
-    case EX_BIN:
-        return hoistCollectIdents(g, e->u.bin.left, var, names)
-            && hoistCollectIdents(g, e->u.bin.right, var, names);
-    case EX_UN: return hoistCollectIdents(g, e->u.un.operand, var, names);
+    case EX_BIN: return hoistReadIdents(e->u.bin.left, var, names)
+                    && hoistReadIdents(e->u.bin.right, var, names);
+    case EX_UN: return hoistReadIdents(e->u.un.operand, var, names);
+    case EX_CONV: return hoistReadIdents(e->u.conv.operand, var, names);
+    case EX_FIELD: return hoistReadIdents(e->u.field.obj, var, names);
+    case EX_INDEX: return hoistReadIdents(e->u.index.obj, var, names)
+                       && hoistReadIdents(e->u.index.index, var, names);
+    case EX_DEREF: return hoistReadIdents(e->u.deref.operand, var, names);
+    case EX_SIGN: return hoistReadIdents(e->u.sign.operand, var, names);
     default: return false;
     }
 }
-
 /** @brief Is `name` already in `names` (`const char *`)? */
 static bool nameInVec(const Vec *names, const char *name) {
     if (!name) return false;
@@ -264,7 +391,12 @@ static bool hoistForbiddenExpr(const Expr *e) {
     case EX_UN:
         if (planCallee(e) || planNeedOp(e)) return true;
         return hoistForbiddenExpr(e->u.un.operand);
-    case EX_CONV: return hoistForbiddenExpr(e->u.conv.operand);
+    case EX_CONV:
+        /* A checked conversion traps (narrowing, a sign change, float -> integer), and the
+         * conversion runs inside a round of this very loop: moving the range check of the
+         * subscript ahead of it would change which trap fires first, and with it the message a
+         * failing program shows. A lossless conversion is a plain C cast, so it stays pure. */
+        return !convCannotTrap(e) || hoistForbiddenExpr(e->u.conv.operand);
     case EX_FIELD: return hoistForbiddenExpr(e->u.field.obj);
     case EX_INDEX: return hoistForbiddenExpr(e->u.index.obj) || hoistForbiddenExpr(e->u.index.index);
     case EX_DEREF: return hoistForbiddenExpr(e->u.deref.operand);
@@ -343,43 +475,124 @@ static void hoistSitesExpr(Expr *e, Vec *sites) {
     }
 }
 
-/** @brief Collect the C names of the identifiers assigned in the body (a for step does not count:
- *         it only advances the loop variable). */
-static void hoistWrites(Stmt *s, Vec *names) {
-    if (!s) return;
+/**
+ * @brief The C name of the identifier an assignment target is rooted at: s.f becomes s, s.a[0]
+ *        becomes s; NULL when the target is not rooted at a plain identifier.
+ *
+ * Collecting the root instead of only a bare target is what makes "the body does not write s" catch
+ * a write to s.f while a check reads s.len.
+ *
+ * @param t  The assignment target.
+ * @return   The root identifier's C name, or NULL.
+ */
+static const char *targetRootName(const Expr *t) {
+    while (t) {
+        switch (t->kind) {
+        case EX_IDENT: return identCName(t);
+        case EX_FIELD: t = t->u.field.obj; break;
+        case EX_INDEX: t = t->u.index.obj; break;
+        case EX_DEREF: t = t->u.deref.operand; break;
+        default: return NULL;
+        }
+    }
+    return NULL;
+}
+
+/**
+ * @brief Does this write land on element storage rather than on a binding?
+ *
+ * The entry check reads the view's @c .len once, before the loop, so only a write that can replace
+ * a *binding* invalidates that read. @c v[i] = x stores through a view and changes no binding, so it
+ * does not force the loop back to per-element checks -- and it is the common shape (a[i] = b[i]).
+ * @c v = w, @c s.f = w and @c p[0].f = w do change a binding.
+ *
+ * @param t  The assignment target.
+ * @return   true when the target is rooted at an element access.
+ */
+static bool targetIsElement(const Expr *t) {
+    while (t) {
+        switch (t->kind) {
+        case EX_INDEX: return true;
+        case EX_FIELD: t = t->u.field.obj; break;
+        case EX_IDENT: return false;
+        default: return false;
+        }
+    }
+    return false;
+}
+
+/**
+ * @brief Is this write made through a reference, so that its target is not a name the analysis can
+ *        compare against the names its check reads?
+ *
+ * The proof assumes a view's @c .len stays what it was at entry. A write through a reference can
+ * land on any variable the reference points at, including a local view, so accepting it would need a
+ * real alias analysis; such a body turns the whole loop down instead (per-element checks stay,
+ * semantics unchanged). A @c ?ref field write is a write into heap storage, but it is rejected by the
+ * same rule so the boundary stays one sentence: no aliasing assumptions at all.
+ *
+ * @param t  The assignment target.
+ * @return   true when the target's chain contains a dereference or is rooted at a reference.
+ */
+static bool targetWritesThroughRef(const Expr *t) {
+    const Expr *root = NULL;
+    while (t) {
+        switch (t->kind) {
+        case EX_IDENT: root = t; t = NULL; break;
+        case EX_FIELD: t = t->u.field.obj; break;
+        case EX_INDEX: t = t->u.index.obj; break;
+        default: return true;   /* EX_DEREF and any node kind added later */
+        }
+    }
+    return root && root->type && root->type->kind == TY_REF;
+}
+
+/** @brief Collect the C names of the bindings assigned in the body, skipping one statement (the
+ *         loop step, which only advances the induction variable).
+ *
+ * Element stores (@c v[i] = x) are not collected: they change no binding, and only a binding change
+ * can invalidate the @c .len the entry check read. A write through a reference is reported through
+ * @p aliasing instead, because the analysis cannot name its target (see
+ * ::targetWritesThroughRef).
+ *
+ * @param s        The body.
+ * @param names    The collected result (const char *).
+ * @param aliasing Set to true when a write through a reference was found.
+ * @param skip     A statement not to look at, or NULL.
+ */
+static void hoistWrites(Stmt *s, Vec *names, bool *aliasing, const Stmt *skip) {
+    if (!s || s == skip || !aliasing) return;
     switch (s->kind) {
     case ST_ASSIGN: {
-        Expr *t = s->u.assign.target;
-        if (t && t->kind == EX_IDENT) {
-            const char *cn = identCName(t);
-            if (cn) *(const char **)vecPush(names) = cn;
-        }
+        Expr *tg = s->u.assign.target;
+        if (!tg) return;
+        if (targetWritesThroughRef(tg)) { *aliasing = true; return; }
+        if (targetIsElement(tg)) return;
+        const char *cn = targetRootName(tg);
+        if (cn) *(const char **)vecPush(names) = cn;
         return;
     }
-    case ST_BLOCK: {
-        Stmt *step = planForStep(s);
+    case ST_BLOCK:
         for (size_t i = 0; i < s->u.block.stmts.len; i++) {
             Stmt *one = *(Stmt **)vecAt(&s->u.block.stmts, i);
-            if (step && one == step) continue;
-            hoistWrites(one, names);
+            if (one == skip) continue;
+            hoistWrites(one, names, aliasing, skip);
         }
         return;
-    }
     case ST_IF:
-        hoistWrites(s->u.ifs.thenBody, names);
-        hoistWrites(s->u.ifs.elseBody, names);
+        hoistWrites(s->u.ifs.thenBody, names, aliasing, skip);
+        hoistWrites(s->u.ifs.elseBody, names, aliasing, skip);
         return;
-    case ST_WHILE: hoistWrites(s->u.whiles.body, names); return;
+    case ST_WHILE: hoistWrites(s->u.whiles.body, names, aliasing, skip); return;
     case ST_MATCH:
         for (size_t i = 0; i < s->u.match.arms.len; i++) {
             MatchArm *arm = *(MatchArm **)vecAt(&s->u.match.arms, i);
-            if (arm) hoistWrites(arm->body, names);
+            if (arm) hoistWrites(arm->body, names, aliasing, skip);
         }
         return;
     default: return;
     }
 }
-
 /** @brief Collect the names declared in the body (`var`, match bindings; a for step declares no new
  *         name).
  *
@@ -427,43 +640,162 @@ static void hoistDecls(Stmt *s, Vec *names) {
 }
 
 /**
- * @brief Recognize the range-for shape and do entry range checks for the body's view subscripts
- *        (emit nothing when it cannot be proved).
+ * @brief Identify the step of a unit-step counting loop: the last statement of the body advances one
+ *        variable by exactly one.
  *
- * The shape is fixed by the checker's desugaring: `for k in lo..hi` is emitted as
- * `k = lo; while (k < __extc_hi) { body; k += 1 }`, with the upper bound evaluated once **outside**
- * the loop. The entry check therefore holds only for the trip range [lo, hi), and the out-of-range
- * decision for an array or view is exactly the per-element one (trapping early: only when the body
- * would really execute).
+ * A desugared "for k in lo..hi" has this step as the last statement of its body, so recognizing the
+ * statement rather than the lowering is what makes a hand-written
+ * "while i < n { ...; i = i + 1 }" and a range-for one and the same analysis.
  *
- * @param g  The generator (uses `tmpSeq`, `arena`, `path`).
- * @param s  The `while` statement; the caller guarantees `!condTemps && !ownLevel` and that the
- *           function body has not turned checks off.
+ * @param step  The candidate step statement.
+ * @param var   The induction variable's C name (written only on success).
+ * @param dir   +1 when it increments, -1 when it decrements (written only on success).
+ * @return      true when the statement is exactly "v = v +- 1", "v += 1" or "v -= 1".
  */
-static void loopHoistRangeFor(CG *g, Stmt *s) {
+static bool unitStepVar(const Stmt *step, const char **var, int *dir) {
+    if (!step || step->kind != ST_ASSIGN) return false;
+    /* A type may define `+=` itself, which turns the step into a method call; only then is the
+     * value not the literal this analysis needs. A builtin compound assignment keeps its resolved
+     * `opExpr` (`i + 1`) although codegen emits `i += 1`, so `opExpr` alone is not a rejection. */
+    if (planCompoundCall(step)) return false;
+    if (step->u.assign.opExpr && planCallee(step->u.assign.opExpr)) return false;
+    Expr *tgt = step->u.assign.target;
+    if (!tgt || tgt->kind != EX_IDENT) return false;
+    const char *cn = identCName(tgt);
+    if (!cn) return false;
+    Expr *v = step->u.assign.value;
+    if (!v) return false;
+    long long c = 0;
+    if (step->u.assign.op) {
+        if (!intLiteral(v, &c)) return false;
+        if (strcmp(step->u.assign.op, "-=") == 0) c = -c;
+        else if (strcmp(step->u.assign.op, "+=") != 0) return false;
+    } else {
+        if (v->kind != EX_BIN || !v->u.bin.op) return false;
+        Expr *l = v->u.bin.left, *r = v->u.bin.right;
+        if (!l || !r) return false;
+        const char *op = v->u.bin.op;
+        if (isVarExpr(l, cn) && !exprHasIdent(r, cn)) {
+            long long k = 0;
+            if (!intLiteral(r, &k)) return false;
+            if (strcmp(op, "+") == 0) c = k;
+            else if (strcmp(op, "-") == 0) c = -k;
+            else return false;
+        } else if (isVarExpr(r, cn) && !exprHasIdent(l, cn)) {
+            if (strcmp(op, "+") != 0) return false;
+            if (!intLiteral(l, &c)) return false;
+        } else {
+            return false;
+        }
+    }
+    if (c != 1 && c != -1) return false;
+    *var = cn;
+    *dir = c > 0 ? 1 : -1;
+    return true;
+}
+
+/**
+ * @brief Read the trip range of a counting loop off its condition, when the condition is an
+ *        interval comparison against a loop-invariant signed integer.
+ *
+ * Accepted: "k < L", "k <= L", "k > L", "k >= L" and their mirrored forms "L > k", "L >= k", with L
+ * free of k. "!=" and "==" are rejected on purpose: a loop whose variable walks past the limit
+ * without hitting it still executes its body, so it is not an interval and an endpoint check could
+ * miss an out-of-range element.
+ *
+ * @param g    The generator (needs subst to look through generic instances).
+ * @param cond The loop condition.
+ * @param var  The induction variable's C name.
+ * @param t    The trip range read (written only on success).
+ * @return     true when the condition is an interval comparison.
+ */
+static bool compareLimit(CG *g, const Expr *cond, const char *var, Trip *t) {
+    if (!g || !cond || !var || !t) return false;
+    if (cond->kind != EX_BIN || !cond->u.bin.op) return false;
+    const char *op = cond->u.bin.op;
+    Expr *l = cond->u.bin.left, *r = cond->u.bin.right;
+    if (!l || !r) return false;
+    Expr *lim = NULL;
+    bool varLeft = false;
+    if (isVarExpr(l, var) && !exprHasIdent(r, var)) { lim = r; varLeft = true; }
+    else if (isVarExpr(r, var) && !exprHasIdent(l, var)) { lim = l; varLeft = false; }
+    else return false;
+    bool asc = false, incl = false;
+    if (strcmp(op, "<") == 0) { asc = true; incl = false; }
+    else if (strcmp(op, "<=") == 0) { asc = true; incl = true; }
+    else if (strcmp(op, ">") == 0) { asc = false; incl = false; }
+    else if (strcmp(op, ">=") == 0) { asc = false; incl = true; }
+    else return false;
+    if (!varLeft) asc = !asc;    /* "L < k" is "k > L" */
+    if (lim->type && !isSignedIntType(g, lim->type)) return false;
+
+    t->limitExpr = lim;
+    t->ascending = asc;
+    t->inclusive = incl;
+    return true;
+}
+
+/**
+ * @brief Emit one entry range check per (view, coef, base) for the view subscripts of a loop body
+ *        that runs every round, leaving the body to index bare; emit nothing when it cannot be
+ *        proved.
+ *
+ * The trip range is read off the loop as it runs (see compareLimit and unitStepVar). With a unit
+ * step the range of the induction variable is exactly [k, last], so an affine index reaches its
+ * extremes at the two endpoints; extc_checkSpan checks those two values against [0, len) without
+ * assuming anything about overflow. The guard is the loop condition at entry, so a loop that never
+ * runs does not trap. The step is skipped when collecting the body's writes: it is the one write to
+ * the induction variable that the analysis already accounts for.
+ *
+ * Every rejection falls back to per-element checks for the whole loop: semantics unchanged, only
+ * slower.
+ *
+ * @param g  The generator (uses tmpSeq, arena, path).
+ * @param s  The while statement; the caller guarantees !condTemps && !ownLevel and that the function
+ *           body has not turned checks off.
+ */
+static void loopHoistWhile(CG *g, Stmt *s) {
     if (!g || !s || g->uncheckedBody || g->coroFunc) return;
     Stmt *body = s->u.whiles.body;
     Expr *cond = s->u.whiles.cond;
-    if (!body || body->kind != ST_BLOCK || !cond || cond->kind != EX_BIN) return;
-    if (!cond->u.bin.op || strcmp(cond->u.bin.op, "<") != 0) return;
-    Expr *lv = cond->u.bin.left, *rv = cond->u.bin.right;
-    if (!lv || lv->kind != EX_IDENT || !rv || rv->kind != EX_IDENT) return;
-    const char *var = identCName(lv);
-    const char *hi = identCName(rv);
-    if (!var || !hi || strncmp(hi, "__extc_hi", 9) != 0) return;
-    if (!planForStep(body)) return;    /* a redirected step (iterator for) is not this trip range */
-    if (hoistForbiddenStmt(body)) return;
+    if (!body || body->kind != ST_BLOCK || !cond) return;
+    if (body->u.block.stmts.len == 0) return;
+    if (hoistForbiddenStmt(body) || hoistForbiddenExpr(cond)) return;
 
-    /* who is assigned in the body: the loop variable's trip, the upper bound, the constant terms and
-     * the view object itself must not change. */
+    /* the step is the body's last statement. A redirected step (iterator for) is not a counting
+     * loop. */
+    Stmt *step = *(Stmt **)vecAt(&body->u.block.stmts, body->u.block.stmts.len - 1);
+    if (planForStep(body) && planForStep(body) != step) return;
+    const char *var = NULL;
+    int dir = 0;
+    if (!unitStepVar(step, &var, &dir)) return;
+    Trip trip = { NULL, false, false };
+    if (!compareLimit(g, cond, var, &trip)) return;
+    if (trip.ascending != (dir > 0)) return;   /* the step would walk away from the limit */
+
+    Type *vt = step->u.assign.target ? step->u.assign.target->type : NULL;
+    if (!isSignedIntType(g, vt)) return;
+
+    /* who is assigned in the body: the induction variable (other than in the step), the limit, the
+     * constant terms and the view object itself must not change. A write through a reference is not
+     * a name the analysis can compare, so such a body keeps its per-element checks. */
     Vec writes; vecInit(&writes, g->arena, sizeof(const char *));
-    hoistWrites(body, &writes);
-    if (nameInVec(&writes, var) || nameInVec(&writes, hi)) return;
+    bool aliasing = false;
+    hoistWrites(body, &writes, &aliasing, step);
+    if (aliasing || nameInVec(&writes, var)) return;
 
-    /* names declared in the body are not in scope at entry and cannot be the constant term of an
-     * affine form. */
     Vec decls; vecInit(&decls, g->arena, sizeof(const char *));
     hoistDecls(body, &decls);
+    if (nameInVec(&decls, var)) return;
+
+    /* the limit is read once at entry instead of once per round: every name it reads must be
+     * invariant, and none of them may be declared by the body (not in scope at entry). */
+    Vec limIds; vecInit(&limIds, g->arena, sizeof(const char *));
+    if (!hoistReadIdents(trip.limitExpr, var, &limIds)) return;
+    for (size_t i = 0; i < limIds.len; i++) {
+        const char *one = *(const char **)vecAt(&limIds, i);
+        if (nameInVec(&writes, one) || nameInVec(&decls, one)) return;
+    }
 
     Vec sites; vecInit(&sites, g->arena, sizeof(Expr *));
     hoistSitesStmt(g, body, &sites);
@@ -477,22 +809,19 @@ static void loopHoistRangeFor(CG *g, Stmt *s) {
         Type *ot = obj->type;
         if (!ot || ot->kind == TY_REF) continue;
         if (!isView(ttBase(subst(g, ot)))) continue;
-        Type *it = ix->type;
-        if (!it) continue;
-        it = ttBase(subst(g, it));
+        Type *it = ix->type ? ttBase(subst(g, ix->type)) : NULL;
         if (!it || !ttIs(it, "i64")) continue;
         const char *view = identCName(obj);
-        if (!view || nameInVec(&writes, view)) continue;
+        if (!view || nameInVec(&writes, view) || nameInVec(&decls, view)) continue;
+        Affine af;
+        if (!certAffine(g, ix, var, &af)) continue;
         Vec ids; vecInit(&ids, g->arena, sizeof(const char *));
-        if (!hoistCollectIdents(g, ix, var, &ids)) continue;
-        bool bad = false;
-        for (size_t k = 0; k < ids.len; k++) {
+        bool bad = !hoistReadIdents(af.scale, var, &ids) || !hoistReadIdents(af.baseExpr, var, &ids);
+        for (size_t k = 0; k < ids.len && !bad; k++) {
             const char *one = *(const char **)vecAt(&ids, k);
-            if (nameInVec(&writes, one) || nameInVec(&decls, one)) { bad = true; break; }
+            if (nameInVec(&writes, one) || nameInVec(&decls, one)) bad = true;
         }
         if (bad) continue;
-        Affine af;
-        if (!affineIn(g, ix, var, &af)) continue;
         HoistedIdx *h = vecPush(&picks);
         h->view = view;
         h->coef = af.coef;
@@ -502,10 +831,16 @@ static void loopHoistRangeFor(CG *g, Stmt *s) {
     }
     if (picks.len == 0) return;
 
-    /* First emit all the empty-view checks (with the same message as the checking primitive), then one
-     * range check per deduplicated affine form. Wrapped in `k < hi`: when the trip range is empty the
-     * loop body never executes and the check must not trap. */
-    cgLine(g, "if ((int64_t)(%s) < (int64_t)(%s)) {", var, hi);
+    /* The guard is the loop condition at entry: when it is false the body never runs, so the check
+     * must not trap. The limit is read into a temporary first, so it is evaluated once and the guard
+     * and the last-value computation see the same number. */
+    const char *limText = genExpr(g, trip.limitExpr);
+    flushPrefix(g);
+    const int vid = g->tmpSeq++;
+    cgLine(g, "const int64_t __extc_rk%d_lim = (int64_t)(%s);", vid, limText);
+    const char *opText = trip.ascending ? (trip.inclusive ? "<=" : "<")
+                                        : (trip.inclusive ? ">=" : ">");
+    cgLine(g, "if ((int64_t)(%s) %s __extc_rk%d_lim) {", var, opText, vid);
     g->indent++;
     for (size_t i = 0; i < picks.len; i++) {
         HoistedIdx *h = vecAt(&picks, i);
@@ -516,37 +851,36 @@ static void loopHoistRangeFor(CG *g, Stmt *s) {
             cgLine(g, "if (!(%s).data) extc_trapMsg(\"%s\", %d, \"the view has no storage\");",
                    h->view, g->path, h->line);
     }
+    const char *lastText;
+    if (trip.ascending) {
+        lastText = trip.inclusive ? arenaPrintf(g->arena, "(__extc_rk%d_lim)", vid)
+                                  : arenaPrintf(g->arena, "(__extc_rk%d_lim - 1)", vid);
+    } else {
+        lastText = trip.inclusive ? arenaPrintf(g->arena, "(__extc_rk%d_lim)", vid)
+                                  : arenaPrintf(g->arena, "(__extc_rk%d_lim + 1)", vid);
+    }
+    cgLine(g, "const int64_t __extc_rk%d_last = %s;", vid, lastText);
     for (size_t i = 0; i < picks.len; i++) {
         HoistedIdx *h = vecAt(&picks, i);
         bool seen = false;
         for (size_t k = 0; k < i && !seen; k++) {
-            HoistedIdx *p = vecAt(&picks, k);
-            if (strcmp(p->view, h->view) == 0 && strcmp(p->coef, h->coef) == 0
-                && strcmp(p->base, h->base) == 0) seen = true;
+            HoistedIdx *prev = vecAt(&picks, k);
+            if (strcmp(prev->view, h->view) == 0 && strcmp(prev->coef, h->coef) == 0
+                && strcmp(prev->base, h->base) == 0) seen = true;
         }
         if (seen) continue;
-        const int id = g->tmpSeq++;
-        cgLine(g, "int64_t __extc_rk%d_c = (int64_t)(%s);", id, h->coef);
-        cgLine(g, "int64_t __extc_rk%d_b = (int64_t)(%s);", id, h->base);
-        cgLine(g, "int64_t __extc_rk%d_i = __extc_rk%d_c * (int64_t)(%s) + __extc_rk%d_b;",
-               id, id, var, id);
-        cgLine(g, "int64_t __extc_rk%d_j = __extc_rk%d_c * ((int64_t)(%s) - 1) + __extc_rk%d_b;",
-               id, id, hi, id);
-        cgLine(g, "if (__extc_rk%d_i > __extc_rk%d_j) { int64_t __extc_rk%d_t = __extc_rk%d_i; "
-                  "__extc_rk%d_i = __extc_rk%d_j; __extc_rk%d_j = __extc_rk%d_t; }",
-               id, id, id, id, id, id, id, id);
-        cgLine(g, "if (__extc_rk%d_i < 0 || __extc_rk%d_j >= (int64_t)(%s).len) "
-                  "extc_trap(\"%s\", %d, __extc_rk%d_i < 0 ? __extc_rk%d_i : __extc_rk%d_j, "
-                  "(int64_t)(%s).len);",
-               id, id, h->view, g->path, h->line, id, id, id, h->view);
+        cgLine(g, "extc_checkSpan((int64_t)(%s), (int64_t)(%s), (int64_t)(%s), "
+                  "__extc_rk%d_last, (int64_t)(%s).len, \"%s\", %d);",
+               h->coef, h->base, var, vid, h->view, g->path, h->line);
     }
-    g->indent--;
-    cgLine(g, "}");
-
+    /* The body's accesses are covered by the entry check now: remember the sites so the subscript
+     * itself goes out bare. The table is popped when the loop body is done (stWhile restores it to
+     * the length it had on entry), so an inner loop does not inherit an outer loop's proof. */
     for (size_t i = 0; i < picks.len; i++)
         *(Expr **)vecPush(&g->hoistedIdx) = ((HoistedIdx *)vecAt(&picks, i))->site;
+    g->indent--;
+    cgLine(g, "}");
 }
-
 /** @brief Is this view-subscript site already covered by the entry check of some outer loop? */
 static bool idxHoisted(CG *g, Expr *e) {
     if (!g || g->hoistedIdx.len == 0) return false;
@@ -608,7 +942,7 @@ const bool ownLevel = planCondAllocs(s);
  * prefix are both "clean": the other path moves the condition into the body, where the check would
  * rerun every round and would also trap wrongly when the condition is false. */
 const size_t hoistMark = g->hoistedIdx.len;
-if (!condTemps && !ownLevel) loopHoistRangeFor(g, s);
+if (!condTemps && !ownLevel) loopHoistWhile(g, s);
 if (condTemps || ownLevel) {
     cgLine(g, "while (1) {");
     g->indent++;

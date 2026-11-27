@@ -1237,8 +1237,8 @@ static const char *exIndex(CG *g, Expr *e) {
     if (g->uncheckedBody)
         return arenaPrintf(g->arena, "(*((%s).data + (int64_t)(%s)))", obj, idx);
 
-    /* This subscript is already covered by the entry range check of an enclosing `for` (see
-     * `loopHoistRangeFor`): the index is necessarily in bounds, so go through the bare pointer and
+    /* This subscript is already covered by the entry range check of an enclosing counting loop
+     * (see `loopHoistWhile`): the index is necessarily in bounds, so go through the bare pointer and
      * save the per-iteration null/bounds branch. The shape is the same as an `@unchecked` view
      * subscript, so reads, assignments and taking a `ref` still work. */
     if (idxHoisted(g, e))

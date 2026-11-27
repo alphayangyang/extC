@@ -1,0 +1,18 @@
+// 回归：仿射下标（`v[k * 2]`）的第一个越界元素是 k=3 时的 6，不是区间端点的 10。
+// 判据（tests/ops/run.sh）：`trap: index 6 out of range (length 5)`。
+// trap: trap: index 6 out of range (length 5)
+use std::io
+
+fn sumScaled(v: slice<u8>) -> i64 {
+    var s: i64 = 0
+    for k in 0..6 {
+        s = s + i64(v[k * 2])
+    }
+    return s
+}
+
+fn main() -> i32 {
+    var v: mut slice<u8> = new u8[5]
+    io::cout << f"{sumScaled(v[..])}\n"
+    return 0
+}

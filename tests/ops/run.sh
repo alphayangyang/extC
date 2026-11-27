@@ -111,14 +111,13 @@ else
     echo "  FAIL 生成 C 失败"; fail=1
 fi
 
-echo "== 区间循环的下标检查前移：形态判据 =="
+echo "== 计数循环的下标检查前移：形态判据 =="
 # 判据：字节循环里的 `v[i]` 必须在**循环入口**一次性判范围，而不是每元素一次。
 # 两种最容易漏掉的形态都在 hoist_forms.extc 里：带类型转换的 `i64(v[i])`、`if v[i] == …`。
 if "$EXTC" -w --no-line-map -o build/ops-hoist.c tests/ops/hoist_forms.extc >/dev/null 2>&1; then
     bad=0
     n=$(grep -c '__extc_rk' build/ops-hoist.c)
     [ "$n" -ge 3 ] || { echo "  FAIL 生成的 C 里只有 $n 处 __extc_rk（三个循环各要一次入口检查）⇒ 前移没发生"; fail=1; bad=1; }
-    # 只看三个被检查的函数体（`main` 里是 `while` 循环，不在前移的范围内）
     if sed -n '/^static int64_t sumConv(/,/^int main(void)/p' build/ops-hoist.c | grep -qE 'slice_u8_index\(v'; then
         echo "  FAIL 生成的 C 里仍有按元素的 slice_u8_index ⇒ 前移没覆盖这种形态"; fail=1; bad=1
     fi
@@ -127,6 +126,68 @@ else
     echo "  FAIL 生成 C 失败（hoist_forms）"; fail=1
 fi
 run_case hoist_forms
+
+echo "== 手写 while 循环的下标检查前移（升/降/含端点/offset/系数 vs 反例）=="
+# 正例五个形态必须前移；反例两个必须**不**前移：步长 2（端点推不出走过的元素）、
+# 循环体里有会 trap 的转换 `u8(i)`（否则先 trap 的可能就变成范围检查）。
+if "$EXTC" -w --no-line-map -o build/ops-hoist-while.c tests/ops/hoist_while.extc >/dev/null 2>&1; then
+    bad=0
+    for f in wAsc wIncl wDesc wOff wScale wEmpty; do
+        body=$(sed -n "/^static int64_t $f(/,/^}/p" build/ops-hoist-while.c)
+        echo "$body" | grep -q "extc_checkSpan" || { echo "  FAIL $f 没有循环入口检查 ⇒ 这种形态没前移"; fail=1; bad=1; }
+        echo "$body" | grep -qE 'slice_u8_index\(v' && { echo "  FAIL $f 里还有按元素的 slice_u8_index"; fail=1; bad=1; }
+    done
+    for f in wStep2 wConv; do
+        body=$(sed -n "/^static int64_t $f(/,/^}/p" build/ops-hoist-while.c)
+        echo "$body" | grep -qE 'slice_u8_index\(v' || { echo "  FAIL $f 竟然前移了（步长 2 / 体内会 trap 的转换 ⇒ 必须逐元素检查）"; fail=1; bad=1; }
+    done
+    [ "$bad" = 0 ] && echo "  ok   手写 while  ->  5 种形态前移，步长 2 与会 trap 的转换不前移 ✓"
+else
+    echo "  FAIL 生成 C 失败（hoist_while）"; fail=1
+fi
+run_case hoist_while
+
+echo "== 前移后的 trap 必须报第一个越界元素（不是区间端点）=="
+for t in hoist_trap hoist_trap_scale hoist_trap_desc; do
+    want=$(sed -n "s|^// trap: *||p" "tests/ops/$t.extc" | head -1)
+    if ! "$EXTC" "tests/ops/$t.extc" -o "build/ops-$t.c" >/dev/null 2>&1 \
+       || ! ${CC:-cc} -std=c11 -O2 -w "build/ops-$t.c" -o "build/ops-$t" >/dev/null 2>&1; then
+        echo "  FAIL $t 编不过"; fail=1; continue
+    fi
+    if "build/ops-$t" >/dev/null 2>"build/ops-$t.err"; then
+        echo "  FAIL $t 竟然跑通了（视图长度不够，必须 trap）"; fail=1
+    elif grep -qF -- "$want" "build/ops-$t.err"; then
+        echo "  ok   $t  ->  $(head -1 "build/ops-$t.err" | sed "s/.*trap:/trap:/") ✓"
+    else
+        echo "  FAIL $t  ->  trap 报文是「$(head -1 "build/ops-$t.err")」，要「$want」（端点而不是第一个越界元素？）"; fail=1
+    fi
+done
+
+echo "== 元素写入前移、引用写入不前移 =="
+# 视图的 .len 在入口读一次的前提是「循环体不改变任何绑定」。元素写入（w[i] = v[i]）不改绑定 ⇒
+# 写侧也要前移；通过引用/解引用的写入目标不可命名、不做别名假设 ⇒ 整段不前移（慢但语义不变）。
+if "$EXTC" -w --no-line-map -o build/ops-hoist-alias.c tests/ops/hoist_alias.extc >/dev/null 2>&1; then
+    bad=0
+    body=$(sed -n "/^static void wStore(.*) {$/,/^}/p" build/ops-hoist-alias.c)
+    [ "$(echo "$body" | grep -c "extc_checkSpan")" = 2 ] \
+        || { echo "  FAIL wStore 的元素写入把前移挡住了（要 2 处 extc_checkSpan：w 与 v 各一）"; fail=1; bad=1; }
+    echo "$body" | grep -qE 'slice_[a-z0-9]+_index\(' \
+        && { echo "  FAIL wStore 里还有按元素的索引调用（写侧或读侧没前移）"; fail=1; bad=1; }
+    body=$(sed -n "/^static void wInPlace(.*) {$/,/^}/p" build/ops-hoist-alias.c)
+    [ "$(echo "$body" | grep -c "extc_checkSpan")" = 1 ] \
+        || { echo "  FAIL wInPlace 的自更新没有前移（要 1 处 extc_checkSpan）"; fail=1; bad=1; }
+    echo "$body" | grep -qE 'slice_[a-z0-9]+_index\(' \
+        && { echo "  FAIL wInPlace 里还有按元素的索引调用"; fail=1; bad=1; }
+    body=$(sed -n "/^static void wRefWrite(.*) {$/,/^}/p" build/ops-hoist-alias.c)
+    echo "$body" | grep -q "extc_checkSpan" \
+        && { echo "  FAIL wRefWrite 通过引用写入竟然前移了（目标不可命名 ⇒ 必须逐元素检查）"; fail=1; bad=1; }
+    echo "$body" | grep -qE 'slice_u8_index\(v' \
+        || { echo "  FAIL wRefWrite 的读侧按元素检查不见了（应该保留）"; fail=1; bad=1; }
+    [ "$bad" = 0 ] && echo "  ok   元素写入 -> 写侧也前移；通过引用的写入 -> 不前移 ✓"
+else
+    echo "  FAIL 生成 C 失败（hoist_alias）"; fail=1
+fi
+run_case hoist_alias
 
 echo "== 反例（都必须编译期挡住）=="
 check_err tests/ops/errors/order_missing.extc          'does not define `<`'

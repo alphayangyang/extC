@@ -1,0 +1,60 @@
+/* tests/ops/hoist_alias.extc —— 元素写入 vs 通过引用的写入：入口检查前移的边界
+ *
+ * 判据（`tests/ops/run.sh` 的「元素写入前移、引用写入不前移」一节）：
+ *   ① `wStore`：`w[i] = v[i]` 的写侧也前移（元素写入不改变任何绑定，视图的 .len 还是进入
+ *      循环时那个 ⇒ 入口读一次就够）——函数体里两处 `extc_checkSpan`（w 和 v 各一），
+ *      一处按元素的 `slice_*_index` 都没有
+ *   ② `wInPlace`：`a[i] = a[i] + 1` 自更新前移——一处 `extc_checkSpan`，无 `slice_*_index`
+ *   ③ `wRefWrite`：`p[0] = v[i]` 通过引用写入，目标不是分析能命名的变量、不做任何别名假设
+ *      ⇒ 整段不前移，仍逐元素检查（语义不变，只是慢）
+ *   ④ 三个函数的数值结果与逐元素检查时相同
+ */
+// expect: store=4 inplace=21 ref=8
+use std::io
+
+fn wStore(v: slice<u8>, w: mut slice<u8>) {
+    var i: i64 = 0
+    while i < v.len {
+        w[i] = v[i]
+        i = i + 1
+    }
+}
+
+fn wInPlace(a: mut slice<i64>) {
+    var i: i64 = 0
+    while i < a.len {
+        a[i] = a[i] + 1
+        i = i + 1
+    }
+}
+
+fn wRefWrite(v: slice<u8>, p: mut ref mut slice<u8>) {
+    var i: i64 = 0
+    while i < v.len {
+        p[0] = v[i]
+        i = i + 1
+    }
+}
+
+fn main() -> i32 {
+    var v: mut slice<u8> = new u8[8]
+    var w: mut slice<u8> = new u8[8]
+    var a: mut slice<i64> = new i64[3]
+    var i: i64 = 0
+    while i < 8 {
+        v[i] = u8(i + 1)
+        i = i + 1
+    }
+    a[0] = 10
+    a[1] = 20
+    a[2] = 30
+    var p: mut slice<u8> = new u8[4]
+    wStore(v[..], w[..])
+    wInPlace(a[..])
+    wRefWrite(v[..], ref p)
+    let store: i64 = i64(w[3])
+    let inplace: i64 = a[1]
+    let viaRef: i64 = i64(p[0])
+    io::cout << f"store={store} inplace={inplace} ref={viaRef}\n"
+    return 0
+}
