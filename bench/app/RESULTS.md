@@ -2,7 +2,7 @@
 
 > **自动生成**（`bash bench/app/run.sh`），别手改。
 > 口径：三种语言**同算法同参数**，跑同一串操作，打印出来的校验和**逐字节相同**才算数；
-> 时间与峰值 RSS 都是 `best of 3`（时间用 bash 内建 `EPOCHREALTIME`，每样本重复 K 次凑到约 0.2 s）。
+> 时间与峰值 RSS 都是 `best of 5`（时间用 bash 内建 `EPOCHREALTIME`，每样本重复 K 次凑到约 0.2 s）。
 
 机器：Intel(R) Core(TM) Ultra 9 275HX · kernel 6.18.58.1-microsoft-standard-WSL2
 
@@ -27,9 +27,9 @@
 
 | 规模 | extC | C++ STL | Go | extC/C++ | extC/Go | 校验和 |
 |---|---|---|---|---|---|---|
-| active=4096 · ops=122880 | 0.003 s<br>24.58 ns/op<br>1.8 MB | 0.002 s<br>14.01 ns/op<br>4.2 MB | 0.002 s<br>18.98 ns/op<br>2.6 MB | 1.75× | 1.30× | `a.len=1791 a.hits=27971 a.acc=691861096` |
-| active=65536 · ops=1966080 | 0.027 s<br>13.75 ns/op<br>6.4 MB | 0.014 s<br>7.18 ns/op<br>6.6 MB | 0.036 s<br>18.24 ns/op<br>8.5 MB | 1.91× | 0.75× | `a.len=39308 a.hits=744377 a.acc=989735048` |
-| active=1048576 · ops=31457280 | 0.754 s<br>23.96 ns/op<br>50.9 MB | 0.172 s<br>5.46 ns/op<br>37.3 MB | 1.172 s<br>37.27 ns/op<br>91.5 MB | 4.39× | 0.64× | `a.len=419645 a.hits=5797684 a.acc=282394677` |
+| active=4096 · ops=122880 | 0.003 s<br>22.56 ns/op<br>1.8 MB | 0.002 s<br>13.59 ns/op<br>4.2 MB | 0.002 s<br>19.01 ns/op<br>2.6 MB | 1.66× | 1.19× | `a.len=1791 a.hits=27971 a.acc=691861096` |
+| active=65536 · ops=1966080 | 0.024 s<br>12.38 ns/op<br>6.4 MB | 0.014 s<br>7.17 ns/op<br>6.6 MB | 0.035 s<br>17.58 ns/op<br>7.9 MB | 1.73× | 0.70× | `a.len=39308 a.hits=744377 a.acc=989735048` |
+| active=1048576 · ops=31457280 | 0.793 s<br>25.22 ns/op<br>50.9 MB | 0.177 s<br>5.61 ns/op<br>37.4 MB | 1.342 s<br>42.67 ns/op<br>91.5 MB | 4.49× | 0.59× | `a.len=419645 a.hits=5797684 a.acc=282394677` |
 
 ## 场景 B：路由表（前驱查找 + 区间扫描）
 
@@ -41,9 +41,9 @@
 
 | 规模 | extC | C++ STL | Go | extC/C++ | extC/Go | 校验和 |
 |---|---|---|---|---|---|---|
-| ops=200000 | 0.091 s<br>164.91 ns/op<br>14.4 MB | 0.098 s<br>179.07 ns/op<br>16.1 MB | 0.052 s<br>94.58 ns/op<br>8.7 MB | 0.92× | 1.74× | `b.ins=198836 b.lkp=76800512 b.scan=201244 b.del=99708 b.len=99128` |
-| ops=1000000 | 0.666 s<br>242.35 ns/op<br>59.2 MB | 1.516 s<br>551.15 ns/op<br>63.2 MB | 0.363 s<br>132.10 ns/op<br>46.4 MB | 0.44× | 1.83× | `b.ins=970962 b.lkp=383996672 b.scan=3939147 b.del=492783 b.len=478179` |
-| ops=2000000 | 1.830 s<br>332.71 ns/op<br>113.8 MB | 5.218 s<br>948.66 ns/op<br>119.1 MB | 0.870 s<br>158.11 ns/op<br>89.5 MB | 0.35× | 2.10× | `b.ins=1885850 b.lkp=768006400 b.scan=14828627 b.del=970962 b.len=914888` |
+| ops=200000 | 0.089 s<br>162.67 ns/op<br>14.4 MB | 0.099 s<br>180.77 ns/op<br>16.0 MB | 0.051 s<br>92.33 ns/op<br>8.5 MB | 0.90× | 1.76× | `b.ins=198836 b.lkp=76800512 b.scan=201244 b.del=99708 b.len=99128` |
+| ops=1000000 | 0.709 s<br>257.84 ns/op<br>59.2 MB | 1.714 s<br>623.44 ns/op<br>63.2 MB | 0.373 s<br>135.67 ns/op<br>46.6 MB | 0.41× | 1.90× | `b.ins=970962 b.lkp=383996672 b.scan=3939147 b.del=492783 b.len=478179` |
+| ops=2000000 | 1.961 s<br>356.49 ns/op<br>113.8 MB | 5.688 s<br>1034.27 ns/op<br>119.1 MB | 0.894 s<br>162.62 ns/op<br>89.5 MB | 0.34× | 2.19× | `b.ins=1885850 b.lkp=768006400 b.scan=14828627 b.del=970962 b.len=914888` |
 
 ## 场景 C：请求日志 / 动态缓冲
 
@@ -55,17 +55,17 @@ extC 的 `string` 没有 `erase`，截断是**字节循环**（`dropFront`：缓
 
 | 规模 | extC | C++ STL | Go | extC/C++ | extC/Go | 校验和 |
 |---|---|---|---|---|---|---|
-| ops=200000 | 0.006 s<br>30.25 ns/op<br>1.6 MB | 0.004 s<br>19.73 ns/op<br>4.1 MB | 0.004 s<br>21.09 ns/op<br>2.3 MB | 1.53× | 1.43× | `c.appended=4800000 c.trunc=583 c.find=54966 c.acc=94327 c.len=14744` |
-| ops=2000000 | 0.056 s<br>27.93 ns/op<br>1.8 MB | 0.035 s<br>17.36 ns/op<br>4.2 MB | 0.034 s<br>16.90 ns/op<br>2.3 MB | 1.61× | 1.65× | `c.appended=48000000 c.trunc=5846 c.find=601651 c.acc=946987 c.len=16040` |
-| ops=20000000 | 0.525 s<br>26.27 ns/op<br>1.8 MB | 0.291 s<br>14.57 ns/op<br>4.2 MB | 0.309 s<br>15.47 ns/op<br>2.3 MB | 1.80× | 1.70× | `c.appended=480000000 c.trunc=58478 c.find=6076923 c.acc=9473317 c.len=12584` |
+| ops=200000 | 0.006 s<br>31.05 ns/op<br>1.6 MB | 0.004 s<br>19.97 ns/op<br>4.2 MB | 0.004 s<br>21.37 ns/op<br>2.0 MB | 1.56× | 1.45× | `c.appended=4800000 c.trunc=583 c.find=54966 c.acc=94327 c.len=14744` |
+| ops=2000000 | 0.055 s<br>27.49 ns/op<br>1.6 MB | 0.032 s<br>15.87 ns/op<br>4.1 MB | 0.033 s<br>16.68 ns/op<br>2.3 MB | 1.73× | 1.65× | `c.appended=48000000 c.trunc=5846 c.find=601651 c.acc=946987 c.len=16040` |
+| ops=20000000 | 0.529 s<br>26.43 ns/op<br>1.8 MB | 0.294 s<br>14.70 ns/op<br>4.2 MB | 0.309 s<br>15.46 ns/op<br>2.5 MB | 1.80× | 1.71× | `c.appended=480000000 c.trunc=58478 c.find=6076923 c.acc=9473317 c.len=12584` |
 
 ## 汇总（三个规模的时间几何平均）
 
 | 场景 | extC | C++ STL | Go | C++/extC | Go/extC |
 |---|---|---|---|---|---|
-| session | 0.0395 s | 0.0161 s | 0.0461 s | 0.41× | 1.17× |
-| route | 0.4800 s | 0.9201 s | 0.2542 s | 1.92× | 0.53× |
-| log | 0.0562 s | 0.0342 s | 0.0353 s | 0.61× | 0.63× |
+| session | 0.0377 s | 0.0161 s | 0.0477 s | 0.43× | 1.27× |
+| route | 0.4992 s | 0.9898 s | 0.2569 s | 1.98× | 0.51× |
+| log | 0.0565 s | 0.0334 s | 0.0353 s | 0.59× | 0.63× |
 
 ## 结论与分析（2026-09-26 成文；2026-12 按本轮数字重述）
 

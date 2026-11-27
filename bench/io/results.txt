@@ -7,50 +7,50 @@
 
 == ① stdin 输入（数据 117776319 字节，读 10000000 行）==
 实现                       毫秒 峰值MB
-extc  cin >> (流)              203        7
-C     fread+手写解析        103        7
-C++14 cin 默认               1505        7
-C++14 cin sync(false)           403        7
-C++20 cin 默认               1504        7
-C++20 cin sync(false)           403        7
-Rust  读整块+split           303      114
-Go    Scanner+ScanWords         403        7
-Java  BufferedReader+ST         503      312
+extc  cin >> (流)               76        7
+C     fread+手写解析         94        7
+C++14 cin 默认               1431        7
+C++14 cin sync(false)           352        7
+C++20 cin 默认               1416        7
+C++20 cin sync(false)           351        7
+Rust  读整块+split           206      114
+Go    Scanner+ScanWords         355        7
+Java  BufferedReader+ST         510      303
 
 == ② 文件输入（同一份数据，按路径打开）==
 实现                       毫秒 峰值MB
-extc  fin >> (流)              203        7
-C     fread+手写解析        102        7
-C++14 cin 默认(ifstream)      403        7
-C++14 cin sync(false)           403        7
-C++20 cin 默认(ifstream)      403        7
-C++20 cin sync(false)           403        7
-Rust  读整块+split           303      114
-Go    Scanner+ScanWords         403        7
-Java  BufferedReader+ST         603      247
+extc  fin >> (流)               72        7
+C     fread+手写解析         93        7
+C++14 cin 默认(ifstream)      355        7
+C++14 cin sync(false)           356        7
+C++20 cin 默认(ifstream)      354        7
+C++20 cin sync(false)           355        7
+Rust  读整块+split           204      114
+Go    Scanner+ScanWords         355        7
+Java  BufferedReader+ST         489      303
 
 == ③ stdout 输出（写 10000000 行，重定向到 /dev/null）==
 实现                       毫秒 峰值MB
-extc  cout << (流)             203        7
-C     手写缓冲+write        303        7
-C++20 cout 默认 (\n)          503        7
-C++20 cout sync(false)          403        7
-C++20 cout **endl**            1204        7
-C++20 cout fast+**endl**       1204        7
-Rust  BufWriter                 303        7
-Go    bufio+AppendInt           203        7
-Java  BufferedWriter+SB         303      159
+extc  cout << (流)             146        7
+C     手写缓冲+write        201        7
+C++20 cout 默认 (\n)          414        8
+C++20 cout sync(false)          367        7
+C++20 cout **endl**            1192        7
+C++20 cout fast+**endl**       1143        7
+Rust  BufWriter                 226        7
+Go    bufio+AppendInt           199        7
+Java  BufferedWriter+SB         268      191
 
 == ④ 文件输出（写 10000000 行，224264135 字节，同一块盘）==
 实现                       毫秒 峰值MB
-extc  fout << (流)             303        7
-C     手写缓冲+write        403        7
-C++20 cout sync(false)          503        7
-Rust  BufWriter                 403        7
-Go    bufio+AppendInt           303        7
-Java  BufferedWriter+SB         403      160
+extc  fout << (流)             254        7
+C     手写缓冲+write        297        7
+C++20 cout sync(false)          481        7
+Rust  BufWriter                 346        7
+Go    bufio+AppendInt           286        7
+Java  BufferedWriter+SB         349      191
 
 == JVM 启动基线（Java 的数字要减掉它才公平）==
 实现                       毫秒 峰值MB
-Java  no-op                     103       40
+Java  no-op                      16       41
 rc=0
