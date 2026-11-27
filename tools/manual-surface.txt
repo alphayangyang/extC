@@ -445,6 +445,7 @@ std::io	-	inClear	fn	public
 std::io	-	inSync	fn	public
 std::io	-	isSpaceByte	fn	internal
 std::io	-	nextI64State	fn	public
+std::io	-	nextI64StateSlow	fn	internal
 std::io	-	padText	fn	public
 std::io	-	pairsReady	fn	public
 std::io	-	peekNumberStart	fn	internal

@@ -206,16 +206,16 @@ struct hashMap<K, V> {
             if base + 8 > hi { m = m & (ones >> u64((8 - (hi - base)) * 8)) }
             let emp: u64 = ((x ^ ones) & high) & m
             let cand: u64 = zeroBytes(x ^ bc) & m
-            var ep: i64 = -1
-            if emp != u64(0) { ep = ctz64(emp) >> 3 }
-            var cp: i64 = -1
-            if cand != u64(0) { cp = ctz64(cand) >> 3 }
-            if ep >= 0 && (cp < 0 || ep < cp) { return -1 }
-            if cp >= 0 && (ep < 0 || cp < ep) {
-                let b: i64 = base + cp
-                if self.keys[b] == *k { return b }
-                i = b + 1
+            if cand != u64(0) {
+                let cp: i64 = base + (ctz64(cand) >> 3)
+                if emp != u64(0) {
+                    let ep: i64 = base + (ctz64(emp) >> 3)
+                    if ep < cp { return -1 }
+                }
+                if self.keys[cp] == *k { return cp }
+                i = cp + 1
             } else {
+                if emp != u64(0) { return -1 }
                 i = base + 8
             }
         }
@@ -273,9 +273,10 @@ struct hashMap<K, V> {
             self.grow(self.cap * 2)
         }
         let i: i64 = self.slotFor(h)
+        let w: i64 = i >> 3
         self.keys[i] = k
         self.vals[i] = v
-        self.tag[i / 8] = byteSet(self.tag[i / 8], i - (i / 8) * 8, ctrlOf(h))
+        self.tag[w] = byteSet(self.tag[w], i & 7, ctrlOf(h))
         self.n = self.n + 1
         return false
     }
@@ -338,14 +339,16 @@ struct hashMap<K, V> {
     fn removeAt(self: mut ref hashMap<K, V>, b: i64) {
         self.keys.dropAt(b)
         self.vals.dropAt(b)
-        self.tag[b / 8] = byteSet(self.tag[b / 8], b - (b / 8) * 8, u8(0))
+        let wb: i64 = b >> 3
+        self.tag[wb] = byteSet(self.tag[wb], b & 7, u8(0))
         self.n = self.n - 1
         var hole: i64 = b
         var j: i64 = b + 1
         if j == self.cap { j = 0 }
         var steps: i64 = 0
         while steps < self.cap {
-            let c: u8 = byteAt(self.tag[j / 8], j - (j / 8) * 8)
+            let wj: i64 = j >> 3
+            let c: u8 = byteAt(self.tag[wj], j & 7)
             if c == EMPTY { break }
             let home: i64 = bucketOf(self.keys[j].hash(), self.cap)
             var dj: i64 = j - home
@@ -355,8 +358,9 @@ struct hashMap<K, V> {
             if dj >= dh {
                 self.keys[hole] = self.keys.take(j)
                 self.vals[hole] = self.vals.take(j)
-                self.tag[hole / 8] = byteSet(self.tag[hole / 8], hole - (hole / 8) * 8, c)
-                self.tag[j / 8] = byteSet(self.tag[j / 8], j - (j / 8) * 8, u8(0))
+                let wh: i64 = hole >> 3
+                self.tag[wh] = byteSet(self.tag[wh], hole & 7, c)
+                self.tag[wj] = byteSet(self.tag[wj], j & 7, u8(0))
                 hole = j
             }
             j = j + 1
@@ -382,15 +386,17 @@ struct hashMap<K, V> {
         }
         var i: i64 = 0
         while i < self.cap {
-            let c: u8 = byteAt(self.tag[i / 8], i - (i / 8) * 8)
+            let c: u8 = byteAt(self.tag[i >> 3], i & 7)
             if c != EMPTY {
                 let h: i64 = self.keys[i].hash()
                 var j: i64 = bucketOf(h, ncap)
-                while byteAt(nt[j / 8], j - (j / 8) * 8) != EMPTY {
+                var wj: i64 = j >> 3
+                while byteAt(nt[wj], j & 7) != EMPTY {
                     j = j + 1
                     if j == ncap { j = 0 }
+                    wj = j >> 3
                 }
-                nt[j / 8] = byteSet(nt[j / 8], j - (j / 8) * 8, c)
+                nt[wj] = byteSet(nt[wj], j & 7, c)
                 nk[j] = self.keys.take(i)
                 nv[j] = self.vals.take(i)
             }
@@ -416,7 +422,7 @@ struct hashMap<K, V> {
     fn clear(self: mut ref hashMap<K, V>) {
         var i: i64 = 0
         while i < self.cap {
-            if byteAt(self.tag[i / 8], i - (i / 8) * 8) != EMPTY {
+            if byteAt(self.tag[i >> 3], i & 7) != EMPTY {
                 self.keys.dropAt(i)
                 self.vals.dropAt(i)
             }
@@ -435,7 +441,7 @@ struct hashMap<K, V> {
     fn release(self: mut ref hashMap<K, V>) {
         var i: i64 = 0
         while i < self.cap {
-            if byteAt(self.tag[i / 8], i - (i / 8) * 8) != EMPTY {
+            if byteAt(self.tag[i >> 3], i & 7) != EMPTY {
                 self.keys.dropAt(i)
                 self.vals.dropAt(i)
             }
@@ -461,14 +467,14 @@ struct hashMap<K, V> {
     /* 按桶位扫描：`i` 走 [0, capacity())。 */
     fn keyAt(self: ref hashMap<K, V>, i: i64) -> K { return self.keys[i] }
     fn valAt(self: ref hashMap<K, V>, i: i64) -> V { return self.vals[i] }
-    fn liveAt(self: ref hashMap<K, V>, i: i64) -> bool { return byteAt(self.tag[i / 8], i - (i / 8) * 8) != EMPTY }
+    fn liveAt(self: ref hashMap<K, V>, i: i64) -> bool { return byteAt(self.tag[i >> 3], i & 7) != EMPTY }
 
     /* **深拷贝：要一份独立的表就用它。** `var b = a` 是转移（`@noCopy`）⇒ 要副本得显式拷。 */
     fn clone(self: ref hashMap<K, V>) -> hashMap<K, V> {
         var out: hashMap<K, V> = hashMap<K, V>::withCap(self.n + 1)
         var i: i64 = 0
         while i < self.cap {
-            if byteAt(self.tag[i / 8], i - (i / 8) * 8) != EMPTY { out.put(self.keys[i], self.vals[i]) }
+            if byteAt(self.tag[i >> 3], i & 7) != EMPTY { out.put(self.keys[i], self.vals[i]) }
             i = i + 1
         }
         return out

@@ -226,8 +226,74 @@ fn readSome(fd: i32, buf: mut slice<u8>) -> i64 {
     return true
 }
 
+/* 快路径：现实输入的主流形态是「一个数 + 一个空白字节」，这种情形**不需要**状态机
+ * （跳空白 → 吃数字 → 处理终止符），而且全部落在函数局部变量上：`*pos`/`*len` 只在
+ * 首尾各读写一次 ✓（原状态机把这两个值当 `mut ref` 用 ⇒ 每读一字节都要经指针重读一遍，
+ * 生成 C 里还夹着一次 `slice_u8_index(...)` 调用 ⇒ 编译器无法把它们留在寄存器里 ✗）。
+ * 函数体 `@unchecked`：`buf[p]` 的边界检查与 trap 分支消掉，剩下纯 `buf.data[p]` ✓
+ * （正确性由本函数自己的 `p/q < ln` 保证；`ln` 就是这次的 `buf.len` ✓）。
+ * 只要有一点不确定（缓冲当轮走完 / '-' 后面不是数字 / 19 位及以上 / 非空白非数字…）
+ * 就退回 `nextI64StateSlow`（原状态机**一字未改**）⇒ 语义仍只有一份，快路径只挑
+ * 「能当场证明与状态机等价」的情形 ✓ 实测 bench/io 的 10M 个数：`cin >>` 与文件流都提速。 */
 @inline
+@unchecked
 fn nextI64State(fd: i32, buf: mut slice<u8>, len: mut ref i64, pos: mut ref i64,
+                got: mut ref bool) -> result<i64, ioError> {
+    var p: i64 = *pos
+    var ln: i64 = *len
+    if p >= ln {
+        let n = fillState(fd, buf, len, pos)?
+        if n == 0 { *got = false  return success(0) }
+        p = *pos
+        ln = *len
+    }
+    while p < ln {
+        let c: i64 = i64(buf[p])
+        if !isSpaceByte(c) { break }
+        p = p + 1
+    }
+    if p >= ln {
+        *pos = p
+        return nextI64StateSlow(fd, buf, len, pos, got)
+    }
+    var neg: bool = false
+    var q: i64 = p
+    if i64(buf[q]) == 45 { neg = true  q = q + 1 }
+    var v: i64 = 0
+    var nd: i64 = 0             /* 位数（≤18 时 `v*10+d` 不可能溢出 ⇒ 与 accDigit 同一判据 ✓）*/
+    while q < ln {
+        let c: i64 = i64(buf[q])
+        if c < 48 || c > 57 { break }
+        v = v * 10 + (c - 48)
+        nd = nd + 1
+        q = q + 1
+    }
+    /* 19 位及以上要先过 accDigit 的溢出检查；缓冲走完要交给状态机 refill ⇒ 都退回慢路径 ✓ */
+    if nd == 0 || nd > 18 || q >= ln {
+        *pos = p
+        return nextI64StateSlow(fd, buf, len, pos, got)
+    }
+    /* 终止符：与状态机**逐字节**一致，注意它吃掉的字节数：
+     *   LF 吃掉；CR 吃掉（后面是 LF 就一起吃掉）；
+     *   其余非数字字节**吃掉一个**——状态机是「读出 b 吃掉 → bad=true → 下一轮再读一个字节
+     *   并推回」，净效果 = 终止符本身被消费、它后面的字节没被消费（`12,34` 因此读两次给
+     *   12 与 34；`7 hello` 里的空格被消费 ⇒ 后面的 `nextLine` 不会看到它 ✓）。
+     *   把终止符留在这里（`*pos = q`）会让后面的 `nextLine` 多读到一个空白；fs 的
+     *   objects 判据盯着这条。 */
+    let t: i64 = i64(buf[q])
+    if t == 10 { *pos = q + 1 }
+    else if t == 13 {
+        if q + 1 < ln && i64(buf[q + 1]) == 10 { *pos = q + 2 } else { *pos = q + 1 }
+    } else { *pos = q + 1 }
+    *got = true
+    if neg { return success(0 - (v - 1) - 1) }
+    return success(v)
+}
+
+/* 慢路径：**原状态机，一字未改**（EOF / refill / 19 位溢出 / 负号后跟空白 / 垃圾字节…）。
+ * 名字带 Slow 是**口径**，不是"废弃"：它就是语义的唯一出处，快路径只做等价替换 ✓ */
+@inline
+@private fn nextI64StateSlow(fd: i32, buf: mut slice<u8>, len: mut ref i64, pos: mut ref i64,
                 got: mut ref bool) -> result<i64, ioError> {
     var neg: bool = false
     var v: i64 = 0
