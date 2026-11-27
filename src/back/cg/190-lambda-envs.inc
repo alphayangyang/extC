@@ -707,7 +707,7 @@ static void scanUnitNeeds(CG *g, Module *m) {
         if (g->rc.sweepFree == 1) g->rc.noCount = 0;
     }
     /* `EXTC_DBG_RCCOST=1`: count rc sites per block level (diagnostic, byte-identical product). */
-    if (getenv("EXTC_DBG_RCCOST")) g->dbgCost = 1;
+    if (dbgOn("EXTC_DBG_RCCOST")) g->dbgCost = 1;
     /* Does the program use the raw-terminal primitives? They arrive as an `extern!` the
      * library declares (`extc_raw_enter` in `std::sys::term`), which is the one thing
      * codegen can see from here. */

@@ -898,7 +898,7 @@ static void assembleCoroutineRuntime(CG *g, Buf *out, Arena *arena) {
  */
 static void emitParallelRuntime(CG *g, Buf *out) {
     if (g->needParRegion) bufPuts(out, "#define EXTC_PAR_REGION 1\n");
-    if (g->needPar || getenv("EXTC_DBG_PAR"))
+    if (g->needPar || dbgOn("EXTC_DBG_PAR"))
     {
         bufPuts(out,
             "#include <pthread.h>\n"
@@ -1863,10 +1863,15 @@ static void finishUnit(CG *g, Buf *out, Arena *arena) {
 
     /* The unit is complete: the definitions nobody names can go, repeatedly
      * until the text stops shrinking. One pass is not enough, because dropping
-     * one definition makes the next one unnamed. */
+     * one definition makes the next one unnamed. Every piece is located through
+     * one line-start index, which is built here once and kept in step with each
+     * deletion, so a round costs lookups rather than a scan of the unit. */
+    LineIndex pruneIx;
+    lineIndexInit(&pruneIx);
+    lineIndexBuild(&pruneIx, g, bufCstr(out), out->len);
     for (int round = 0; round < 8; round++) {
         size_t before = out->len;
-        CGACC("cg-prune", dropUnreferenced(g, out));
+        CGACC("cg-prune", dropUnreferenced(g, out, &pruneIx));
         cgReport();
         if (out->len == before) break;
     }
@@ -1874,10 +1879,10 @@ static void finishUnit(CG *g, Buf *out, Arena *arena) {
      * then becomes part of the unit: this question is asked once, of the settled
      * text. Nothing before `primA` is ever removed, so that offset is still
      * exact. */
-    primSplice(g, out);
-    /* A function nothing calls says so; then the parameters a body never reads. */
-    markUncalledFunctions(g, out);
-    markUnusedParams(g, out);
+    primSplice(g, out, &pruneIx);
+    /* A function nothing calls says so, and so does a parameter its body never reads: the same
+     * walk over the settled text decides both. */
+    markUnusedDecls(g, out);
 
     /* The method-table definitions come last so no pass that rewrites the unit
      * by byte offset sees them; the declarations emitted earlier are what lets a

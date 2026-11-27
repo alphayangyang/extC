@@ -294,7 +294,7 @@ static const char *zoneArgRef(CG *g, Expr *e) {
     /* When the site records its own level (the checker's `zoneLevel`), use it: `ZONE_HOME` = the
      * home zone this function received (passed down), k>=1 = `__extc_zm<k>` of the place at level
      * k. */
-    if (getenv("EXTC_DBG_ZONE"))
+    if (dbgOn("EXTC_DBG_ZONE"))
         fprintf(stderr, "[zonearg] %s node=%p lvl=%d mark1=%d mark2=%d blk=%d\n",
                 g->curFuncName ? g->curFuncName : "-", (void *)e, e ? planZoneLevel(e) : 0,
                 (int)g->zoneMark[1], (int)g->zoneMark[2], g->blkLevel);

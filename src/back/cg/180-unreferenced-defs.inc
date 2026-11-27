@@ -15,30 +15,52 @@
  * @param c  The byte to test.
  * @return   true for a letter, a digit, `_` or `$`.
  */
-static bool identByte(char c) {
-    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-           (c >= '0' && c <= '9') || c == '_' || c == '$';
-}
+static const unsigned char kIdentTab[256] = {
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, /* 0 */
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, /* 16 */
+    0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0, /* 32 */
+    1,1,1,1,1,1,1,1,1,1,0,0,0,0,0,0, /* 48 */
+    0,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1, /* 64 */
+    1,1,1,1,1,1,1,1,1,1,1,0,0,0,0,1, /* 80 */
+    0,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1, /* 96 */
+    1,1,1,1,1,1,1,1,1,1,1,0,0,0,0,0, /* 112 */
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, /* 128 */
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, /* 144 */
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, /* 160 */
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, /* 176 */
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, /* 192 */
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, /* 208 */
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, /* 224 */
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, /* 240 */
+};
+/* The table lookup rather than five range tests: these loops test every byte of every generated unit
+ * several times over, and the profile put 14% of a whole build in this one predicate. */
+#define IDENT(c) (kIdentTab[(unsigned char)(c)] != 0)
+static bool identByte(char c) { return IDENT(c); }
 
-/* How many times does the name `needle` occur in the finished output, as a whole
- * name? A mention inside a string literal still counts, which only ever keeps a
- * definition alive. */
+/* How many line indexes were built and over how many lines: the build is a whole-unit pass, and the
+ * prune phase used to rebuild it for every round. */
+static long g_idxBuilds, g_idxLines, g_idxBytes;
 /* Which text scan is actually running, and over how many bytes. The leaf profile says 53% of a
- * big build sits in `strstr`, but its caller chains have been wrong three times in this session
- * (strcmp to the parser, vecAt to rwStmt, strstr to dropUnusedLocals -- all disproved by the
- * phase timers). These counters answer it directly under EXTC_DBG_TIME=1. */
+ * big build sits in `strstr`, but its caller chains have been wrong three times when read off a
+ * profile (strcmp to the parser, vecAt to rwStmt, strstr to dropUnusedLocals -- all disproved by
+ * the phase timers). These counters answer it directly under EXTC_DBG_TIME=1. */
 static long g_scanCalls, g_scanBytes;
 static const char *g_scanWho;
+static struct { const char *who; long calls; long long bytes; } g_scanSites[24];
 /**
- * @brief Record the scan point and byte count of one text scan; accumulated only when timing is on.
+ * @brief Record one text scan: its site and its byte count; accumulated only when timing is on.
  *
- * @param who  The scan point's name, recorded overwriting the previous one as the source of the
- *             latest scan.
+ * @param who  The scan point's name, which also becomes the source of the latest scan.
  * @param n    This scan's byte count, added to the total.
  */
 static void strAccount(const char *who, size_t n) {
     if (!cgTimeOn()) return;
     g_scanCalls++; g_scanBytes += (long)n; g_scanWho = who;
+    for (size_t i = 0; i < 24; i++) {
+        if (!g_scanSites[i].who) g_scanSites[i].who = who;
+        if (g_scanSites[i].who == who) { g_scanSites[i].calls++; g_scanSites[i].bytes += (long long)n; return; }
+    }
 }
 /**
  * @brief Report the accumulated scan call count, byte count and latest scan point on stderr.
@@ -47,6 +69,10 @@ static void strReport(void) {
     if (!cgTimeOn()) return;
     fprintf(stderr, "[scan] calls=%ld bytes=%lld (last site: %s)\n",
             g_scanCalls, (long long)g_scanBytes, g_scanWho ? g_scanWho : "-");
+    for (size_t i = 0; i < 24 && g_scanSites[i].who; i++)
+        fprintf(stderr, "[scan-site] %-14s calls=%-8ld bytes=%lld" "\n",
+                g_scanSites[i].who, g_scanSites[i].calls, g_scanSites[i].bytes);
+    fprintf(stderr, "[index] builds=%ld lines=%ld bytes=%ld\n", g_idxBuilds, g_idxLines, g_idxBytes);
 }
 
 /**
@@ -192,6 +218,7 @@ static bool textHasCall(const char *s, size_t n) {
  * @return      The read count; 0 when it is only written or does not occur.
  */
 static size_t countReads(const char *hay, size_t n, const char *name) {
+    strAccount("countReads", n);
     size_t len = strlen(name), reads = 0;
     for (size_t i = 0; i < n; ) {
         char c = hay[i];
@@ -215,6 +242,127 @@ static size_t countReads(const char *hay, size_t n, const char *name) {
     return reads;
 }
 
+/* Occurrence counts of the names this phase decides on. `countMentions(text, name)` runs once per
+ * candidate over the whole unit -- the scan counters put that at 11.4 GB of scanning for N=3200
+ * (x3.85 per doubling, the largest single cost left). Same numbers, maintained instead of
+ * re-scanned: one pass fills them and every removal subtracts the runs inside the text it deletes,
+ * so the decisions -- and the emitted C -- are byte for byte the same. Only the names asked about
+ * live in the table, so a scan never inserts and the table cannot fill up. */
+typedef struct { const char *name; size_t len; long count; } NameCount;
+typedef struct { NameCount *slot; size_t mask; unsigned char first[256]; } CountTable;
+/**
+ * @brief Compute the FNV-1a hash of a byte range for the open addressing of `CountTable`.
+ *
+ * The length is given by `n` and no terminating NUL is required, so a name can be a slice of the text.
+ *
+ * @param p  The start of the bytes.
+ * @param n  The byte count.
+ * @return   The hash value; the caller masks it to pick a slot.
+ */
+static size_t countHash(const char *p, size_t n) {
+    size_t h = 1469598103934665603u;
+    for (size_t i = 0; i < n; i++) { h ^= (unsigned char)p[i]; h *= 1099511628211u; }
+    return h;
+}
+/**
+ * @brief Initialize `CountTable`'s slot array with a power-of-two capacity of at least `2n`.
+ *
+ * The slots are zero-allocated from the arena and an empty slot is recognized by `name == NULL`. The
+ * table only holds the names the caller registered first and no insertion happens while counting
+ * afterwards, so it cannot fill up.
+ *
+ * @param t  The table to initialize.
+ * @param a  The arena the slot array is allocated from.
+ * @param n  The expected number of registered names.
+ */
+static void countInit(CountTable *t, Arena *a, size_t n) {
+    size_t cap = 16;
+    while (cap < n * 2) cap <<= 1;
+    t->slot = arenaAllocZero(a, cap * sizeof *t->slot);
+    t->mask = cap - 1;
+    memset(t->first, 0, sizeof t->first);
+}
+/**
+ * @brief Register a name in the name counter table, starting its count at 0.
+ *
+ * The table is sized once in `countInit` from the number of candidate names, so this function only
+ * probes empty slots and can never fill up; an entry stores the caller's name pointer without copying
+ * the text, so that pointer must outlive the table.
+ *
+ * @param t  The name counter table; must have been initialized by `countInit`.
+ * @param p  The name text, `n` bytes long, not necessarily NUL-terminated.
+ * @param n  The name's byte count.
+ */
+static void countPut(CountTable *t, const char *p, size_t n) {
+    for (size_t i = countHash(p, n) & t->mask; ; i = (i + 1) & t->mask) {
+        NameCount *s = &t->slot[i];
+        if (!s->name) {
+            s->name = p; s->len = n; s->count = 0;
+            if (n) t->first[(unsigned char)p[0]] = 1;
+            return;
+        }
+        if (s->len == n && memcmp(s->name, p, n) == 0) return;
+    }
+}
+/**
+ * @brief Add `delta` to one name's count.
+ *
+ * A name not in the table returns immediately: the table only holds names that have been registered,
+ * and the scan never inserts a new entry.
+ *
+ * @param t      The name counter table.
+ * @param p      The name text, `n` bytes long.
+ * @param n      The name's byte count.
+ * @param delta  The count increment, possibly negative (subtracting the occurrences from a text that
+ *               is about to be deleted).
+ */
+static void countBump(CountTable *t, const char *p, size_t n, long delta) {
+    if (!n || !t->first[(unsigned char)p[0]]) return;
+    for (size_t i = countHash(p, n) & t->mask; ; i = (i + 1) & t->mask) {
+        NameCount *s = &t->slot[i];
+        if (!s->name) return;
+        if (s->len == n && memcmp(s->name, p, n) == 0) { s->count += delta; return; }
+    }
+}
+/**
+ * @brief Get a name's current count.
+ *
+ * @param t  The name counter table.
+ * @param p  The name text, `n` bytes long.
+ * @param n  The name's byte count.
+ * @return   The count in the table; 0 when the name is not there.
+ */
+static long countGet(CountTable *t, const char *p, size_t n) {
+    for (size_t i = countHash(p, n) & t->mask; ; i = (i + 1) & t->mask) {
+        NameCount *s = &t->slot[i];
+        if (!s->name) return 0;
+        if (s->len == n && memcmp(s->name, p, n) == 0) return s->count;
+    }
+}
+/**
+ * @brief Adjust every name occurring in a text by `delta`.
+ *
+ * Only identifiers are split: a name cut at either end of the range does not count, it belongs to the
+ * identifier outside. Used to subtract a piece of text that is about to be deleted from the counts.
+ *
+ * @param t      The name counter table.
+ * @param text   The whole text, covering at least `[start, start + len)`.
+ * @param start  The range's starting offset.
+ * @param len    The range's byte count.
+ * @param delta  The count increment, possibly negative.
+ */
+static void countSpan(CountTable *t, const char *text, size_t start, size_t len, long delta) {
+    size_t i = 0;
+    while (i < len) {
+        if (!IDENT(text[start + i])) { i++; continue; }
+        size_t s0 = i;
+        while (i < len && IDENT(text[start + i])) i++;
+        if (s0 == 0 && start > 0 && IDENT(text[start - 1])) continue;
+        if (i == len && IDENT(text[start + len])) continue;
+        countBump(t, text + start + s0, i - s0, delta);
+    }
+}
+
 /* name -> body for the per-local lookup below. That lookup is a linear scan over `deadFuncs` for
  * every local -- 3N locals against N functions is the quadratic this pass still has (cg-locals is
  * 41% of the build at N=3200 and grows x4 per doubling). The map reproduces the scan exactly: the
@@ -224,7 +372,7 @@ typedef struct { const char *name; const char *body; } NameBody;
 typedef struct { NameBody *slot; size_t mask; } BodyMap;
 /**
  * @brief Compute the FNV-1a hash of a NUL-terminated string for the open addressing of `BodyMap` and
- *        `BpMap`.
+ *        the local groups.
  *
  * @param p  A NUL-terminated C string.
  * @return   The hash value; the caller masks it to pick a slot.
@@ -269,50 +417,6 @@ static void bodyMapPut(BodyMap *m, const char *name, const char *body) {
         if (strcmp(s->name, name) == 0) return;                 /* first one wins: so does the scan */
     }
 }
-/* Content-search results, cached per function name. `DeadFunc.body` is a pointer from emission
- * time and the text has been rewritten since (a definition removed by an earlier phase moves
- * everything after it), so it is usually
- * stale and the lookup falls back to strstr(text, body) -- for **every local** of that function.
- * callgrind put that site at 71.67% of all instructions (117,643 calls, 9.33 G instructions).
- * All locals of one function resolve the same body, so one search per name is enough: the cached
- * value is exactly what the search would return while the text is unchanged. */
-typedef struct { const char *name; char *bp; size_t bl; int filled; } BpEntry;
-typedef struct { BpEntry *slot; size_t mask; } BpMap;
-/**
- * @brief Initialize `BpMap`'s slot array with a power-of-two capacity of at least `2n`.
- *
- * Isomorphic to `BodyMap`: the slots are zero-allocated from the arena, an empty slot is recognized
- * by `name == NULL`, and the table never grows.
- *
- * @param m  The table to initialize.
- * @param a  The arena the slot array is allocated from.
- * @param n  The expected number of function names.
- */
-static void bpMapInit(BpMap *m, Arena *a, size_t n) {
-    size_t cap = 16;
-    while (cap < n * 2) cap <<= 1;
-    m->slot = arenaAllocZero(a, cap * sizeof *m->slot);
-    m->mask = cap - 1;
-}
-/**
- * @brief Get (or create) the cache entry of `name` in `BpMap`.
- *
- * A new entry has `filled == 0` and `bp == NULL`; the caller fills in the search result and then sets
- * `filled` to 1 itself. The table never grows, so the returned entry's address is stable for the
- * table's lifetime.
- *
- * @param m     The target table.
- * @param name  The function's C name, NUL-terminated; the table stores only the pointer, so it must
- *              outlive the table.
- * @return      A pointer to the entry inside the table, which lives as long as the table.
- */
-static BpEntry *bpMapAt(BpMap *m, const char *name) {
-    for (size_t i = bodyHash(name) & m->mask; ; i = (i + 1) & m->mask) {
-        BpEntry *s = &m->slot[i];
-        if (!s->name) { s->name = name; return s; }
-        if (strcmp(s->name, name) == 0) return s;
-    }
-}
 
 /**
  * @brief Look up the definition body of `name` in `BodyMap`.
@@ -334,113 +438,453 @@ static const char *bodyMapGet(BodyMap *m, const char *name) {
 }
 
 /**
+ * @brief Zero every count in a CountTable without unregistering the names.
+ *
+ * The local-variable pass keeps one table per question and refills it body by body; the registered
+ * names stay, only the numbers start over.
+ *
+ * @param t  The table to clear; names and lengths are untouched.
+ */
+static void countReset(CountTable *t) {
+    for (size_t i = 0; i <= t->mask; i++) if (t->slot[i].name) t->slot[i].count = 0;
+}
+
+/**
+ * @brief Count, in one pass, how many times each registered name is read.
+ *
+ * A read is a mention that is not a write: "x = ..." assigns, "x += ..." reads first, and a mention
+ * inside a literal or a comment is not code at all. One scan answers the question for every
+ * declaration of a function body.
+ *
+ * @param reads  Receives the read count of every registered name.
+ * @param hay    The body text to scan.
+ * @param n      Its byte count; no terminating NUL is required.
+ */
+static void countReadsIn(CountTable *reads, const char *hay, size_t n) {
+    strAccount("countReadsIn", n);
+    for (size_t i = 0; i < n; ) {
+        char c = hay[i];
+        if (c == '"' || c == '\'') { char q = c; i++;
+            while (i < n) { if (hay[i] == '\\' && i + 1 < n) { i += 2; continue; }
+                            if (hay[i] == q) { i++; break; } i++; } continue; }
+        if (c == '/' && i + 1 < n && hay[i + 1] == '/') { while (i < n && hay[i] != '\n') i++; continue; }
+        if (c == '/' && i + 1 < n && hay[i + 1] == '*') { i += 2;
+            while (i + 1 < n && !(hay[i] == '*' && hay[i + 1] == '/')) i++;
+            i = (i + 1 < n) ? i + 2 : n; continue; }
+        if (!IDENT(c)) { i++; continue; }
+        size_t s0 = i;
+        while (i < n && IDENT(hay[i])) i++;
+        size_t j = i;
+        while (j < n && hay[j] == ' ') j++;
+        if (!(j < n && hay[j] == '=' && (j + 1 >= n || hay[j + 1] != '=')))
+            countBump(reads, hay + s0, i - s0, 1);
+    }
+}
+
+/* ------------------------------------------------- line-start index
+ * Every definition this file deletes is located by its text, and a whole-unit strstr per candidate
+ * put 8 GB of scanning into one engine build. Every one of those pieces starts a line, so a table
+ * keyed by the first line's hash answers the same question in O(1). Edits are recorded (each one is a
+ * deletion or a replacement) so the offsets keep meaning the same place as the text shrinks; with a
+ * few dozen edits a linear walk over them is cheaper than rebuilding the table.
+ */
+typedef struct { size_t atOrig, atCur, oldLen, newLen; } TextEdit;
+typedef struct {
+    size_t     nlines;
+    size_t    *off;        /* line start, in build coordinates */
+    uint64_t  *hash;       /* hash of that line */
+    size_t     cap;        /* bucket count, a power of two */
+    size_t    *head;       /* bucket -> first line + 1 */
+    size_t    *next;       /* line -> next line + 1 */
+    TextEdit  *edits;
+    size_t     nedits, capEdits;
+    size_t     curLen;
+} LineIndex;
+
+/**
+ * @brief Hash a byte range (FNV-1a), over at most the first 32 bytes.
+ *
+ * The hash only picks a bucket: the search compares the whole needle against the line
+ * (lineIndexFind), so two lines that agree in their first 32 bytes cost a comparison, not a wrong
+ * answer. Hashing the whole first line was 5% of the run, and the emitted C has lines that are
+ * kilobytes long.
+ *
+ * @param p  The first byte.
+ * @param n  The byte count.
+ * @return   The hash of the first 32 bytes at most.
+ */
+static uint64_t lineHash(const char *p, size_t n) {
+    uint64_t h = 1469598103934665603ull;
+    if (n > 32) n = 32;
+    for (size_t i = 0; i < n; i++) { h ^= (unsigned char)p[i]; h *= 1099511628211ull; }
+    return h;
+}
+
+/**
+ * @brief Length of the first line of a NUL-terminated string, without the newline.
+ *
+ * @param s  The string.
+ * @return   The first line's byte count.
+ */
+static size_t firstLineLen(const char *s) {
+    const char *nl = strchr(s, '\n');
+    return nl ? (size_t)(nl - s) : strlen(s);
+}
+
+/**
+ * @brief Reset a line index to empty.
+ *
+ * @param ix  The index.
+ */
+static void lineIndexInit(LineIndex *ix) { memset(ix, 0, sizeof *ix); }
+
+/**
+ * @brief Map a position in the text as built to the current text.
+ *
+ * @param ix    The index.
+ * @param orig  The build-coordinate position.
+ * @param out   Receives the current position.
+ * @return      false when the position lies inside an edit and no longer exists.
+ */
+static bool lineIndexToCur(LineIndex *ix, size_t orig, size_t *out) {
+    size_t cur = orig;
+    for (size_t i = 0; i < ix->nedits; i++) {
+        TextEdit *e = &ix->edits[i];
+        if (orig >= e->atOrig + e->oldLen) cur -= e->oldLen - e->newLen;
+        else if (orig >= e->atOrig) return false;
+    }
+    *out = cur;
+    return true;
+}
+
+/**
+ * @brief Map a current-text position back to the text as built.
+ *
+ * @param ix   The index.
+ * @param cur  The current position.
+ * @return     The build-coordinate position.
+ */
+static size_t lineIndexToOrig(LineIndex *ix, size_t cur) {
+    /* Backwards: each edit's `atCur` is a position in the text as it stood just before that edit,
+     * so a current position can only be compared with it after the edits that came later have been
+     * undone. Going forwards compares a final position with an intermediate one, and the two
+     * disagree whenever an edit was recorded before an earlier position was removed. */
+    for (size_t i = ix->nedits; i-- > 0; ) {
+        TextEdit *e = &ix->edits[i];
+        if (cur >= e->atCur + e->newLen) cur += e->oldLen - e->newLen;
+    }
+    return cur;
+}
+
+/**
+ * @brief Record an edit of the text the index describes.
+ *
+ * @param ix      The index.
+ * @param g       The generation state, which provides the arena for a grown edit table.
+ * @param atCur   The edit's start, in current coordinates.
+ * @param oldLen  How many bytes the edit replaces.
+ * @param newLen  How many bytes it puts in their place.
+ */
+static void lineIndexEdit(LineIndex *ix, CG *g, size_t atCur, size_t oldLen, size_t newLen) {
+    if (ix->nedits == ix->capEdits) {
+        size_t cap = ix->capEdits ? ix->capEdits * 2 : 64;
+        TextEdit *ne = arenaAlloc(g->arena, cap * sizeof *ne);
+        if (ix->nedits) memcpy(ne, ix->edits, ix->nedits * sizeof *ne);
+        ix->edits = ne;
+        ix->capEdits = cap;
+    }
+    TextEdit *e = &ix->edits[ix->nedits++];
+    e->atCur   = atCur;
+    e->atOrig  = lineIndexToOrig(ix, atCur);
+    e->oldLen  = oldLen;
+    e->newLen  = newLen;
+    ix->curLen = ix->curLen - oldLen + newLen;
+}
+
+/**
+ * @brief Build the line index of one text.
+ *
+ * @param ix    The index to fill.
+ * @param g     The generation state, which provides the arena.
+ * @param text  The NUL-terminated text.
+ * @param len   The text's byte count.
+ */
+static void lineIndexBuild(LineIndex *ix, CG *g, const char *text, size_t len) {
+    size_t n = 0;
+    for (size_t i = 0; i < len; i++) if (i == 0 || text[i - 1] == '\n') n++;
+    ix->edits = NULL; ix->nedits = 0; ix->capEdits = 0;
+    ix->nlines = 0;
+    ix->curLen = len;
+    if (!n) return;
+    size_t cap = 16;
+    while (cap < n * 2) cap <<= 1;
+    ix->cap  = cap;
+    ix->off  = arenaAlloc(g->arena, n * sizeof *ix->off);
+    ix->hash = arenaAlloc(g->arena, n * sizeof *ix->hash);
+    ix->next = arenaAlloc(g->arena, n * sizeof *ix->next);
+    ix->head = arenaAllocZero(g->arena, cap * sizeof *ix->head);
+    size_t k = 0;
+    for (size_t i = 0; i < len; i++) {
+        if (i != 0 && text[i - 1] != '\n') continue;
+        size_t fl = firstLineLen(text + i);
+        if (fl > len - i) fl = len - i;
+        ix->off[k]  = i;
+        ix->hash[k] = lineHash(text + i, fl);
+        size_t b = (size_t)ix->hash[k] & (cap - 1);
+        ix->next[k] = ix->head[b];
+        ix->head[b] = k + 1;
+        k++;
+    }
+    ix->nlines = k;
+    if (cgTimeOn()) { g_idxBuilds++; g_idxLines += (long)k; g_idxBytes += (long)len; }
+}
+
+/**
+ * @brief Find a multi-line needle that starts a line, using the index.
+ *
+ * @param ix      The index; NULL means no index and the answer is NULL.
+ * @param text    The text to search, in current coordinates.
+ * @param needle  The NUL-terminated needle.
+ * @return        The needle's start in @p text, or NULL.
+ */
+static char *lineIndexFind(LineIndex *ix, char *text, const char *needle) {
+    if (!ix || !ix->nlines) return NULL;
+    size_t   nlen = strlen(needle);
+    uint64_t h    = lineHash(needle, firstLineLen(needle));
+    for (size_t li = ix->head[(size_t)h & (ix->cap - 1)]; li; li = ix->next[li - 1]) {
+        if (ix->hash[li - 1] != h) continue;
+        size_t cur;
+        if (!lineIndexToCur(ix, ix->off[li - 1], &cur)) continue;
+        if (cur + nlen > ix->curLen) continue;
+        if (memcmp(text + cur, needle, nlen) == 0) return text + cur;
+    }
+    return NULL;
+}
+
+/**
+ * @brief Find a line by the content of that line alone.
+ *
+ * Used when a piece's inside has been rewritten and its captured text no longer matches as a whole:
+ * the first line (a signature) is what is still there.
+ *
+ * @param ix      The index.
+ * @param text    The text to search.
+ * @param needle  A NUL-terminated string whose first line is the line to find.
+ * @return        The line start, or NULL.
+ */
+static char *lineIndexFindLine(LineIndex *ix, char *text, const char *needle) {
+    if (!ix || !ix->nlines) return NULL;
+    size_t   nlen = firstLineLen(needle);
+    if (!nlen) return NULL;
+    uint64_t h = lineHash(needle, nlen);
+    for (size_t li = ix->head[(size_t)h & (ix->cap - 1)]; li; li = ix->next[li - 1]) {
+        if (ix->hash[li - 1] != h) continue;
+        size_t cur;
+        if (!lineIndexToCur(ix, ix->off[li - 1], &cur)) continue;
+        if (cur + nlen > ix->curLen) continue;
+        if (memcmp(text + cur, needle, nlen) == 0) return text + cur;
+    }
+    return NULL;
+}
+
+static char  *funcDefStartIx(LineIndex *ix, char *text, DeadFunc *df, size_t *lenOut);
+
+/**
  * @brief Delete, in place, local declarations that nothing reads, together with their assignments.
  *
  * The judgment works per whole function body: when a name occurs only once in that body, that
- * occurrence is the declaration itself. A declaration with `own == 0` sits in the prologue (before the
+ * occurrence is the declaration itself. A declaration with own == 0 sits in the prologue (before the
  * first function body) and belongs to no body, so it is looked for inside the prologue's range
  * instead.
  *
- * One site is deleted per round and the text is rescanned from the start afterwards: a rewrite
- * invalidates every earlier offset. When the right-hand side of a deleted statement contains a call,
- * the call must stay and its value be discarded explicitly, or `-Werror` fails on `unused-value`.
+ * One site is deleted per round and the text is searched again afterwards: a rewrite invalidates every
+ * earlier offset. Locating a body and counting the reads inside it are properties of the function, not
+ * of a declaration, so both are cached per function, and a rewrite invalidates only the function it
+ * touched; the order in which declarations are considered is unchanged.
  *
- * @param g      The generation context; reads `deadLocals`, `deadFuncs` and `mainBody`.
+ * When the right-hand side of a deleted statement contains a call, the call must stay and its value be
+ * discarded explicitly, or -Werror fails on unused-value.
+ *
+ * @param g      The generation context; reads deadLocals, deadFuncs and mainBody.
  * @param out    The buffer holding the text; its contents are rebuilt for every deletion.
- * @param textp  On entry the text's start (`out->data`); on return the start after the rewrite.
+ * @param textp  On entry the text's start (out->data); on return the start after the rewrite.
  * @param lenp   On entry the text's byte count; on return the byte count after the rewrite.
+ * @param ix     The unit's line-start index, shared with the rest of the pass; every rewrite is
+ *               recorded in it, so it keeps answering for the text as it stands.
  */
-static void dropUnusedLocals(CG *g, Buf *out, char **textp, size_t *lenp) {
+typedef struct {
+    const char *fnKey;       /* the function name this group belongs to */
+    const char *body;       /* the body text as emitted, for the line-index lookup */
+    size_t      bodyLen;
+    size_t     *idx;        /* positions in g->deadLocals of this function's declarations */
+    size_t      n, cap;
+    long       *rd;         /* per member: reads of that name inside the body */
+    int         rdKnown;    /* the numbers above describe the current body text */
+    char       *bp;         /* the body's start in the current text */
+    size_t      bl;
+    int         posVer;      /* the text version bp refers to; -1 = not resolved yet */
+    int         absent;     /* the body text is already known not to be in the unit */
+    int         whole;      /* the body could not be located: the count covers the whole unit */
+} LocGroup;
+typedef struct { LocGroup *slot; size_t mask; } LocGroups;
+
+/**
+ * @brief Initialize the function keyed table of local groups.
+ *
+ * @param m  The table to initialize.
+ * @param a  The arena the slot array is allocated from.
+ * @param n  The expected number of functions.
+ */
+static void locGroupInit(LocGroups *m, Arena *a, size_t n) {
+    size_t cap = 16;
+    while (cap < n * 2) cap <<= 1;
+    m->slot = arenaAllocZero(a, cap * sizeof *m->slot);
+    m->mask = cap - 1;
+}
+
+/**
+ * @brief Get (or create) the group of one function.
+ *
+ * @param m     The table.
+ * @param name  The function's C name, NUL-terminated; the table stores only the pointer.
+ * @return      The group, whose address is stable for the table's lifetime.
+ */
+static LocGroup *locGroupAt(LocGroups *m, const char *name) {
+    for (size_t i = bodyHash(name) & m->mask; ; i = (i + 1) & m->mask) {
+        LocGroup *s = &m->slot[i];
+        if (!s->fnKey) { s->fnKey = name; s->rdKnown = 0; s->posVer = -1; return s; }
+        if (strcmp(s->fnKey, name) == 0) return s;
+    }
+}
+
+static void dropUnusedLocals(CG *g, Buf *out, char **textp, size_t *lenp, LineIndex *ix) {
     char  *text = *textp;
     size_t len  = *lenp;
-    /* A declaration with `own == 0` sits in the prologue (before the first function body), and
-     * firstBody is that upper bound; `DeadFunc.body` also points into the current text only while
-     * the text has not been rewritten. */
-    size_t firstBody = len;
-    for (size_t k = 0; k < g->deadFuncs.len; k++) {
-        DeadFunc *df = *(DeadFunc **)vecAt(&g->deadFuncs, k);
-        if (df->body && df->body >= text && df->body < text + len) {
-            size_t o = (size_t)(df->body - text);
-            if (o < firstBody) firstBody = o;
-        }
-    }
-    BpMap bpCache;
-    bpMapInit(&bpCache, g->arena, g->deadFuncs.len + 1);
     BodyMap bodyMap;
     bodyMapInit(&bodyMap, g->arena, g->deadFuncs.len + 1);
     for (size_t k = 0; k < g->deadFuncs.len; k++) {
         DeadFunc *df = *(DeadFunc **)vecAt(&g->deadFuncs, k);
         if (df->body) bodyMapPut(&bodyMap, df->name, df->body);
     }
+    /* One group per function, created in declaration order; the declarations are then walked in
+     * exactly the order a flat list would have walked them. */
+    LocGroups groups;
+    locGroupInit(&groups, g->arena, g->deadLocals.len + 1);
+    LocGroup **grpOf = arenaAllocZero(g->arena, (g->deadLocals.len + 1) * sizeof *grpOf);
+    long      *rdVal = arenaAllocZero(g->arena, (g->deadLocals.len + 1) * sizeof *rdVal);
+    for (size_t k = 0; k < g->deadLocals.len; k++) {
+        DeadLocal *d = *(DeadLocal **)vecAt(&g->deadLocals, k);
+        if (!d->text || !d->funcName) continue;
+        const char *body = bodyMapGet(&bodyMap, d->funcName);
+        if (!body && g->mainBody && g->mainFuncName && strcmp(d->funcName, g->mainFuncName) == 0)
+            body = g->mainBody;                    /* main has no DeadFunc entry */
+        if (!body) continue;                       /* its function is gone already */
+        LocGroup *grp = locGroupAt(&groups, d->funcName);
+        if (!grp->body) { grp->body = body; grp->bodyLen = strlen(body); }
+        if (grp->n == grp->cap) {
+            size_t cap = grp->cap ? grp->cap * 2 : 8;
+            size_t *ni = arenaAlloc(g->arena, cap * sizeof *ni);
+            long   *nr = arenaAlloc(g->arena, cap * sizeof *nr);
+            if (grp->n) {
+                memcpy(ni, grp->idx, grp->n * sizeof *ni);
+                memcpy(nr, grp->rd,  grp->n * sizeof *nr);
+            }
+            grp->idx = ni; grp->rd = nr; grp->cap = cap;
+        }
+        grp->idx[grp->n++] = k;
+        grpOf[k] = grp;
+    }
+    /* The read tables are registered once, with every candidate name: a scan never inserts. */
+    CountTable lReads, lUnit;
+    countInit(&lReads, g->arena, g->deadLocals.len + 1);
+    countInit(&lUnit,  g->arena, g->deadLocals.len + 1);
+    int unitValid = 0;                  /* lUnit describes the current text */
+    for (size_t k = 0; k < g->deadLocals.len; k++) {
+        DeadLocal *d = *(DeadLocal **)vecAt(&g->deadLocals, k);
+        if (d->name) {
+            countPut(&lReads, d->name, strlen(d->name));
+            countPut(&lUnit,  d->name, strlen(d->name));
+        }
+    }
+    /* firstBody bounds the prologue: a declaration with own == 0 belongs to no body, so its text is
+     * searched there only. */
+    size_t firstBody = len;
+    for (size_t k = 0; k < g->deadFuncs.len; k++) {
+        DeadFunc *df = *(DeadFunc **)vecAt(&g->deadFuncs, k);
+        if (!df->body || df->body < text || df->body >= text + len) continue;
+        size_t o = (size_t)(df->body - text);
+        if (o < firstBody) firstBody = o;
+    }
     int textIsOriginal = 1;
+    int textVer = 0;                    /* bumped for every rewrite: body positions are per version */
     for (;;) {
         bool cut = false;
         for (size_t i = 0; i < g->deadLocals.len && !cut; i++) {
             /* This pass costs memory latency: the real stall is chasing a pointer into a new DeadLocal; the
-             * base pointer is still re-read through `vecAt`, so a growth triggered by vecPush is never
+             * base pointer is still re-read through vecAt, so a growth triggered by vecPush is never
              * missed. */
             if (i + 8 < g->deadLocals.len)
                 __builtin_prefetch(*(DeadLocal **)vecAt(&g->deadLocals, i + 8), 0, 0);
             DeadLocal *d = *(DeadLocal **)vecAt(&g->deadLocals, i);
-            if (!d->text || !d->funcName) continue;
-            const char *body = NULL;
-            if (textIsOriginal) body = bodyMapGet(&bodyMap, d->funcName);
-            if (!body) {
-                for (size_t k = 0; k < g->deadFuncs.len; k++) {
-                    DeadFunc *df = *(DeadFunc **)vecAt(&g->deadFuncs, k);
-                    if (df->body && strcmp(df->name, d->funcName) == 0) { body = df->body; break; }
-                }
-            }
-            if (!body && g->mainBody && strcmp(d->funcName, g->mainFuncName) == 0)
-                body = g->mainBody;                    /* main has no DeadFunc entry */
-            if (dbgOn("EXTC_DBG_LOCAL"))
-                fprintf(stderr, "[local] %-14s func=%-12s mainFunc=%-12s body=%s\n", d->name,
-                        d->funcName ? d->funcName : "(null)",
-                        g->mainFuncName ? g->mainFuncName : "(null)", body ? "yes" : "no");
-            if (!body) continue;                       /* its function is gone already */
+            if (!d->text || !grpOf[i]) continue;
+            LocGroup *grp = grpOf[i];
             g_locN++;
-            char  *bp = NULL;
-            size_t bl = 0;
-            if (textIsOriginal) {
-                BpEntry *e = bpMapAt(&bpCache, d->funcName);
-                if (!e->filled) { e->bp = strstr(text, body); e->bl = strlen(body); e->filled = 1; }
-                bp = e->bp; bl = e->bl;
-            } else {
-                bp = strstr(text, body);           /* the text has been rewritten: search by content again each round */
-                bl = strlen(body);
+            /* Resolve the body once per function per version: a rewrite moves every offset after it,
+             * so the version guards the pointer, not the text. */
+            if (grp->posVer != textVer) {
+                grp->bp = lineIndexFind(ix, text, grp->body);
+                if (!grp->bp && !grp->absent) {
+                    /* The body text was captured at emission time and a later pass may have
+                     * rewritten its inside, so a whole-body search is the exact answer to a question
+                     * the index cannot answer -- but it costs a unit scan, and a body that is
+                     * missing now stays missing: the passes after this one only delete. */
+                    strAccount("loc-body-miss", strlen(text));
+                    grp->bp = strstr(text, grp->body);
+                    if (!grp->bp) grp->absent = 1;
+                }
+                if (grp->bp) grp->bl = grp->bodyLen;
+                else { grp->bp = text; grp->bl = len; grp->whole = 1; }
+                grp->posVer = textVer;
             }
-            /* `g->mainBody` is a pre-taken copy of `main`, and every deletion rebuilds the text: after a
-             * deletion the copy cannot be found by content, so the search falls back to the
-             * whole unit. A whole-unit search is safe here -- a local variable name is only valid
-             * inside its own function's scope, so widening the range only keeps one more local
-             * alive. */
-            if (!bp) { bp = (char *)text; bl = len; }
+            char  *bp = grp->bp;
+            size_t bl = grp->bl;
+            /* One scan answers the read question for every declaration of the function: asking per
+             * declaration copied and rescanned the body each time -- 330 MB of copies and 330 MB of
+             * reads for a 2.3 MB unit. */
+            if (!grp->rdKnown) {
+                CountTable *tbl = &lReads;
+                if (grp->whole) {
+                    /* Every group that could not locate its body asks the same question of the same
+                     * text: one scan of the unit answers all of them. */
+                    if (!unitValid) {
+                        countReset(&lUnit);
+                        countReadsIn(&lUnit, text, len);
+                        unitValid = 1;
+                        g_locCopy += (long long)len;
+                    }
+                    tbl = &lUnit;
+                } else {
+                    countReset(&lReads);
+                    countReadsIn(&lReads, bp, bl);
+                    g_locCopy += (long long)bl;
+                }
+                for (size_t m = 0; m < grp->n; m++) {
+                    DeadLocal *md = *(DeadLocal **)vecAt(&g->deadLocals, grp->idx[m]);
+                    /* The declaration's own mention is not a read of the variable, so its line is
+                     * cut out of the count again; own == 1 means the declaration is inside the body. */
+                    long rd = countGet(tbl, md->name, strlen(md->name));
+                    if (md->own == 1 && md->text)
+                        rd -= (long)countReads(md->text, strlen(md->text), md->name);
+                    grp->rd[m] = rd;
+                    rdVal[grp->idx[m]] = rd;
+                }
+                grp->rdKnown = 1;
+            }
+            long rd = rdVal[i];
             if (dbgOn("EXTC_DBG_LOCAL"))
-                fprintf(stderr, "[local] %-14s bp=%s cnt=%zu own=%zu\n", d->name,
-                        bp ? "hit" : "miss", bp ? countMentionsIn(g, bp, bl, d->name) : 0, d->own);
-            /* The declaration's own mention is not a read of the variable, so the body is
-             * examined without that line. Any other read keeps everything. */
-            double t_bm = cgNow();
-            Buf bm;
-            bufInit(&bm, g->arena);
-            size_t declAt = 0;
-            bool   declInside = false;
-            g_locCopy += (long long)bl;
-            if (d->own == 1) {
-                char *dl = strstr(bp, d->text);
-                if (!dl) continue;
-                declAt = (size_t)(dl - bp);
-                declInside = true;
-                bufPutn(&bm, bp, declAt);
-                bufPutn(&bm, dl + strlen(d->text), bl - declAt - strlen(d->text));
-            } else {
-                bufPutn(&bm, bp, bl);
-            }
-            cgAcc("cg-loc-bm", cgNow() - t_bm);
-            g_locRead += (long long)bm.len;
-            if (countReads(bufCstr(&bm), bm.len, d->name) != 0) continue;   /* it is read */
-            (void)declInside;
-            (void)declAt;
+                fprintf(stderr, "[local] %-14s func=%-12s own=%zu rd=%ld bp=%s\n", d->name,
+                        d->funcName ? d->funcName : "(null)", d->own, rd, bp != text ? "hit" : "unit");
+            if (rd != 0) continue;                                          /* it is read */
             /* collect the pieces to delete: the declaration itself and every assignment to it (when the
      * right-hand side contains a call, only the call is kept) */
             Vec cuts;
@@ -453,9 +897,11 @@ static void dropUnusedLocals(CG *g, Buf *out, char **textp, size_t *lenp) {
                     for (char *p2 = text; (size_t)(p2 - text) + dtl <= firstBody; p2++)
                         if (memcmp(p2, d->text, dtl) == 0) { dl = p2; break; }
                 } else {
+                    strAccount("loc-decl", strlen(text));
                     dl = strstr(text, d->text);
                 }
             } else {
+                strAccount("loc-decl", bl);
                 dl = strstr(bp, d->text);
             }
             if (!dl || (d->own != 0 && dl >= bp + bl)) continue;
@@ -478,9 +924,9 @@ static void dropUnusedLocals(CG *g, Buf *out, char **textp, size_t *lenp) {
                     while (rhs < le && (text[rhs] == ' ' || text[rhs] == '\t')) rhs++;
                     if (textHasCall(text + rhs, le - rhs)) {
                         /* Keep the call, but its value must be discarded explicitly: the right-hand side is usually an
-                         * unwrapping (`var f = fs::openWrite(p)!`), and the bare payload expression left
-                         * behind is judged `unused-value` by gcc, which fails outright under
-                         * `-Werror`. */
+                         * unwrapping (var f = fs::openWrite(p)!), and the bare payload expression left
+                         * behind is judged unused-value by gcc, which fails outright under
+                         * -Werror. */
                         size_t re = le;
                         while (re > rhs && (text[re - 1] == ';' || text[re - 1] == '\n' ||
                                             text[re - 1] == ' ' || text[re - 1] == '\t')) re--;
@@ -515,7 +961,7 @@ static void dropUnusedLocals(CG *g, Buf *out, char **textp, size_t *lenp) {
                             Buf r;
                             bufInit(&r, g->arena);
                             bufPutn(&r, text + ls, k);          /* the indentation */
-                            bufPutn(&r, text + rhs, le - rhs);  /* the call, its `;` and the newline */
+                            bufPutn(&r, text + rhs, le - rhs);  /* the call, its ; and the newline */
                             c.repl = bufCstr(&r);
                         }
                         *(LocalCut *)vecPush(&cuts) = c;
@@ -524,27 +970,70 @@ static void dropUnusedLocals(CG *g, Buf *out, char **textp, size_t *lenp) {
                 if (!nl2) break;
                 p = nl2 + 1;
             }
-            /* One assembly, in order: the spans are disjoint and ascending, and the result is
-             * never longer than what it replaces, so it fits in the same buffer. */
+            /* One assembly, in order: the spans are disjoint and ascending. The result may be longer
+             * than what it replaces (a kept call is rewrapped), so it goes through the buffer. */
+            LocalCut ap[64];
+            size_t apn = 0;
+            {
+                size_t prevEnd = 0;
+                for (size_t ci = 0; ci < cuts.len; ci++) {
+                    LocalCut *c = (LocalCut *)vecAt(&cuts, ci);
+                    if (c->start < prevEnd) continue;                 /* overlapping: skip, stay safe */
+                    if (apn == 64) break;
+                    ap[apn++] = *c;
+                    prevEnd = c->end;
+                }
+            }
             g_cuts++;
             double t_rw = cgNow();
             Buf nb;
             bufInit(&nb, g->arena);
-            size_t prev = 0;
-            for (size_t ci = 0; ci < cuts.len; ci++) {
-                LocalCut *c = (LocalCut *)vecAt(&cuts, ci);
-                if (c->start < prev) continue;                 /* overlapping: skip, stay safe */
+            size_t prev = 0, deltaAll = 0;
+            size_t bodyOff = (size_t)(grp->bp - text);
+            size_t shift = 0, shrink = 0;
+            int    straddle = 0;
+            int    wholeUnit = (grp->bp == text && grp->bl == len);
+            for (size_t ci = 0; ci < apn; ci++) {
+                LocalCut *c = &ap[ci];
+                size_t oldLen = c->end - c->start;
+                size_t newLen = c->repl ? strlen(c->repl) : 0;
                 bufPutn(&nb, text + prev, c->start - prev);
                 if (c->repl) bufPuts(&nb, c->repl);
                 prev = c->end;
+                /* The index records the edit instead of being rebuilt: every later offset moves by
+                 * exactly the bytes the edit removed or added. */
+                lineIndexEdit(ix, g, c->start - deltaAll, oldLen, newLen);
+                deltaAll += oldLen - newLen;
+                if (!straddle) {
+                    if (c->end <= bodyOff) shift += oldLen - newLen;
+                    else if (c->start >= bodyOff + grp->bl) { /* after the body: no effect */ }
+                    else if (c->start >= bodyOff && c->end <= bodyOff + grp->bl) shrink += oldLen - newLen;
+                    else straddle = 1;              /* the body was not preserved: look it up again */
+                }
+                if (c->end <= firstBody) firstBody -= oldLen - newLen;
+                else if (c->start < firstBody) firstBody = c->start;
             }
             bufPutn(&nb, text + prev, len - prev);
             memcpy(out->data, bufCstr(&nb), nb.len);
             out->data[nb.len] = 0;
             out->len = nb.len;
-            len = nb.len;
+            len  = nb.len;
             text = out->data;
             textIsOriginal = 0;            /* positions are stale from here on: search again */
+            textVer++;                     /* a new version: every cached body position is stale */
+            /* The group whose declaration was cut keeps its span, shifted; every other group's body
+             * text did not move relative to itself, so it re-resolves through the index and its read
+             * counts stay valid. A group that fell back to the whole unit is scanning the text this
+             * rewrite just changed, so its counts are invalidated along with the cut function's. */
+            unitValid = 0;                 /* the shared count describes the old text */
+            for (size_t gk = 0; gk <= groups.mask; gk++) {
+                LocGroup *og = &groups.slot[gk];
+                if (og->fnKey && og != grp && og->whole) og->rdKnown = 0;
+            }
+            if (wholeUnit) { grp->bp = text; grp->bl = len; grp->posVer = textVer; }
+            else if (straddle || bodyOff < shift) grp->posVer = -1;   /* re-resolve next round */
+            else { grp->bp = text + (bodyOff - shift); grp->bl -= shrink; grp->posVer = textVer; }
+            grp->rdKnown = 0;              /* the body text changed */
             cgAcc("cg-rewrite", cgNow() - t_rw);
             d->text = NULL;
             cut = true;
@@ -592,13 +1081,14 @@ static size_t countCodeMentions(const char *hay, size_t n, const char *name) {
             i = (i + 1 < n) ? i + 2 : n;
             continue;
         }
-        if (i + len <= n && strncmp(hay + i, name, len) == 0 &&
-            (i == 0 || !identByte(hay[i - 1])) && (i + len >= n || !identByte(hay[i + len]))) {
-            count++;
-            i += len;
-            continue;
-        }
-        i++;
+        /* One token at a time: a name is a whole token, so the token either is the name or is not,
+         * checked in one memcmp. Comparing at every byte position cost 4.5% of a whole build in
+         * strncmp -- three quarters of those calls could not have matched, they only shared the
+         * first byte. */
+        if (!IDENT(c)) { i++; continue; }
+        size_t s0 = i;
+        while (i < n && IDENT(hay[i])) i++;
+        if (i - s0 == len && memcmp(hay + s0, name, len) == 0) count++;
     }
     return count;
 }
@@ -622,10 +1112,10 @@ static size_t countMentionsIn(CG *g, const char *hay, size_t n, const char *need
 }
 
 /**
- * @brief Count how many times `name` occurs outside these spans.
+ * @brief Count how many times @c name occurs outside these spans.
  *
- * One `strstr` pass that skips the given spans is cheaper than copying the whole unit, cutting the
- * fragments out and counting in the copy. The spans are half-open, `[starts[k], ends[k])`; the name
+ * One @c strstr pass that skips the given spans is cheaper than copying the whole unit, cutting the
+ * fragments out and counting in the copy. The spans are half-open, @c [starts[k], ends[k]) ; the name
  * must be whole, and mentions inside literals and comments count too -- that only keeps definitions
  * alive, which is the safe direction.
  *
@@ -638,10 +1128,8 @@ static size_t countMentionsIn(CG *g, const char *hay, size_t n, const char *need
  */
 static size_t countMentionsOutside(const char *hay, const char *name,
                                    const size_t *starts, const size_t *ends, size_t nspans) {
+    strAccount("outside", strlen(hay));
     size_t len = strlen(name), count = 0;
-    /* `strstr` jumps from one occurrence to the next (vectorized); matching byte by byte with
-     * `strncmp` would be much more expensive. Mentions inside literals or comments count too -- that
-     * only keeps definitions alive, which is the safe direction. */
     for (const char *p = hay; (p = strstr(p, name)) != NULL; p += len) {
         size_t i = (size_t)(p - hay);
         if (i > 0 && identByte(hay[i - 1])) continue;
@@ -653,6 +1141,7 @@ static size_t countMentionsOutside(const char *hay, const char *name,
     }
     return count;
 }
+
 
 /* Drop every recorded definition whose name occurs exactly once in the finished
  * output - that one occurrence being the definition itself.
@@ -666,120 +1155,6 @@ static size_t countMentionsOutside(const char *hay, const char *name,
  * mentions that sit inside code that is itself unreachable. That keeps the
  * decision on the safe side: the worst case is a definition that is still
  * emitted, never a name that nothing defines. */
-/* Occurrence counts of the names this phase decides on. `countMentions(text, name)` runs once per
- * candidate over the whole unit -- the scan counters put that at 11.4 GB of scanning for N=3200
- * (x3.85 per doubling, the largest single cost left). Same numbers, maintained instead of
- * re-scanned: one pass fills them and every removal subtracts the runs inside the text it deletes,
- * so the decisions -- and the emitted C -- are byte for byte the same. Only the names asked about
- * live in the table, so a scan never inserts and the table cannot fill up. */
-typedef struct { const char *name; size_t len; long count; } NameCount;
-typedef struct { NameCount *slot; size_t mask; } CountTable;
-/**
- * @brief Compute the FNV-1a hash of a byte range for the open addressing of `CountTable`.
- *
- * The length is given by `n` and no terminating NUL is required, so a name can be a slice of the text.
- *
- * @param p  The start of the bytes.
- * @param n  The byte count.
- * @return   The hash value; the caller masks it to pick a slot.
- */
-static size_t countHash(const char *p, size_t n) {
-    size_t h = 1469598103934665603u;
-    for (size_t i = 0; i < n; i++) { h ^= (unsigned char)p[i]; h *= 1099511628211u; }
-    return h;
-}
-/**
- * @brief Initialize `CountTable`'s slot array with a power-of-two capacity of at least `2n`.
- *
- * The slots are zero-allocated from the arena and an empty slot is recognized by `name == NULL`. The
- * table only holds the names the caller registered first and no insertion happens while counting
- * afterwards, so it cannot fill up.
- *
- * @param t  The table to initialize.
- * @param a  The arena the slot array is allocated from.
- * @param n  The expected number of registered names.
- */
-static void countInit(CountTable *t, Arena *a, size_t n) {
-    size_t cap = 16;
-    while (cap < n * 2) cap <<= 1;
-    t->slot = arenaAllocZero(a, cap * sizeof *t->slot);
-    t->mask = cap - 1;
-}
-/**
- * @brief Register a name in the name counter table, starting its count at 0.
- *
- * The table is sized once in `countInit` from the number of candidate names, so this function only
- * probes empty slots and can never fill up; an entry stores the caller's name pointer without copying
- * the text, so that pointer must outlive the table.
- *
- * @param t  The name counter table; must have been initialized by `countInit`.
- * @param p  The name text, `n` bytes long, not necessarily NUL-terminated.
- * @param n  The name's byte count.
- */
-static void countPut(CountTable *t, const char *p, size_t n) {
-    for (size_t i = countHash(p, n) & t->mask; ; i = (i + 1) & t->mask) {
-        NameCount *s = &t->slot[i];
-        if (!s->name) { s->name = p; s->len = n; s->count = 0; return; }
-        if (s->len == n && memcmp(s->name, p, n) == 0) return;
-    }
-}
-/**
- * @brief Add `delta` to one name's count.
- *
- * A name not in the table returns immediately: the table only holds names that have been registered,
- * and the scan never inserts a new entry.
- *
- * @param t      The name counter table.
- * @param p      The name text, `n` bytes long.
- * @param n      The name's byte count.
- * @param delta  The count increment, possibly negative (subtracting the occurrences from a text that
- *               is about to be deleted).
- */
-static void countBump(CountTable *t, const char *p, size_t n, long delta) {
-    for (size_t i = countHash(p, n) & t->mask; ; i = (i + 1) & t->mask) {
-        NameCount *s = &t->slot[i];
-        if (!s->name) return;
-        if (s->len == n && memcmp(s->name, p, n) == 0) { s->count += delta; return; }
-    }
-}
-/**
- * @brief Get a name's current count.
- *
- * @param t  The name counter table.
- * @param p  The name text, `n` bytes long.
- * @param n  The name's byte count.
- * @return   The count in the table; 0 when the name is not there.
- */
-static long countGet(CountTable *t, const char *p, size_t n) {
-    for (size_t i = countHash(p, n) & t->mask; ; i = (i + 1) & t->mask) {
-        NameCount *s = &t->slot[i];
-        if (!s->name) return 0;
-        if (s->len == n && memcmp(s->name, p, n) == 0) return s->count;
-    }
-}
-/**
- * @brief Adjust every name occurring in a text by `delta`.
- *
- * Only identifiers are split: a name cut at either end of the range does not count, it belongs to the
- * identifier outside. Used to subtract a piece of text that is about to be deleted from the counts.
- *
- * @param t      The name counter table.
- * @param text   The whole text, covering at least `[start, start + len)`.
- * @param start  The range's starting offset.
- * @param len    The range's byte count.
- * @param delta  The count increment, possibly negative.
- */
-static void countSpan(CountTable *t, const char *text, size_t start, size_t len, long delta) {
-    size_t i = 0;
-    while (i < len) {
-        if (!identByte(text[start + i])) { i++; continue; }
-        size_t s0 = i;
-        while (i < len && identByte(text[start + i])) i++;
-        if (s0 == 0 && start > 0 && identByte(text[start - 1])) continue;
-        if (i == len && identByte(text[start + len])) continue;
-        countBump(t, text + start + s0, i - s0, delta);
-    }
-}
 
 /**
  * @brief Delete definitions, prototypes and local declarations that nothing references from the
@@ -794,8 +1169,10 @@ static void countSpan(CountTable *t, const char *text, size_t start, size_t len,
  * @param g    The code generation state; the records in `deadDefs` / `deadFuncs` / `deadLocals` are
  *             the evidence.
  * @param out  The generated C unit; deleted in place, with `out->len` shrinking accordingly.
+ * @param ix   The unit's line-start index; it is built once for the whole module and every
+ *             deletion below is recorded in it, so no round pays for a rebuild.
  */
-static void dropUnreferenced(CG *g, Buf *out) {
+static void dropUnreferenced(CG *g, Buf *out, LineIndex *ix) {
     char  *text = bufCstr(out);              /* terminate: the searches below are C strings */
     size_t len  = out->len;
     /* Definitions inside a body first, from the end backwards, so that removing one
@@ -811,6 +1188,7 @@ static void dropUnreferenced(CG *g, Buf *out) {
         size_t tl = strlen(d->text);
         size_t at = g->bodyOff + d->off;
         if (at + tl > len || memcmp(text + at, d->text, tl) != 0) continue;   /* be sure */
+        lineIndexEdit(ix, g, at, tl, 0);
         memmove(text + at, text + at + tl, len - at - tl + 1);
         if (dbgOn("EXTC_DBG_DCE")) fprintf(stderr, "[dce] scoped %s\n", d->name);
         len -= tl;
@@ -819,7 +1197,9 @@ static void dropUnreferenced(CG *g, Buf *out) {
     /* Local declarations that nothing reads: after the offset-based phase, before the
      * phases that remove whole functions (a local of a function that is gone needs no
      * decision). */
-    CGACC("cg-locals", dropUnusedLocals(g, out, &text, &len));
+    CGACC("cg-locals", dropUnusedLocals(g, out, &text, &len, ix));
+    /* Everything below deletes pieces located by their text; the table answers those questions in
+     * O(1), and every deletion is recorded so the offsets stay valid. */
     /* Functions nobody calls. Both halves are located by their own text, so what is
     * removed is exactly what was captured - never a piece of a function. The
     * definition sits after the declaration, so it goes first and the declaration's
@@ -844,11 +1224,15 @@ static void dropUnreferenced(CG *g, Buf *out) {
         size_t nlen = strlen(df->name);
         long   total = countGet(&counts, df->name, nlen);
         if (total < 2) continue;                                   /* no declaration + definition */
-        char  *pt = strstr(text, df->proto);
+        char  *pt = lineIndexFind(ix, text, df->proto);
+        if (!pt) {
+            strAccount("fn-proto-miss", strlen(text));
+            pt = strstr(text, df->proto);
+        }
         /* The definition is located by its signature line: the passes above rewrite the inside of
         * bodies, so the copy taken at generation time can stop matching the text. */
         size_t blen = 0;
-        char  *bd = funcDefStart(text, df, &blen);
+        char  *bd = funcDefStartIx(ix, text, df, &blen);
         if (!pt || !bd || bd < pt || !blen) continue;               /* not both, in order */
         size_t bl = blen, pl = strlen(df->proto);
         /* `total == 2` is the fast path: declaration and definition, nothing else names it. A
@@ -861,8 +1245,10 @@ static void dropUnreferenced(CG *g, Buf *out) {
         }
         countSpan(&counts, text, (size_t)(bd - text), bl, -1);
         countSpan(&counts, text, (size_t)(pt - text), pl, -1);
+        lineIndexEdit(ix, g, (size_t)(bd - text), bl, 0);
         memmove(bd, bd + bl, len - (size_t)(bd - text) - bl + 1);    /* definition first */
         len -= bl;
+        lineIndexEdit(ix, g, (size_t)(pt - text), pl, 0);
         memmove(pt, pt + pl, len - (size_t)(pt - text) - pl + 1);    /* then declaration */
         len -= pl;
         if (g->bodyOff > (size_t)(pt - text)) g->bodyOff -= pl;
@@ -873,13 +1259,49 @@ static void dropUnreferenced(CG *g, Buf *out) {
     /* The runtime primitive block is not decided here: it is assembled beside the unit and
     * decided from the registry (`primSplice`, called from generateC once the rest of the
     * pipeline has settled). Nothing below this line scans for a definition. */
-    /* Top-level definitions, one name at a time.
-    *
-    * The test is on a scratch copy of the unit: every piece registered under the name is cut
-    * out of the copy, and if the name is not mentioned anywhere else, the pieces are the only
-    * places it appears - so nothing uses it and they can go.
-    *
-    * Everything the name appears in is its own pieces: nothing uses it. */
+    /* Top-level definitions, one name at a time: a name the unit mentions only inside its own
+     * pieces is unused, so the pieces can go, and the question is a fixed point (a definition may
+     * be mentioned only by another definition that goes too). Asking it with one strstr pass per
+     * name costs O(names x unit): the profile put 6.0 G instructions in strstr called straight
+     * from here. The counts are filled once for the whole unit and kept in step with every
+     * removal, so the question becomes a hash lookup and the emitted C stays byte for byte the
+     * same as before. */
+    CountTable tops;      /* mentions of a name anywhere in the unit */
+    CountTable owns;      /* mentions of a name inside its own pieces */
+    CountTable pcounts;   /* how many pieces a name has */
+    countInit(&tops,    g->arena, g->deadDefs.len + 1);
+    countInit(&owns,    g->arena, g->deadDefs.len + 1);
+    countInit(&pcounts, g->arena, g->deadDefs.len + 1);
+    /* A descriptor piece is registered twice (the dry pass and the real pass both call
+     * `deadDefAdd`), so summing over every piece would count the same text twice and make a name
+     * that is used exactly once look unused. Identical texts are therefore counted once; the
+     * table only keeps the pieces already seen and never fills up. */
+    size_t seenCap = 16;
+    while (seenCap < g->deadDefs.len * 2 + 2) seenCap <<= 1;
+    struct { uint64_t hash; const char *name; const char *text; } *seen =
+        arenaAllocZero(g->arena, seenCap * sizeof *seen);
+    for (size_t k = 0; k < g->deadDefs.len; k++) {
+        DeadDef *o = *(DeadDef **)vecAt(&g->deadDefs, k);
+        if (o->scoped || !o->text) continue;
+        size_t nl = strlen(o->name);
+        countPut(&tops, o->name, nl);
+        countPut(&owns, o->name, nl);
+        countPut(&pcounts, o->name, nl);
+        uint64_t h = countHash(o->name, nl) * 1099511628211u ^ countHash(o->text, strlen(o->text));
+        size_t si = (size_t)h & (seenCap - 1);
+        bool dup = false;
+        for (;; si = (si + 1) & (seenCap - 1)) {
+            if (!seen[si].name) {
+                seen[si].hash = h; seen[si].name = o->name; seen[si].text = o->text;
+                break;
+            }
+            if (seen[si].hash == h && strcmp(seen[si].name, o->name) == 0 &&
+                strcmp(seen[si].text, o->text) == 0) { dup = true; break; }
+        }
+        if (!dup) countBump(&owns, o->name, nl, (long)countMentions(o->text, o->name));
+        countBump(&pcounts, o->name, nl, 1);
+    }
+    countSpan(&tops, text, 0, len, 1);
     bool dropped = true;
     while (dropped) {
         dropped = false;
@@ -887,29 +1309,52 @@ static void dropUnreferenced(CG *g, Buf *out) {
             if (i + 8 < g->deadDefs.len) __builtin_prefetch(*(DeadDef **)vecAt(&g->deadDefs, i + 8), 0, 0);
             DeadDef *d = *(DeadDef **)vecAt(&g->deadDefs, i);
             if (d->scoped || !d->text) continue;            /* inside a body, or already gone */
+            size_t nlen = strlen(d->name);
+            long   pc   = countGet(&pcounts, d->name, nlen);
+            if (pc == 0 || pc > 8) continue;                /* more than eight: leave it alone */
+            /* Fast path: `owns` sums the mentions inside every piece text, which is at least the
+             * number of mentions sitting inside the pieces as they appear in the unit (two pieces
+             * with the same text are one span there). A positive difference therefore means a
+             * mention lies outside the pieces and the name is used: keep it without scanning. */
+            if (countGet(&tops, d->name, nlen) - countGet(&owns, d->name, nlen) > 0) {
+                continue;
+            }
             size_t starts[8], ends[8], pieces = 0;
             bool   allThere = true;
             for (size_t k = 0; k < g->deadDefs.len; k++) {
                 if (k + 8 < g->deadDefs.len) __builtin_prefetch(*(DeadDef **)vecAt(&g->deadDefs, k + 8), 0, 0);
                 DeadDef *o = *(DeadDef **)vecAt(&g->deadDefs, k);
                 if (o->scoped || !o->text || strcmp(o->name, d->name) != 0) continue;
-                char  *p = strstr(text, o->text);
-                if (!p) { allThere = false; break; }        /* a piece is not in the unit */
-                if (pieces < 8) {                            /* more than eight: leave it alone */
-                    starts[pieces] = (size_t)(p - text);
-                    ends[pieces]   = starts[pieces] + strlen(o->text);
+                /* A piece is emitted as whole lines, so it starts a line: a lookup that finds
+                 * nothing means the piece is not in the unit, and the whole-unit search this used to
+                 * run (1.8 GB per module) had no answer to add. The golden set pins the emitted
+                 * bytes, which is what would change were that assumption ever wrong. */
+                char  *p = lineIndexFind(ix, text, o->text);
+                if (!p) {
+                    strAccount("top-piece-absent", len);
+                    allThere = false; break;
                 }
+                size_t ol = strlen(o->text);
+                if (pieces < 8) { starts[pieces] = (size_t)(p - text); ends[pieces] = starts[pieces] + ol; }
                 pieces++;
             }
             if (!allThere || pieces == 0 || pieces > 8) continue;
-            /* Everything the name appears in is its own pieces: nothing uses it. */
+            /* Exact test on the spans found in the unit: a mention inside one of them is the
+             * definition naming itself, anything left is a use. The fast path above can over-count
+             * when two pieces share bytes, so it only filters; this line decides. */
             if (countMentionsOutside(text, d->name, starts, ends, pieces) != 0) continue;
             for (size_t k = 0; k < g->deadDefs.len; k++) {  /* remove them for real */
                 DeadDef *o = *(DeadDef **)vecAt(&g->deadDefs, k);
                 if (o->scoped || !o->text || strcmp(o->name, d->name) != 0) continue;
                 size_t ol = strlen(o->text);
-                char  *at = strstr(text, o->text);
+                char  *at = lineIndexFind(ix, text, o->text);
+                if (!at) {
+                    strAccount("top-drop-miss", len);
+                    at = strstr(text, o->text);
+                }
                 if (at) {
+                    countSpan(&tops, text, (size_t)(at - text), ol, -1);
+                    lineIndexEdit(ix, g, (size_t)(at - text), ol, 0);
                     memmove(at, at + ol, len - (size_t)(at - text) - ol + 1);
                     len -= ol;
                     out->len = len;
@@ -979,12 +1424,14 @@ static bool ensureUnusedMacro(CG *g, Buf *nb) {
  */
 static char *funcDefStart(char *text, DeadFunc *df, size_t *lenOut) {
     if (!df->body) return NULL;
+    strAccount("fnbody", strlen(text));
     char *at = strstr(text, df->body);              /* untouched: the whole text is the key */
     if (!at) {
         /* Touched by the passes above, so only the signature line can be relied on. */
         const char *nl = strchr(df->body, '\n');
         size_t sigLen = nl ? (size_t)(nl - df->body) : strlen(df->body);
         if (!sigLen) return NULL;
+        strAccount("fnscan", strlen(text));
         for (char *p = text; *p; p++) {
             if (p != text && p[-1] != '\n') continue;
             if (strncmp(p, df->body, sigLen) == 0) { at = p; break; }
@@ -993,6 +1440,34 @@ static char *funcDefStart(char *text, DeadFunc *df, size_t *lenOut) {
     if (!at) return NULL;
     char *e = at;
     for (char *p = at; *p; p++)   /* `p != at`: `p[-1]` below must not read before the buffer */
+        if (p != at && p[0] == '}' && p[-1] == '\n') { e = p + 1; break; }
+    *lenOut = (size_t)(e - at);
+    return at;
+}
+
+/**
+ * @brief funcDefStart, located through the line index first.
+ *
+ * The exact body is what is wanted; a body whose inside was rewritten by an earlier pass only offers
+ * its signature line, which is the second try. The unindexed scan comes last, so a miss costs what it
+ * used to instead of every call costing a whole-unit scan.
+ *
+ * @param ix      The line index; NULL disables it.
+ * @param text    The unit text.
+ * @param df      The function to locate.
+ * @param lenOut  Receives the definition's byte count.
+ * @return        The definition's start, or NULL.
+ */
+static char *funcDefStartIx(LineIndex *ix, char *text, DeadFunc *df, size_t *lenOut) {
+    if (!df->body) return NULL;
+    char *at = lineIndexFind(ix, text, df->body);
+    if (!at) at = lineIndexFindLine(ix, text, df->body);
+    if (!at) {
+        strAccount("fnbody-miss", strlen(text));
+        return funcDefStart(text, df, lenOut);
+    }
+    char *e = at;
+    for (char *p = at; *p; p++)
         if (p != at && p[0] == '}' && p[-1] == '\n') { e = p + 1; break; }
     *lenOut = (size_t)(e - at);
     return at;
@@ -1016,27 +1491,42 @@ static int cmpInsertDesc(const void *a, const void *b) {
 }
 
 /**
- * @brief Add `EXTC_UNUSED` to the declaration of a function that has no call site at all.
+ * @brief Add EXTC_UNUSED to the declaration of a function nothing calls and to a parameter its body
+ *        never reads.
  *
- * The attribute asserts "nobody calls this", and on a function that is called clang reports
- * `-Wused-but-marked-unused`, once per call site. The condition holds when the name occurs in the
- * finished text only in its own declaration and definition. All insertion points are collected first
- * and applied from the end backwards, with the insertion itself done last, because inserting one moves
- * every later offset.
+ * The two attributes answer questions about the same function, so they are decided in one walk over
+ * the finished text: the definition is located once and the parameter list that walk finds is the
+ * same list the declaration check needs.
  *
- * @param g    The code generation state; `deadFuncs` is the source of candidates.
+ * The counts behind the declaration half are filled with one pass over the unit: asking per function
+ * is O(N^2), and the histogram put 23.4 GB of scanning on the per-name query at N=1600. The text does
+ * not change while the loop runs -- it only collects offsets -- so this is the same number, byte for
+ * byte. A declaration is marked when the unit mentions the name exactly as often as the declaration
+ * and the definition do between them.
+ *
+ * A parameter cannot be deleted, it is part of the signature, and the attribute is the only way to
+ * say "this parameter is deliberately unused". The parameter list is the first "(" of the definition
+ * up to its matching ")", split at top-level commas, and each name is counted only inside **this**
+ * function's body -- counting to the end of the file would take another function's parameter of the
+ * same name as a use. The attribute is written at the parameter's start rather than before the name:
+ * after a preceding type it would attach to a pointer type and gcc would still report the parameter
+ * as unused.
+ *
+ * Insertion points are collected first, then written in one pass from the start of the unit to its
+ * end, so the assembly is linear. A function defined with no parameter at all has nothing to mark,
+ * and "void" is not a parameter: marking it makes clang reject the attribute.
+ *
+ * @param g    The code generation state; every body in deadFuncs is a text to check.
  * @param out  The generated C unit; the attributes are inserted in place.
  */
-static void markUncalledFunctions(CG *g, Buf *out) {
-    char  *text = out->data;
+static void markUnusedDecls(CG *g, Buf *out) {
+    char  *text = bufCstr(out);
     size_t len  = out->len;
     Vec    at;
     vecInit(&at, g->arena, sizeof(size_t));
-    /* One pass over the finished text fills the counts the loop below asks for. Counting by
-     * scanning per function is O(N^2): the strstr site histogram put 23.4 GB of scanning on the
-     * per-name query here at N=1600, and the per-function instruction diff showed the whole run is
-     * 75% inside strstr. The text does not change while the loop runs -- it only collects offsets
-     * -- so the counts are the same numbers, byte for byte. */
+    LineIndex ix;
+    lineIndexInit(&ix);
+    lineIndexBuild(&ix, g, text, len);
     CountTable counts;
     countInit(&counts, g->arena, g->deadFuncs.len + 1);
     for (size_t k = 0; k < g->deadFuncs.len; k++) {
@@ -1049,72 +1539,25 @@ static void markUncalledFunctions(CG *g, Buf *out) {
         if (i + 8 < g->deadFuncs.len) __builtin_prefetch(*(DeadFunc **)vecAt(&g->deadFuncs, i + 8), 0, 0);
         DeadFunc *df = *(DeadFunc **)vecAt(&g->deadFuncs, i);
         if (!df->body) continue;
-        size_t blen = 0;
-        char *bd = funcDefStart(text, df, &blen);
-        if (!bd) continue;
-        char *pt = strstr(text, df->proto);
-        size_t own = 1;                                  /* the definition always mentions it */
-        if (pt && pt < bd) own++;
-        if (bd) (void)blen;
-        if (((size_t)countGet(&counts, df->name, strlen(df->name))) != own) continue;   /* something calls it: leave it alone */
-        /* The attribute goes at the start of the declaration. Looking for the literal `static `
-        * would miss every `@inline` function: those are declared through the `EXTC_INLINE` macro,
-        * so no `static` is spelled out. */
-        char *decl = pt ? pt : bd;
-        while (*decl == ' ') decl++;
-        if (decl >= text + len) continue;
-        *(size_t *)vecPush(&at) = (size_t)(decl - text);
-    }
-    if (!at.len) return;
-
-    if (!strstr(text, "#define EXTC_UNUSED") && !strstr(text, "#define EXTC_INLINE") &&
-        !strstr(text, "#if defined(__GNUC__)")) return;
-    Buf nb;
-    bufInit(&nb, g->arena);
-    bufPutn(&nb, text, len);
-    qsort(at.data, at.len, sizeof(size_t), cmpInsertDesc);
-    for (size_t k = 0; k < at.len; k++) {
-        size_t off = *(size_t *)vecAt(&at, k);
-        Buf tmp;
-        bufInit(&tmp, g->arena);
-        bufPutn(&tmp, nb.data, off);
-        bufPuts(&tmp, "EXTC_UNUSED ");
-        bufPutn(&tmp, nb.data + off, nb.len - off);
-        nb.len = 0;
-        bufPutn(&nb, tmp.data, tmp.len);
-    }
-    ensureUnusedMacro(g, &nb);
-    out->data = bufCstr(&nb);
-    out->len  = nb.len;
-    out->cap  = nb.len + 1;
-}
-
-/**
- * @brief Add `EXTC_UNUSED` to a parameter the function body never reads.
- *
- * A parameter cannot be deleted, it is part of the signature, and the attribute is the only way to say
- * "this parameter is deliberately unused". The parameter list's range is the first `(` of the
- * definition up to its matching `)`, split at top-level commas, and each name is counted only inside
- * **this** function's body -- counting to the end of the file would take another function's parameter
- * of the same name as a use. The attribute is written at the parameter's start rather than before the
- * name: after a preceding type it would attach to a pointer type and gcc would still report the
- * parameter as unused. Insertion points are collected first and applied from the end backwards, with
- * the insertion itself done last.
- *
- * @param g    The code generation state; every body in `deadFuncs` is a text to check.
- * @param out  The generated C unit; the attributes are inserted in place.
- */
-static void markUnusedParams(CG *g, Buf *out) {
-    char  *text = out->data;
-    size_t len  = out->len;
-    Vec    at;
-    vecInit(&at, g->arena, sizeof(size_t));
-    for (size_t i = 0; i < g->deadFuncs.len; i++) {
-        DeadFunc *df = *(DeadFunc **)vecAt(&g->deadFuncs, i);
-        if (!df->body) continue;
         size_t bl = 0;
-        char  *fn = funcDefStart(text, df, &bl);
+        char  *fn = funcDefStartIx(&ix, text, df, &bl);
         if (!fn) continue;
+        /* The declaration half. */
+        char *pt = lineIndexFind(&ix, text, df->proto);
+        if (!pt) {
+            strAccount("fn-proto2-miss", strlen(text));
+            pt = strstr(text, df->proto);
+        }
+        size_t own = 1;                                  /* the definition always mentions it */
+        if (pt && pt < fn) own++;
+        if ((size_t)countGet(&counts, df->name, strlen(df->name)) == own) {
+            /* The attribute goes at the start of the declaration. Looking for the literal "static "
+             * would miss every @inline function: those are declared through the EXTC_INLINE macro,
+             * so no "static" is spelled out. */
+            char *decl = pt ? pt : fn;
+            while (*decl == ' ') decl++;
+            if (decl < text + len) *(size_t *)vecPush(&at) = (size_t)(decl - text);
+        }
         char  *op = memchr(fn, '(', bl);
         if (!op) continue;
         int    depth = 0;
@@ -1159,20 +1602,17 @@ static void markUnusedParams(CG *g, Buf *out) {
 
     if (!strstr(text, "#define EXTC_UNUSED") && !strstr(text, "#define EXTC_INLINE") &&
         !strstr(text, "#if defined(__GNUC__)")) return;
+    qsort(at.data, at.len, sizeof(size_t), cmpInsertDesc);
     Buf nb;
     bufInit(&nb, g->arena);
-    bufPutn(&nb, text, len);
-    qsort(at.data, at.len, sizeof(size_t), cmpInsertDesc);
-    for (size_t k = 0; k < at.len; k++) {
+    size_t prev = 0;
+    for (size_t k = at.len; k-- > 0; ) {                 /* descending offsets read forwards */
         size_t off = *(size_t *)vecAt(&at, k);
-        Buf tmp;
-        bufInit(&tmp, g->arena);
-        bufPutn(&tmp, nb.data, off);
-        bufPuts(&tmp, "EXTC_UNUSED ");
-        bufPutn(&tmp, nb.data + off, nb.len - off);
-        nb.len = 0;
-        bufPutn(&nb, tmp.data, tmp.len);
+        bufPutn(&nb, text + prev, off - prev);
+        bufPuts(&nb, "EXTC_UNUSED ");
+        prev = off;
     }
+    bufPutn(&nb, text + prev, len - prev);
     ensureUnusedMacro(g, &nb);
     out->data = bufCstr(&nb);
     out->len  = nb.len;
@@ -1393,19 +1833,30 @@ static size_t primScaffoldMentions(CG *g, const char *text, const char *name, bo
  * @param out  The generated C unit; the block is spliced at `g->primA`, with what precedes and
  *             follows it left as it is.
  */
-static void primSplice(CG *g, Buf *out) {
+static void primSplice(CG *g, Buf *out, LineIndex *ix) {
     const size_t ntab = sizeof PRIM_BLOCK / sizeof *PRIM_BLOCK;
     const size_t np   = g->primEnts.len;
     if (!np) return;
     char *unit = bufCstr(out);                       /* the unit, without the block */
     bool *live = arenaAllocZero(g->arena, np * sizeof *live);
     for (size_t i = 0; i < np; i++) live[i] = true;
+    /* Every round asked "does the unit mention this name?" with one strstr pass per primitive, and
+     * the unit is the whole generated C: the scan counters put that at 100 MB for the engine. The
+     * unit does not change while this loop decides -- the block is spliced afterwards -- so one
+     * pass over it fills every count, and the question becomes a hash lookup. */
+    CountTable unitCounts;
+    countInit(&unitCounts, g->arena, np + 1);
+    for (size_t i = 0; i < np; i++) {
+        PrimEnt *e = *(PrimEnt **)vecAt(&g->primEnts, i);
+        if (e->name) countPut(&unitCounts, e->name, strlen(e->name));
+    }
+    countSpan(&unitCounts, unit, 0, out->len, 1);
     for (;;) {
         bool changed = false;
         for (size_t i = 0; i < np; i++) {
             PrimEnt *e = *(PrimEnt **)vecAt(&g->primEnts, i);
             if (!live[i]) continue;
-            size_t total = countMentions(unit, e->name);
+            size_t total = (size_t)countGet(&unitCounts, e->name, strlen(e->name));
             for (size_t p = 0; p < ntab; p++) {      /* the scaffolding is always there */
                 if (PRIM_BLOCK[p].kind != PRIM_SCAFFOLD) continue;
                 total += primScaffoldMentions(g, PRIM_BLOCK[p].text, e->name, e->kind == PRIM_MACRO);
@@ -1449,6 +1900,9 @@ static void primSplice(CG *g, Buf *out) {
     }
     /* Splice it in at `primA`: the preamble before it, everything else after, so the block
     * lands in front of the coroutine runtime. */
+    /* This is the last write to the unit that the line index has to know about before the
+     * attribute passes, and it only ever inserts, at one point. */
+    lineIndexEdit(ix, g, g->primA, 0, blk.len);
     Buf nb;
     bufInit(&nb, g->arena);
     bufPutn(&nb, out->data, g->primA);
