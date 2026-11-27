@@ -5433,6 +5433,18 @@ bool isConstInit(Expr *e) {
      * and gcc refuses that in a static initializer. Saying so here means the user gets "must be
      * initialized with a constant" instead of a gcc error in the product. */
     case EX_CONV: return !planConvCheck(e) && isConstInit(e->u.conv.operand);
+    /* An array literal of constants is a constant: C spells it as a brace initializer list
+     * (`{ .data = { 1, 2, 3 } }`), which is exactly what a static object's initializer may
+     * hold. This is the one way to write a table as data instead of as a function that
+     * assigns it slot by slot -- and a 6000-entry assignment function is a 1.7MB function
+     * for gcc to optimize, while the same table as data costs it almost nothing. A trailing
+     * `...` (the rest are zero) needs no element of its own: C zero-fills the tail. */
+    case EX_ARRAYLIT: {
+        for (size_t i = 0; i < e->u.arraylit.elems.len; i++) {
+            if (!isConstInit(*(Expr **)vecAt(&e->u.arraylit.elems, i))) return false;
+        }
+        return true;
+    }
     default: return false;
     }
 }
@@ -5481,6 +5493,10 @@ static void checkGlobals(Checker *c) {
              * clearer than letting `??` report that there is nowhere to put a temporary.
              * The `get()` in `get() ?? -1` is not a constant anyway, so `??` is
              * irrelevant. */
+            /* An array literal cannot state its own element type or, with a trailing
+             * `...`, its length: the declared type is the only source for both. The local
+             * `var` path does the same before checking the initializer. */
+            if (g->ann) adoptContextType(g->init, g->ann);
             Type *it = checkValue(c, g->init);
             Type *declT = g->ann ? g->ann : it;
             if (g->ann) checkAssignable(c, g->ann, it, g->init, "initializer");
@@ -5491,8 +5507,9 @@ static void checkGlobals(Checker *c) {
             if (!isConstInit(g->init)) {
                 ckError(c, g->line,
                         "A global exists before any function runs, so its initializer has to be "
-                        "a constant (a literal, an enum constant, or arithmetic on those). "
-                        "Anything computed belongs inside a function.",
+                        "a constant (a literal, an enum constant, a struct or array literal of "
+                        "constants, or arithmetic on those). Anything computed belongs inside a "
+                        "function.",
                         "the global `%s` must be initialized with a constant", g->name);
                 continue;
             }

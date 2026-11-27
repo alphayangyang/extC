@@ -1,5 +1,5 @@
 # reclaim-idle fingerprint v1
-# build/extc md5=30642da24b743c915a6f1d158aa746e5 HEAD=0d748832
+# build/extc md5=64f7b8c28a5db7c1b3f2e3085327d706 HEAD=a8c929ab
 # extc=/home/alphayang/extC_Compiler/build/extc tree=/home/alphayang/extC_Compiler stdlib=/home/alphayang/extC_Compiler/stdlib
 # 档位：默认 vs EXTC_RECLAIM=0；生成参数 -w --no-line-map -I <stdlib>
 # 语料：roots=examples/tests/bench，跳过 __pycache__/archive/build/in/in-small/out/stamped（taxmap.py census 口径）
@@ -165,7 +165,7 @@ examples/generic-free-fn.extc	OK	ff0dc16ecd7a68b60ff338522585b189	ff0dc16ecd7a68
 examples/generic-instance-order.extc	OK	508c095417cff809b60376ddac26f036	508c095417cff809b60376ddac26f036	YES	-
 examples/generic-shared-callsite.extc	OK	e24429886fdce27d72de03a889964b70	e24429886fdce27d72de03a889964b70	YES	-
 examples/generics.extc	OK	ec8d9fac8c8406a37f043ffcd8063a39	ec8d9fac8c8406a37f043ffcd8063a39	YES	-
-examples/globals.extc	OK	e1e02fca800f590ace6e1312fe57f228	e1e02fca800f590ace6e1312fe57f228	YES	-
+examples/globals.extc	OK	28de83e37a1b3d4ceeb8de231db65c2e	28de83e37a1b3d4ceeb8de231db65c2e	YES	-
 examples/gomoku-board.extc	OK	39707d8b81b9650788ffdc1a7b8abd88	39707d8b81b9650788ffdc1a7b8abd88	YES	-
 examples/gomoku.extc	OK	96486a88d388a1089c59786a16a18e38	96486a88d388a1089c59786a16a18e38	YES	-
 examples/gomoku/src/board.extc	OK	c5d011df0b8d2a6fcb19ed3bc4b777ad	c5d011df0b8d2a6fcb19ed3bc4b777ad	YES	-
@@ -1648,6 +1648,9 @@ tests/sugar/sugar_range_type.extc	OK	e9f4fc0938ec10c8b5d0c086a70769d8	e9f4fc0938
 tests/sugar/sugar_structlit_generic.extc	OK	05774eb6d7618efd741e237d71f35951	05774eb6d7618efd741e237d71f35951	YES	-
 tests/sugar/sugar_try_arms.extc	OK	2de0f847a4382f89f492c296a23b60b4	2de0f847a4382f89f492c296a23b60b4	YES	-
 tests/sugar/sugar_try_scrutinee.extc	OK	82c0879f83de4c081351953f3467b00b	82c0879f83de4c081351953f3467b00b	YES	-
+tests/tablelit/tablelit.extc	OK	f77949ef9517290dda096a2a97c74ad4	f77949ef9517290dda096a2a97c74ad4	YES	-
+tests/tablelit/tablelit_count.extc	FAIL	-	-	-	-
+tests/tablelit/tablelit_neg.extc	FAIL	-	-	-	-
 tests/time/basic.extc	OK	0cd9f8e23937738d7e7980c1aacbfdd6	0cd9f8e23937738d7e7980c1aacbfdd6	YES	-
 tests/time/control_no_time.extc	OK	6894edeb7daacd5248cf7fb2096af1b3	6894edeb7daacd5248cf7fb2096af1b3	YES	-
 tests/traps/arena_oom.extc	OK	4e7f3f31d667082bb4e69c49132fc1e8	4e7f3f31d667082bb4e69c49132fc1e8	YES	-

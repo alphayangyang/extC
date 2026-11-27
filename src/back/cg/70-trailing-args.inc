@@ -599,6 +599,12 @@ static Expr *litValueFor(Expr *lit, const char *fname) {
     return NULL;
 }
 
+/* One element of a C static initializer list (`static T x = ...`). A global's initializer is
+ * data, so a literal inside it may not use a compound literal -- C's constant initializer has
+ * none. A struct literal loses its `(T)` prefix and an array literal becomes
+ * `{ .data = { ... } }`; both are the same content. */
+static const char *genStaticInit(CG *g, Expr *e);
+
 /**
  * @brief Generate the C text of a struct literal: a compound literal or a brace initializer
  *        list.
@@ -658,7 +664,7 @@ static const char *genStructLitAs(CG *g, Expr *e, bool staticInit) {
         /* A field of an owning type takes the storage of a plain name over: the name is dead
          * after the literal, so its block exit must not run the hook a second time. */
         if (!vt) noteArgMove(g, v, ft);
-        if (!vt) vt = v ? genExpr(g, v) : zeroValue(g, ft);
+        if (!vt) vt = v ? (staticInit ? genStaticInit(g, v) : genExpr(g, v)) : zeroValue(g, ft);
         bufPrintf(&b, ".%s = %s", fd->name, vt);
     }
     bufPuts(&b, "}");
@@ -681,20 +687,85 @@ static const char *genStructLitAs(CG *g, Expr *e, bool staticInit) {
  */
 static const char *genStructLit(CG *g, Expr *e) { return genStructLitAs(g, e, false); }
 
+/* Entries per line in a table long enough that one line would be unreadable. A 6000-entry book
+ * is written as 750 rows of 8: the same bytes for gcc, in the shape a human reads a table in.
+ * Shorter literals stay on one line, which is what they read best as. */
+#define STATIC_INIT_PER_LINE 8
+
+/**
+ * @brief Generate the C text of an array literal inside a static initializer.
+ *
+ * The array type is a struct whose single field holds the elements, so the initializer is
+ * `{ .data = { ... } }`: no compound literal (C allows none in a constant initializer) and no
+ * type name (it is already in the declaration). A literal that ends in `...` needs nothing
+ * extra -- C zero-fills the tail of an initializer by itself.
+ *
+ * Long literals are broken into rows of `STATIC_INIT_PER_LINE` entries. The wrapping is here
+ * rather than in the emitter on purpose: it is a property of a table, not of C.
+ *
+ * @param g  The generator.
+ * @param e  The `EX_ARRAYLIT` node.
+ * @return   C text of the brace initializer, allocated in the generator's arena.
+ */
+static const char *genArrayLitStatic(CG *g, Expr *e) {
+    Type *t = subst(g, e->type);
+    if (!t || t->kind != TY_ARRAY) return "0";
+    const size_t n = e->u.arraylit.elems.len;
+    /* `[ ... ]` alone: every element is zero. An empty `{ }` is not valid C initializer syntax,
+     * so the one `0` stands for the whole row. */
+    if (n == 0) return "{ .data = {0} }";
+    const bool wrap = n > STATIC_INIT_PER_LINE;
+    Buf b;
+    bufInit(&b, g->arena);
+    bufPuts(&b, "{ .data = {");
+    if (wrap) bufPuts(&b, "\n");
+    for (size_t i = 0; i < n; i++) {
+        if (wrap) {
+            if (!i) bufPuts(&b, "    ");
+            else if (i % STATIC_INIT_PER_LINE == 0) bufPuts(&b, ",\n    ");
+            else bufPuts(&b, ", ");
+        } else if (i) {
+            bufPuts(&b, ", ");
+        }
+        bufPuts(&b, genStaticInit(g, *(Expr **)vecAt(&e->u.arraylit.elems, i)));
+    }
+    if (wrap) bufPuts(&b, "\n");
+    bufPuts(&b, "} }");
+    return bufCstr(&b);
+}
+
+/**
+ * @brief Generate one element of a C static initializer list.
+ *
+ * Everything that would be a compound literal in expression position is written as a brace
+ * initializer list here instead; a scalar constant is already its own C text.
+ *
+ * @param g  The generator.
+ * @param e  The initializer expression (a constant, as the checker proved).
+ * @return   C text of the initializer.
+ */
+static const char *genStaticInit(CG *g, Expr *e) {
+    if (!e) return "0";
+    switch (e->kind) {
+    case EX_STRUCTLIT: return genStructLitAs(g, e, true);
+    case EX_ARRAYLIT:  return genArrayLitStatic(g, e);
+    default:           return genExpr(g, e);
+    }
+}
+
 /**
  * @brief Generate the initializer of a global variable (a C static object).
  *
- * The initializer must be a constant C can fold at compile time. A struct literal is therefore
- * written as a brace initializer list (see `genStructLitAs`); every other expression reaching
- * here has already been restricted to constants by the checker.
+ * The initializer must be a constant C can fold at compile time, and C requires such an
+ * initializer to be laid out as data. A struct or array literal is therefore written as a brace
+ * initializer list (see `genStaticInit`); every other expression reaching here has already been
+ * restricted to constants by the checker.
  *
  * @param g  The generator.
  * @param e  The initializer expression.
  * @return   The C text of the initializer.
  */
-static const char *genGlobalInit(CG *g, Expr *e) {
-    return e->kind == EX_STRUCTLIT ? genStructLitAs(g, e, true) : genExpr(g, e);
-}
+static const char *genGlobalInit(CG *g, Expr *e) { return genStaticInit(g, e); }
 
 static const char *arenaRefAt(CG *g, int level);
 static const char *rcRegionRef(CG *g, const char *basePtr);

@@ -1,0 +1,40 @@
+// 判据：模块级的表写成数组字面量 —— 生成的 C 里它是一段静态初始化器（数据），
+// 不是「一条条赋值」的函数体（那会让 gcc 去优化一个几 MB 的函数）。
+//
+// 能当静态初始化器的元素：整数字面量、枚举常量、结构体/数组字面量；尾部 `...`
+// 让剩下的元素按零值补齐。超过 8 项的表每行 8 项，写出来的 C 仍然是一张能读的表。
+const N: i64 = 5
+const P: i64 = 6
+
+var T8: [N]i64 = [10, 20, 30, 40, 50]
+var T64: [N]u64 = [1, 9223372036854775807, 9223372036854775808, 18446744073709551615, 7]
+var T32: [P]i32 = [-1, -1721, 0, 241, 7, -9]
+const M: [2][3]i64 = [[1, 2, 3], [4, 5, 6]]
+var Z: [N]i64 = [9, ...]
+var E: [N]i64 = [...]
+var BIG: [12]i64 = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+
+struct row {
+    n: i64,
+    cells: [N]i64,
+}
+var R: row = row { n: 4, cells: [1, 2, 3, 4, 5] }
+
+fn main() {
+    var s: i64 = 0
+    for i in 0..N { s = s + T8[i] }
+    println(s)
+    println(T64[2])
+    println(T64[3])
+    println(f"{T64[0]} {T64[1]}")
+    var t: i64 = 0
+    for i in 0..P { t = t + i64(T32[i]) }
+    println(t)
+    println(M[1][2])
+    println(Z[0])
+    println(Z[4])
+    println(E[2])
+    println(R.cells[4])
+    println(R.n)
+    println(BIG[0] + BIG[11])
+}

@@ -1763,6 +1763,15 @@ def build_items() -> list:
         ["./tests/constgen/run.sh"], timeout=600,
         ok_msg=tail1, bad_msg="tests/constgen/run.sh", bad_dump=dump_fail(8)))
 
+    # ---- 全局数组字面量：表就是数据 ----
+    items.append(cmd(
+        "tablelit", "tests",
+        "全局数组字面量（i64/u64/i32/二维/尾部 `...`/结构体字段）在生成的 C 里是静态初始化器；"
+        "算出来的元素被拒、元素个数不符被拒、长表每行 8 项",
+        ["./tests/tablelit/run.sh"], timeout=300,
+        ok_msg=ok_count_ok(" 项（运行结果 · 静态初始化器形状 · 换行 · 两条反例）"),
+        bad_msg="tests/tablelit/run.sh", bad_dump=dump_fail(8)))
+
     # ---- 动态值 any ----
     items.append(cmd(
         "any", "tests",
@@ -2245,7 +2254,7 @@ CI = (
     "gate-rc-idle-corpus", "gate-perturb-orphans", "gate-release", "gate-shard",
     # ---- 关键行为套件（语言 / 库 / ABI / 工具，自带期望输出）----
     "copy", "drop", "nocopy", "weak", "hashmap", "map", "json", "cabi", "cgen",
-    "constgen", "generics", "extern", "ctor", "defaults", "iflet", "sugar",
+    "constgen", "tablelit", "generics", "extern", "ctor", "defaults", "iflet", "sugar",
     "fuse", "par", "modules", "any", "impl", "genmatrix", "showcase", "dense",
     "b64", "linmap", "extpkg-chain", "extpkg-honest", "extpkg-keeper",
     "extpkg-system", "extbind", "cbindgen", "fs-shape", "argv", "voidret",
