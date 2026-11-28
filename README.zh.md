@@ -146,12 +146,12 @@ fn main() -> i32 {
 
 | | extC | C | C++ | Rust | Go | Java |
 |---|---|---|---|---|---|---|
-| 五种形状的几何平均（1.00 = 该形状最快） | **1.17** | 1.52 | 1.62 | 1.80 | 1.94 | 2.23 |
+| 五种形状的几何平均（1.00 = 该形状最快） | **1.03** | 1.53 | 1.54 | 1.67 | 1.62 | 2.19 |
 | 峰值内存 | 五种形状都不高于 C | — | — | — | — | 高 1.6× 到 96× |
-| 交付二进制 | 21–25 KB | 16–20 KB | 16–37 KB | 11.5 MB | 2.4 MB | 3–5 KB |
+| 交付二进制 | 21–37 KB | 16–20 KB | 16–37 KB | 11.5 MB | 2.4 MB | 3–5 KB |
 
-- `rebuild`（分配 + 回收）上 extC 明显领先：比 C 快 5.8×；`bt`（分配 + 递归）、`cdq`（随机访问）、`mandel`（浮点）基本与 C 持平。
-- 差的那格也在表里：`radix`（排 10⁷ 个 u32）比 C 慢 1.66× —— 账单是切片下标的边界检查，加上 `new` 的零初始化保证。
+- `rebuild`（分配 + 回收）上 extC 明显领先：比 C 快 5.5×；`bt`（分配 + 递归）快 1.3×；`cdq`（随机访问）、`mandel`（浮点）、`radix`（排 10⁷ 个 u32）与 C 基本持平。
+- `radix` 与 C 持平（1.02×），账单在**读入**而不在排序：10⁷ 个数每个都过 `io::reader::nextInt`，那是个两行包装，不标 `@inline` 就是每个数付一次真函数调用（占全部指令的 46%）。标上之后排序本身与 C 差 4%（内存带宽封顶），读入段比 C 参考还快。
 - [`RESULTS.md`](bench/bigmatrix/RESULTS.md) 里有一条比数字更值钱的记录：同一棵越界的二叉索引树，C 版本悄悄算出了一个数，extC 版本当场陷阱并打印源位置。
 
 更贴近应用的对比，每份报告都带自己的判据与注意事项：[`bench/app/`](bench/app/RESULTS.md)（STL 容器对 C++ 与 Go） · [`bench/httpd/`](bench/httpd/README.md)（约 300 行 HTTP/1.1 服务） · [`bench/fortran/`](bench/fortran/RESULTS.md)（一个数值核函数对 C 与 gfortran） · [`bench/par/`](bench/par/RESULTS.md)（语言级 `par`） · [`bench/stream/`](bench/stream/RESULTS.md)（流水线的 DRAM 代价）。

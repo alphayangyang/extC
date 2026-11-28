@@ -571,7 +571,18 @@ struct reader {
      * The rejection is reported as `lineTooLong`: reusing an error kind is the
      * lesser evil when there are too few kinds, but **silent truncation** is not
      * an option, because a truncated number computes a wrong answer and still
-     * exits normally. */
+     * exits normally.
+     *
+     * NOTE: this wrapper **must be `@inline`**. Its body is two lines -- hand
+     * `reader`'s fields to the `always_inline` state machine -- but gcc will not
+     * inline a function returning a `result` struct by itself, so every number
+     * pays one real call and no work of its own: `io$reader_nextInt` is **46% of
+     * all instructions** in `bench/bigmatrix` radix.
+     * With the annotation, radix (10M numbers) 207.5 -> 192.3 ms and the
+     * read-only part 86.9 -> 76.5 ms, faster than the C reference's 78.4 ms.
+     * Same reason for `stdinStream::nextInt` / `nextI64`: thin forwarders on a
+     * hot loop that must not pay a call boundary. */
+    @inline
     fn nextInt(self: mut ref reader) -> result<i64, ioError> {
         /* 一份实现：解析在 `nextI64State`（显式状态版 ✓），这里只是把 reader 的字段递过去 ✓ */
         var g: bool = false
@@ -1320,7 +1331,11 @@ struct stdinStream {
     /* 读一个整数（跳过前导空白）。
      * 读之前先看第一个非空白字节：输入结束了是 ioError.atEof，不是数字的开头（也不是负号）
      * 是 ioError.notANumber —— 调用点对这两件事的处理完全不同（一个收工，一个报坏数据）。
-     * 这一步不能省：数字扫描器为了找数字会一路跳过垃圾字节，没有前置检查就分不清两种情形。 */
+     * 这一步不能省：数字扫描器为了找数字会一路跳过垃圾字节，没有前置检查就分不清两种情形。
+     * NOTE: 与 `reader::nextInt` 同一个理由，这里也必须 `@inline`：它本身只是把
+     * 全局账本递进状态机，不内联就变成"每读一个数一次函数调用 + 一次 `result` 搬运"，
+     * 而热循环里逐数字调用它的写法（`while ... { n = cin.nextInt()! }`）正是这种形状。 */
+    @inline
     fn nextInt(self: ref stdinStream) -> result<i64, ioError> {
         var r: reader = inSync()
         let first = peekNumberStart(ref r)?
@@ -1337,6 +1352,7 @@ struct stdinStream {
 
     /* 与 nextInt 同一件事：读一个 i64。两个名字都在，因为「整数」在调用点是 i64 还是 i32
      * 常常决定了写哪一个（与 cout 同时接受 i32 与 i64 同一个理由）。 */
+    @inline
     fn nextI64(self: ref stdinStream) -> result<i64, ioError> { return self.nextInt() }
 
     /* 读一个 i32；超出 i32 范围报 ioError.outOfRange（不静默截断，也不让 ! 变成错的值）。 */

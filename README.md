@@ -146,12 +146,12 @@ Six languages (extC, C, C++, Rust, Go, Java) over five heavy shapes: all data ar
 
 | | extC | C | C++ | Rust | Go | Java |
 |---|---|---|---|---|---|---|
-| Geometric mean over five shapes (1.00 = fastest on that shape) | **1.17** | 1.52 | 1.62 | 1.80 | 1.94 | 2.23 |
+| Geometric mean over five shapes (1.00 = fastest on that shape) | **1.03** | 1.53 | 1.54 | 1.67 | 1.62 | 2.19 |
 | Peak memory | no higher than C on all five shapes | — | — | — | — | 1.6× to 96× higher |
-| Delivered binary | 21–25 KB | 16–20 KB | 16–37 KB | 11.5 MB | 2.4 MB | 3–5 KB |
+| Delivered binary | 21–37 KB | 16–20 KB | 16–37 KB | 11.5 MB | 2.4 MB | 3–5 KB |
 
-- On `rebuild` (allocate + reclaim) extC wins by a wide margin: 5.8× faster than C; on `bt` (allocate + recurse), `cdq` (random access) and `mandel` (floating point) it is essentially level with C.
-- The bad cell is in the table too: `radix` (sorting 10⁷ u32) is 1.66× slower than C — the bill is the bounds check on slice indexing plus the zero-initialisation guarantee of `new`.
+- On `rebuild` (allocate + reclaim) extC wins by a wide margin: 5.5× faster than C; on `bt` (allocate + recurse) it is 1.3× faster; on `cdq` (random access), `mandel` (floating point) and `radix` (sorting 10⁷ u32) it is level with C.
+- `radix` is level with C (1.02×), and the bill sits in the **input**, not the sort: every one of the 10⁷ numbers crosses `io::reader::nextInt`, a two-line wrapper, and without `@inline` each number pays a real call that is 46% of all instructions. With the annotation the sort is within 4% of C (it is memory-bandwidth bound) and the read is faster than the C reference's.
 - [`RESULTS.md`](bench/bigmatrix/RESULTS.md) keeps one record worth more than the numbers: for the same out-of-range binary-indexed tree, the C version silently produced a number while the extC version trapped on the spot and printed the source position.
 
 Comparisons closer to applications, each report carrying its own criterion and caveats: [`bench/app/`](bench/app/RESULTS.md) (STL containers against C++ and Go) · [`bench/httpd/`](bench/httpd/README.md) (a ~300-line HTTP/1.1 server) · [`bench/fortran/`](bench/fortran/RESULTS.md) (one numerical kernel against C and gfortran) · [`bench/par/`](bench/par/RESULTS.md) (the language-level `par` form) · [`bench/stream/`](bench/stream/RESULTS.md) (the DRAM cost of a streaming pipeline).
