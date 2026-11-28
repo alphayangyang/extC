@@ -2538,6 +2538,26 @@ static bool isPrintBuiltinName(const char *name) {
 }
 
 /**
+ * @brief Check the fallback of `??`, a position that may not be evaluated at all.
+ *
+ * The fallback runs only when the left side has no value. A construct that needs a statement
+ * prefix -- an impure `??` subject, a value `match` -- would then run unconditionally, so
+ * `skipEval` is set while the fallback is checked and those constructs report an error instead
+ * of being silently reordered.
+ *
+ * @param c     Checker.
+ * @param want  Type the context expects; NULL means any value will do.
+ * @param fb    The fallback expression.
+ * @return      The fallback's type.
+ */
+static Type *checkFallback(Checker *c, Type *want, Expr *fb) {
+    c->skipEval++;
+    Type *ft = want ? checkInto(c, want, fb) : checkExpr(c, fb);
+    c->skipEval--;
+    return ft;
+}
+
+/**
  * @brief Check an expression and return its type: the recursive core of the checker.
  *
  * `checkExpr` wraps it with the bookkeeping every subexpression needs. Some nodes are rewritten **in place**
@@ -2547,6 +2567,7 @@ static bool isPrintBuiltinName(const char *name) {
  * @param e  Expression node; must not be NULL.
  * @return   The expression type; the error type after a diagnostic.
  */
+
 
 static Type *checkExprInner(Checker *c, Expr *e) {
     TypeTable *tt = c->tt;
@@ -2709,7 +2730,11 @@ static Type *checkExprInner(Checker *c, Expr *e) {
                     pushNarrow(c, tg);
                 }
 
+                /* Reaching the right side is not guaranteed, and an expression that may
+                 * not run cannot take a statement prefix: see `skipEval`. */
+                c->skipEval++;
                 Type *rt = checkValue(c, e->u.bin.right);
+                c->skipEval--;
                 expectBool(c, rt, e->u.bin.right);
                 c->narrow.len = mark;
                 return c->tBool;
@@ -3416,10 +3441,11 @@ static Type *checkExprInner(Checker *c, Expr *e) {
              * loop condition, a lambda body -- so those are the positions reported here. */
             ckError(c, e->line,
                     "`?` expands into statements (evaluate once, test, return), so it needs a "
-                    "position that is evaluated exactly once and unconditionally.",
+                    "position that is evaluated exactly once and unconditionally; an arm of a "
+                    "value `match` runs only when its variant matches.",
                     "`?` cannot appear here: this position may be skipped (the right side of "
-                    "`&&` / `||` / `??`, a loop condition, a lambda body). Bind it first: "
-                    "`let v = e?`");
+                    "`&&` / `||` / `??`, a loop condition, a lambda body, an arm of a "
+                    "value `match`). Bind it first: `let v = e?`");
             return ttError(tt);
 
         case EX_ASSOC: {            /* `option<i64>::some(x)`. An associated function is a
@@ -4073,7 +4099,7 @@ static Type *checkExprInner(Checker *c, Expr *e) {
              * `var a = h() ?? 0` appearing as the first statement. */
             bool priorFx = c->stmtFx != 0;
             Type *mt = checkExpr(c, e->u.coalesce.main);
-            if (ttIsError(mt)) { checkExpr(c, e->u.coalesce.fallback); return ttError(tt); }
+            if (ttIsError(mt)) { checkFallback(c, NULL, e->u.coalesce.fallback); return ttError(tt); }
 
             bool isOpt = isProtoType(mt, "option", 1);
             bool isRes = isProtoType(mt, "result", 2);
@@ -4085,7 +4111,7 @@ static Type *checkExprInner(Checker *c, Expr *e) {
             } else {
                 /* Position rule: `??` is meaningful only for something that may have no
                  * value. Saying so beats inventing a meaning for it. */
-                checkExpr(c, e->u.coalesce.fallback);
+                checkFallback(c, NULL, e->u.coalesce.fallback);
                 ckError(c, e->line,
                         "`??` means \"if there is nothing, use this instead\", so the left"
                         " side must be an `option`, a `result`, or a `?ref T`",
@@ -4102,7 +4128,18 @@ static Type *checkExprInner(Checker *c, Expr *e) {
              * the user reads must be the order that executes. Only calls count as evidence; the order of `new`,
              * literals, and conversions is not observable, so they are not reported. */
             if (!repeatablePure(e->u.coalesce.main)) {
-                checkExpr(c, e->u.coalesce.fallback);
+                checkFallback(c, NULL, e->u.coalesce.fallback);
+                /* The temporary is emitted before the whole statement, so it would run even
+                 * where this position is skipped. */
+                if (c->skipEval) {
+                    ckError(c, e->line,
+                            "The subject of `??` is computed into a temporary **before the whole"
+                            " statement**, so it would run even where this position does not."
+                            " Bind it first: `var t = f() ?? 0`.",
+                            "`??` here cannot be evaluated ahead of time -- the temporary would"
+                            " run even when this position is skipped");
+                    return ttError(tt);
+                }
                 if (priorFx && !c->noHoist) {
                     ckError(c, e->line,
                             "The subject of `??` is computed into a temporary **before the whole"
@@ -4134,10 +4171,96 @@ static Type *checkExprInner(Checker *c, Expr *e) {
             }
 
             adoptContextType(e->u.coalesce.fallback, want);
-            Type *ft = checkInto(c, want, e->u.coalesce.fallback);
+            Type *ft = checkFallback(c, want, e->u.coalesce.fallback);
             checkAssignable(c, want, ft, e->u.coalesce.fallback, "the right side of `??`");
             e->type = want;
             return want;
+        }
+
+        case EX_MATCH: {
+            /* `match e { a => 1, b => 2 }` in value position. C has no statement expression, so
+             * the value becomes a result temporary plus one branch per arm. Those statements are
+             * emitted before the statement the expression sits in, which is why the construct is
+             * rejected where the position may not run at all (see `skipEval`) and where an
+             * earlier side effect in the same statement would end up running later. */
+            if (c->skipEval) {
+                ckError(c, e->line,
+                        "A `match` in value position turns into a result temporary plus one"
+                        " branch per arm, so its temporaries run before the statement it sits in."
+                        " Bind it first: `let v = match e { ... }`.",
+                        "this position may be skipped (the right side of `&&` / `||`, the"
+                        " fallback of `??`)");
+                return ttError(tt);
+            }
+            if (c->noHoist) {
+                ckError(c, e->line,
+                        "A loop condition is re-evaluated every round, but the value of a `match`"
+                        " is computed into a temporary once, before the loop. Bind it inside the"
+                        " loop body.",
+                        "a value `match` here cannot be evaluated ahead of time -- the temporary"
+                        " would run once instead of every round");
+                return ttError(tt);
+            }
+            /* Read before checking anything: the scrutinee's own call is not an "earlier effect",
+             * it happens right here, in order. */
+            bool priorFx = c->stmtFx != 0;
+            Type *want = c->expectRet;
+            /* The scrutinee is matched, not converted to the arm's type, so it must not see the
+             * outer expectation. */
+            c->expectRet = NULL;
+            TypeDef *td = checkMatchHead(c, e->u.match_.scrutinee, &e->u.match_.arms, e->line);
+            c->expectRet = want;
+            if (!td) return ttError(tt);
+            if (priorFx && !c->noHoist) {
+                ckError(c, e->line,
+                        "The value of a `match` is computed into a temporary **before the whole"
+                        " statement**, so an earlier side effect in the same statement would run"
+                        " *after* it -- the opposite of what the line reads like. Split the"
+                        " statement in two.",
+                        "`match` here would run **before** the call that comes earlier in this"
+                        " statement; split the line so the order you read is the order it runs");
+                return ttError(tt);
+            }
+            Type *sb = ttBase(e->u.match_.scrutinee->type);
+            Type *rt = want;
+            for (size_t i = 0; i < e->u.match_.arms.len; i++) {
+                MatchArm *arm = *(MatchArm **)vecAt(&e->u.match_.arms, i);
+                pushScope(c);
+                if (!arm->wildcard && !checkMatchArmBinds(c, sb, td, e->u.match_.scrutinee, arm)) {
+                    popScope(c);
+                    return ttError(tt);
+                }
+                Expr *av = matchArmValue(arm);
+                if (!av) {
+                    ckError(c, arm->line,
+                            "This arm of a value `match` has a body instead of a value.",
+                            "an arm of a value `match` is written as `Variant => expression`");
+                    popScope(c);
+                    return ttError(tt);
+                }
+                /* Each arm is a position of its own: a call in one arm is not an earlier effect
+                 * for the next one, and the arm's value only runs when its branch does. */
+                bool savedFx = c->stmtFx != 0;
+                c->stmtFx = 0;
+                Type *at;
+                if (want) { adoptContextType(av, want); at = checkInto(c, want, av); }
+                else if (!rt) { at = checkValue(c, av); }
+                else { adoptContextType(av, rt); at = checkInto(c, rt, av); }
+                c->stmtFx = savedFx ? 1 : 0;
+                if (ttIsError(at)) { popScope(c); return ttError(tt); }
+                if (!rt) rt = at;
+                if (!checkAssignable(c, rt, at, av, "the value of a `match` arm")) {
+                    popScope(c);
+                    return ttError(tt);
+                }
+                if (ckValueCopyNeedsClone(c, rt, av)) planSetArgClone(av, true);
+                popScope(c);
+            }
+            /* A value that is not cheap to repeat has to be evaluated once into a temporary
+             * before the branches. */
+            if (!repeatablePure(e->u.match_.scrutinee)) planSetNeedTemp(e, true);
+            e->type = rt;
+            return rt;
         }
 
         case EX_SIGN: {
@@ -5784,6 +5907,14 @@ static bool exprMayPrint(Checker *c, Expr *e) {
         return false;
     case EX_COALESCE:
         return exprMayPrint(c, e->u.coalesce.main) || exprMayPrint(c, e->u.coalesce.fallback);
+    case EX_MATCH: {
+        if (exprMayPrint(c, e->u.match_.scrutinee)) return true;
+        for (size_t i = 0; i < e->u.match_.arms.len; i++) {
+            Expr *av = matchArmValue(*(MatchArm **)vecAt(&e->u.match_.arms, i));
+            if (av && exprMayPrint(c, av)) return true;
+        }
+        return false;
+    }
     default: return false;
     }
 }
@@ -5906,6 +6037,14 @@ static bool exprHasAnyCall(Expr *e) {
     case EX_NEW:   return exprHasAnyCall(e->u.new_.count);
     case EX_COALESCE:
         return exprHasAnyCall(e->u.coalesce.main) || exprHasAnyCall(e->u.coalesce.fallback);
+    case EX_MATCH: {
+        if (exprHasAnyCall(e->u.match_.scrutinee)) return true;
+        for (size_t i = 0; i < e->u.match_.arms.len; i++) {
+            Expr *av = matchArmValue(*(MatchArm **)vecAt(&e->u.match_.arms, i));
+            if (av && exprHasAnyCall(av)) return true;
+        }
+        return false;
+    }
     case EX_ARRAYLIT:
         for (size_t i = 0; i < e->u.arraylit.elems.len; i++)
             if (exprHasAnyCall(*(Expr **)vecAt(&e->u.arraylit.elems, i))) return true;
@@ -5986,6 +6125,14 @@ static bool exprHasCall(Checker *c, Expr *e) {
             if (exprHasCall(c, *(Expr **)vecAt(&e->u.enumval.args, i))) return true;
         return false;
     case EX_COALESCE: return exprHasCall(c, e->u.coalesce.main) || exprHasCall(c, e->u.coalesce.fallback);
+    case EX_MATCH: {
+        if (exprHasCall(c, e->u.match_.scrutinee)) return true;
+        for (size_t i = 0; i < e->u.match_.arms.len; i++) {
+            Expr *av = matchArmValue(*(MatchArm **)vecAt(&e->u.match_.arms, i));
+            if (av && exprHasCall(c, av)) return true;
+        }
+        return false;
+    }
     default:          return false;      /* literals, bindings, and `null` */
     }
 }

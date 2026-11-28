@@ -995,6 +995,7 @@ static void collectOwCallsStmt(Stmt *s, Vec *out);
  * @param e    The expression to walk; returns immediately when it is NULL.
  * @param out  Appends each site's `Expr *` in order.
  */
+static void collectOwCallsStmt(Stmt *s, Vec *out);
 static void collectOwCallsExpr(Expr *e, Vec *out) {
     if (!e) return;
     switch (e->kind) {
@@ -1060,6 +1061,11 @@ static void collectOwCallsExpr(Expr *e, Vec *out) {
         return;
     case EX_COALESCE: collectOwCallsExpr(e->u.coalesce.main, out);
                       collectOwCallsExpr(e->u.coalesce.fallback, out); return;
+    case EX_MATCH:
+        collectOwCallsExpr(e->u.match_.scrutinee, out);
+        for (size_t i = 0; i < e->u.match_.arms.len; i++)
+            collectOwCallsStmt((*(MatchArm **)vecAt(&e->u.match_.arms, i))->body, out);
+        return;
     default: return;      /* literals, bindings, null */
     }
 }

@@ -465,6 +465,21 @@ static int lvlEval(Lvl *a, Expr *e, bool *movable, int hops) {
         *movable = m1 && m2;
         return l1 > l2 ? l1 : l2;
     }
+    case EX_MATCH: {
+        /* Every arm can become the result: the value moves only when every arm's does, and the
+         * level is the deepest arm, because the arm that ran is the one that produced it. */
+        bool m = true;
+        int l = 0;
+        for (size_t i = 0; i < e->u.match_.arms.len; i++) {
+            Expr *av = matchArmValue(*(MatchArm **)vecAt(&e->u.match_.arms, i));
+            bool ma = false;
+            int la = av ? lvlEval(a, av, &ma, hops + 1) : LVL_UNKNOWN;
+            if (!ma) m = false;
+            if (la > l) l = la;
+        }
+        *movable = m;
+        return l;
+    }
     case EX_BIN:
     case EX_UN: {
         /* An operator resolved to a method is a call; a builtin operator only computes a
@@ -802,6 +817,7 @@ static const char *lvlKindName(ExprKind k) {
     case EX_CONV: return "conv";
     case EX_NEW: return "new";
     case EX_COALESCE: return "coalesce";
+    case EX_MATCH: return "match";
     case EX_SIGN: return "sign";
     case EX_NULL: return "null";
     case EX_DYN: return "dyn";

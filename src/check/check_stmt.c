@@ -729,6 +729,7 @@ static void parScanExpr(ParLower *w, Expr *e) {
     case EX_COALESCE:
     case EX_ENUMVAL:
     case EX_LAMBDA:
+    case EX_MATCH:
     case EX_NULL:
         parFail(w, e->line, NULL, "cannot build a value inside a par loop");
         return;
@@ -1279,6 +1280,14 @@ void parWorkerAudit(Checker *c, FuncDef *f) {
             *(Expr **)vecPush(&exprs) = e->u.index.obj;
             *(Expr **)vecPush(&exprs) = e->u.index.index;
             break;
+        case EX_MATCH: {
+            *(Expr **)vecPush(&exprs) = e->u.match_.scrutinee;
+            for (size_t i = 0; i < e->u.match_.arms.len; i++) {
+                Expr *av = matchArmValue(*(MatchArm **)vecAt(&e->u.match_.arms, i));
+                if (av) *(Expr **)vecPush(&exprs) = av;
+            }
+            break;
+        }
         default: break;
         }
     }
@@ -1402,6 +1411,14 @@ static bool fuseMentions(Expr *e, const char *name) {
     }
     case EX_COALESCE: return fuseMentions(e->u.coalesce.main, name)
                            || fuseMentions(e->u.coalesce.fallback, name);
+    case EX_MATCH: {
+        if (fuseMentions(e->u.match_.scrutinee, name)) return true;
+        for (size_t i = 0; i < e->u.match_.arms.len; i++) {
+            Expr *av = matchArmValue(*(MatchArm **)vecAt(&e->u.match_.arms, i));
+            if (av && fuseMentions(av, name)) return true;
+        }
+        return false;
+    }
     case EX_REF:   return fuseMentions(e->u.ref.operand, name);
     case EX_DEREF: return fuseMentions(e->u.deref.operand, name);
     case EX_SIGN:  return fuseMentions(e->u.sign.operand, name);
@@ -1544,6 +1561,13 @@ static void fuseCollectIdents(Expr *e, Vec *v) {
         break;
     case EX_COALESCE: fuseCollectIdents(e->u.coalesce.main, v);
                       fuseCollectIdents(e->u.coalesce.fallback, v); break;
+    case EX_MATCH:
+        fuseCollectIdents(e->u.match_.scrutinee, v);
+        for (size_t i = 0; i < e->u.match_.arms.len; i++) {
+            Expr *av = matchArmValue(*(MatchArm **)vecAt(&e->u.match_.arms, i));
+            if (av) fuseCollectIdents(av, v);
+        }
+        break;
     case EX_REF:   fuseCollectIdents(e->u.ref.operand, v); break;
     case EX_DEREF: fuseCollectIdents(e->u.deref.operand, v); break;
     case EX_SIGN:  fuseCollectIdents(e->u.sign.operand, v); break;
@@ -1597,6 +1621,14 @@ static bool fuseTmpReadsOk(Expr *e, const char *tmp, const char *var) {
         return true;
     case EX_COALESCE: return fuseTmpReadsOk(e->u.coalesce.main, tmp, var)
                           && fuseTmpReadsOk(e->u.coalesce.fallback, tmp, var);
+    case EX_MATCH: {
+        if (!fuseTmpReadsOk(e->u.match_.scrutinee, tmp, var)) return false;
+        for (size_t i = 0; i < e->u.match_.arms.len; i++) {
+            Expr *av = matchArmValue(*(MatchArm **)vecAt(&e->u.match_.arms, i));
+            if (av && !fuseTmpReadsOk(av, tmp, var)) return false;
+        }
+        return true;
+    }
     case EX_REF:   return fuseTmpReadsOk(e->u.ref.operand, tmp, var);
     case EX_DEREF: return fuseTmpReadsOk(e->u.deref.operand, tmp, var);
     case EX_SIGN:  return fuseTmpReadsOk(e->u.sign.operand, tmp, var);
@@ -1652,6 +1684,13 @@ static void fuseSubstExpr(Checker *c, Expr *e, const char *tmp, const char *var,
         break;
     case EX_COALESCE: fuseSubstExpr(c, e->u.coalesce.main, tmp, var, rhs);
                       fuseSubstExpr(c, e->u.coalesce.fallback, tmp, var, rhs); break;
+    case EX_MATCH:
+        fuseSubstExpr(c, e->u.match_.scrutinee, tmp, var, rhs);
+        for (size_t i = 0; i < e->u.match_.arms.len; i++) {
+            Expr *av = matchArmValue(*(MatchArm **)vecAt(&e->u.match_.arms, i));
+            if (av) fuseSubstExpr(c, av, tmp, var, rhs);
+        }
+        break;
     case EX_REF:   fuseSubstExpr(c, e->u.ref.operand, tmp, var, rhs); break;
     case EX_DEREF: fuseSubstExpr(c, e->u.deref.operand, tmp, var, rhs); break;
     case EX_SIGN:  fuseSubstExpr(c, e->u.sign.operand, tmp, var, rhs); break;
@@ -2986,6 +3025,161 @@ static void checkMatchArmBody(Checker *c, MatchArm *arm) {
     }
 }
 
+/* ---------------------------------------------------------------- match arms
+ *
+ * The two shaping passes of a `match` are shared by the two spellings of it: the statement
+ * `match e { v => { ... } }` and the value `match e { v => expr }`. Neither the variant checks nor
+ * the payload bindings know the difference, so they live here once and both callers go through
+ * them -- one semantic, one implementation.
+ */
+
+/**
+ * @brief Check a `match`'s scrutinee, arms and exhaustiveness, and answer the enum it matches on.
+ *
+ * The scrutinee is checked here, before any arm, because the enum it has decides what the arms may
+ * name. What is verified, in order: the scrutinee is an enum; `_` appears at most once and last;
+ * every arm names a variant of that enum and no variant twice; and when there is no `_` arm every
+ * variant is listed. The last one is the reason `match` exists at all: with `if`/`else` a variant
+ * added later silently falls into the else branch, while here it is reported.
+ *
+ * @param c          Checker.
+ * @param scrutinee  The value being matched; its type is filled in here.
+ * @param arms       `MatchArm *` table, in source order.
+ * @param line       Line of the `match` keyword, for the coverage error.
+ * @return           The matched enum's definition; NULL after reporting an error.
+ */
+TypeDef *checkMatchHead(Checker *c, Expr *scrutinee, Vec *arms, int line) {
+    Type *st = checkValue(c, scrutinee);
+    Type *sb = ttBase(st);
+    if (ttIsError(st)) return NULL;
+
+    if (!sb || sb->kind != TY_ENUM || !sb->edef) {
+        ckError(c, line,
+                "`match` works on enums (`type color = | red | green`); "
+                "everything else is compared with `==`",
+                "cannot `match` on a value of type `%s`", typeStr(c, st));
+        return NULL;
+    }
+    TypeDef *td = sb->edef;
+
+    /* The `_` arm matches the variants no arm above covers. It must come last (the parser enforces
+     * that) and it binds no payload -- every variant that can land there has a different payload
+     * type, so one name has no single type to be given. It makes the `if let` / `while let`
+     * desugaring a second arm of an ordinary match, and lets a hand-written match choose "the rest
+     * does not matter". */
+    MatchArm *wild = NULL;
+    for (size_t i = 0; i < arms->len; i++) {
+        MatchArm *arm = *(MatchArm **)vecAt(arms, i);
+        if (!arm->wildcard) continue;
+        if (wild) {
+            ckError(c, arm->line, NULL, "`_` may appear only once");
+            return NULL;
+        }
+        wild = arm;
+        if (i + 1 != arms->len) {
+            ckError(c, arm->line,
+                    "`_` matches whatever the arms above it did not, so an arm after it"
+                    " can never match.",
+                    "`_` must be the last arm");
+            return NULL;
+        }
+    }
+
+    /* Per arm: the name must be a variant of this enum, and the same variant may not be
+     * matched twice. */
+    for (size_t i = 0; i < arms->len; i++) {
+        MatchArm *arm = *(MatchArm **)vecAt(arms, i);
+        if (arm->wildcard) continue;
+        if (!findVariant(td, arm->variant)) {
+            Buf note;
+            bufInit(&note, c->arena);
+            bufPuts(&note, "variants of ");
+            bufPuts(&note, sb->name);
+            bufPuts(&note, ":");
+            for (size_t j = 0; j < td->variants.len; j++)
+                bufPrintf(&note, " %s", (*(Variant **)vecAt(&td->variants, j))->name);
+            ckError(c, arm->line, bufCstr(&note),
+                    "`%s` is not a variant of `%s`", arm->variant, sb->name);
+            return NULL;
+        }
+        for (size_t j = 0; j < i; j++) {
+            MatchArm *prev = *(MatchArm **)vecAt(arms, j);
+            if (prev->wildcard) continue;
+            if (strcmp(prev->variant, arm->variant) == 0) {
+                ckError(c, arm->line, NULL, "`%s` is matched twice", arm->variant);
+                return NULL;
+            }
+        }
+    }
+
+    /* Exhaustiveness: a `_` arm covers the rest; without one every variant has to be listed. */
+    if (!wild) for (size_t j = 0; j < td->variants.len; j++) {
+        const char *vn = (*(Variant **)vecAt(&td->variants, j))->name;
+        _Bool covered = 0;
+        for (size_t i = 0; i < arms->len && !covered; i++)
+            covered = strcmp((*(MatchArm **)vecAt(arms, i))->variant, vn) == 0;
+        if (covered) continue;
+
+        Buf note;
+        bufInit(&note, c->arena);
+        bufPuts(&note, "add a `");
+        bufPuts(&note, vn);
+        bufPuts(&note, " => { ... }` arm");
+        ckError(c, line, bufCstr(&note),
+                "`match` does not handle `%s` -- every variant must be listed", vn);
+        return NULL;
+    }
+    return td;
+}
+
+/**
+ * @brief Declare one arm's payload bindings in the scope the caller has already opened.
+ *
+ * The i-th name takes the i-th payload field of the arm's variant. Two things beyond `declare` are
+ * needed, both because a `match` arm is not an ordinary block:
+ *   - the binding is a **copy** of the payload, so its references point where the scrutinee's do.
+ *     `declare` gives the conservative answer (the pointee lives at the depth of the new slot), and
+ *     the side that knows the initializer has to narrow it; here the initializer is the scrutinee,
+ *     whose binding already carries that answer (which is why `targetDepth` looks up the binding
+ *     rather than the expression node). Without the narrowing an ordinary copy such as
+ *     `match dl::sym(h, n) { some(p) => { return p } ... }` would be treated as a local of borrow
+ *     depth 2 and rejected.
+ *   - the resolved C name is written **back into the arm**. Otherwise, when two `match`es in the
+ *     same scope bind the same name, the declaration uses the plain name while the body looks up
+ *     `s__2`, and the generated C does not compile.
+ *
+ * `pushScope` / `popScope` stay with the caller: it also owns the arm body, which must be checked
+ * (or, for the value spelling, generated) inside the same scope.
+ *
+ * @param c          Checker.
+ * @param sb         Base type of the scrutinee: the enum instance being matched.
+ * @param td         The enum's definition (from `checkMatchHead`).
+ * @param scrutinee  The value being matched, for the payload's borrow depth.
+ * @param arm        Arm whose bindings are declared; its names are rewritten to C names.
+ * @return           True when the bindings fit the payload; false after reporting an error.
+ */
+_Bool checkMatchArmBinds(Checker *c, Type *sb, TypeDef *td, Expr *scrutinee, MatchArm *arm) {
+    Variant *v = findVariant(td, arm->variant);
+    if (!v) return 0;
+    if (arm->binds.len != v->types.len) {
+        ckError(c, arm->line, NULL,
+                "`%s` carries %zu value(s), so this arm binds %zu name(s), not %zu",
+                v->name, v->types.len, v->types.len, arm->binds.len);
+        return 0;
+    }
+    for (size_t k = 0; k < arm->binds.len; k++) {
+        const char *bn = *(const char **)vecAt(&arm->binds, k);
+        Type *bt = payloadType(c->tt, sb, v, k);
+        /* A payload binding is a copy of the value (value semantics) and the name is read-only;
+         * copy into a `var` to modify it. */
+        Sym *bs = declare(c, bn, bt, false, false, arm->line, c->scopes.len);
+        if (bt && typeContainsRef(c->tt, bt))
+            anSetRefDepth(bs, targetDepth(c, scrutinee));
+        *(const char **)vecAt(&arm->binds, k) = bs->cname;
+    }
+    return 1;
+}
+
 /* ---------------------------------------------------------- `?` in value position
  *
  * `e?` expands to "evaluate once, test for none, `return` on failure"; C has no statement
@@ -3076,6 +3270,11 @@ static void tryHoistExpr(TryHoist *h, Expr **slot) {
         return;
     case EX_COALESCE:
         /* The fallback is evaluated only when the left side is `none`. */
+    case EX_MATCH:
+        /* Only the subject is hoisted. An arm value runs at most once and only when that arm
+         * is the one that matched, so hoisting it would change how often it runs. */
+        tryHoistExpr(h, &e->u.match_.scrutinee);
+        return;
         tryHoistExpr(h, &e->u.coalesce.main);
         return;
     case EX_UN: case EX_SIGN: case EX_REF: case EX_DEREF:
@@ -4184,6 +4383,17 @@ static int acyclicValueLower(Checker *c, Expr *v) {
         if (a < 0 || b < 0) return -1;
         return a < b ? a : b;       /* both branches may be the result => take the longer-lived one */
     }
+    case EX_MATCH: {
+        int r = -1;
+        for (size_t i = 0; i < v->u.match_.arms.len; i++) {
+            Expr *av = matchArmValue(*(MatchArm **)vecAt(&v->u.match_.arms, i));
+            if (!av) return -1;
+            int a = acyclicValueLower(c, av);
+            if (a < 0) return -1;
+            if (r < 0 || a < r) r = a;   /* every arm may be the result => the longer-lived one */
+        }
+        return r;
+    }
     default: return -1;
     }
 }
@@ -4283,6 +4493,7 @@ static void noteAcyclicNestedLocal(Checker *c, Stmt *s) {
     if (!ini) return;                         /* declared as an empty reference: no reference to drop */
     switch (ini->kind) {
     case EX_NEW: case EX_GENCALL: case EX_CALL: case EX_METHOD: case EX_ASSOC:
+    case EX_MATCH:
     case EX_STRUCTLIT: case EX_ARRAYLIT: case EX_ENUMVAL: case EX_IDENT:
     case EX_LAMBDA: case EX_DYN:
         anSetStoreRefKind(s, SR_LOCAL);
@@ -5605,132 +5816,19 @@ void checkStmt(Checker *c, Stmt *s) {
             /* The value of `match e { variant => ... }` is the exhaustiveness check: with `if`/`else`
              * the else branch has to be handled by hand and a variant added later silently falls into
              * it, while `match` reports the missing arms. */
-            Type *st = checkValue(c, s->u.match.scrutinee);
-            Type *sb = ttBase(st);
-            if (ttIsError(st)) return;
-
-            if (!sb || sb->kind != TY_ENUM || !sb->edef) {
-                ckError(c, s->line,
-                        "`match` works on enums (`type color = | red | green`); "
-                        "everything else is compared with `==`",
-                        "cannot `match` on a value of type `%s`", typeStr(c, st));
-                return;
-            }
-            TypeDef *td = sb->edef;
-
-            /* The `_` arm matches the variants no arm above covers. It must come last (the parser
-             * enforces that) and it binds no payload -- every variant that can land there has a
-             * different payload type, so one name has no single type to be given. It makes the
-             * `if let` / `while let` desugaring a second arm of an ordinary match, and lets a
-             * hand-written match choose "the rest does not matter". */
-            MatchArm *wild = NULL;
-            for (size_t i = 0; i < s->u.match.arms.len; i++) {
-                MatchArm *arm = *(MatchArm **)vecAt(&s->u.match.arms, i);
-                if (!arm->wildcard) continue;
-                if (wild) {
-                    ckError(c, arm->line, NULL, "`_` may appear only once");
-                    return;
-                }
-                wild = arm;
-                if (i + 1 != s->u.match.arms.len) {
-                    ckError(c, arm->line,
-                            "`_` matches whatever the arms above it did not, so an arm after it"
-                            " can never match.",
-                            "`_` must be the last arm");
-                    return;
-                }
-            }
-
-            /* Per arm: the name must be a variant of this enum, and the same variant may not be
-             * matched twice. */
-            for (size_t i = 0; i < s->u.match.arms.len; i++) {
-                MatchArm *arm = *(MatchArm **)vecAt(&s->u.match.arms, i);
-                if (arm->wildcard) continue;
-                if (!findVariant(td, arm->variant)) {
-                    Buf note;
-                    bufInit(&note, c->arena);
-                    bufPuts(&note, "variants of ");
-                    bufPuts(&note, sb->name);
-                    bufPuts(&note, ":");
-                    for (size_t j = 0; j < td->variants.len; j++)
-                        bufPrintf(&note, " %s", (*(Variant **)vecAt(&td->variants, j))->name);
-                    ckError(c, arm->line, bufCstr(&note),
-                            "`%s` is not a variant of `%s`", arm->variant, sb->name);
-                    return;
-                }
-                for (size_t j = 0; j < i; j++) {
-                    MatchArm *prev = *(MatchArm **)vecAt(&s->u.match.arms, j);
-                    if (prev->wildcard) continue;
-                    if (strcmp(prev->variant, arm->variant) == 0) {
-                        ckError(c, arm->line, NULL,
-                                "`%s` is matched twice", arm->variant);
-                        return;
-                    }
-                }
-            }
-
-            /* Exhaustiveness: a `_` arm covers the rest; without one every variant has to be listed. */
-            if (!wild) for (size_t j = 0; j < td->variants.len; j++) {
-                const char *vn = (*(Variant **)vecAt(&td->variants, j))->name;
-                bool covered = false;
-                for (size_t i = 0; i < s->u.match.arms.len && !covered; i++)
-                    covered = strcmp((*(MatchArm **)vecAt(&s->u.match.arms, i))->variant, vn) == 0;
-                if (covered) continue;
-
-                Buf note;
-                bufInit(&note, c->arena);
-                bufPuts(&note, "add a `");
-                bufPuts(&note, vn);
-                bufPuts(&note, " => { ... }` arm");
-                ckError(c, s->line, bufCstr(&note),
-                        "`match` does not handle `%s` -- every variant must be listed",
-                        vn);
-                return;
-            }
+            TypeDef *td = checkMatchHead(c, s->u.match.scrutinee, &s->u.match.arms, s->line);
+            if (!td) return;
+            Type *sb = ttBase(s->u.match.scrutinee->type);
 
             /* Each arm's body opens its own scope, where the arm's payload bindings
-             * (`circle(r) => ...`) live: the i-th name takes the i-th payload field. */
+             * (circle(r) => ...) live: the i-th name takes the i-th payload field. The fallback arm
+             * has no payload bindings; its body is checked in its own scope as usual. */
             for (size_t i = 0; i < s->u.match.arms.len; i++) {
                 MatchArm *arm = *(MatchArm **)vecAt(&s->u.match.arms, i);
-
-                /* The fallback arm has no payload bindings; its body is checked in its own scope as
-                 * usual. */
-                if (arm->wildcard) {
-                    pushScope(c);
-                    checkMatchArmBody(c, arm);
-                    popScope(c);
-                    continue;
-                }
-
-                Variant  *v   = findVariant(td, arm->variant);
-
-                if (arm->binds.len != v->types.len) {
-                    ckError(c, arm->line, NULL,
-                            "`%s` carries %zu value(s), so this arm binds %zu name(s), not %zu",
-                            v->name, v->types.len, v->types.len, arm->binds.len);
-                    return;
-                }
                 pushScope(c);
-                for (size_t k = 0; k < arm->binds.len; k++) {
-                    const char *bn = *(const char **)vecAt(&arm->binds, k);
-                    Type *bt = payloadType(c->tt, sb, v, k);
-                    /* A payload binding is a copy of the value (value semantics) and the name is
-                     * read-only; copy into a `var` to modify it. */
-                    Sym *bs = declare(c, bn, bt, false, false, arm->line, c->scopes.len);
-                /* `declare` gives the conservative answer (the pointee lives at the depth of my slot),
-                 * and the side that knows the initializer has to narrow it. Here the initializer is the
-                 * **scrutinee**: the payload is a copy, so its references point where the scrutinee's do
-                 * (the scrutinee's own binding already carries that answer, which is why `targetDepth`
-                 * looks up the binding rather than the expression node). Without the narrowing an
-                 * ordinary copy such as `match dl::sym(h, n) { some(p) => { return p } ... }` would be
-                 * treated as a local of borrow depth 2 and rejected. */
-                    if (bt && typeContainsRef(c->tt, bt))
-                        anSetRefDepth(bs, targetDepth(c, s->u.match.scrutinee));
-                    /* Write the resolved C name back into the arm, as is done for `Param.cname` and the
-                     * declared `cname`. Otherwise, when two `match`es in the same scope bind the same
-                     * name, the declaration uses the plain name while the body looks up `s__2`, and the
-                     * generated C does not compile. */
-                    *(const char **)vecAt(&arm->binds, k) = bs->cname;
+                if (!arm->wildcard && !checkMatchArmBinds(c, sb, td, s->u.match.scrutinee, arm)) {
+                    popScope(c);
+                    return;
                 }
                 checkMatchArmBody(c, arm);
                 popScope(c);

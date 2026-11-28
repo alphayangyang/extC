@@ -541,6 +541,11 @@ typedef struct Checker {
                              * re-checked, NULL when not re-checking */
     Vec       *substArgs;
     int        noHoist;     /* non-zero while a statement prefix cannot be emitted */
+    /* Non-zero while the position being checked may not be evaluated at all: the
+     * right side of `&&` / `||`, and the fallback of `??`. A construct that needs a
+     * statement prefix (an impure `??` subject, a value `match`) is rejected there
+     * instead of being evaluated unconditionally. */
+    int        skipEval;
     /* How many allocation sites have been created so far. A loop condition asks for the
      * difference across its own check to learn whether it allocates at all (`Stmt.condAllocs`),
      * which is what decides between the plain `while (cond)` and the per-round-release shape. */
@@ -2079,6 +2084,30 @@ void checkFuseFuncBody (Checker *c, Stmt *body);
  *               (the inserted declaration comes before it).
  */
 void checkHoistStatementTrys (Checker *c, Vec *stmts, size_t *pi);
+
+/**
+ * @brief Check a `match`'s scrutinee, arms and exhaustiveness, and answer the enum it matches on.
+ *
+ * Shared by the statement spelling and the value spelling, so both give the same diagnostics.
+ *
+ * @param c          Checker.
+ * @param scrutinee  The value being matched; its type is filled in here.
+ * @param arms       `MatchArm *` table, in source order.
+ * @param line       Line of the `match` keyword, for the coverage error.
+ * @return           The matched enum's definition; NULL after reporting an error.
+ */
+TypeDef *checkMatchHead (Checker *c, Expr *scrutinee, Vec *arms, int line);
+/**
+ * @brief Declare one arm's payload bindings in the scope the caller has already opened.
+ *
+ * @param c          Checker.
+ * @param sb         Base type of the scrutinee: the enum instance being matched.
+ * @param td         The enum's definition (from `checkMatchHead`).
+ * @param scrutinee  The value being matched, for the payload's borrow depth.
+ * @param arm        Arm whose bindings are declared; its names are rewritten to C names.
+ * @return           True when the bindings fit the payload; false after reporting an error.
+ */
+_Bool checkMatchArmBinds (Checker *c, Type *sb, TypeDef *td, Expr *scrutinee, MatchArm *arm);
 
 /**
  * @brief Tell whether a type mentions a type parameter directly or indirectly.

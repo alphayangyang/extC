@@ -1,6 +1,7 @@
 /* ---------------------------------------------------------------- expressions */
 
 static const char *genExpr(CG *g, Expr *e);
+static const char *genMatchExpr(CG *g, Expr *e);
 
 /**
  * @brief Generate the **top-level value expression** of a statement and record "we are at statement

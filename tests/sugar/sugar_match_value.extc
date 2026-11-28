@@ -1,0 +1,28 @@
+/* 值位置的 `match`：一个结果变量 + 一条语句 `match`，写成一个表达式
+ *
+ * 展开形状（生成的 C 就是这个形状）：
+ *     var 结果: T; match 主语 { red => { 结果 = 10 } … }; 结果
+ * 与手写的差别只在手写那一次 `var` 零初始化；`tests/ops/run.sh` 的 match_expr_zero_cost 逐行比对过。
+ *
+ * 判据：主语只求值一次（once=1）、只跑命中的那条臂、`_` 兜底与语句形态同一套检查。
+ */
+// expect: c=20 once=1 d=1 e=7|7
+use std::io
+
+type color = | red | green | blue
+
+var calls: i64 = 0
+
+fn pick(n: i64) -> color {
+    calls = calls + 1
+    if n == 0 { return color.red }
+    return color.green
+}
+
+fn main() {
+    let c: i64 = match pick(1) { red => 10, green => 20, _ => 30 }
+    let once: i64 = calls
+    let d: i64 = match pick(0) { red => 1, green => 2, _ => 3 }
+    let e: i64 = match pick(1) { green => 7, red => 8, _ => 9 }
+    io::cout << f"c={c} once={once} d={d} e={e}|{e}\n"
+}

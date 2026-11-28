@@ -1,0 +1,10 @@
+/* 反例：值位置的 `match` 里，各臂的值必须同型 ⇒ 编译期报错 ✗
+ *
+ * 期望类型从注解来（`i64`），所以每条臂都按 `i64` 检查；`green` 臂给的是字符串，
+ * 必须在检查器里挡住，泛化成 C 类型会让 gcc 报一句用户看不见源码的话（C-ABI.md 第 2 节）。 */
+type color = | red | green
+
+fn main() -> i32 {
+    let v: i64 = match color.red { red => 1, green => "nope" }
+    return i32(v)
+}

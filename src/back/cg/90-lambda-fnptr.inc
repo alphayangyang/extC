@@ -255,6 +255,12 @@ static const char *genExprInner(CG *g, Expr *e) {
          *
          * A C conditional evaluates only one side, so the fallback's side
          * effects do not run when the value is present. */
+        /* `match e { a => 1, b => 2 }` in value position: C has no statement expression, so the
+         * value becomes a result temporary plus one branch per arm, emitted before the statement
+         * the expression sits in (the caller flushes the pending statements first). The shape is
+         * the one a person would write by hand, and gcc folds it back into a conditional. */
+        case EX_MATCH: return genMatchExpr(g, e);
+
         case EX_COALESCE: return exCoalesce(g, e);
 
         /* `e!` asserts that the value is present -- the author signs for it, but

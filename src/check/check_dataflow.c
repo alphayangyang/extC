@@ -310,6 +310,16 @@ static int dfExprDepth(Checker *c, const Facts *f, Expr *e, int hops) {
         int b = dfExprDepth(c, f, e->u.coalesce.fallback, hops + 1);
         return a > b ? a : b;
     }
+    case EX_MATCH: {
+        int d = dfExprDepth(c, f, e->u.match_.scrutinee, hops + 1);
+        for (size_t i = 0; i < e->u.match_.arms.len; i++) {
+            Expr *av = matchArmValue(*(MatchArm **)vecAt(&e->u.match_.arms, i));
+            if (!av) continue;
+            int x = dfExprDepth(c, f, av, hops + 1);
+            if (x > d) d = x;
+        }
+        return d;
+    }
     case EX_STRUCTLIT: {
         int d = 0;
         for (size_t i = 0; i < e->u.lit.inits.len; i++) {

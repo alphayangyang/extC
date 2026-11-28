@@ -278,6 +278,12 @@ typedef enum {
                    *   `p ?? q` on ?ref => q when p is null
                    * The semantics are `match a { some(v) => v  _ => b }` except that
                    * only one side is ever evaluated. */
+    EX_MATCH,     /* `match e { A => x, B => y }` in an expression position: the same arms
+                   * a `match` statement has, but in value position: it picks a **value**, so a choice does
+                   * not need a variable and a statement match first. Each arm's result is
+                   * one expression; the arm still keeps the statement form's `body`
+                   * block (holding a single `ST_EXPR`), so payload bindings, arm
+                   * checking, and exhaustiveness are shared with the statement. */
     EX_SIGN,      /* `e!`: the author's signature on the value, saying "I vouch for
                    * this". `opt!` and `r!` yield the payload without any compile-time
                    * check that it is there; `p!` on a `?ref T` yields a `ref T`, on the
@@ -470,6 +476,10 @@ struct Expr {
         struct { Expr *operand; } deref;
         struct { Expr *operand; } sign;   /* `e!`: the author's signature */
         struct { Expr *main, *fallback; } coalesce;   /* `a ?? b` */
+        /* `match e { A => x, _ => y }` as a value (EX_MATCH). `arms` holds `MatchArm *`,
+         * the very node a `match` statement uses, so the two forms share the arm's
+         * checks, its payload bindings, and its generated C shape. */
+        struct { Expr *scrutinee; Vec arms; } match_;
         struct { const char *typeName; Type *type; Expr *count; } new_;  /* `new T[n]` */
         /* `i32(x)` / `f64(y)`: a conversion, and one case that is not about numbers at all --
          * `fn(i64) -> i64(p)`, which turns C's `void *` into a callable code pointer (or back). For
@@ -740,6 +750,19 @@ Expr *exprUnNew(Arena *a, const char *op, Expr *operand, int line);
  */
 Expr *exprSignNew(Arena *a, Expr *operand, int line);
 /**
+ * @brief Build a value `match` node (the arms are appended by the parser).
+ *
+ * The node starts with no arms; `MatchArm` entries are pushed as the parser reads them,
+ * and each arm's result expression lives in that arm's `body` block as its single
+ * statement.
+ *
+ * @param a          Arena to allocate from.
+ * @param scrutinee  The value being matched; already parsed.
+ * @param line       Source line attached to the node.
+ * @return           The new `EX_MATCH` node with an empty arm vector.
+ */
+Expr *exprMatchNew(Arena *a, Expr *scrutinee, int line);
+/**
  * @brief Build an assignment statement `target op= value` (used by lowering to build a loop
  * step and element-wise stores).
  *
@@ -851,6 +874,18 @@ typedef struct {
     Stmt       *body;
     int         line;
 } MatchArm;
+
+/**
+ * @brief The value expression of a `match` arm written in **value position** (`match e { v => expr }`).
+ *
+ * The parser stores every arm body the same way -- a block -- so the two spellings share the arm
+ * table, the variant checks and the payload binding. A value arm's block holds exactly one
+ * expression statement; this hands that expression back.
+ *
+ * @param arm  The arm to read.
+ * @return     The arm's value expression; NULL when the arm is a statement-style body.
+ */
+Expr *matchArmValue(const MatchArm *arm);
 
 struct Stmt {
     StmtKind kind;

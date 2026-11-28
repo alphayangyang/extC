@@ -37,6 +37,7 @@
 | `for (var i, j: i64 = 0, 0; i < 3; i, j = i + 1, j + 10)` | `var` 加 `while` | init 里可以写多名字声明或并行赋值；step 的更新读同一轮旧值 | `tests/sugar/sugar_for.extc` |
 | `if let PAT = e { … } else { … }` | `match e { PAT => { … } _ => { … } }` | `e` 求值一次；`else` 里可以继续嵌套 `if let` | `tests/sugar/sugar_try_arms.extc` |
 | `while let PAT = e { … }` | `while true { match e { PAT => { … } _ => { break } } }` | 每轮重新求值 `e` | `tests/sugar/sugar_try_scrutinee.extc` |
+| `let v = match e { 变体 => 表达式, … }` | 一个结果变量加一条语句 `match`（每条臂 `v = 表达式`） | 主语求值一次、只跑命中的臂；可能被跳过的位置（`&&` / `\|\|` 右侧、`??` 兜底、循环条件）不行；臂体不能写块或 `?` | `tests/sugar/sugar_match_value.extc` |
 
 ## 失败与兜底
 

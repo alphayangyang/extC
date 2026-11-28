@@ -1119,6 +1119,123 @@ return;
 }
 
 /**
+ * @brief Emit a value-position `match`: a result temporary plus one branch per arm.
+ *
+ * C has no statement expression, so `let x = match e { a => 1, b => 2 }` cannot become a plain
+ * expression. Instead the value is computed into a result temporary:
+ *
+ *     i64 __extc_mv0;
+ *     color __extc_m0 = e;                  (`needed when the subject is not cheap to repeat`)
+ *     if (__extc_m0 == color_a) {
+ *         __extc_mv0 = 1;
+ *     } else {
+ *         __extc_mv0 = 2;
+ *     }
+ *
+ * and the expression's C text is `__extc_mv0`. The statements are emitted where the expression
+ * was generated, which is before the enclosing statement: the callers (`stVar`, `ST_ASSIGN`,
+ * `ST_RETURN`) all take the value's text first and emit their own line after. The shape is what a
+ * person writes by hand, and gcc folds it back into a conditional.
+ *
+ * The last arm is always emitted as the trailing `else`: the checker has guaranteed the match is
+ * exhaustive, so its guard would be the negation of the guards above. That also spares the
+ * compiler a `-Wmaybe-uninitialized` guess about the result temporary.
+ *
+ * @param g  The code generation state.
+ * @param e  The `EX_MATCH` node.
+ * @return   The C name of the result temporary.
+ */
+static const char *genMatchExpr(CG *g, Expr *e) {
+    Type *et = ttBase(subst(g, e->u.match_.scrutinee->type));
+    Type *rt = subst(g, e->type);
+    bool payload = et && et->kind == TY_ENUM && et->edef && enumHasPayload(et->edef);
+    Expr *scrut = e->u.match_.scrutinee;
+    /* Same tautology rule as `stMatch`: a match on a constant unit variant compares the constant
+     * against itself, so emit `(1)` for that arm instead of a comparison C compilers warn about. */
+    const char *scrutVar = (!payload && scrut->kind == EX_ENUMVAL &&
+                            scrut->u.enumval.args.len == 0)
+                               ? scrut->u.enumval.variant
+                               : NULL;
+    const char *res = arenaPrintf(g->arena, "__extc_mv%d", g->tmpSeq++);
+    flushPrefix(g);
+    cgLine(g, "%s %s;", cType(g, rt), res);
+
+    const char *subj = genExpr(g, scrut);
+    if (payload || planNeedTemp(e)) {
+        /* The subject is read once per arm (a payload binding reads `.u.<variant>`), and a
+         * non-pure subject must not run twice: land it in a temporary. */
+        const char *tmp = arenaPrintf(g->arena, "__extc_m%d", g->tmpSeq++);
+        flushPrefix(g);
+        cgLine(g, "%s %s = %s;", cType(g, et), tmp, subj);
+        subj = tmp;
+    }
+
+    size_t n = e->u.match_.arms.len;
+    for (size_t i = 0; i < n; i++) {
+        MatchArm *arm = *(MatchArm **)vecAt(&e->u.match_.arms, i);
+        bool last = (i + 1 == n);
+        flushPrefix(g);
+        if (arm->wildcard || last) {
+            cgLine(g, "%s", i == 0 ? "{" : "} else {");
+        } else if (scrutVar && strcmp(arm->variant, scrutVar) == 0) {
+            cgLine(g, "%s (1) {", i == 0 ? "if" : "} else if");
+        } else {
+            cgLine(g, "%s (%s%s == %s_%s) {", i == 0 ? "if" : "} else if",
+                   subj, payload ? ".tag" : "", et ? et->name : "?", arm->variant);
+        }
+        g->indent++;
+        /* Bind the payload exactly as a statement `match` does: a C local inside this branch. */
+        size_t firstBind = g->deadDefs.len;
+        for (size_t k = 0; k < arm->binds.len; k++) {
+            Type *bt = NULL;
+            if (et && et->edef) {
+                for (size_t j = 0; j < et->edef->variants.len; j++) {
+                    Variant *vv = *(Variant **)vecAt(&et->edef->variants, j);
+                    if (strcmp(vv->name, arm->variant) != 0) continue;
+                    bt = *(Type **)vecAt(&vv->types, k);
+                    if (et->edef->typeParams.len > 0 &&
+                        et->targs.len == et->edef->typeParams.len)
+                        bt = ttSubstitute(g->tt, bt, &et->edef->typeParams, &et->targs);
+                    break;
+                }
+            }
+            flushPrefix(g);
+            if (g->rc.reclaim && bt && rcScanType(g, bt, 0) != RC_NO_REFS)
+                g->rc.rootsUnreliable = true;
+            size_t beforeBind = g->out->len;
+            cgLine(g, "%s %s = %s.u.%s._%zu;", cType(g, bt), *(const char **)vecAt(&arm->binds, k),
+                   subj, arm->variant, k);
+            const char *bn0 = *(const char **)vecAt(&arm->binds, k);
+            if (bn0 && strncmp(bn0, "__extc_t", 8) == 0) cgLine(g, "(void)%s;", bn0);
+            Buf bl;
+            bufInit(&bl, g->arena);
+            bufPutn(&bl, g->out->data + beforeBind, g->out->len - beforeBind);
+            DeadDef *bd = arenaAllocZero(g->arena, sizeof *bd);
+            bd->name = *(const char **)vecAt(&arm->binds, k);
+            bd->text = bufCstr(&bl);
+            bd->off  = beforeBind;
+            bd->scoped = true;
+            *(DeadDef **)vecPush(&g->deadDefs) = bd;
+        }
+        size_t bodyA = g->out->len;
+        Expr *av = matchArmValue(arm);
+        const char *val = (av && planArgClone(av)) ? cloneValueText(g, rt, av)
+                                                   : genTopExpr(g, av);
+        flushPrefix(g);
+        cgLine(g, "%s = %s;", res, val);
+        size_t bodyB = g->out->len;
+        for (size_t k = firstBind; k < firstBind + arm->binds.len && k < g->deadDefs.len; k++) {
+            DeadDef *bd = *(DeadDef **)vecAt(&g->deadDefs, k);
+            bd->scopeA = bodyA;
+            bd->scopeB = bodyB;
+        }
+        g->indent--;
+    }
+    cgLine(g, "}");
+    return res;
+}
+
+/**
  * @brief Is this assignment target the C slot of a **parameter** of the function being emitted?
  *
  * The reference-slot store path asks this before it decrements an old value (BUG-A / shape G12).

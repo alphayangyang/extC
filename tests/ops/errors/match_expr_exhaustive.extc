@@ -1,0 +1,9 @@
+/* 反例：值位置的 `match` 也是穷尽的 ⇒ 漏一个变体就编译期报错 ✗
+ *
+ * 值位置没有「什么都不做」这条路：漏掉的变体必须点名，并提示补一条臂。 */
+type color = | red | green | blue
+
+fn main() -> i32 {
+    let v: i64 = match color.red { red => 1, green => 2 }
+    return i32(v)
+}

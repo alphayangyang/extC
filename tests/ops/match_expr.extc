@@ -1,0 +1,75 @@
+/* tests/ops/match_expr.extc —— `match` 用在值位置：语义判据
+ *
+ * 判据（`tests/ops/run.sh` 的「match 作为值表达式」一节）：
+ *   ① 五个位置都能写：let 初值、return、调用实参、循环体内、另一条臂里（嵌套）
+ *   ② 带载荷的臂绑定 payload；`_` 必须最后，兜住剩下的变体
+ *   ③ 没有期望类型时**第一条臂**定类型；有期望类型（注解 / 返回类型）时每个臂都按它检查
+ *   ④ 主语的副作用只发生**一次**，即使为了绑定载荷要把它落进临时量
+ *   ⑤ 常量变体作主语（`match color.red { … }`）照常工作
+ *   ⑥ 生成的 C 是一个结果临时量 + 每条臂一次赋值：没有分配、没有重复求值
+ */
+// expect: a=1 b=3 c=30 d=12 e=2 f=2 g=7 h=42 i=-1 j=6 s=9 once=5 calls=1
+use std::io
+
+type color = | red | green | blue
+type shape = | circle(f64) | rect(f64, f64) | dot
+
+// Counts how many times a match subject with a payload was built: the value form must run it once.
+var calls: i64 = 0
+
+fn pick(n: i64) -> color {
+    calls = calls + 1
+    if n == 0 { return color.red }
+    if n == 1 { return color.green }
+    return color.blue
+}
+
+fn tri(n: i64) -> shape {
+    calls = calls + 1
+    if n == 0 { return shape.circle(2.0) }
+    if n == 1 { return shape.rect(3.0, 4.0) }
+    return shape.dot
+}
+
+fn name(c: color) -> i64 {
+    return match c { red => 1, green => 2, blue => 3 }
+}
+
+fn label(c: color) -> i64 {
+    let v = match c { red => 10, green => 20, _ => 30 }
+    return v
+}
+
+fn half(n: i64) -> option<i64> {
+    if n % 2 == 0 { return some(n / 2) }
+    return none
+}
+
+fn nest(o: option<i64>) -> i64 {
+    return match o { some(v) => match half(v) { some(w) => w, none => -9 }, none => 42 }
+}
+
+fn add(a: i64, b: i64) -> i64 { return a + b }
+
+fn main() {
+    let a: i64 = match pick(0) { red => 1, green => 2, blue => 3 }
+    let b: i64 = name(color.blue)
+    let c: i64 = label(color.blue)
+    let d: i64 = add(match pick(1) { red => 1, green => 2, blue => 3 }, 10)
+    let e: i64 = nest(option<i64>::some(4))
+    let f: i64 = match tri(1) { circle(r) => 1, rect(w, h) => 2, dot => 3 }
+    let g: i64 = match color.red { red => 7, green => 8, blue => 9 }
+    let h: i64 = nest(option<i64>::none)
+    let i: i64 = match half(3) { some(v) => v, none => -1 }
+    var j: i64 = 0
+    var k: i64 = 0
+    while k < 3 {
+        j = j + match pick(k) { red => 1, green => 2, blue => 3 }
+        k = k + 1
+    }
+    // The expected type (u8) decides each arm literal's type.
+    let small: u8 = match pick(0) { red => 9, green => 4, blue => 1 }
+    calls = 0
+    let once: i64 = match tri(0) { circle(r) => i64(r) + 3, rect(w, h) => i64(w) + i64(h), dot => 7 }
+    io::cout << f"a={a} b={b} c={c} d={d} e={e} f={f} g={g} h={h} i={i} j={j} s={i64(small)} once={once} calls={calls}\n"
+}

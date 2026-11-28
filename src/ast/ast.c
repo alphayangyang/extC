@@ -598,6 +598,40 @@ Expr *exprSignNew(Arena *a, Expr *operand, int line) {
 }
 
 /**
+ * @brief Build a value `match` node with an empty arm vector.
+ *
+ * @param a          Arena to allocate from.
+ * @param scrutinee  The value being matched.
+ * @param line       Source line attached to the node.
+ * @return           The new `EX_MATCH` node.
+ */
+Expr *exprMatchNew(Arena *a, Expr *scrutinee, int line) {
+    Expr *e = exprNew(a, EX_MATCH, line);
+    e->u.match_.scrutinee = scrutinee;
+    vecInit(&e->u.match_.arms, a, sizeof(MatchArm *));
+    return e;
+}
+
+/**
+ * @brief The value expression of a `match` arm written in **value position**.
+ *
+ * A value arm's body is a block with exactly one expression statement; anything else is a statement
+ * arm and has no value.
+ *
+ * @param arm  The arm to read.
+ * @return     The arm's value expression; NULL when the arm is a statement-style body.
+ */
+Expr *matchArmValue(const MatchArm *arm) {
+    if (!arm || !arm->body) return NULL;
+    if (arm->body->kind != ST_BLOCK) return NULL;
+    if (arm->body->u.block.stmts.len != 1) return NULL;
+    Stmt *st = *(Stmt **)vecAt((Vec *)&arm->body->u.block.stmts, 0);
+    if (!st || st->kind != ST_EXPR) return NULL;
+    return st->u.expr.expr;
+}
+
+
+/**
  * @brief Build a local variable declaration (`let`/`var x: ann = init`).
  *
  * The type annotation may be `NULL` (inferred from the initializer), giving the same shape as
@@ -800,6 +834,13 @@ static bool visitExprList(const AstVisit *v, Vec *xs) {
     case EX_INDEX:    return visitExpr(v, e->u.index.obj) && visitExpr(v, e->u.index.index);
     case EX_COALESCE: return visitExpr(v, e->u.coalesce.main) &&
                              visitExpr(v, e->u.coalesce.fallback);
+    /* The scrutinee, then every arm's body: the bodies are the arms the statement form
+     * walks too, so what counts as a read is the same in both forms. */
+    case EX_MATCH:
+        if (!visitExpr(v, e->u.match_.scrutinee)) return false;
+        for (size_t i = 0; i < e->u.match_.arms.len; i++)
+            if (!visitStmt(v, (*(MatchArm **)vecAt(&e->u.match_.arms, i))->body)) return false;
+        return true;
     /* one child */
     case EX_UN:    return visitExpr(v, e->u.un.operand);
     case EX_REF:   return visitExpr(v, e->u.ref.operand);

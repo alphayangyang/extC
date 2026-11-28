@@ -1244,6 +1244,12 @@ static void rwExpr(Loader *L, ModUnit *self, Expr *e) {
     case EX_NEW:    rwExpr(L, self, e->u.new_.count); rwType(L, self, e->u.new_.type); break;
     case EX_COALESCE:
         rwExpr(L, self, e->u.coalesce.main); rwExpr(L, self, e->u.coalesce.fallback); break;
+    case EX_MATCH:
+        /* The arms are statements, so they go back through the statement walker. */
+        rwExpr(L, self, e->u.match_.scrutinee);
+        for (size_t i = 0; i < e->u.match_.arms.len; i++)
+            rwStmt(L, self, (*(MatchArm **)vecAt(&e->u.match_.arms, i))->body);
+        break;
     case EX_CALL:
         /* The callee is visited as well. Inside a module, `fn a() { b() }` calls `b`
          * of that same module, and the declaration is renamed, so skipping this step

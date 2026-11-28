@@ -1134,6 +1134,13 @@ static bool valueMayCarryRef(Expr *v) {
     case EX_SIGN:       return valueMayCarryRef(v->u.sign.operand);
     case EX_COALESCE:   return valueMayCarryRef(v->u.coalesce.main)
                             || valueMayCarryRef(v->u.coalesce.fallback);
+    case EX_MATCH: {
+        for (size_t i = 0; i < v->u.match_.arms.len; i++) {
+            Expr *av = matchArmValue(*(MatchArm **)vecAt(&v->u.match_.arms, i));
+            if (av && valueMayCarryRef(av)) return true;
+        }
+        return false;
+    }
     case EX_STRUCTLIT:
         for (size_t i = 0; i < v->u.lit.inits.len; i++)
             if (valueMayCarryRef((*(FieldInit **)vecAt(&v->u.lit.inits, i))->value)) return true;
@@ -1961,6 +1968,13 @@ void markCallHomeIfEscaping(Checker *c, Expr *v, int at) {
         markCallHomeIfEscaping(c, v->u.coalesce.main, at);
         markCallHomeIfEscaping(c, v->u.coalesce.fallback, at);
         return;
+    case EX_MATCH:
+        markCallHomeIfEscaping(c, v->u.match_.scrutinee, at);
+        for (size_t i = 0; i < v->u.match_.arms.len; i++) {
+            Expr *av = matchArmValue(*(MatchArm **)vecAt(&v->u.match_.arms, i));
+            if (av) markCallHomeIfEscaping(c, av, at);
+        }
+        return;
     case EX_TRY:
         markCallHomeIfEscaping(c, v->u.try_.operand, at);
         return;
@@ -2644,6 +2658,10 @@ static bool markNamesInStmt(Checker *c, FuncDef *f, Stmt *s) {
         }
         default:
             return false;                      /* other expression statements do not escape */
+        case EX_MATCH:
+            /* The arms can call: a value match in statement position is a call site like any
+             * other, and the safe direction is to treat it as one that may store. */
+            return markNamesInExpr(c, se);
         }
         }
     case ST_BLOCK:
@@ -2696,6 +2714,14 @@ static bool markNamesInExpr(Checker *c, Expr *e) {
     case EX_COALESCE:
         grew |= markNamesInExpr(c, e->u.coalesce.main);
         grew |= markNamesInExpr(c, e->u.coalesce.fallback); return grew;
+    case EX_MATCH: {
+        grew |= markNamesInExpr(c, e->u.match_.scrutinee);
+        for (size_t i = 0; i < e->u.match_.arms.len; i++) {
+            Expr *av = matchArmValue(*(MatchArm **)vecAt(&e->u.match_.arms, i));
+            if (av) grew |= markNamesInExpr(c, av);
+        }
+        return grew;
+    }
     case EX_NEW:   return markNamesInExpr(c, e->u.new_.count);
     case EX_CALL:
         for (size_t k = 0; k < e->u.call.args.len; k++)
@@ -3591,6 +3617,13 @@ static void collectEffectsExpr(Checker *c, FuncDef *f, Expr *e) {
     case EX_COALESCE:
         collectEffectsExpr(c, f, e->u.coalesce.main);
         collectEffectsExpr(c, f, e->u.coalesce.fallback); return;
+    case EX_MATCH:
+        collectEffectsExpr(c, f, e->u.match_.scrutinee);
+        for (size_t i = 0; i < e->u.match_.arms.len; i++) {
+            Expr *av = matchArmValue(*(MatchArm **)vecAt(&e->u.match_.arms, i));
+            if (av) collectEffectsExpr(c, f, av);
+        }
+        return;
     case EX_NEW:   collectEffectsExpr(c, f, e->u.new_.count); return;
     case EX_CALL:
         for (size_t k = 0; k < e->u.call.args.len; k++)
@@ -3774,6 +3807,13 @@ static bool depthComesFromAlloc2(Checker *c, Expr *e, int hops) {
     case EX_SLICE:    return depthComesFromAlloc2(c, e->u.slice.obj, hops+1);
     case EX_COALESCE: return depthComesFromAlloc2(c, e->u.coalesce.main, hops+1)
                           || depthComesFromAlloc2(c, e->u.coalesce.fallback, hops+1);
+    case EX_MATCH: {
+        for (size_t i = 0; i < e->u.match_.arms.len; i++) {
+            Expr *av = matchArmValue(*(MatchArm **)vecAt(&e->u.match_.arms, i));
+            if (av && depthComesFromAlloc2(c, av, hops+1)) return true;
+        }
+        return false;
+    }
     case EX_STRUCTLIT:
         for (size_t i = 0; i < e->u.lit.inits.len; i++)
             if (depthComesFromAlloc2(c, (*(FieldInit **)vecAt(&e->u.lit.inits, i))->value, hops+1)) return true;
@@ -3819,6 +3859,16 @@ static int solvedDepth(Expr *e) {
         int a = solvedDepth(e->u.coalesce.main);
         int b = solvedDepth(e->u.coalesce.fallback);
         return a > b ? a : b;
+    }
+    case EX_MATCH: {
+        int d = 0;
+        for (size_t i = 0; i < e->u.match_.arms.len; i++) {
+            Expr *av = matchArmValue(*(MatchArm **)vecAt(&e->u.match_.arms, i));
+            if (!av) continue;
+            int x = solvedDepth(av);
+            if (x > d) d = x;
+        }
+        return d;
     }
     case EX_STRUCTLIT: {
         int d = 0;
@@ -4190,6 +4240,18 @@ static int levelOfValue2(Checker *c, LvlState *ls, Expr *val, int target, int ho
         int b = levelOfValue(c, ls, val->u.coalesce.fallback, target, hops + 1);
         return a < b ? a : b;
     }
+    case EX_MATCH: {
+        /* Every arm can become the result, so every arm is published and any of them may be the
+         * one that carries the requirement. */
+        int r = LEVEL_INF;
+        for (size_t i = 0; i < val->u.match_.arms.len; i++) {
+            Expr *av = matchArmValue(*(MatchArm **)vecAt(&val->u.match_.arms, i));
+            if (!av) continue;
+            int x = levelOfValue(c, ls, av, target, hops + 1);
+            if (x < r) r = x;
+        }
+        return r;
+    }
     case EX_STRUCTLIT: {
         int r = LEVEL_INF;
         for (size_t i = 0; i < val->u.lit.inits.len; i++) {
@@ -4328,6 +4390,16 @@ static int valueLevel(Checker *c, LvlState *ls, Expr *val, int hops) {
         int a = valueLevel(c, ls, val->u.coalesce.main, hops + 1);
         int b = valueLevel(c, ls, val->u.coalesce.fallback, hops + 1);
         return a < b ? a : b;
+    }
+    case EX_MATCH: {
+        int r = LEVEL_INF;
+        for (size_t i = 0; i < val->u.match_.arms.len; i++) {
+            Expr *av = matchArmValue(*(MatchArm **)vecAt(&val->u.match_.arms, i));
+            if (!av) continue;
+            int x = valueLevel(c, ls, av, hops + 1);
+            if (x < r) r = x;
+        }
+        return r;
     }
     case EX_STRUCTLIT: {
         int r = LEVEL_INF;
@@ -4665,6 +4737,13 @@ static void obligExpr(Checker *c, Expr *e, Vec *obs, bool escape) {
     case EX_CONV:     obligExpr(c, e->u.conv.operand, obs, escape); return;
     case EX_COALESCE: obligExpr(c, e->u.coalesce.main, obs, escape);
                       obligExpr(c, e->u.coalesce.fallback, obs, escape); return;
+    case EX_MATCH:
+        obligExpr(c, e->u.match_.scrutinee, obs, escape);
+        for (size_t i = 0; i < e->u.match_.arms.len; i++) {
+            Expr *av = matchArmValue(*(MatchArm **)vecAt(&e->u.match_.arms, i));
+            if (av) obligExpr(c, av, obs, escape);
+        }
+        return;
     case EX_NEW:      obligExpr(c, e->u.new_.count, obs, true); return;
     case EX_INT: case EX_FLOAT: case EX_BOOL: case EX_STR: case EX_NULL: return;
     default:          obligEscapeAll(obs); return;   /* an unknown shape: stay quiet */
@@ -11215,6 +11294,14 @@ static bool exprMakesPool(Expr *e, bool descendBlocks) {
     case EX_COALESCE:
         return exprMakesPool(e->u.coalesce.main, descendBlocks) ||
                exprMakesPool(e->u.coalesce.fallback, descendBlocks);
+    case EX_MATCH: {
+        if (exprMakesPool(e->u.match_.scrutinee, descendBlocks)) return true;
+        for (size_t i = 0; i < e->u.match_.arms.len; i++) {
+            Expr *av = matchArmValue(*(MatchArm **)vecAt(&e->u.match_.arms, i));
+            if (av && exprMakesPool(av, descendBlocks)) return true;
+        }
+        return false;
+    }
     case EX_METHOD: {
         if (exprMakesPool(e->u.method.recv, descendBlocks)) return true;
         for (size_t i = 0; i < e->u.method.args.len; i++)

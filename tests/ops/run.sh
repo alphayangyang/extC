@@ -189,6 +189,81 @@ else
 fi
 run_case hoist_alias
 
+echo "== 值位置的 \`match\`：一个结果临时量 + 每条臂一次赋值 =="
+run_case match_expr
+
+# 形状判据：结果临时量只声明一次、每条臂正好一次赋值；带载荷的主语只落一次临时量（求值一次）✓
+if "$EXTC" -w --no-line-map -o build/ops-matchexpr.c tests/ops/match_expr.extc >/dev/null 2>&1; then
+    bad=0
+    body=$(sed -n '/^static int64_t name(/,/^}/p' build/ops-matchexpr.c)
+    [ "$(echo "$body" | grep -c 'int64_t __extc_mv0;')" = 1 ] \
+        || { echo "  FAIL name  ->  结果临时量应该只声明一次"; fail=1; bad=1; }
+    [ "$(echo "$body" | grep -c '__extc_mv0 = ')" = 3 ] \
+        || { echo "  FAIL name  ->  三条臂应该正好三次赋值"; fail=1; bad=1; }
+    body=$(sed -n '/^static int64_t nest(/,/^}/p' build/ops-matchexpr.c)
+    [ "$(echo "$body" | grep -c 'option_i64 __extc_m1 = o;')" = 1 ] \
+        || { echo "  FAIL nest  ->  带载荷的主语应该只落一次临时量（求值一次）"; fail=1; bad=1; }
+    echo "$body" | grep -qE 'extc_alloc|_new\(' \
+        && { echo "  FAIL nest  ->  值位置 match 不该分配"; fail=1; bad=1; }
+    [ "$bad" = 0 ] && echo "  ok   match_expr 形状  ->  结果临时量 1 个、每条臂 1 次赋值、主语求值 1 次 ✓"
+else
+    echo "  FAIL 生成 C 失败（match_expr）"; fail=1
+fi
+
+echo "== 值位置的 \`match\` 是零开销：与手写「var + 语句 match + return」的生成 C 相同 =="
+D=$(mktemp -d)
+cat >"$D/expr.extc" <<'EOF'
+type color = | red | green | blue
+type shape = | circle(f64) | rect(f64, f64) | dot
+
+fn name(c: color) -> i64 {
+    return match c { red => 1, green => 2, blue => 3 }
+}
+
+fn area(s: shape) -> f64 {
+    return match s { circle(r) => 3.0 * r * r, rect(w, h) => w * h, dot => 0.0 }
+}
+
+fn main() -> i32 { return i32(name(color.blue) + i64(area(shape.circle(2.0)))) }
+EOF
+cat >"$D/manual.extc" <<'EOF'
+type color = | red | green | blue
+type shape = | circle(f64) | rect(f64, f64) | dot
+
+fn name(c: color) -> i64 {
+    var res: i64
+    match c { red => { res = 1 } green => { res = 2 } _ => { res = 3 } }
+    return res
+}
+
+fn area(s: shape) -> f64 {
+    var res: f64
+    match s { circle(r) => { res = 3.0 * r * r } rect(w, h) => { res = w * h } _ => { res = 0.0 } }
+    return res
+}
+
+fn main() -> i32 { return i32(name(color.blue) + i64(area(shape.circle(2.0)))) }
+EOF
+# 归一：结果临时量名（手写版叫 res）、手写 var 语言规则带来的那一次零初始化、#line、trap 里的文件与行号
+norm() { sed -E 's/__extc_mv[0-9]+/res/g; s/__extc_m[0-9]+/__extc_mN/g; s/^([[:space:]]*[A-Za-z0-9_]+ res) = 0;/\1;/; /^#line/d; /^$/d; s/"[^"]*\.extc", [0-9]+/"F", 0/g' "$1"; }
+if "$EXTC" -w --no-line-map -o "$D/expr.c" "$D/expr.extc" && "$EXTC" -w --no-line-map -o "$D/manual.c" "$D/manual.extc"; then
+    if diff <(norm "$D/expr.c") <(norm "$D/manual.c") >"$D/diff.txt"; then
+        echo "  ok   match_expr_zero_cost  ->  每臂一次赋值、一个结果临时量，比手写还少一次零初始化 ✓"
+    else
+        echo "  FAIL match_expr_zero_cost  ->  语句和手写不一致（多了临时量/拷贝？）✗"
+        head -8 "$D/diff.txt" | sed 's/^/        /'
+        fail=1
+    fi
+else
+    echo "  FAIL match_expr_zero_cost  ->  编不过"; fail=1
+fi
+rm -rf "$D"
+
+echo "== 值位置的 \`match\` 反例（都必须编译期挡住）=="
+check_err tests/ops/errors/match_expr_arms.extc        'the value of a `match` arm expects `i64`'
+check_err tests/ops/errors/match_expr_exhaustive.extc  'does not handle `blue`'
+check_err tests/ops/errors/match_expr_block.extc       'is an expression, not a block'
+check_err tests/ops/errors/match_expr_skipped.extc     'this position may be skipped'
 echo "== 反例（都必须编译期挡住）=="
 check_err tests/ops/errors/order_missing.extc          'does not define `<`'
 check_err tests/ops/errors/arith_missing.extc          'does not define `+`'

@@ -89,6 +89,15 @@ bool exprOutOfFrame(Checker *c, Expr *e) {
     case EX_COALESCE:
         return exprOutOfFrame(c, e->u.coalesce.main) &&
                exprOutOfFrame(c, e->u.coalesce.fallback);
+    case EX_MATCH: {
+        /* One arm runs, so every arm has to be out of frame for the answer to be yes. */
+        if (!exprOutOfFrame(c, e->u.match_.scrutinee)) return false;
+        for (size_t i = 0; i < e->u.match_.arms.len; i++) {
+            Expr *av = matchArmValue(*(MatchArm **)vecAt(&e->u.match_.arms, i));
+            if (av && !exprOutOfFrame(c, av)) return false;
+        }
+        return true;
+    }
     case EX_IDENT: {
         Sym *sy = lookup(c, e->u.ident.name);
         if (!sy) return false;
@@ -370,6 +379,15 @@ int valDepthStructural(Checker *c, Expr *e) {
     case EX_COALESCE:
         return maxInt(valDepthStructural(c, e->u.coalesce.main),
                       valDepthStructural(c, e->u.coalesce.fallback));
+    case EX_MATCH: {
+        /* The scrutinee is read here and one arm supplies the value: the deepest of them. */
+        int d2 = valDepthStructural(c, e->u.match_.scrutinee);
+        for (size_t i = 0; i < e->u.match_.arms.len; i++) {
+            Expr *av = matchArmValue(*(MatchArm **)vecAt(&e->u.match_.arms, i));
+            if (av) d2 = maxInt(d2, valDepthStructural(c, av));
+        }
+        return d2;
+    }
     case EX_STRUCTLIT:
         for (size_t i = 0; i < e->u.lit.inits.len; i++)
             d = maxInt(d, valDepthStructural(c, (*(FieldInit **)vecAt(&e->u.lit.inits, i))->value));
@@ -1077,6 +1095,15 @@ int targetDepth(Checker *c, Expr *e) {
         d = maxInt(targetDepth(c, e->u.coalesce.main),
                    targetDepth(c, e->u.coalesce.fallback));
         break;
+    case EX_MATCH:
+        /* One arm becomes the result, so take the deepest of them. The deeper answer
+         * is the conservative one. */
+        d = targetDepth(c, e->u.match_.scrutinee);
+        for (size_t i = 0; i < e->u.match_.arms.len; i++) {
+            Expr *av = matchArmValue(*(MatchArm **)vecAt(&e->u.match_.arms, i));
+            if (av) d = maxInt(d, targetDepth(c, av));
+        }
+        break;
     /* `?` and a conversion pass the operand's references through, a slice is a view over the
      * object it indexes, and an operator can only carry what its operands carry. Falling into
      * `default: return 0` would **underestimate** the depth, and the depth decides how long the
@@ -1311,6 +1338,13 @@ bool ckReturnViewOfFrame(Checker *c, Expr *e, int line) {
     case EX_COALESCE:
         return ckReturnViewOfFrame(c, e->u.coalesce.main, line) ||
                ckReturnViewOfFrame(c, e->u.coalesce.fallback, line);
+    case EX_MATCH:
+        if (ckReturnViewOfFrame(c, e->u.match_.scrutinee, line)) return true;
+        for (size_t i = 0; i < e->u.match_.arms.len; i++) {
+            Expr *av = matchArmValue(*(MatchArm **)vecAt(&e->u.match_.arms, i));
+            if (av && ckReturnViewOfFrame(c, av, line)) return true;
+        }
+        return false;
     case EX_TRY:  return ckReturnViewOfFrame(c, e->u.try_.operand, line);
     case EX_SIGN: return ckReturnViewOfFrame(c, e->u.sign.operand, line);
     case EX_DYN:  return ckReturnViewOfFrame(c, e->u.dynv.payload, line);
@@ -1417,6 +1451,15 @@ static bool exprBorrowed(Checker *c, Expr *e) {
          * is borrowed. */
         return exprBorrowed(c, e->u.coalesce.main) ||
                exprBorrowed(c, e->u.coalesce.fallback);
+    case EX_MATCH:
+        /* One arm becomes the result, so if any arm is borrowed the whole expression is
+         * borrowed. */
+        if (exprBorrowed(c, e->u.match_.scrutinee)) return true;
+        for (size_t i = 0; i < e->u.match_.arms.len; i++) {
+            Expr *av = matchArmValue(*(MatchArm **)vecAt(&e->u.match_.arms, i));
+            if (av && exprBorrowed(c, av)) return true;
+        }
+        return false;
     case EX_REF:
         /* `ref *p` re-creates a reference and hides that it comes from a parameter: `*p` denotes
          * the storage `p` points at, so the question is whether that storage is borrowed.
@@ -2148,6 +2191,16 @@ static bool promoteInto2(Checker *c, Expr *val, int at, int hops) {
         bool b = promoteInto2(c, val->u.coalesce.fallback, at, hops + 1);
         return a && b;
     }
+    case EX_MATCH: {
+        /* Try every arm, without short-circuiting: lifting one arm only would miss the `new` in
+        * the others. */
+        bool ok = promoteInto2(c, val->u.match_.scrutinee, at, hops + 1);
+        for (size_t i = 0; i < val->u.match_.arms.len; i++) {
+            Expr *av = matchArmValue(*(MatchArm **)vecAt(&val->u.match_.arms, i));
+            if (av && !promoteInto2(c, av, at, hops + 1)) ok = false;
+        }
+        return ok;
+    }
 
     case EX_STRUCTLIT: {
         bool ok = true;
@@ -2875,6 +2928,13 @@ static void cycleCollectSites(Checker *c, Expr *e, Vec *out, int hops) {
     case EX_COALESCE:
         cycleCollectSites(c, e->u.coalesce.main, out, hops + 1);
         cycleCollectSites(c, e->u.coalesce.fallback, out, hops + 1);
+        return;
+    case EX_MATCH:
+        cycleCollectSites(c, e->u.match_.scrutinee, out, hops + 1);
+        for (size_t i = 0; i < e->u.match_.arms.len; i++) {
+            Expr *av = matchArmValue(*(MatchArm **)vecAt(&e->u.match_.arms, i));
+            if (av) cycleCollectSites(c, av, out, hops + 1);
+        }
         return;
     /* kind-default: only shapes that **pass a reference through** keep walking; literals, call
      * results and the like stop here. A new kind that carries references must add a case here
@@ -4023,6 +4083,14 @@ static int targetDepthPure(Checker *c, Expr *e, int hops, Expr **seen) {
         int a = targetDepthPure(c, e->u.coalesce.main, hops + 1, seen);
         int b = targetDepthPure(c, e->u.coalesce.fallback, hops + 1, seen);
         return maxInt(a, b);
+    }
+    case EX_MATCH: {
+        int a = targetDepthPure(c, e->u.match_.scrutinee, hops + 1, seen);
+        for (size_t i = 0; i < e->u.match_.arms.len; i++) {
+            Expr *av = matchArmValue(*(MatchArm **)vecAt(&e->u.match_.arms, i));
+            if (av) a = maxInt(a, targetDepthPure(c, av, hops + 1, seen));
+        }
+        return a;
     }
     case EX_STRUCTLIT: {
         int d = 0;

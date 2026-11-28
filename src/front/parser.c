@@ -3084,6 +3084,79 @@ static Stmt *parseMatch(Parser *p) {
 }
 
 /**
+ * @brief Parse `match e { variant => value, ... }` as an **expression**, with `_` as the last,
+ *        fallback arm.
+ *
+ * The arms are the ones the statement form has: the same patterns, the same payload bindings,
+ * the same exhaustiveness rule. What differs is what an arm produces -- one expression instead
+ * of a statement body -- so the whole thing is a value and can be written where a value is
+ * expected (`let name = match tag { ... }`, a return value, an argument). Arms are separated
+ * by `,`; a trailing comma is allowed, so a multi-line arm list reads one arm per line.
+ *
+ * @param p  Parser.
+ * @return   The new EX_MATCH expression; `NULL` on error (the diagnostic has been reported).
+ */
+static Expr *parseMatchExpr(Parser *p) {
+    Token *kw = take(p);
+    /* The same reason as in the statement form: without this the `{` of the arm list would be
+     * read as the start of a struct literal for the scrutinee. */
+    const bool saved = p->inCond;
+    p->inCond = true;
+    Expr *scrut = parseExpr(p);
+    p->inCond = saved;
+    if (!scrut) return NULL;
+
+    if (!expect(p, "{", "the arms are written `variant => value`")) return NULL;
+
+    Expr *e = exprMatchNew(p->arena, scrut, kw->line);
+    skipJunk(p);
+    while (!at(p, "}")) {
+        MatchArm *arm = (MatchArm *)arenaAllocZero(p->arena, sizeof(MatchArm));
+        if (!parseArmPattern(p, arm, true, "a `match` arm")) return NULL;
+        if (!expect(p, "=>", NULL)) return NULL;
+        skipNl(p);
+
+        /* An arm of the value form produces **one expression**. A block would have to say which
+         * of its statements is the result, and that question does not exist in the statement
+         * form -- so it is refused here instead of leaving the reader to guess. */
+        if (at(p, "{")) {
+            ctxError(p->ctx, cur(p)->line, cur(p)->col,
+                     "This arm is one of the arms of a `match` used as a value, so it produces"
+                     " one expression -- write the value after `=>`, e.g. `occupied => 1`.",
+                     "an arm of a value `match` is an expression, not a block");
+            return NULL;
+        }
+        Expr *val = parseExpr(p);
+        if (!val) return NULL;
+        Stmt *se = stmtNew(p->arena, ST_EXPR, val->line);
+        se->u.expr.expr = val;
+        arm->body = wrapInBlock(p, se);
+        *(MatchArm **)vecPush(&e->u.match_.arms) = arm;
+
+        skipJunk(p);
+        if (accept(p, ",")) {
+            skipJunk(p);
+        } else if (!at(p, "}")) {
+            ctxError(p->ctx, cur(p)->line, cur(p)->col,
+                     "The arms are a comma-separated list, so a value `match` separates them"
+                     " with `,` -- the last arm may leave it out.",
+                     "expected `,` after the arm's value, found `%s`", cur(p)->text);
+            return NULL;
+        }
+        /* `_` covers whatever the arms above did not, so nothing after it can ever match. */
+        if (arm->wildcard && !at(p, "}")) {
+            ctxError(p->ctx, cur(p)->line, cur(p)->col,
+                     "`_` matches whatever the arms above it did not, so an arm after it can"
+                     " never match.",
+                     "an arm after `_` can never match -- `_` must be the last arm");
+            return NULL;
+        }
+    }
+    if (!expect(p, "}", NULL)) return NULL;
+    return e;
+}
+
+/**
  * @brief Parse one statement: a declaration, a control statement, a block, an assignment,
  *        or an expression statement.
  *
@@ -5511,6 +5584,11 @@ static Expr *parseLambda(Parser *p) {
  */
 static Expr *parsePrimary(Parser *p) {
     Token *t = cur(p);
+
+    /* `match` in an **expression** position is the value form. A statement that begins with
+     * `match` is claimed by `parseStmt` first, so reaching here always means "produce a
+     * value". */
+    if (at(p, "match")) return parseMatchExpr(p);
 
     /* `fn(x: i64) -> i64 { ... }`: a closure literal. `fn` reaches this point only in **expression**
      * position and only when followed by `(` -- that is exactly what distinguishes it from a

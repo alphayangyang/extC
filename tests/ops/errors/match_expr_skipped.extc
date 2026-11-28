@@ -1,0 +1,16 @@
+/* 反例：值位置的 `match` 会先算进临时量 ⇒ 不能出现在**可能跳过**的位置 ✗
+ *
+ * `&&` / `||` 的右侧在短路时不求值，而值位置的 `match` 要先算出结果再赋值；
+ * 两者放在一起，短路就没意义了。这里点名位置并给出改法（拆成两行 / 先绑定）。 */
+type color = | red | green
+
+fn pick(n: i64) -> color {
+    if n == 0 { return color.red }
+    return color.green
+}
+
+fn main() -> i32 {
+    var x: i64 = 0
+    if pick(0) == color.red && (match pick(1) { red => 1, green => 2 }) == 2 { x = 1 }
+    return i32(x)
+}
