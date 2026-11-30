@@ -1,0 +1,97 @@
+# Gate budget
+
+Status: current · measured 2026-11-30 · version 0.0.1-alpha
+
+A gate earns its place by changing a decision: it turns "this might be broken" into a verdict before
+a commit, a push or a release. It stops earning it when the same verdict is cheaper to obtain, when
+it cannot fire (not wired into any tier that runs), or when it only re-freezes a snapshot. This file
+fixes the time budget, the three clocks, and the admission rules.
+
+The numbers below are measured on the author machine (Intel Core Ultra 9 275HX, 24 threads, WSL2
+6.18, warm build, default `-j4`) — not targets copied from another project. Re-measure before
+claiming that a gate or a tier got cheaper. Per-item times: `./check.sh --list` (cached in
+`/tmp/extc-check-times.tsv`).
+
+## Three clocks
+
+| Clock | Command | Budget | Must catch |
+|---|---|---|---|
+| edit loop | `make -j"$(nproc)"` + `./check.sh smoke` | ≈21 s | build errors, warnings, crashes and wrong verdicts on the high-signal smoke set |
+| commit | `./check.sh` (default = `precommit`) | ≈2.5 min | everything a commit can break, except minute-scale deep dives and frozen snapshots |
+| push | `./check.sh nobench` | ≈2.5 min | the same, plus the corpus perturbation run |
+| daily / weekly | `./check.sh nightly` | ≈4.5 min | the whole-suite assert run, `lvl-witness`, the reclaim ledger |
+| release / codegen | `./check.sh all`, `./check.sh ratchet` | 15+ min | ASan/UBSan corpus, benchmarks, frozen-artifact drift |
+
+Measured 2026-11-30, after the tier split:
+
+| Command | Wall | Result |
+|---|---|---|
+| `./check.sh smoke` | 21 s | 16 pass / 0 fail |
+| `./tests/run.sh` | 108 s | 380 / 0 |
+| `./tests/run.sh` with `EXTC_DBG=1` | 108 s | 380 / 0, no `[assert]`/`[fallback]` hit |
+| `./check.sh` (precommit) | 155 s | 159 pass / 2 skip / 0 fail, 161 items |
+| `./check.sh ci` | 113 s | 98 / 0 |
+| `./check.sh nobench` | 157 s | 160 pass / 2 skip / 0 fail |
+| `./check.sh nightly` | 255 s | 163 pass / 2 skip / 0 fail |
+| `./check.sh all` | ≥853 s lower bound | full corpus + benchmarks |
+| `make status` | ≈155 s | precommit once, then the last-green timestamp |
+
+Why the split: before it, the same 380 cases ran two or three times (`tests/run.sh`, `precommit`,
+`make status`), the bare `./check.sh` meant the fifteen-minute `all` tier, and the most expensive
+assert run (`tests-assert`, 111 s) was wired into neither CI nor precommit — it had been red since
+the day it was added, because its nodepth criterion read a debug `[note]` line as a diagnostic.
+The split costs no coverage: every item still runs on some tier.
+
+`nobench` is now only ~16 s above `precommit` (one corpus-perturbation item, off the parallel
+critical path), so the two clocks are nearly the same length; both exist so that the push-time
+command can carry its own name and its own additions.
+
+## What each tier leaves out
+
+| Tier | Leaves out | Why |
+|---|---|---|
+| `smoke` | everything except the 16 high-signal items | edit loop |
+| `precommit` (default) | `tests-assert`, `lvl-witness`, `gate-reclaim-ledger`, `gate-perturb-run`, ratchet items | minute-scale, or frozen snapshots |
+| `nobench` | whole-suite `tests-assert`, `lvl-witness`, `gate-reclaim-ledger` | the same three deep dives; `gate-perturb-run` is back |
+| `nightly` | ratchet items | ratchet is for codegen changes, not a calendar |
+| `ci` | benchmarks, callgrind/perf, minute-scale deep dives | shared runner; correctness only |
+
+The assert channel is never fully dark: `tests-assert-nodepth` (`EXTC_DBG=1 ./tests/features/run.sh`,
+≈3 s) runs in `precommit`, `nobench` and `ci`. The full 380-case assert run stays in `nightly`.
+
+## Admission rules
+
+1. **A new gate must cite the real bug it caught, or cost ≤2 s.** A gate with no incident behind it
+   and a minute of wall clock is a hypothesis, not a criterion.
+2. **A gate that fires in neither `precommit` nor `ci` does not count.** Wiring is part of the gate.
+   Every gate that owns an injection self-test ("inject the bad shape, require red") must keep at
+   least one of its checks on a clock that actually runs.
+3. **Baselines are net-zero.** The frozen artifacts are capped at today's 29 files / 2,651 lines:
+   add one, delete one. Re-freezing a baseline is a deliberate act with a written reason, never a
+   reflex to a red run.
+
+The gate set is **frozen until the next minor release (0.0.2)**: no new gate, no new baseline, no new
+meta-gate, unless it replaces one. The bandwidth goes back to the language, the standard library and
+the paper.
+
+## Audit
+
+Gates are audited by their failure history, not by counting them. Once a quarter (next: at 0.0.2),
+produce a table of "last time this gate failed" from `git log` and the CI history:
+
+* no recorded failure and >1 s: downgrade a tier, or delete;
+* a gate that has never been red on a real change: candidate for deletion;
+* a gate whose only failures were its own re-freezes: candidate for deletion;
+* a gate that failed only on machine-specific calibration: move it out of the shared tiers.
+
+The audit also re-measures this file's table. A budget line that no longer matches the machine is a
+documentation bug, fixed like any other.
+
+## Known debt (accepted, not hidden)
+
+* Six meta-gates (`gate-wiring`, `gate-doc-refs`, `gate-inject-anchors`, `gate-skip-table`,
+  `gate-invariant-table`, `gate-note-part`) could merge into one pass; today they are separate items.
+* `gate-perturb-corpus` runs its full corpus only in `all` (the lower bound above); the weekly
+  sample is not automated yet.
+* The full `tests-assert` run is nightly-only; the nodepth subset is the always-on sliver.
+* 29 baselines / 2,651 lines remain; the cap is a number to shrink, not to grow.
