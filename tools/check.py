@@ -1914,12 +1914,12 @@ def build_items() -> list:
         ok_msg=ok_count_ok(" 项（等价 · 线程数无关 · 空区间 · 软关键字 · 标量捕获 · 二维折叠 · 归约路线 · 10 条反例）"),
         bad_msg="tests/par/run.sh", bad_dump=dump_fail(8)))
 
-    # ---- 任务并行：`nursery` / `spawn`（M1 只到检查器；发射在 M2）----
+    # ---- 任务并行：`nursery` / `spawn` / `task<T>` / `chan<T>`（检查器 + 真跑）----
     items.append(cmd(
         "threads", "tests",
-        "任务并行（nursery + spawn + task<T> + chan<T>）的检查器：R0/R1/R2/R4/R6/R7/R8 逐条拒绝、正例通过、发射未落地时诚实报错",
+        "任务并行：R0–R8 逐条拒绝、正例通过，并真编译真跑任务、任务 arena 的并入、trap 传播、通道收发与 eventfd",
         ["./tests/threads/run.sh"], timeout=120,
-        ok_msg=ok_count_ok(" 项（3 正例 · 8 条规则反例 · 发射诚实性）"),
+        ok_msg=ok_count_ok(" 项（4 正例 · 12 条规则反例 · 10 项真跑）"),
         bad_msg="tests/threads/run.sh", bad_dump=dump_fail(8)))
 
     # ---- 元素链融合（第 2 层 S1）----

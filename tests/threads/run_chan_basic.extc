@@ -1,0 +1,35 @@
+/* The channel is the one shared thing two threads both name. Bounded, so the producer waits
+   while the ring is full; closing wakes every waiter, and a send on a closed channel reports
+   false instead of trapping. Receives drain what was queued before the close, then say none. */
+fn producer(out: mut ref chan<i64>, n: i64) effects Thread=0 {
+    var i: i64 = 0
+    while i < n {
+        out.send(i)
+        i = i + 1
+    }
+    out.close()
+}
+
+fn main() -> i32 {
+    var c: chan<i64> = chan<i64>::withCap(2)
+    var sum: i64 = 0
+    nursery {
+        let t = spawn producer(c, 5)
+        var i: i64 = 0
+        while i < 5 {
+            match c.recv() {
+                some(x) => sum = sum + x
+                none => trap("closed early")
+            }
+            i = i + 1
+        }
+        t.join()
+    }
+    println(sum)
+    println(c.send(9))
+    match c.tryRecv() {
+        some(v) => { println(v) }
+        none => { println(0 - 1) }
+    }
+    return 0
+}

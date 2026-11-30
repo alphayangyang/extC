@@ -1,0 +1,31 @@
+/* The other direction: the parent sends, the task receives. The producer here is faster than
+   the consumer, so the bounded channel is what keeps the two in step -- a full ring parks the
+   sender until the task takes a message out. */
+fn worker(inbox: mut ref chan<i64>, n: i64) -> i64 effects Thread=0 {
+    var s: i64 = 0
+    var i: i64 = 0
+    while i < n {
+        match inbox.recv() {
+            some(x) => s = s + x
+            none => return 0 - 1
+        }
+        i = i + 1
+    }
+    return s
+}
+
+fn main() -> i32 {
+    var c: chan<i64> = chan<i64>::withCap(1)
+    var total: i64 = 0
+    nursery {
+        let t = spawn worker(c, 4)
+        var i: i64 = 0
+        while i < 4 {
+            c.send(i + 1)
+            i = i + 1
+        }
+        total = t.join()
+    }
+    println(total)
+    return 0
+}

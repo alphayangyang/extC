@@ -1,0 +1,34 @@
+/* A message can also be a plain struct: the checker lets a struct cross when every field is a
+   self-contained value, so the runtime copies the bytes and no pointer is ever shared. */
+struct msg {
+    a: i64
+    b: i64
+}
+
+fn produce(out: mut ref chan<msg>, n: i64) effects Thread=0 {
+    var i: i64 = 0
+    while i < n {
+        out.send(msg { a: i, b: i * 10 })
+        i = i + 1
+    }
+    out.close()
+}
+
+fn main() -> i32 {
+    var c: chan<msg> = chan<msg>::withCap(3)
+    var sum: i64 = 0
+    nursery {
+        let t = spawn produce(c, 4)
+        var i: i64 = 0
+        while i < 4 {
+            match c.recv() {
+                some(m) => sum = sum + m.a + m.b
+                none => trap("closed early")
+            }
+            i = i + 1
+        }
+        t.join()
+    }
+    println(sum)
+    return 0
+}

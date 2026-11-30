@@ -1,0 +1,29 @@
+/* A thousand messages through a four-slot ring: the send blocks on the full ring, the receive
+   frees each message, and the ring wraps and keeps its order. */
+fn produce(out: mut ref chan<i64>, n: i64) effects Thread=0 {
+    var i: i64 = 0
+    while i < n {
+        out.send(i)
+        i = i + 1
+    }
+    out.close()
+}
+
+fn main() -> i32 {
+    var c: chan<i64> = chan<i64>::withCap(4)
+    var sum: i64 = 0
+    nursery {
+        let t = spawn produce(c, 1000)
+        var i: i64 = 0
+        while i < 1000 {
+            match c.recv() {
+                some(x) => sum = sum + x
+                none => trap("closed early")
+            }
+            i = i + 1
+        }
+        t.join()
+    }
+    println(sum)
+    return 0
+}

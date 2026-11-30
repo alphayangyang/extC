@@ -5,7 +5,8 @@
 #   ① 正例：nursery / spawn / join / 通道方法都能通过类型检查；
 #   ② 拒绝：R0、R1、R2、R4、R6、R7、R8 与两条运行期禁忌各一个用例，必须失败且文案稳定；
 #   ③ 真跑：spawn/join 的返回值、任务 arena 在 join 时并入父帧、trap 传播、反复 spawn、
-#      join 按调用顺序取结果——编译、运行、比 stdout / stderr / 退出码。
+#      join 按调用顺序取结果——编译、运行、比 stdout / stderr / 退出码；
+#   ④ 真跑：通道的收发、有界背压、结构体消息、关闭语义、eventfd 供 epoll 用。
 set -u
 cd "$(dirname "$0")/../.."
 EXTC=${EXTC:-./build/extc}
@@ -107,6 +108,13 @@ run      run_many       tests/threads/run_many.extc       "20100"
 run      run_coro       tests/threads/run_coro.extc       "10"   # 任务里驱动协程：表是线程本地的
 run      run_order      tests/threads/run_order.extc      "$(printf '3000000\n2000000\n1000000')"
 run_trap run_trap       tests/threads/run_trap.extc       "trap: boom happened"
+
+# ---- ④ 真跑：通道 ----------------
+run      run_chan_basic   tests/threads/run_chan_basic.extc   "$(printf -- '10\nfalse\n-1')"
+run      run_chan_handoff tests/threads/run_chan_handoff.extc "10"
+run      run_chan_many    tests/threads/run_chan_many.extc    "499500"
+run      run_chan_struct  tests/threads/run_chan_struct.extc  "66"
+run      run_chan_fd      tests/threads/run_chan_fd.extc      "$(printf -- '-1\n8\n7')"
 
 echo "threads：通过 $pass，失败 $fail"
 [ "$fail" = 0 ]
