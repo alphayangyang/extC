@@ -1,0 +1,488 @@
+/* ============================================================================
+ * check_threads.c -- the checker half of generic concurrency.
+ *
+ * The design is the concurrency page in the docs repository, and the model it states in one line
+ * is: *mutable data has one owner; what can be shared is readonly, what can be sent is a message*.
+ * Three things have to be true before any of that can be executed, and every one of them is a
+ * static question -- that is why they live here and not in the runtime:
+ *
+ *   R6  a `task<T>` handle never leaves its `nursery`, and `spawn` is legal only inside one;
+ *   R7  only types that own everything they point at may cross a channel;
+ *   R8  references and views never cross a thread, in either direction.
+ *
+ * The marker types `task<T>` and `chan<T>` are declared in the prelude (`stdlib/prelude.extc`),
+ * exactly like `domain`: the shape is a contract, and the operations on it are *synthesized*
+ * here (once per program) rather than written as library functions. A synthesized method is
+ * indistinguishable from a declared one for every later pass, so `t.join()` and `c.send(v)` are
+ * ordinary method calls -- method resolution, arity checks, substitution and diagnostics all
+ * come for free -- while code generation recognises the method by the protocol number recorded
+ * on it (see `planSetTaskProto` / `planSetChanProto`). That is the same arrangement the coroutine
+ * protocol uses (`coroSetup`), which is what keeps the two special objects from growing a second
+ * mechanism each.
+ * ========================================================================== */
+
+#include "check_internal.h"
+#include "plan.h"          /* synthesized protocol numbers: planSetTaskProto / planSetChanProto */
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* ------------------------------------------------------------------ helpers ---- */
+
+/**
+ * @brief Build a `TY_PARAM` type naming one of the marker's own type parameters.
+ *
+ * Substitution matches on the parameter *name* (`ttSubstitute` compares `param`), so the
+ * synthesized signatures have to spell `T` exactly as the prelude declaration does.
+ *
+ * @param c     Checker; owns the arena the node comes from.
+ * @param name  The type parameter's name.
+ * @return      The parameter type.
+ */
+static Type *ckParamType(Checker *c, const char *name) {
+    Type *t = arenaAllocZero(c->arena, sizeof *t);
+    t->kind = TY_PARAM;
+    t->name = name;
+    t->param = name;
+    vecInit(&t->targs, c->arena, sizeof(Type *));
+    return t;
+}
+
+/**
+ * @brief Build the instance `sd<arg>`.
+ *
+ * @param c    Checker.
+ * @param sd   The generic struct.
+ * @param arg  Its single type argument.
+ * @return     The interned instance.
+ */
+static Type *ckInstance(Checker *c, StructDef *sd, Type *arg) {
+    Vec args;
+    vecInit(&args, c->arena, sizeof(Type *));
+    *(Type **)vecPush(&args) = arg;
+    return ttGeneric(c->tt, sd, &args);
+}
+
+/**
+ * @brief Build `ref inner` (or `mut ref inner`).
+ *
+ * @param c      Checker.
+ * @param inner  Referenced type.
+ * @param mut    True for a writable reference.
+ * @return       The reference type.
+ */
+static Type *ckRefType(Checker *c, Type *inner, bool mut) {
+    Type *t = arenaAllocZero(c->arena, sizeof *t);
+    t->kind = TY_REF;
+    t->inner = inner;
+    t->mut = mut;
+    vecInit(&t->targs, c->arena, sizeof(Type *));
+    return t;
+}
+
+/**
+ * @brief Build a parameter node for a synthesized method.
+ *
+ * @param c     Checker.
+ * @param name  Source name (also the emitted name).
+ * @param type  Parameter type.
+ * @param line  Source line the parameter is attributed to.
+ * @return      The parameter.
+ */
+static Param *ckParam(Checker *c, const char *name, Type *type, int line) {
+    return paramNew(c->arena, name, type, line);
+}
+
+/**
+ * @brief Start a synthesized method: owner, name, return type and an empty parameter list.
+ *
+ * The caller appends parameters and installs the result in `owner->methods`. Nothing is filled in
+ * that a later pass requires to be present: signature resolution runs over these like any other
+ * method (`resolveSignature`), which is exactly the point.
+ *
+ * @param c      Checker.
+ * @param owner  Struct the method attaches to.
+ * @param name   Method name.
+ * @param ret    Return type; NULL means `void`.
+ * @param line   Source line to attribute.
+ * @return       The method.
+ */
+static FuncDef *ckMethod(Checker *c, StructDef *owner, const char *name, Type *ret, int line) {
+    FuncDef *pm = arenaAllocZero(c->arena, sizeof *pm);
+    pm->name = name;
+    pm->owner = owner;
+    pm->line = line;
+    pm->ret = ret;
+    vecInit(&pm->params, c->arena, sizeof(Param *));
+    vecInit(&pm->typeParams, c->arena, sizeof(const char *));
+    return pm;
+}
+
+/**
+ * @brief Build `option<elem>` from the prelude declaration.
+ *
+ * @param c     Checker.
+ * @param elem  Payload type.
+ * @return      The enum instance; `ttError` when the prelude is broken (the missing `option` is
+ *              reported elsewhere, at the first use).
+ */
+static Type *ckOptionOf(Checker *c, Type *elem) {
+    Type *base = ttFromName(c->tt, "option");
+    if (!base || base->kind != TY_ENUM || !base->edef) return ttError(c->tt);
+    Vec args;
+    vecInit(&args, c->arena, sizeof(Type *));
+    *(Type **)vecPush(&args) = elem;
+    return ttEnumGeneric(c->tt, base->edef, &args);
+}
+
+/* ------------------------------------------------------------- the protocol ---- */
+
+/**
+ * @brief Synthesize the `task`/`chan` method sets once per program.
+ *
+ * Called from `checkModule` after every struct has been interned (the markers have to resolve by
+ * name) and before any body is checked (a call site has to find the methods). Guarded on
+ * `c->taskDef`, so a second call is a no-op; there is only one program-wide marker, unlike the
+ * per-function coroutine protocol.
+ *
+ * The protocol, and why each parameter has the shape it has:
+ *
+ *   task<T>::join(self: ref task<T>) -> T        -- read the finished result; idempotent
+ *   chan<T>::withCap(capacity: i64) -> chan<T>   -- the constructor; no `self` (associated call)
+ *   chan<T>::send(self: mut ref chan<T>, v: T) -> bool   -- false means the channel is closed
+ *   chan<T>::recv(self: mut ref chan<T>) -> option<T>    -- blocks; none = closed and empty
+ *   chan<T>::tryRecv(self: mut ref chan<T>) -> option<T> -- never blocks
+ *   chan<T>::close(self: mut ref chan<T>)                -- no more sends; receivers drain
+ *   chan<T>::fd(self: ref chan<T>) -> i64                -- the handle a `coro::loop` waits on
+ *
+ * `join` takes `self: ref` rather than consuming the handle: a reference is what the method
+ * syntax can express on a `let` binding, and an idempotent join is the friendlier rule -- a
+ * second join returns the same finished value instead of being a use-after-move. `send`/`recv`
+ * take `mut ref` because they change the channel's state and the binding has to be `var`.
+ *
+ * @param c  Checker.
+ */
+void ckThreadsSetup(Checker *c) {
+    if (c->taskDef && c->taskDef->methods.len > 0) return;
+    Type *unitT = ttFromName(c->tt, "unit");
+    Type *taskT = ttFromName(c->tt, "task");
+    Type *chanT = ttFromName(c->tt, "chan");
+    bool ok = unitT && unitT->kind == TY_STRUCT && unitT->sdef &&
+              taskT && taskT->kind == TY_STRUCT && taskT->sdef &&
+              chanT && chanT->kind == TY_STRUCT && chanT->sdef;
+    if (!ok) {
+        ckError(c, 1,
+                "The marker types are part of the language contract, the same way `domain` is: their"
+                " shape lives in stdlib/prelude.extc and their methods are synthesized by the"
+                " compiler.",
+                "the prelude (stdlib/prelude.extc) must declare `task<T>` and `chan<T>`");
+        return;
+    }
+    c->tUnit   = unitT;
+    c->taskDef = taskT->sdef;
+    c->chanDef = chanT->sdef;
+    /* Types are interned in one table for the whole program, so the *second* module checked finds
+     * the same `task` struct the first one already gave a protocol to; the methods are the one
+     * thing that must not be pushed twice. */
+    if (c->taskDef->methods.len > 0) return;
+
+    const char *pn = c->taskDef->typeParams.len > 0
+        ? *(const char **)vecAt(&c->taskDef->typeParams, 0) : "T";
+    Type *tp      = ckParamType(c, pn);
+    Type *taskIns = ckInstance(c, c->taskDef, tp);
+    Type *chanIns = ckInstance(c, c->chanDef, tp);
+    Type *tbool   = ttFromName(c->tt, "bool");
+    Type *ti64    = ttFromName(c->tt, "i64");
+
+    /* `task<T>::join` */
+    {
+        int line = c->taskDef->line;
+        FuncDef *pm = ckMethod(c, c->taskDef, "join", tp, line);
+        planSetTaskProto(pm, 1);
+        *(Param **)vecPush(&pm->params) = ckParam(c, "self", ckRefType(c, taskIns, false), line);
+        *(FuncDef **)vecPush(&c->taskDef->methods) = pm;
+    }
+    /* `chan<T>` protocol. Every method is recognized by its own number, so a renamed method cannot
+     * silently turn into another operation. */
+    {
+        int line = c->chanDef->line;
+        Type *mutc = ckRefType(c, chanIns, true);
+        Type *ro   = ckRefType(c, chanIns, false);
+        Type *opto = ckOptionOf(c, tp);
+
+        FuncDef *pm = ckMethod(c, c->chanDef, "withCap", chanIns, line);
+        planSetChanProto(pm, 1);
+        *(Param **)vecPush(&pm->params) = ckParam(c, "capacity", ti64, line);
+        *(FuncDef **)vecPush(&c->chanDef->methods) = pm;
+
+        pm = ckMethod(c, c->chanDef, "send", tbool, line);
+        planSetChanProto(pm, 2);
+        *(Param **)vecPush(&pm->params) = ckParam(c, "self", mutc, line);
+        *(Param **)vecPush(&pm->params) = ckParam(c, "v", tp, line);
+        *(FuncDef **)vecPush(&c->chanDef->methods) = pm;
+
+        pm = ckMethod(c, c->chanDef, "recv", opto, line);
+        planSetChanProto(pm, 3);
+        *(Param **)vecPush(&pm->params) = ckParam(c, "self", mutc, line);
+        *(FuncDef **)vecPush(&c->chanDef->methods) = pm;
+
+        pm = ckMethod(c, c->chanDef, "tryRecv", opto, line);
+        planSetChanProto(pm, 4);
+        *(Param **)vecPush(&pm->params) = ckParam(c, "self", mutc, line);
+        *(FuncDef **)vecPush(&c->chanDef->methods) = pm;
+
+        pm = ckMethod(c, c->chanDef, "close", NULL, line);
+        planSetChanProto(pm, 5);
+        *(Param **)vecPush(&pm->params) = ckParam(c, "self", mutc, line);
+        *(FuncDef **)vecPush(&c->chanDef->methods) = pm;
+
+        pm = ckMethod(c, c->chanDef, "fd", ti64, line);
+        planSetChanProto(pm, 6);
+        *(Param **)vecPush(&pm->params) = ckParam(c, "self", ro, line);
+        *(FuncDef **)vecPush(&c->chanDef->methods) = pm;
+    }
+}
+
+/**
+ * @brief Build `task<elem>` for a `spawn` call.
+ *
+ * @param c     Checker.
+ * @param elem  The callee's return type; NULL means the call returns nothing and `unit` is used.
+ * @return      The interned `task<elem>`.
+ */
+Type *ckTaskType(Checker *c, Type *elem) {
+    if (!c->taskDef) return ttError(c->tt);
+    return ckInstance(c, c->taskDef, elem ? elem : c->tUnit);
+}
+
+/* -------------------------------------------------------- what may be sent ---- */
+
+#define CK_TRANSFER_DEPTH 8     /* structural recursion cap: a deeper type is refused, not overflowed */
+
+static bool ckTransferableAt(Checker *c, Type *t, int depth);
+
+/**
+ * @brief Tell whether every field of a struct instance may cross a thread boundary.
+ *
+ * Fields are read through the instance's substitution: `block<T>` is judged by its `T`, not by the
+ * parameter name in the declaration.
+ *
+ * @param c      Checker.
+ * @param sd     The struct.
+ * @param targs  The instance's type arguments, or NULL for a non-generic struct.
+ * @param depth  Recursion depth.
+ * @return       True when every field is transferable.
+ */
+static bool ckFieldsTransferable(Checker *c, StructDef *sd, Vec *targs, int depth) {
+    for (size_t i = 0; i < sd->fields.len; i++) {
+        FieldDef *fd = *(FieldDef **)vecAt(&sd->fields, i);
+        Type *ft = fd->type;
+        if (!ft) continue;
+        if (targs && sd->typeParams.len > 0)
+            ft = ttSubstitute(c->tt, ft, &sd->typeParams, targs);
+        if (!ckTransferableAt(c, ft, depth + 1)) return false;
+    }
+    return true;
+}
+
+/**
+ * @brief The structural rule behind `ckTransferable` (recursion with a cap).
+ *
+ * @param c      Checker.
+ * @param t      Type to judge.
+ * @param depth  Recursion depth.
+ * @return       True when a copy of a value of this type may cross a thread boundary.
+ */
+static bool ckTransferableAt(Checker *c, Type *t, int depth) {
+    if (!t) return true;
+    if (depth > CK_TRANSFER_DEPTH) return false;
+    switch (t->kind) {
+    /* Not decided here: a type parameter is judged once per instantiation, and the rules are
+     * re-checked at the annotation that names the concrete type. Being permissive now cannot make
+     * a concrete program unsound -- every concrete `chan<X>` is validated when it is written. */
+    case TY_UNRESOLVED:
+    case TY_PARAM:
+    case TY_ERROR:
+    case TY_ANY:
+    case TY_VOID:
+    case TY_BUILTIN:
+        return true;
+    case TY_REF:
+    case TY_FN:
+    case TY_DYN:
+        return false;
+    case TY_ARRAY:
+        return ckTransferableAt(c, t->inner, depth + 1);
+    case TY_ENUM: {
+        TypeDef *ed = t->edef;
+        if (!ed) return false;
+        for (size_t i = 0; i < ed->variants.len; i++) {
+            Variant *v = *(Variant **)vecAt(&ed->variants, i);
+            for (size_t k = 0; k < v->types.len; k++) {
+                Type *pt = *(Type **)vecAt(&v->types, k);
+                if (!pt) continue;
+                if (t->targs.len > 0)
+                    pt = ttSubstitute(c->tt, pt, &ed->typeParams, &t->targs);
+                if (!ckTransferableAt(c, pt, depth + 1)) return false;
+            }
+        }
+        return true;
+    }
+    case TY_STRUCT:
+    case TY_GENERIC: {
+        Type *g = t;
+        /* A view is a window into someone else's storage: the pointer would stay valid in the
+         * sender's arena and meaningless -- or worse, still writable -- in the receiver's. */
+        if (ttIsViewType(g)) return false;
+        StructDef *sd = g->sdef;
+        if (!sd) return false;
+        if (sd == c->taskDef) return false;      /* a handle names one nursery; it does not travel */
+        if (sd == c->chanDef) return true;       /* the one shareable handle: internally synchronized */
+        /* A coroutine handle (or a coroutine frame) is a resumable control flow; it has no meaning
+         * on another thread in v1. */
+        if (sd->name && strcmp(sd->name, "coroutine") == 0) return false;
+        if (planCoroOf(sd)) return false;
+        Vec *targs = g->targs.len > 0 ? &g->targs : NULL;
+        return ckFieldsTransferable(c, sd, targs, depth);
+    }
+    }
+    return false;
+}
+
+/**
+ * @brief Tell whether a value of this type can cross a thread boundary (R7).
+ *
+ * The rule is ownership, stated structurally: scalars and enums whose payloads are scalars are
+ * fine; arrays are judged by their element; a struct is judged field by field through its
+ * substitution; anything that *points* -- `ref`, a view, a function value, a dynamic value, a task
+ * handle, a coroutine -- is refused. A value the receiver can use without anything of the sender
+ * staying alive is exactly what this admits, and nothing else.
+ *
+ * @param c  Checker.
+ * @param t  The type to ask about.
+ * @return   true when a value of this type may be handed to another thread.
+ */
+bool ckTransferable(Checker *c, Type *t) {
+    return ckTransferableAt(c, t, 0);
+}
+
+/* ------------------------------------------------- written type annotations ---- */
+
+static void ckValidateTypeAt(Checker *c, Type *t, int line, int depth);
+
+/**
+ * @brief Recursive half of `ckValidateThreadType`.
+ *
+ * @param c      Checker.
+ * @param t      Type to walk.
+ * @param line   Source line for diagnostics.
+ * @param depth  Recursion depth.
+ */
+static void ckValidateTypeAt(Checker *c, Type *t, int line, int depth) {
+    if (!t || depth > CK_TRANSFER_DEPTH) return;
+    switch (t->kind) {
+    case TY_REF:
+        ckValidateTypeAt(c, t->inner, line, depth + 1);
+        return;
+    case TY_ARRAY:
+        ckValidateTypeAt(c, t->inner, line, depth + 1);
+        return;
+    case TY_FN:
+        for (size_t i = 0; i < t->params.len; i++)
+            ckValidateTypeAt(c, *(Type **)vecAt(&t->params, i), line, depth + 1);
+        ckValidateTypeAt(c, t->ret, line, depth + 1);
+        return;
+    case TY_STRUCT:
+    case TY_GENERIC: {
+        StructDef *sd = t->sdef;
+        if (sd == c->taskDef && c->nurseryDepth == 0) {
+            ckError(c, line,
+                    "A task handle names a running task inside one nursery block. Letting the type"
+                    " out -- a parameter, a return type, a field, a variable outside the block --"
+                    " would let code join it after the nursery has left, or leave with the task"
+                    " still running.",
+                    "task handle escapes its nursery");
+            return;
+        }
+        if (sd == c->chanDef && t->targs.len > 0) {
+            Type *elem = *(Type **)vecAt(&t->targs, 0);
+            if (!ckTransferable(c, elem)) {
+                ckError(c, line,
+                        "A value handed to another thread has to own everything it points at."
+                        " References and views point into the sender's frames, which the receiver"
+                        " cannot use -- and must not be able to write.",
+                        "`%s` cannot cross a channel", typeStr(c, elem));
+            }
+        }
+        for (size_t i = 0; i < t->targs.len; i++)
+            ckValidateTypeAt(c, *(Type **)vecAt(&t->targs, i), line, depth + 1);
+        return;
+    }
+    case TY_ENUM:
+        for (size_t i = 0; i < t->targs.len; i++)
+            ckValidateTypeAt(c, *(Type **)vecAt(&t->targs, i), line, depth + 1);
+        return;
+    /* kind-default: only REF/ARRAY (recurse through the pointee), FN (parameters and result) and
+     * the struct/enum shapes (handles, channel elements, type arguments) take part in the rules;
+     * every other kind is a plain value that carries no type argument a thread rule could read. */
+    default:
+        return;
+    }
+}
+
+/**
+ * @brief Validate a written type against the thread rules (R6/R7).
+ *
+ * Called wherever a written type is resolved -- a variable, a parameter, a return type, a global, a
+ * struct field, an expression that names a type -- so the rule is stated once instead of per
+ * syntax position, and so `let t: task<i64>` outside a nursery is refused for every spelling.
+ *
+ * @param c     Checker.
+ * @param t     The resolved type; NULL is ignored.
+ * @param line  Source line for the diagnostic.
+ */
+void ckValidateThreadType(Checker *c, Type *t, int line) {
+    if (!c->taskDef || !t || ttIsError(t)) return;
+    ckValidateTypeAt(c, t, line, 0);
+}
+
+/* -------------------------------------------------------------- the nursery ---- */
+
+/**
+ * @brief Check one `nursery { ... }` block.
+ *
+ * The block is a scope, not a statement with a value: every task spawned in it has finished when
+ * the block ends, and a task handle is only allowed to name a local of the block. Two early exits
+ * are refused for the same reason the `par` worker refuses them: leaving the block before the
+ * tasks are joined would leave threads running while their owner's frames disappear. v1 refuses
+ * them conservatively rather than cancelling (cancellation is a later milestone, and a trap is
+ * replayed at the nursery's exit, not in the middle).
+ *
+ * @param c  Checker.
+ * @param s  The `ST_NURSERY` statement.
+ */
+void ckCheckNursery(Checker *c, Stmt *s) {
+    if (!s->u.nursery_.body) return;
+    if (c->curParams && c->curParams->len > 0) {
+        ckError(c, s->line,
+                "A generic body is checked once per instantiation and the nursery's contents are"
+                " emitted per instance; the first version keeps threads out of generics, the same"
+                " way it keeps `par` out.",
+                "cannot use `nursery` inside a generic function");
+        return;
+    }
+    if (c->curFunc && planIsCoro(c->curFunc)) {
+        ckError(c, s->line,
+                "Joining the tasks in the nursery waits, and a coroutine body may not block the loop"
+                " it is driven by.",
+                "cannot use `nursery` inside a coroutine");
+        return;
+    }
+    int savedLoop = c->nurseryLoopDepth;
+    c->nurseryLoopDepth = 0;
+    c->nurseryDepth++;
+    checkStmt(c, s->u.nursery_.body);
+    c->nurseryDepth--;
+    c->nurseryLoopDepth = savedLoop;
+}

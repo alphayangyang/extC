@@ -1,0 +1,29 @@
+/* A channel of values: the producing task fills it, the parent drains it. The handle is the one
+   thing the two threads both name -- the channel object carries its own lock. */
+fn produce(out: mut ref chan<i64>, n: i64) effects Thread=0 {
+    var i: i64 = 0
+    while i < n {
+        out.send(i)
+        i = i + 1
+    }
+    out.close()
+}
+
+fn main() -> i32 {
+    var c: chan<i64> = chan<i64>::withCap(4)
+    var sum: i64 = 0
+    nursery {
+        let t = spawn produce(c, 10)
+        var i: i64 = 0
+        while i < 10 {
+            match c.recv() {
+                some(x) => sum = sum + x
+                none => trap("closed early")
+            }
+            i = i + 1
+        }
+        t.join()
+    }
+    if sum != 45 { trap("wrong sum") }
+    return 0
+}

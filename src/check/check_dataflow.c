@@ -601,6 +601,11 @@ static void dfStmt(Checker *c, Stmt *s, Facts *f, int depth) {
          * into the domain block like any other block. */
         dfBlock(c, s->u.domain_.body, f, depth);
         break;
+    case ST_NURSERY:
+        /* A store inside a nursery body is a store in this body: the tasks see the parent only
+         * through moves and readonly lends, which the thread rules check instead. */
+        dfBlock(c, s->u.nursery_.body, f, depth);
+        break;
     case ST_RETURN:
     case ST_BREAK:
     case ST_CONTINUE:

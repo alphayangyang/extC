@@ -1,0 +1,8 @@
+/* R6: a task handle names a task inside one nursery, so it may not outlive the block. */
+fn worker() -> i64 effects Thread=0 { return 0 }
+
+fn keep() -> task<i64> {
+    return spawn worker()
+}
+
+fn main() -> i32 { return 0 }

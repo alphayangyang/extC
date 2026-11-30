@@ -532,6 +532,7 @@ static void collectEmitted(CG *g, Module *m) {
         for (size_t j = 0; j < sd->methods.len; j++) {
             FuncDef *md = *(FuncDef **)vecAt(&sd->methods, j);
             if (planCoroProto(md)) continue;      /* emitted inline at the call site, not here */
+            if (planTaskProto(md) || planChanProto(md)) continue;   /* same: the thread runtime emits them */
             /* Reachability pruning: a method nobody calls is not emitted. The
              * checker already marks every call site with `planUsed`, so a small
              * program does not drag in the whole prelude and library. */
@@ -596,6 +597,7 @@ static void emitInstanceBodies(CG *g) {
         for (size_t j = 0; j < inst->sdef->methods.len; j++) {
             FuncDef *md = *(FuncDef **)vecAt(&inst->sdef->methods, j);
             if (planCoroProto(md)) continue;   /* emitted inline at the call site */
+            if (planTaskProto(md) || planChanProto(md)) continue;   /* inline in the thread runtime */
             if (!planUsed(md)) continue;      /* called methods only */
             if (md->owner && md->owner->typeParams.len > 0 &&
                 !planInstUsed(md, inst->name) && !planDynTable(md))

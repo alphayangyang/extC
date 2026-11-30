@@ -401,6 +401,20 @@ struct Expr {
      * Until then `arenaArg` holds the current block level, which is what the site
      * falls back to when the closure says there is no home arena. */
     bool      arenaArgPending;
+    /* `spawn f(x)`: start a **thread task** instead of calling `f` here. A flag on the
+     * ordinary call node rather than a new expression kind: the callee, the arguments
+     * and the checks that apply to a call are the same, and a new kind would have to be
+     * mirrored through every expression switch. The checker turns the node's type into
+     * `task<T>`, where `T` is the callee's return type.
+     *
+     * It lives **outside** the union on purpose. Several passes turn an existing node
+     * into a call by setting `kind` alone (a qualified name rewritten into its flat
+     * form, an associated function resolved into a plain call), and the union still
+     * still holds the shape of the kind the node was built as. A flag stored there would read those stale
+     * bytes as "yes, this is a spawn" -- which showed up as `spawn` diagnostics on
+     * ordinary calls. A field of its own starts out false and stays false unless the
+     * parser says otherwise. */
+    bool      isSpawn;
     /* Did this identifier come from rewriting a qualified name, `io::readLine` into
      * its flat form? The loader sets this flag on that path only, which is how the
      * checker tells "the user wrote a qualified name" apart from "the user forgot the
@@ -446,7 +460,7 @@ struct Expr {
                                              * the AST does not know the checker's types. */
         struct { const char *op; Expr *left, *right; } bin;
         struct { const char *op; Expr *operand; } un;
-        struct { Expr *callee; Vec args; } call;          /* args: Expr* */
+        struct { Expr *callee; Vec args; } call;                /* args: Expr* */
         struct { Expr *payload; const char *traitName; Type *payloadType; } dynv;  /* EX_DYN */
         /* `fn(params) -> ret [mut ref x, ...] { body }` (EX_LAMBDA). `captures` holds the
          * **written** entries only (the writable ones); the checker records what it actually
@@ -854,10 +868,15 @@ typedef enum {
     ST_DROP,                /* `drop x`: run `x`'s `@drop` hook **now** and mark the place dead. A
                              * statement, not an expression: it has no value, and a later use of `x`
                              * is a compile error rather than a second drop. */
-    ST_DOMAIN               /* `d.run { … }`: a **domain block**. A statement on purpose: the block
+    ST_DOMAIN,              /* `d.run { … }`: a **domain block**. A statement on purpose: the block
                              * is not a value and cannot be used as an expression, the expression
                              * walkers never have to see it, and the statement walkers handle its
                              * body the same way they handle any other block. */
+    ST_NURSERY              /* `nursery { … }`: the scope one or more **thread tasks** live in
+                             * (the concurrency design page in the docs repository). A statement, for the same
+                             * reason a domain block is one: it says where the tasks run and that
+                             * every one of them has finished before the block ends, so it has no
+                             * value. `spawn` is legal only inside one. */
 } StmtKind;
 
 /* One arm of a `match`: `circle => { ... }`.
@@ -947,6 +966,10 @@ struct Stmt {
         /* ST_DOMAIN: `callee` is the `d.run` that opened the block, `body` is the block itself.
          * Only a value of the language-level object `domain` may carry one (check_stmt.c). */
         struct { Expr *callee; Stmt *body; } domain_;
+        /* ST_NURSERY: the block itself. Unlike a domain, a nursery is not opened through an
+         * object method -- there is no receiver whose type could say "this is a scope", so the
+         * statement is the scope. */
+        struct { Stmt *body; } nursery_;
         struct { Vec stmts; } block;                      /* stmts: Stmt* */
         struct { Expr *scrutinee; Vec arms; } match;      /* arms: MatchArm* */
     } u;
@@ -1011,6 +1034,20 @@ StructDef *structDefNamedCopy(Arena *a, const StructDef *src, const char *name);
  * @return      The copy.
  */
 Param *paramWithType(Arena *a, const Param *src, Type *type);
+/**
+ * @brief Build a fresh parameter node.
+ *
+ * For declarations the compiler synthesizes rather than reads (the `task`/`chan` protocol
+ * methods): a node is built once, by a constructor, and never written again afterwards -- that is
+ * the same rule the parser and the desugarings follow.
+ *
+ * @param a     Arena to allocate from.
+ * @param name  Source name; also used as the emitted name.
+ * @param type  Parameter type.
+ * @param line  Line the parameter is attributed to.
+ * @return      The new parameter.
+ */
+Param *paramNew(Arena *a, const char *name, Type *type, int line);
 
 struct FieldDef {
     const char *name;

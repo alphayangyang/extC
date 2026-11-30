@@ -1,0 +1,14 @@
+/* R2: a mutable view may not be lent to a task -- two writers are exactly what the model
+   forbids. The same rule covers `mut ref`. */
+fn fill(out: mut slice<i64>) effects Thread=0 {
+    out[0] = 1
+}
+
+fn main() -> i32 {
+    var buf: mut slice<i64> = new i64[4]
+    nursery {
+        let t = spawn fill(buf)
+        t.join()
+    }
+    return 0
+}

@@ -1395,6 +1395,9 @@ static void genStmtInner(CG *g, Stmt *s) {
             }
             return;
         }
+        case ST_NURSERY:
+            ctxError(g->ctx, s->line, 1, NULL, "nursery blocks are checked but not yet generated: the thread runtime lands in M2");
+            return;
         case ST_DOMAIN: {
             /* `d.run { ... }`: the block ends by **running its tasks to completion** -- that is what
              * makes the block structured (nothing it started is still unfinished when it exits).

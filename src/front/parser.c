@@ -3286,6 +3286,20 @@ static Stmt *parseStmt(Parser *p) {
     }
     if (at(p, "match"))                return parseMatch(p);
 
+    /* `nursery { … }`: the scope a **thread task** lives in (`ST_NURSERY`). A **soft keyword**
+     * recognised by **shape** (the word, then `{` on the same line), the same rule `par` and
+     * `trap` follow: a variable named `nursery` keeps working, and a block cannot be mistaken
+     * for one unless it is written right after the word. */
+    if (at(p, "nursery") && pk(p, 1) && strcmp(pk(p, 1)->text, "{") == 0 &&
+        pk(p, 1)->line == t->line) {
+        Token *nk = take(p);
+        Stmt *body = parseBlock(p);
+        if (!body) return NULL;
+        Stmt *s = stmtNew(p->arena, ST_NURSERY, nk->line);
+        s->u.nursery_.body = body;
+        return s;
+    }
+
     if (at(p, "return")) {
         take(p);
         Stmt *s = stmtNew(p->arena, ST_RETURN, t->line);
@@ -5164,6 +5178,28 @@ static Expr *parseUnaryInner(Parser *p) {
      *
      * `ext` is not reserved anywhere else: `ext` on its own is a legal identifier, and a
      * name starting with `ext` (such as `extern!`) is a different token. */
+    /* `spawn f(x)`: start a **thread task** out of an ordinary call. A prefix form like `ext`, but
+     * a different scope: `ext` hands a coroutine to the enclosing **domain**, `spawn` hands a
+     * call to the enclosing **nursery**. The node stays an ordinary call with a flag, so the
+     * callee, the arguments and every existing call check apply unchanged; the checker turns its
+     * type into `task<T>` and enforces the nursery rule. */
+    /* The token after `spawn` must name the function, which also keeps an ordinary call to a
+     * function *called* `spawn` (stdlib/std/proc.extc starts a process with `spawn()`) parsing as
+     * a call: only `spawn <name> (` is the prefix form. */
+    if (at(p, "spawn") && pk(p, 1) && pk(p, 1)->kind == TK_IDENT) {
+        Token *kw = take(p);
+        Expr *inner = parseUnary(p);
+        if (!inner) return NULL;
+        if (inner->kind != EX_CALL) {
+            ctxError(p->ctx, kw->line, kw->col,
+                     "`spawn` runs one **call** on another thread, so what follows it is the call"
+                     " the task makes -- not an arbitrary expression.",
+                     "`spawn` takes a call");
+            return NULL;
+        }
+        inner->isSpawn = true;
+        return inner;
+    }
     if (at(p, "ext") && tokenStartsExpr(pk(p, 1))) {
         Token *kw = take(p);
         Expr *inner = parseUnary(p);

@@ -1,0 +1,12 @@
+/* R1: an extern declaration has to sign `Thread=0`. Without an effects clause the compiler
+   assumes the worst -- that the call touches state shared with other threads -- so a task
+   may not run it. */
+extern!("c") fn extc_spawn_probe() -> i64
+
+fn main() -> i32 {
+    nursery {
+        let t = spawn extc_spawn_probe()
+        t.join()
+    }
+    return 0
+}

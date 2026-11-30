@@ -1,0 +1,14 @@
+/* A task that returns nothing has type `task<unit>`, and a bare `spawn` statement is a task
+   whose handle the nursery still joins. */
+var hits: i64 = 0
+
+fn noop() effects Thread=0 {
+    return
+}
+
+fn main() -> i32 {
+    nursery {
+        spawn noop()
+    }
+    return 0
+}

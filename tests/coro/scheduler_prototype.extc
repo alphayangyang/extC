@@ -17,7 +17,7 @@
  * 判据（tests/coro/run.sh）：`t0=0,10,20 t1=0,11,22 sum0=30 sum1=33` */
 use std::io
 
-struct task {
+struct job {
     pc: i64
     n: i64
     sum: i64
@@ -26,7 +26,7 @@ struct task {
 
 /* 推进一个任务一步；返回这一步的值，-1 表示已结束。
  * 里面的 `new` 的 zone 由**调用链**决定（今天如此）—— 这就是要测的那件事 ✓ */
-fn step(t: mut ref task) -> i64 {
+fn step(t: mut ref job) -> i64 {
     if t.pc >= t.n { return -1 }
     var scratch: mut slice<i64> = new i64[4]
     scratch[0] = i64(t.pc) * t.step10
@@ -37,8 +37,8 @@ fn step(t: mut ref task) -> i64 {
 
 fn main() -> i32 {
     /* 两份帧：住在 main 的帧里（今天没有 spawn ⇒ 由写作者摆在这儿）✓ */
-    var t0: task = task { pc: 0, n: 3, sum: 0, step10: 10 }
-    var t1: task = task { pc: 0, n: 3, sum: 0, step10: 11 }
+    var t0: job = job { pc: 0, n: 3, sum: 0, step10: 10 }
+    var t1: job = job { pc: 0, n: 3, sum: 0, step10: 11 }
 
     io::cout << "t0="
     var a: i64 = step(ref t0)

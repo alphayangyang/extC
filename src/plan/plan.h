@@ -1883,6 +1883,21 @@ bool   planCoroNeedsZone(const FuncDef *f);
  */
 int planCoroProto(const FuncDef *f);
 /**
+ * @brief Get the protocol number of a synthesised `task` method (`join` is 1).
+ *
+ * @param f  The function to query.
+ * @return   The protocol number; 0 for an ordinary function.
+ */
+int planTaskProto(const FuncDef *f);
+/**
+ * @brief Get the protocol number of a synthesised `chan` method
+ *        (withCap/send/recv/tryRecv/close/fd are 1..6).
+ *
+ * @param f  The function to query.
+ * @return   The protocol number; 0 for an ordinary function.
+ */
+int planChanProto(const FuncDef *f);
+/**
  * @brief Tell whether a coroutine's frame is ever converted into a handle at an assignment.
  *
  * A boxed coroutine always gets a task, so it counts as needing a zone of its own; this fact is
@@ -2031,6 +2046,20 @@ void planSetCoroNeedsZone(FuncDef *f, bool v);
  * @param v  The protocol number: next/value/send on the frame are 1/2/5, and on the handle 3/4/6.
  */
 void planSetCoroProto(FuncDef *f, int v);
+/**
+ * @brief Record the protocol number of a synthesised `task` method.
+ *
+ * @param f  The synthesised protocol method.
+ * @param v  The protocol number: `join` is 1.
+ */
+void planSetTaskProto(FuncDef *f, int v);
+/**
+ * @brief Record the protocol number of a synthesised `chan` method.
+ *
+ * @param f  The synthesised protocol method.
+ * @param v  The protocol number: withCap/send/recv/tryRecv/close/fd are 1..6.
+ */
+void planSetChanProto(FuncDef *f, int v);
 /**
  * @brief Record whether a coroutine was ever boxed into a handle.
  *

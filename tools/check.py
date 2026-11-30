@@ -1914,6 +1914,14 @@ def build_items() -> list:
         ok_msg=ok_count_ok(" 项（等价 · 线程数无关 · 空区间 · 软关键字 · 标量捕获 · 二维折叠 · 归约路线 · 10 条反例）"),
         bad_msg="tests/par/run.sh", bad_dump=dump_fail(8)))
 
+    # ---- 任务并行：`nursery` / `spawn`（M1 只到检查器；发射在 M2）----
+    items.append(cmd(
+        "threads", "tests",
+        "任务并行（nursery + spawn + task<T> + chan<T>）的检查器：R0/R1/R2/R4/R6/R7/R8 逐条拒绝、正例通过、发射未落地时诚实报错",
+        ["./tests/threads/run.sh"], timeout=120,
+        ok_msg=ok_count_ok(" 项（3 正例 · 8 条规则反例 · 发射诚实性）"),
+        bad_msg="tests/threads/run.sh", bad_dump=dump_fail(8)))
+
     # ---- 元素链融合（第 2 层 S1）----
     items.append(cmd(
         "fuse", "tests",
@@ -2281,7 +2289,7 @@ CI = (
     # ---- 关键行为套件（语言 / 库 / ABI / 工具，自带期望输出）----
     "copy", "drop", "nocopy", "weak", "hashmap", "map", "json", "cabi", "cgen",
     "constgen", "tablelit", "generics", "extern", "ctor", "defaults", "iflet", "sugar",
-    "fuse", "par", "modules", "any", "impl", "genmatrix", "showcase", "dense",
+    "fuse", "par", "threads", "modules", "any", "impl", "genmatrix", "showcase", "dense",
     "b64", "linmap", "extpkg-chain", "extpkg-honest", "extpkg-keeper",
     "extpkg-system", "extbind", "cbindgen", "fs-shape", "argv", "voidret",
     "contract", "fs",

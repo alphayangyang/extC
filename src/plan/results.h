@@ -66,6 +66,12 @@ typedef struct {
     bool isCoro, coroNeedsZone, coroBoxed;
     Type *yieldType, *coroFrameType;
     int  coroProto;
+    /* The synthesised protocol number of a `task`/`chan` method (see `planTaskProto` /
+     * `planChanProto`): `join` on `task<T>` is 1; `withCap` / `send` / `recv` / `tryRecv` /
+     * `close` / `fd` on `chan<T>` are 1..6. Zero means an ordinary function. Code generation
+     * expands these inline (milestone M2), exactly like the coroutine protocol above. */
+    int  taskProto;
+    int  chanProto;
     /* identity */
     const char *instName;
     FuncDef    *tmpl;          /* instance -> template */

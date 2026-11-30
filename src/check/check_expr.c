@@ -83,8 +83,6 @@ const char *modulesMethodHint(const char *method) {
     return NULL;
 }
 
-
-
 /**
  * @brief Return the closed interval `[lo, hi]` that a **builtin integer** type covers.
  *
@@ -183,9 +181,32 @@ static bool isViewOfDecl(FuncDef *f) {
 static bool isI64Type(Type *t) {
     return t && t->kind == TY_BUILTIN && t->name && strcmp(t->name, "i64") == 0;
 }
-typedef struct { Vec names; const char *why; int depth; Checker *c; } ParQ;
+/* The walk context of the worker-body gate. `markTls` is what separates the two callers of the
+ * same walk: `par` marks every function on the chain as needing a thread-local arena, while a
+ * `spawn` target runs on a thread of its own (M2 gives it an arena per task) and must not be
+ * marked -- the marks are a plan fact about `parallel::run` workers only. */
+typedef struct { Vec names; const char *why; int depth; Checker *c; bool markTls; } ParQ;
 static bool parQHas(ParQ *q, const char *n);
+/**
+ * @brief May this declaration be called from a thread other than the one that owns the runtime?
+ *
+ * Two ways to earn it: sign `effects Thread=0`, or be an extC function whose body the walk
+ * reads (the body is the proof). A declaration that has **no body** -- `extern!`, `@builtin` --
+ * and no signed clause says nothing, and "nothing" is the worst case: it may touch state
+ * shared with other threads. Believing the silence is how a `.memFind` turns into a data race,
+ * so the silence is refused.
+ *
+ * @param g  The declaration to ask about.
+ * @return   True when the declaration promises, or its body proves, thread safety.
+ */
+static bool ckThreadSafeDecl(FuncDef *g) {
+    if (g->extThreadMask != 0) return false;
+    if (g->isExtern || g->isBuiltin || !g->body) return g->hasEffects;
+    return true;
+}
+static const char *parBodyProblemEx(Checker *c, FuncDef *f, int depth, bool markTls);
 static const char *parBodyProblem(Checker *c, FuncDef *f, int depth);
+const char *ckThreadSafeProblem(Checker *c, FuncDef *f, int depth);
 static bool parLocalStmt(void *ctx, Stmt *s);
 static bool parBodyExpr(void *ctx, Expr *e);
 static bool parBodyStmt(void *ctx, Stmt *s);
@@ -242,12 +263,12 @@ static bool parBodyExpr(void *ctx, Expr *e) {
         }
         if (!g) { if (!q->why) q->why = "it makes a call this check cannot resolve"; return false; }
         if (g->isExtern) {
-            if (g->extThreadMask != 0) {
+            if (!ckThreadSafeDecl(g)) {
                 if (!q->why) q->why = "it calls into shared runtime state (that declaration is not signed `Thread=0`)";
                 return false;
             }
         } else {
-            const char *sub = parBodyProblem(q->c, g, q->depth + 1);
+            const char *sub = parBodyProblemEx(q->c, g, q->depth + 1, q->markTls);
             if (sub) { if (!q->why) q->why = sub; return false; }
         }
     }
@@ -283,12 +304,12 @@ static bool parQHas(ParQ *q, const char *n) {
  * @return       NULL on success; otherwise one rejection reason (English, spliced into the diagnostic
  *               as is).
  */
-static const char *parBodyProblem(Checker *c, FuncDef *f, int depth) {
+static const char *parBodyProblemEx(Checker *c, FuncDef *f, int depth, bool markTls) {
     ParQ q;
     if (depth > PAR_DEPTH_LIMIT) return "the call chain is too deep to check (conservative refusal)";
     if (!f->body) return NULL;                       /* extern/builtin: governed by the rules at the call site */
     vecInit(&q.names, c->arena, sizeof(const char *));
-    q.why = NULL; q.depth = depth; q.c = c;
+    q.why = NULL; q.depth = depth; q.c = c; q.markTls = markTls;
     {
         AstVisit v = { NULL, parLocalStmt, &q };
         astWalkStmtChildren(f->body, &v);
@@ -300,8 +321,34 @@ static const char *parBodyProblem(Checker *c, FuncDef *f, int depth) {
         if (!astWalkStmtChildren(f->body, &v))
             return q.why ? q.why : "an unsupported construct";
     }
-    planSetParTlsArena(f, true);        /* every function on this chain: `new` goes to the thread-local arena */
+    if (markTls)
+        planSetParTlsArena(f, true);    /* every function on this chain: `new` goes to the thread-local arena */
     return NULL;
+}
+
+/**
+ * @brief The `par` entry point: same walk, and the chain is marked as using the thread-local arena.
+ */
+static const char *parBodyProblem(Checker *c, FuncDef *f, int depth) {
+    return parBodyProblemEx(c, f, depth, true);
+}
+
+/**
+ * @brief Ask whether a function body may run on another thread at all (R1/R4).
+ *
+ * This is the `par` rule read by the other caller: `spawn` hands a function to a thread of its own,
+ * so the body may touch only its own parameters and locals and may call only `Thread=0` externs or
+ * functions that pass the same gate. The walk is the same one `par` uses -- one rule, two callers --
+ * but it does **not** mark the chain for the thread-local arena: a spawned task (M2) gets an arena
+ * of its own, which is a different mechanism with a different lifetime.
+ *
+ * @param c      Checker.
+ * @param f      Function about to be spawned.
+ * @param depth  Recursion depth; 0 at the `spawn` site.
+ * @return       NULL when the body is safe to run elsewhere; otherwise the reason, in English.
+ */
+const char *ckThreadSafeProblem(Checker *c, FuncDef *f, int depth) {
+    return parBodyProblemEx(c, f, depth, false);
 }
 
 static bool exprHasCall(Checker *c, Expr *e);   /* defined at the end of this file */
@@ -2015,8 +2062,6 @@ static Type *checkArgBorrow(Checker *c, Expr **slot, Type *want) {
     return at;
 }
 
-
-
 /**
  * @brief The name of the method that lends a container as a view: `view` (read-only) or `viewMut`
  *        (writable), with the older `asSlice` / `asMutSlice` spelling still accepted.
@@ -2558,6 +2603,138 @@ static Type *checkFallback(Checker *c, Type *want, Expr *fb) {
 }
 
 /**
+ * @brief Tell whether a type is the handle of a channel (possibly behind one `ref`).
+ *
+ * A channel is the one type in the model that two threads may both name: the object behind the
+ * handle carries its own lock, and the handle itself is a plain pointer. So R2 -- "no mutable
+ * view crossed" -- does not apply to it; the method that writes through `mut ref chan<T>` writes
+ * into the synchronised object, not into the caller's storage. Everything else keeps the rule.
+ *
+ * @param c  Checker (owns the `chan` marker declaration).
+ * @param t  Type to test; NULL returns false.
+ * @return   True for `chan<T>` and for `ref chan<T>`.
+ */
+static bool ckChanHandle(Checker *c, Type *t) {
+    if (!t) return false;
+    if (t->kind == TY_REF) t = t->inner;
+    if (!t) return false;
+    if (t->kind != TY_STRUCT && t->kind != TY_GENERIC) return false;
+    return t->sdef == c->chanDef;
+}
+
+/**
+ * @brief Check `spawn f(args)`: the same call, on a thread of its own.
+ *
+ * The node *is* the call (`isSpawn` is a flag on it, not a new expression kind), so the callee,
+ * the arguments and every ordinary check still apply; what is added here are the rules that
+ * only exist because the call leaves the calling thread:
+ *
+ *   R0  `spawn` is legal only inside a `nursery { ... }` block -- that block is also what joins
+ *       every task in it, so the two lifetimes are the same one;
+ *   R1  the target is signed `effects Thread=0` (a declaration without an effects clause is
+ *       assumed to touch state shared with other threads, so it is refused);
+ *   R1/R4  the target's whole call chain passes the same walk `par` uses (`ckThreadSafeProblem`):
+ *       only its own parameters and locals, no module-level variables, no unsigned calls;
+ *   R2  a **mutable** view or reference may not be handed to a task -- two writers are exactly
+ *       what the model forbids. A readonly view is shared state by the contract, so it is fine;
+ *   R8  the result crosses back to the parent thread, so it has to be a type that can cross a
+ *       thread boundary (`ckTransferable`) -- in particular a task may not return a view.
+ *
+ * The ordinary call check runs in the middle (with the flag cleared) because R2 and R8 read the
+ * types it produces. `spawn` evaluates to `task<T>`, `T` being the call's `void` mapped to unit.
+ *
+ * @param c  Checker.
+ * @param e  The call node; `e->isSpawn` is true.
+ * @return   `task<T>`, or `ttError` after a diagnostic.
+ */
+static Type *ckSpawnCall(Checker *c, Expr *e) {
+    Expr *cal = e->u.call.callee;
+    if (c->nurseryDepth == 0) {
+        ckError(c, e->line,
+                "A task is started inside a `nursery { ... }` block, and that block is also where"
+                " every task started in it is joined -- the two lifetimes are the same one.",
+                "`spawn` is only legal inside a `nursery { ... }` block");
+        return ttError(c->tt);
+    }
+    if (!cal || cal->kind != EX_IDENT) {
+        ckError(c, e->line,
+                "A task runs one **top-level function** on another thread: there is no receiver"
+                " whose lifetime could be pinned to the task's.",
+                "`spawn` runs a top-level function, so what follows it is the function's name");
+        return ttError(c->tt);
+    }
+    /* The ordinary call check runs first: it resolves the callee through the loader naming
+     * (names are mangled, so that lookup is the one that agrees with what will be called) and it
+     * types the arguments, which R2 reads below. `inSpawnCall` is what tells the recursion inside
+     * to take the ordinary path -- the node itself is not written (the tree is frozen once the
+     * parser has built it). */
+    c->inSpawnCall++;
+    Type *rt = checkExprInner(c, e);
+    c->inSpawnCall--;
+    if (ttIsError(rt)) return rt;
+
+    /* The callee the plan resolved, not a second lookup by name: one resolution, one answer. */
+    FuncDef *f = planCallee(e);
+    if (!f) {
+        ckError(c, e->line,
+                "A task runs one **top-level function** on another thread, and the compiler has to"
+                " read that function's own `effects Thread=0` promise to know it may.",
+                "`spawn` needs a function whose promises the compiler can read");
+        return ttError(c->tt);
+    }
+    if (!ckThreadSafeDecl(f)) {
+        ckError(c, e->line,
+                "The body runs on another thread, so the declaration has to sign the promise"
+                " that it touches no state shared with other threads: `effects Thread=0`."
+                " A declaration without an effects clause is assumed to touch such state.",
+                "spawn target has thread effects");
+        return ttError(c->tt);
+    }
+    if (planIsCoro(f)) {
+        ckError(c, e->line,
+                "A coroutine is driven by the loop that owns its frames, and a task is driven"
+                " by another OS thread; v1 keeps the two apart rather than inventing a second"
+                " scheduler per thread.",
+                "cannot spawn a coroutine");
+        return ttError(c->tt);
+    }
+    const char *why = ckThreadSafeProblem(c, f, 0);
+    if (why) {
+        ckError(c, e->line,
+                "A task body may touch only its own parameters and locals -- not a module-level"
+                " variable, and not a call that is not itself signed `Thread=0`.",
+                "this function cannot run on a task: %s", why);
+        return ttError(c->tt);
+    }
+    for (size_t i = 0; i < e->u.call.args.len; i++) {
+        Expr *a = *(Expr **)vecAt(&e->u.call.args, i);
+        if (!a || !a->type) continue;
+        Type *at = a->type;
+        bool mutView = ((ttIsViewType(at) && at->mut) || (at->kind == TY_REF && at->mut)) &&
+                       !ckChanHandle(c, at);
+        if (mutView) {
+            ckError(c, a->line,
+                    "The task would write through a view into the caller's storage while the caller"
+                    " keeps using it, and two writers are what the model forbids. Lend a readonly"
+                    " view, or send the value through a channel.",
+                    "cannot lend a mutable view to a task");
+            return ttError(c->tt);
+        }
+    }
+    /* The result comes back across the thread boundary, so the same ownership rule applies to it
+     * (a view would name storage that lives in the task's arena). */
+    if (rt && rt->kind != TY_VOID && !ckTransferable(c, rt)) {
+        ckError(c, e->line,
+                "The result crosses back to the parent thread, so it has to own everything it points"
+                " at. A reference or a view would name storage the task's arena owns and the parent"
+                " cannot use.",
+                "`%s` cannot cross a thread", typeStr(c, rt));
+        return ttError(c->tt);
+    }
+    return ckTaskType(c, (rt && rt->kind != TY_VOID) ? rt : NULL);
+}
+
+/**
  * @brief Check an expression and return its type: the recursive core of the checker.
  *
  * `checkExpr` wraps it with the bookkeeping every subexpression needs. Some nodes are rewritten **in place**
@@ -2567,8 +2744,6 @@ static Type *checkFallback(Checker *c, Type *want, Expr *fb) {
  * @param e  Expression node; must not be NULL.
  * @return   The expression type; the error type after a diagnostic.
  */
-
-
 static Type *checkExprInner(Checker *c, Expr *e) {
     TypeTable *tt = c->tt;
 
@@ -4385,6 +4560,9 @@ static Type *checkExprInner(Checker *c, Expr *e) {
 
 
         case EX_CALL: {
+            /* `spawn f(x)`: still a call, but on another thread. The rules that need no argument
+             * types are answered first; R2/R8 read the types the ordinary check produces. */
+            if (e->isSpawn && !c->inSpawnCall) return ckSpawnCall(c, e);
             /* The return type the context expects applies to the inference of **this** call only: it is cleared
              * before the arguments are entered, otherwise `g` in `f(g(x))` would wrongly pick up `f`'s return
              * type. */
@@ -5940,6 +6118,7 @@ static bool stmtMayPrint(Checker *c, Stmt *s) {
                            stmtMayPrint(c, s->u.ifs.thenBody) || stmtMayPrint(c, s->u.ifs.elseBody);
     /* `d.run { … }`: the receiver is an expression, the block is a body -- walk both. */
     case ST_DOMAIN: return exprMayPrint(c, s->u.domain_.callee) || stmtMayPrint(c, s->u.domain_.body);
+    case ST_NURSERY: return stmtMayPrint(c, s->u.nursery_.body);
     case ST_WHILE:  return exprMayPrint(c, s->u.whiles.cond) || stmtMayPrint(c, s->u.whiles.body);
     case ST_BLOCK:
         for (size_t i = 0; i < s->u.block.stmts.len; i++)

@@ -1,0 +1,5 @@
+/* R7: a value that crosses a channel has to own everything it points at. */
+fn main() -> i32 {
+    var c: chan<ref i64> = chan<ref i64>::withCap(4)
+    return 0
+}

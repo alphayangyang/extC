@@ -1330,6 +1330,9 @@ static void rwStmt(Loader *L, ModUnit *self, Stmt *s) {
         rwExpr(L, self, s->u.domain_.callee);
         rwStmt(L, self, s->u.domain_.body);
         break;
+    case ST_NURSERY:  /* `nursery { ... }`: a block with its own join point -- body only. */
+        rwStmt(L, self, s->u.nursery_.body);
+        break;
     case ST_VAR:
         if (s->u.var.ann) rwType(L, self, s->u.var.ann);
         rwExpr(L, self, s->u.var.init);

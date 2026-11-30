@@ -904,6 +904,7 @@ static void parScanStmt(ParLower *w, Stmt *s) {
     case ST_RETURN:
     case ST_YIELD:
     case ST_DOMAIN:
+    case ST_NURSERY:
         parFail(w, s->line,
                 "A worker takes exactly the slots it is handed; leaving the loop early would"
                 " let the join see a different iteration set.",
@@ -4616,7 +4617,10 @@ void checkStmt(Checker *c, Stmt *s) {
             /* `coroutine<T>` is a return type rather than storage; `let c = counter(n)` is the
              * "coroutine values have names" form (its type is the frame). */
             if (ttIsError(s->u.var.ann)) s->u.var.ann = NULL;
-
+            /* A written type also answers a thread question: a `task<T>` may only name a value
+             * inside the nursery the task belongs to (R6), and a `chan<X>` element has to be
+             * sendable (R7). Stated at resolution so every annotation position gets it once. */
+            ckValidateThreadType(c, s->u.var.ann, s->line);
             /* A handle has no meaningful zero value (an empty frame, a broken task): an
              * uninitialized `coroutine<T>` is an error. */
             /* No initializer means zero initialization, and the parser guarantees an annotation is
@@ -5515,9 +5519,13 @@ void checkStmt(Checker *c, Stmt *s) {
              * "released every round" from "kept across rounds". */
             const int enclosingLoop = c->loopBodyDepth;
             c->loopBodyDepth = (int)c->scopes.len + 1;
+            /* A loop opened inside a nursery keeps `break`/`continue` legal: they do not leave
+             * the block. The counter is reset by the nursery itself, so only loops opened while
+             * it is raised count. */
+            c->nurseryLoopDepth++;
             checkBlockBody(c, s->u.whiles.body);
-            c->loopBodyDepth = enclosingLoop;
-            c->narrow.len = mark;
+            c->nurseryLoopDepth--;
+            c->loopBodyDepth = enclosingLoop;            c->narrow.len = mark;
             return;
         }
 
@@ -5680,8 +5688,18 @@ void checkStmt(Checker *c, Stmt *s) {
             return;
         }
         case ST_RETURN: {
-            Type *want = c->curFunc ? c->curFunc->ret : NULL;
-            if (!s->u.ret.value) {
+            /* Leaving a nursery through `return` would run the function's epilogue -- and leave
+             * the block -- before the tasks it started have been joined. v1 refuses it instead of
+             * cancelling (cancellation is a later milestone). */
+            if (c->nurseryDepth > 0) {
+                ckError(c, s->line,
+                        "Every task started in a `nursery` block is joined when the block ends."
+                        " A `return` would leave before that, with threads still running and"
+                        " their owner's frames gone.",
+                        "cannot leave a nursery early");
+                return;
+            }
+            Type *want = c->curFunc ? c->curFunc->ret : NULL;            if (!s->u.ret.value) {
                 /* A coroutine ends by running out or by a bare `return`, both meaning "no more values",
                  * i.e. the state machine's completed state (code generation stores a sentinel).
                  * `return e` is still an error in a coroutine: handing out a value goes through
@@ -5810,8 +5828,17 @@ void checkStmt(Checker *c, Stmt *s) {
 
         case ST_BREAK:
         case ST_CONTINUE:
+            /* A loop opened **inside** the nursery is fine (depth > 0); one outside it would make
+             * this statement jump out of the block before the tasks have been joined. */
+            if (c->nurseryDepth > 0 && c->nurseryLoopDepth == 0) {
+                ckError(c, s->line,
+                        "Every task started in a `nursery` block is joined when the block ends."
+                        " This loop is outside the nursery, so the jump would leave the block with"
+                        " those tasks still running.",
+                        "cannot leave a nursery early");
+                return;
+            }
             return;
-
         case ST_MATCH: {
             /* The value of `match e { variant => ... }` is the exhaustiveness check: with `if`/`else`
              * the else branch has to be handled by hand and a variant added later silently falls into
@@ -5836,8 +5863,15 @@ void checkStmt(Checker *c, Stmt *s) {
             return;
         }
 
-        case ST_DOMAIN: {
-            /* The tail block of `d.run { ... }` is a **domain block**: "where the concurrency in here
+        case ST_NURSERY:
+            /* The thread scope is its own statement kind rather than a domain block: the body is
+             * checked with `nurseryDepth` raised, which is what makes `spawn` legal inside and
+             * illegal everywhere else. Everything else -- the early-exit rules, the diagnostics --
+             * lives in `ckCheckNursery` so the statement switch stays a dispatch table. */
+            ckCheckNursery(c, s);
+            return;
+
+        case ST_DOMAIN: {            /* The tail block of `d.run { ... }` is a **domain block**: "where the concurrency in here
              * runs, and it all has to finish before this block ends". Which callees may take a tail block
              * is decided by **type** (the language-level object `domain`), not by a name or an
              * annotation: an annotation cannot be verified, and a name special case silently breaks on a

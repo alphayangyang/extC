@@ -939,7 +939,9 @@ static void collectOwSites(Stmt *s, Vec *out) {
         return;
     /* `d.run { ... }`: the receiver is an expression and the block is a body -- collect both, the
      * same shape as `ST_IF`. */
-    case ST_DOMAIN: collectOwCallsExpr(s->u.domain_.callee, out); collectOwSites(s->u.domain_.body, out); return;    case ST_BLOCK:
+    case ST_DOMAIN: collectOwCallsExpr(s->u.domain_.callee, out); collectOwSites(s->u.domain_.body, out); return;
+    case ST_NURSERY: collectOwSites(s->u.nursery_.body, out); return;
+    case ST_BLOCK:
         for (size_t i = 0; i < s->u.block.stmts.len; i++)
             collectOwSites(*(Stmt **)vecAt(&s->u.block.stmts, i), out);
         return;
@@ -1092,6 +1094,7 @@ static void collectOwCallsStmt(Stmt *s, Vec *out) {
     case ST_RETURN: collectOwCallsExpr(s->u.ret.value, out); return;
     case ST_DOMAIN: collectOwCallsExpr(s->u.domain_.callee, out);
                     collectOwCallsStmt(s->u.domain_.body, out); return;
+    case ST_NURSERY: collectOwCallsStmt(s->u.nursery_.body, out); return;
     case ST_IF:     collectOwCallsExpr(s->u.ifs.cond, out);
                     collectOwCallsStmt(s->u.ifs.thenBody, out); collectOwCallsStmt(s->u.ifs.elseBody, out); return;
     case ST_WHILE:  collectOwCallsExpr(s->u.whiles.cond, out); collectOwCallsStmt(s->u.whiles.body, out); return;
@@ -1215,6 +1218,8 @@ int blkMaxLevel(Stmt *s) {
      * which takes one arena level; the count has to include that level, or `__extc_a[maxLv + 1]`
      * is too small for the `&__extc_a[k+1]` the body uses. */
     case ST_DOMAIN: return 1 + blkMaxOfBlock(s->u.domain_.body);
+    /* A nursery opens a block for the same reason: its body is emitted one arena level down. */
+    case ST_NURSERY: return 1 + blkMaxOfBlock(s->u.nursery_.body);
     case ST_MATCH: {
         int m = 0;
         for (size_t i = 0; i < s->u.match.arms.len; i++) {

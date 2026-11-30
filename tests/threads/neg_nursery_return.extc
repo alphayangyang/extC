@@ -1,0 +1,10 @@
+/* v1: the nursery joins every task at its exit, so nothing may leave the block early. */
+fn worker() -> i64 effects Thread=0 { return 0 }
+
+fn main() -> i32 {
+    nursery {
+        let t = spawn worker()
+        return 0
+    }
+    return 0
+}

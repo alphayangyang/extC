@@ -905,6 +905,7 @@ static bool visitExprList(const AstVisit *v, Vec *xs) {
     case ST_DROP:   return visitExpr(v, s->u.drop_.target);
     /* `d.run { … }`: the block is the domain's body, so both children are walked. */
     case ST_DOMAIN: return visitExpr(v, s->u.domain_.callee) && visitStmt(v, s->u.domain_.body);
+    case ST_NURSERY: return visitStmt(v, s->u.nursery_.body);
     case ST_EXPR:   return visitExpr(v, s->u.expr.expr);
     case ST_IF:     return visitExpr(v, s->u.ifs.cond) &&
                            visitStmt(v, s->u.ifs.thenBody) && visitStmt(v, s->u.ifs.elseBody);
@@ -951,5 +952,23 @@ Param *paramWithType(Arena *a, const Param *src, Type *type) {
     Param *out = arenaAllocZero(a, sizeof *out);
     *out = *src;
     out->type = type;
+    return out;
+}
+
+/**
+ * @brief Build a fresh parameter node.
+ *
+ * @param a     Arena to allocate from.
+ * @param name  Source name; also used as the emitted name.
+ * @param type  Parameter type.
+ * @param line  Line the parameter is attributed to.
+ * @return      The new parameter.
+ */
+Param *paramNew(Arena *a, const char *name, Type *type, int line) {
+    Param *out = arenaAllocZero(a, sizeof *out);
+    out->name = name;
+    out->cname = name;
+    out->type = type;
+    out->line = line;
     return out;
 }

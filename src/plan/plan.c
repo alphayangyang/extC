@@ -78,6 +78,9 @@
 #define AN_EFF_STATE             66
 #define AN_EFF_COMPLETE          67
 #define AN_EFF_UNKNOWN           68
+/* Task/chan protocol methods (M1): numbers are per kind, so `task` and `chan` both start at 1. */
+#define PLAN_TASK_PROTO          69
+#define PLAN_CHAN_PROTO          70
 #define PLAN_IS_EXT_TARGET       57
 #define PLAN_IS_PAR_WORKER       58
 #define AN_ADDR_MASK             59
@@ -369,6 +372,36 @@ void planSetCoroProto(FuncDef *f, int v) {
     NodeResults *s = resultsAs(f, true, RKIND_FUNC, __LINE__);
     if (s->coroProto != v) resultsNoteMutation();
     s->coroProto = v; resultsSetBit(s, PLAN_CORO_PROTO);
+}
+
+/**
+ * @brief Record the protocol number of a synthesised `task` method.
+ *
+ * `task<T>` is a marker type; its one method `join` is expanded inline by code generation.
+ * The number says which method it is, so a marker whose spelling changes cannot silently
+ * become another operation.
+ *
+ * @param f  The synthesised protocol method.
+ * @param v  The protocol number: `join` is 1.
+ */
+void planSetTaskProto(FuncDef *f, int v) {
+    if (!f) return;
+    NodeResults *s = resultsAs(f, true, RKIND_FUNC, __LINE__);
+    if (s->taskProto != v) resultsNoteMutation();
+    s->taskProto = v; resultsSetBit(s, PLAN_TASK_PROTO);
+}
+
+/**
+ * @brief Record the protocol number of a synthesised `chan` method.
+ *
+ * @param f  The synthesised protocol method.
+ * @param v  The protocol number: withCap/send/recv/tryRecv/close/fd are 1..6.
+ */
+void planSetChanProto(FuncDef *f, int v) {
+    if (!f) return;
+    NodeResults *s = resultsAs(f, true, RKIND_FUNC, __LINE__);
+    if (s->chanProto != v) resultsNoteMutation();
+    s->chanProto = v; resultsSetBit(s, PLAN_CHAN_PROTO);
 }
 
 /**
@@ -2337,6 +2370,26 @@ bool planCoroNeedsZone(const FuncDef *f) {
 int planCoroProto(const FuncDef *f) {
     NodeResults *s = resultsAs(f, false, RKIND_FUNC, __LINE__);
     return s && resultsBit(s, PLAN_CORO_PROTO) ? s->coroProto : 0;
+}
+/**
+ * @brief Get the protocol number of a synthesised `task` method.
+ *
+ * @param f  The function to query.
+ * @return   The protocol number; 0 for an ordinary function.
+ */
+int planTaskProto(const FuncDef *f) {
+    NodeResults *s = resultsAs(f, false, RKIND_FUNC, __LINE__);
+    return s && resultsBit(s, PLAN_TASK_PROTO) ? s->taskProto : 0;
+}
+/**
+ * @brief Get the protocol number of a synthesised `chan` method.
+ *
+ * @param f  The function to query.
+ * @return   The protocol number; 0 for an ordinary function.
+ */
+int planChanProto(const FuncDef *f) {
+    NodeResults *s = resultsAs(f, false, RKIND_FUNC, __LINE__);
+    return s && resultsBit(s, PLAN_CHAN_PROTO) ? s->chanProto : 0;
 }
 /**
  * @brief Tell whether a coroutine's frame is ever converted into a handle at an assignment.

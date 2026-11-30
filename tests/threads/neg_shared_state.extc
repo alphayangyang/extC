@@ -1,0 +1,14 @@
+/* R1/R4: a task body may not touch a module-level variable, directly or through a call. */
+var counter: i64 = 0
+
+fn bump() effects Thread=0 {
+    counter = counter + 1
+}
+
+fn main() -> i32 {
+    nursery {
+        let t = spawn bump()
+        t.join()
+    }
+    return 0
+}

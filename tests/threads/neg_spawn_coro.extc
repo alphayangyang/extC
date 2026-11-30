@@ -1,0 +1,14 @@
+/* R8: a coroutine is driven by the loop that owns its frames; a task is driven by an OS
+   thread. v1 keeps the two apart instead of inventing a scheduler per thread. */
+fn echo() -> coroutine<i64> {
+    let x: i64 = yield i64(1)
+    if x < 0 { trap("negative") }
+}
+
+fn main() -> i32 {
+    nursery {
+        let t = spawn echo()
+        t.join()
+    }
+    return 0
+}

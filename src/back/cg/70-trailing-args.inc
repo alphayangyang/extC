@@ -938,6 +938,12 @@ static const char *exIdent(CG *g, Expr *e) {
  * @return   The call expression; `"0"` when no callee was resolved or the shape is unsupported.
  */
 static const char *exCall(CG *g, Expr *e) {
+    /* `spawn f(args)`: the checker accepts it (M1) but the thread runtime is M2's work, so say so
+     * instead of emitting a lie. */
+    if (e->isSpawn) {
+        ctxError(g->ctx, e->line, 1, NULL, "spawn is checked but not yet generated: the thread runtime lands in M2");
+        return "0";
+    }
     /* `domain::single()`: build a domain (an opaque pointer). Recognized by the **node marker** the
      * checker stamps on it. */
     if (planDomNew(e)) { g->needDomain = true; return "extc_dom_new()"; }

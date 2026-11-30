@@ -111,7 +111,20 @@ void resolveSignature(Checker *c, FuncDef *f) {
     }
     if (f->ret) f->ret = ttResolve(c->tt, c->ctx, f->ret, f->line, params);
     if (f->ret && ttIs(f->ret, "void")) f->ret = NULL;
-    c->ctx = savedCtx;
+    /* The thread rules are part of resolving a written type, and this is where a signature's
+     * types are resolved: a `task<T>` that names a parameter or a result would outlive the
+     * nursery that owns it (R6), and a `chan<X>` element type has to be sendable (R7).
+     *
+     * Skipped for the protocol methods synthesized by `ckThreadsSetup`/`coroSetup`: their
+     * parameters *are* the markers, and they exist exactly to give those types their
+     * operations -- validating them would refuse the compiler's own protocol. The guard is the
+     * plan number, not a name: a synthesized method has one, a declared one cannot. */
+    if (planTaskProto(f) == 0 && planChanProto(f) == 0) {
+        for (size_t i = 0; i < f->params.len; i++)
+            ckValidateThreadType(c, (*(Param **)vecAt(&f->params, i))->type,
+                                 (*(Param **)vecAt(&f->params, i))->line);
+        ckValidateThreadType(c, f->ret, f->line);
+    }    c->ctx = savedCtx;
     c->tt->curModName = savedModName;
 }
 
@@ -2259,6 +2272,11 @@ static void collectLoopSites(Stmt *s, int loopId, int *nextLoop, Vec *sites) {
          * passed straight through and only the body is walked. */
         collectLoopSites(s->u.domain_.body, loopId, nextLoop, sites);
         return;
+    case ST_NURSERY:
+        /* A nursery is not a loop either: its body is ordinary code and the enclosing loop id
+         * is passed straight through, exactly as a domain block does. */
+        collectLoopSites(s->u.nursery_.body, loopId, nextLoop, sites);
+        return;
     case ST_WHILE: {
         Stmt *b = s->u.whiles.body;
         if (!b) return;
@@ -2590,6 +2608,11 @@ static bool markNamesInStmt(Checker *c, FuncDef *f, Stmt *s) {
         /* The receiver (`d.run`) is a domain object, not a name that escapes; the block's
          * body is ordinary code and gets exactly the treatment a block gets. */
         grew |= markNamesInStmt(c, f, s->u.domain_.body);
+        return grew;
+    case ST_NURSERY:
+        /* A nursery has no receiver of its own; the body is ordinary code and gets exactly the
+         * treatment a block gets. */
+        grew |= markNamesInStmt(c, f, s->u.nursery_.body);
         return grew;
     case ST_IF:
         /* Names in the condition do not count as escaping. Adding them unconditionally
@@ -3349,6 +3372,11 @@ static void collectEffectsStmt(Checker *c, FuncDef *f, Stmt *s, Vec *fresh) {
     case ST_DOMAIN:
         /* The receiver is a domain object; the body is ordinary code. */
         collectEffectsStmt(c, f, s->u.domain_.body, fresh);
+        return;
+    case ST_NURSERY:
+        /* The body is ordinary code: effects listed inside a task would otherwise be invisible
+         * to the caller, so the walk is the same one a block gets. */
+        collectEffectsStmt(c, f, s->u.nursery_.body, fresh);
         return;
     case ST_IF:
         collectEffectsExpr(c, f, s->u.ifs.cond);
@@ -4811,6 +4839,7 @@ static void obligStmt(Checker *c, Stmt *s, Vec *obs) {
     }
     case ST_DOMAIN: obligExpr(c, s->u.domain_.callee, obs, false);
                     obligStmt(c, s->u.domain_.body, obs); return;
+    case ST_NURSERY: obligStmt(c, s->u.nursery_.body, obs); return;
     case ST_IF:    obligExpr(c, s->u.ifs.cond, obs, false);
                    obligStmt(c, s->u.ifs.thenBody, obs);
                    obligStmt(c, s->u.ifs.elseBody, obs); return;
@@ -5104,6 +5133,10 @@ static void checkFunc(Checker *c, FuncDef *f) {
     /* The coroutine protocols (`next`/`value`/`send`) have no body: they are checked inline at
      * their call sites. Checking one here walked a null body. */
     if (planCoroProto(f)) return;
+    /* Same for the task/channel protocols synthesized by `ckThreadsSetup`: `t.join()`,
+     * `c.send(v)`, ... are ordinary method calls as far as resolution is concerned, and what
+     * there is to check about them is the substituted signature at the call site. */
+    if (planTaskProto(f) || planChanProto(f)) return;
     /* More parameters than the effect summary has bits would silently lose the high ones. That is
      * exactly the failure mode seen before: the same store shape with 4 parameters was rejected while its
      * 40-parameter twin was accepted, because parameter 40's `addrMask` bit fell off the end of a
@@ -5553,7 +5586,9 @@ static void checkGlobals(Checker *c) {
 
         if (g->ann) g->ann = ttResolve(c->tt, c->ctx, g->ann, g->line, NULL);
         if (ttIsError(g->ann)) g->ann = NULL;
-
+        /* A module-level variable is shared with every task in the program: the thread rules
+         * read a written type here like anywhere else. */
+        ckValidateThreadType(c, g->ann, g->line);
         if (!g->init) {
             /* Zero initialization: C clears static storage duration on its own, which is
              * what an uninitialized global means. A type containing a reference has no zero
@@ -6604,6 +6639,9 @@ static bool rcScanStmt(void *ctx, Stmt *s) {
         break;
     case ST_DOMAIN:
         sc->bad = true;                       /* scheduling domain: concurrency / interleaving */
+        break;
+    case ST_NURSERY:
+        sc->bad = true;                       /* tasks run interleaved with this body */
         break;
     default:
         break;
@@ -9123,6 +9161,11 @@ bool checkModule(Ctx *ctx, Arena *arena, TypeTable *tt, Module *m) {
     for (size_t i = 0; i < m->types.len; i++)
         ttFromName(tt, (*(TypeDef **)vecAt(&m->types, i))->name);
 
+    /* The thread primitives decode by name, once, here: `task<T>` and `chan<T>` are prelude
+     * markers whose methods the checker synthesizes (see check_threads.c). Doing it after the
+     * interning loop is what makes `ttFromName` resolve both markers; doing it before any body is
+     * checked is what makes a call site find the methods. */
+    ckThreadsSetup(&c);
     /* Attach every `impl` block to its target type.
      *
      * This has to happen before signatures are resolved, because the attachment makes the
@@ -9427,7 +9470,10 @@ bool checkModule(Ctx *ctx, Arena *arena, TypeTable *tt, Module *m) {
         for (size_t j = 0; j < sd->fields.len; j++) {
             FieldDef *fd = *(FieldDef **)vecAt(&sd->fields, j);
             fd->type = ttResolve(tt, ctx, fd->type, fd->line, &sd->typeParams);
-        }
+            /* A `task<T>` field would hold a handle after its nursery is gone; a `chan<X>`
+             * field is allowed (a handle may be stored) but its element type still has to be
+             * sendable. */
+            ckValidateThreadType(&c, fd->type, fd->line);        }
         for (size_t j = 0; j < sd->methods.len; j++)
             resolveSignature(&c, *(FuncDef **)vecAt(&sd->methods, j));
     }
@@ -11202,6 +11248,11 @@ bool stmtMakesPool(Stmt *s, bool descendBlocks) {
         if (!descendBlocks) return false;
         return exprMakesPool(s->u.domain_.callee, descendBlocks) ||
                stmtMakesPool(s->u.domain_.body, descendBlocks);
+    case ST_NURSERY:
+        /* A nursery is a place of its own, exactly like a block: what happens inside is that
+         * block's business, and the transitive question walks in. */
+        if (!descendBlocks) return false;
+        return stmtMakesPool(s->u.nursery_.body, descendBlocks);
     case ST_WHILE:  return exprMakesPool(s->u.whiles.cond, descendBlocks) ||
                            stmtMakesPool(s->u.whiles.body, descendBlocks);
     case ST_RETURN: return exprMakesPool(s->u.ret.value, descendBlocks);

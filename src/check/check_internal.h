@@ -706,7 +706,27 @@ typedef struct Checker {
     StructDef *sliceDef;/* declaration of `slice<T>` from the prelude, which is the view
                          * protocol */
     Type *tSliceU8;     /* type of a string literal: `slice<u8>` */
-} Checker;
+    /* ---- tasks / channels (generic concurrency; the design page in the docs ----
+     * The two marker types are declared in the prelude; the methods that make them usable
+     * (`join`, `send`, ...) are synthesised once per program by `ckThreadsSetup`, the same way
+     * the coroutine protocol is. `nurseryDepth` is the scoping rule for `spawn`: a task is
+     * created, joined and forgotten inside one nursery block, so the depth being zero is what
+     * makes `spawn` illegal and what makes a `task<T>` handle in an annotation an escape. */
+    StructDef *taskDef;         /* prelude `task<T>` */
+    StructDef *chanDef;         /* prelude `chan<T>` */
+    Type      *tUnit;           /* prelude `unit`: the element of a `task` whose call returns void */
+    int        nurseryDepth;    /* > 0 inside a `nursery { ... }` body */
+
+    /* `break`/`continue` reach for the nearest **enclosing** loop, so the only way they could
+     * leave a nursery is by binding to a loop outside it. Tracking the loop depth since the
+     * nursery opened is what tells the two cases apart: at depth 0, such a statement would jump
+     * out of the block while the tasks it started are still running. */
+    int        nurseryLoopDepth;
+    /* Set while `ckSpawnCall` runs the ordinary call check underneath the `spawn` prefix. The
+     * call node carries the flag permanently -- the parser builds the tree that way and the tree
+     * is frozen after that -- so the checker records "the spawn check is in progress" here
+     * instead of writing the node. */
+    int        inSpawnCall;} Checker;
 
 /* One reference rule deferred to instantiation. */
 typedef struct {
@@ -3103,5 +3123,50 @@ bool calleeCreatesPool (FuncDef *f);
 bool borrowDepthOf(Checker *c, Expr *e, int *out);
 /** @brief Does any part of this value borrow storage? `out` gets the deepest borrowed depth. */
 bool borrowDepthAnywhere(Checker *c, Expr *e, int *out);
+
+/* ---------------------------------------------------------------- tasks and channels ----
+ *
+ * The checker half of the concurrency design: what a thread may touch, what may cross a channel, and
+ * where a task handle is allowed to live. Code generation lands in M2; these predicates are what
+ * the syntax and the rules are checked against until then.
+ */
+
+/** @brief Synthesise the `task`/`chan` method sets once per program (no-op when already done). */
+void ckThreadsSetup(Checker *c);
+/**
+ * @brief Build `task<elem>` for a `spawn` call whose body returns `elem`.
+ *
+ * @param c     Checker.
+ * @param elem  Element type; NULL means the call returns nothing, and `unit` is used.
+ * @return      The interned `task<elem>` instance.
+ */
+Type *ckTaskType(Checker *c, Type *elem);
+/**
+ * @brief Check a `nursery { ... }` statement: the body's scoping, and the early-exit rules.
+ *
+ * @param c  Checker.
+ * @param s  The `ST_NURSERY` statement.
+ */
+void ckCheckNursery(Checker *c, Stmt *s);
+/**
+ * @brief Validate a type annotation against the thread rules (R6/R7/R8).
+ *
+ * A `task<T>` may only name a value inside a nursery (R6), and a `chan<X>` element type must be
+ * something that can be moved between threads (R7). Called wherever a written type is resolved,
+ * so the rule is stated once instead of per syntax position.
+ *
+ * @param c     Checker.
+ * @param t     The resolved type; NULL is ignored.
+ * @param line  Source line for the diagnostic.
+ */
+void ckValidateThreadType(Checker *c, Type *t, int line);
+/**
+ * @brief Tell whether a value of this type can cross a thread boundary (R7).
+ *
+ * @param c  Checker.
+ * @param t  The type to ask about.
+ * @return   true when a copy of a value of this type can be handed to another thread.
+ */
+bool ckTransferable(Checker *c, Type *t);
 
 #endif /* EXTC_CHECK_INTERNAL_H */

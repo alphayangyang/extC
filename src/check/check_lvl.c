@@ -760,6 +760,9 @@ static void lvlStmt(Checker *c, Stmt *s, LvlFacts *f, int lvl) {
     case ST_DOMAIN:
         lvlBlockStmt(c, s->u.domain_.body, f, lvl + 1);
         break;
+    case ST_NURSERY:
+        lvlBlockStmt(c, s->u.nursery_.body, f, lvl + 1);
+        break;
     case ST_RETURN:
     case ST_BREAK:
     case ST_CONTINUE:

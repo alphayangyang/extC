@@ -1,0 +1,19 @@
+/* Two tasks started in one nursery, each joined by name, the results added up. */
+fn twice(x: i64) -> i64 effects Thread=0 {
+    return x * 2
+}
+
+fn plus(x: i64) -> i64 effects Thread=0 {
+    return x + 1
+}
+
+fn main() -> i32 {
+    var total: i64 = 0
+    nursery {
+        let a: task<i64> = spawn twice(20)
+        let b = spawn plus(1)
+        total = a.join() + b.join()
+    }
+    if total != 42 { trap("wrong total") }
+    return 0
+}
