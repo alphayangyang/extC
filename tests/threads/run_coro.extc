@@ -1,0 +1,26 @@
+// 任务里驱动协程：协程帧表、任务表与地方表都是线程本地的，任务有自己的 loop。
+// 两个函数都有函数体，所以走查会进到函数体里判断（不需要 effects 行）。
+// 期望 stdout：10（0+1+2+3+4）
+fn count(n: i64) -> coroutine<i64> {
+    var i: i64 = 0
+    while i < n {
+        yield i
+        i = i + 1
+    }
+    return
+}
+
+fn drain(n: i64) -> i64 {
+    var s: i64 = 0
+    for v in count(n) { s = s + v }
+    return s
+}
+
+fn main() -> i32 {
+    nursery {
+        let t = spawn drain(5)
+        let x: i64 = t.join()
+        println(x)
+    }
+    return 0
+}

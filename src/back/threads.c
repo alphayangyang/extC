@@ -60,6 +60,18 @@ void threadEmitRuntime(Arena *a, Buf *out, int needCout) {
         "#define EXTC_THR_STACK (512 * 1024)\n"
         "#endif\n"
         "\n"
+        "/* The per-thread tables a task may have filled (places, `dyn` slots, coroutine frames)\n"
+        " * live in the thread-local state of the runtime that owns them, and are emitted only when\n"
+        " * the program uses that runtime. Declared weak so this text compiles without them; a\n"
+        " * missing definition reads as a null pointer, which is exactly 'that runtime is not\n"
+        " * here'. */\n"
+        "#if defined(__GNUC__)\n"
+        "extern void extc_place_threadFree(void) __attribute__((weak));\n"
+        "extern void extc_dyn_threadFree(void) __attribute__((weak));\n"
+        "extern void extc_task_threadFree(void) __attribute__((weak));\n"
+        "#endif\n"
+        "\n");
+    bufPuts(out,
         "typedef struct ExtcThread {\n"
         "    pthread_t th;\n"
         "    void *(*fn)(void *);\n"
@@ -67,6 +79,7 @@ void threadEmitRuntime(Arena *a, Buf *out, int needCout) {
         "    void *ret;             /* return buffer, retsz bytes, or NULL when the task returns nothing */\n"
         "    int64_t retsz;\n"
         "    int started;           /* 0 when pthread_create failed and the body ran inline */\n"
+        "    int inlined;           /* the body ran on its caller's thread: do not free that thread's tables */\n"
         "    int joined;\n"
         "    int trapped;\n"
         "    jmp_buf jb;            /* the landing pad of a trap inside the task */\n"
@@ -104,7 +117,8 @@ void threadEmitRuntime(Arena *a, Buf *out, int needCout) {
         "    src->top = NULL;\n"
         "    if (src->spare) { if (!dst->spare) dst->spare = src->spare; else free(src->spare); src->spare = NULL; }\n"
         "}\n"
-        "\n"
+        "\n");
+    bufPuts(out,
         "/* The thread entry: owns the arena, installs the trap hook, and turns a trap back into\n"
         " * data instead of letting it kill the process. The hook and the TLS pointer are put back\n"
         " * on the way out, so an inline task (a thread that could not be started) leaves its\n"
@@ -122,7 +136,14 @@ void threadEmitRuntime(Arena *a, Buf *out, int needCout) {
         "        t->trapped = 1;\n"
         "    }\n"
         "    extc_thrDie = savedDie;\n"
-        "    extc_thrSelf = savedSelf;\n");
+        "    extc_thrSelf = savedSelf;\n"
+        "    /* A thread that really was a thread gives back the tables it filled. An inline task\n"
+        "     * must not: those tables belong to the thread it borrowed. */\n"
+        "    if (!t->inlined) {\n"
+        "        if (extc_place_threadFree) extc_place_threadFree();\n"
+        "        if (extc_dyn_threadFree) extc_dyn_threadFree();\n"
+        "        if (extc_task_threadFree) extc_task_threadFree();\n"
+        "    }\n");
     if (needCout)
         bufPuts(out,
         "    /* A task's share of the buffered console output goes out before its thread ends:\n"
@@ -160,7 +181,7 @@ void threadEmitRuntime(Arena *a, Buf *out, int needCout) {
         "        if (pthread_create(&th, &at, extc_thrMain, t) == 0) { t->th = th; t->started = 1; }\n"
         "        (void)pthread_attr_destroy(&at);\n"
         "    }\n"
-        "    if (!t->started) (void)extc_thrMain(t);\n"
+        "    if (!t->started) { t->inlined = 1; (void)extc_thrMain(t); }\n"
         "    return t;\n"
         "}\n"
         "\n"

@@ -3310,6 +3310,17 @@ bool requireMutable(Checker *c, Expr *e, int line, const char *what) {
         }
     }
     Sym *root = placeRoot(c, e);
+    /* R3: a value lent to a nursery is frozen for as long as that block runs, so a write
+     * through the binding the task reads is refused here -- before the `let`/`const` reasons,
+     * because those would send the reader looking at the declaration instead of the task. */
+    if (root && root->lentLine) {
+        ckError(c, line,
+                "A value lent to a nursery stays frozen until that block ends: the task on the"
+                " other thread reads the same bytes. End the nursery, or hand the task its own"
+                " copy.",
+                "cannot %s through `%s`: it is lent to a nursery", what, root->name);
+        return true;
+    }
     /* Whether a view's elements can be written depends on whether the view's type carries
      * `mut`. This closes the hole of passing a view by value: in
      * `fn f(v: slice<i32>) { v[0] = 1 }` the parameter is a copy, but the elements belong to

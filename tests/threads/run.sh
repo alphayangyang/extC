@@ -83,6 +83,7 @@ run_trap() {
 accept pos_two_tasks      # 两个任务、各自 join、结果相加
 accept pos_chan           # 通道：任务里 send、父线程 recv
 accept pos_void_task      # 无返回值的任务、裸 spawn 语句
+accept pos_lend_after     # R3 随块结束：nursery 退出后同一片存储又能写了
 
 # ---- ② 拒绝：每条规则一个 ----------------
 reject neg_outside          '`spawn` is only legal inside a `nursery { ... }` block'
@@ -95,11 +96,15 @@ reject neg_spawn_coro       'cannot spawn a coroutine'
 reject neg_nursery_return   'cannot leave a nursery early'
 reject neg_pool_target      'a task cannot make a place of its own yet'
 reject neg_task_result_ref  'cannot come back from a task'
-reject neg_spawn_coro_make  'it creates a coroutine'
+# 协程创建在任务里合法（M3：帧表/任务表/地方表都按线程分开），所以没有对应的反例；
+# 被调函数有函数体时走查会进到它体内（没有 effects 行也一样）。
+reject neg_lend_frozen      'it is lent to a nursery'
+reject neg_lend_nested      'it is lent to a nursery'          # 内层结束不解冻外层的借出
 
 # ---- ③ 真跑：发射与运行时 ----------------
 run      run_slice      tests/threads/run_slice.extc      "15"
 run      run_many       tests/threads/run_many.extc       "20100"
+run      run_coro       tests/threads/run_coro.extc       "10"   # 任务里驱动协程：表是线程本地的
 run      run_order      tests/threads/run_order.extc      "$(printf '3000000\n2000000\n1000000')"
 run_trap run_trap       tests/threads/run_trap.extc       "trap: boom happened"
 

@@ -200,10 +200,12 @@ static bool parQHas(ParQ *q, const char *n);
  * @return   True when the declaration promises, or its body proves, thread safety.
  */
 static bool ckThreadSafeDecl(FuncDef *g) {
-    /* The synthesised task/channel protocol methods are the sanctioned way for a task to touch
-     * shared state: a channel object carries its own lock, and joining only blocks. They carry no
-     * effects clause of their own, so without this line they would look like Thread=1. */
-    if (planTaskProto(g) || planChanProto(g)) return true;
+    /* The synthesised protocol methods are the sanctioned way for a task to touch shared state:
+     * a channel object carries its own lock, and joining only blocks. They carry no effects
+     * clause of their own, so without this line they would look like Thread=1. The coroutine
+     * handle protocol (`next`/`value`/`send`) belongs here too: the frame table and the task
+     * registry behind a coroutine are thread-local, so driving one is the thread's own business. */
+    if (planTaskProto(g) || planChanProto(g) || planCoroProto(g)) return true;
     if (g->extThreadMask != 0) return false;
     if (g->isExtern || g->isBuiltin || !g->body) return g->hasEffects;
     return true;
@@ -274,18 +276,9 @@ static bool parBodyExpr(void *ctx, Expr *e) {
             return false;
         }
         if (!g->isExtern) {
-            /* Creating a coroutine is decided by its **return type**, which needs no body walk,
-             * and it is process-wide state (the frame table and the driver's task registry): no
-             * worker and no task may do it. Asking here is what keeps the rule independent of
-             * which of the two bodies is walked first. */
-            /* planIsCoro() also covers the case where the checker already replaced the declared
-             * `coroutine<A,B>` result with the frame type it synthesised. */
-            if (planIsCoro(g) ||
-                (g->ret && (isProtoType(g->ret, "coroutine", 1) ||
-                            (g->ret->sdef && g->ret->name && strcmp(g->ret->name, "coroutine") == 0)))) {
-                if (!q->why) q->why = "it creates a coroutine (the coroutine frame and task tables are process-wide)";
-                return false;
-            }
+            /* A coroutine created on a task is fine: the frame table, the task registry and the
+             * place table behind them are thread-local, so the task's coroutines are its own.
+             * (A `par` worker cannot get here at all -- it may not call a function.) */
             const char *sub = parBodyProblemEx(q->c, g, q->depth + 1, q->markTls);
             if (sub) { if (!q->why) q->why = sub; return false; }
         }
@@ -2752,8 +2745,18 @@ static Type *ckSpawnCall(Checker *c, Expr *e) {
         Expr *a = *(Expr **)vecAt(&e->u.call.args, i);
         if (!a || !a->type) continue;
         Type *at = a->type;
-        bool mutView = ((ttIsViewType(at) && at->mut) || (at->kind == TY_REF && at->mut)) &&
+        Type *pt = (i < f->params.len) ? (*(Param **)vecAt(&f->params, i))->type : NULL;
+        /* R2 is about what the **callee promises**, so the parameter type decides: a read-only
+         * parameter (`slice<T>`, `ref T`) lends a read, and a mutable view handed to it is fine
+         * because the callee cannot write through it either. Without a parameter type (a
+         * generic instantiation that did not settle) the argument's own type is the answer. */
+        /* A channel handle is the one thing two threads may both hold; the object carries its own
+         * lock, so `mut ref chan<T>` is a handle to share, not a view to lend. */
+        bool mutParam = pt && !ckChanHandle(c, pt) &&
+                        ((ttIsViewType(pt) && pt->mut) || (pt->kind == TY_REF && pt->mut));
+        bool mutArg = ((ttIsViewType(at) && at->mut) || (at->kind == TY_REF && at->mut)) &&
                        !ckChanHandle(c, at);
+        bool mutView = pt ? mutParam : mutArg;
         if (mutView) {
             ckError(c, a->line,
                     "The task would write through a view into the caller's storage while the caller"
@@ -2762,6 +2765,9 @@ static Type *ckSpawnCall(Checker *c, Expr *e) {
                     "cannot lend a mutable view to a task");
             return ttError(c->tt);
         }
+        /* R3: from here to the end of the nursery the parent may read `a`'s storage but not
+         * write, grow, move or drop it -- the task on the other thread reads the same bytes. */
+        ckLendArg(c, a, pt, e->line);
     }
     /* The result comes back across the thread boundary, so the same ownership rule applies to it
      * (a view would name storage that lives in the task's arena). */

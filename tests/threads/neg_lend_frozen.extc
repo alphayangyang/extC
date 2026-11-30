@@ -1,0 +1,18 @@
+/* R3: a value lent to a task is frozen until the nursery ends -- the parent may read it, but
+   the task on the other thread is reading the same bytes, so a write here is refused. */
+fn sum(v: slice<i64>) -> i64 effects Thread=0 {
+    var s: i64 = 0
+    for i in 0..v.len { s = s + v[i] }
+    return s
+}
+
+fn main() -> i32 {
+    var b: mut slice<i64> = new i64[8]
+    nursery {
+        let t = spawn sum(b[0..4])
+        b[0] = 1
+        let x: i64 = t.join()
+        println(x)
+    }
+    return 0
+}

@@ -453,6 +453,44 @@ void ckValidateThreadType(Checker *c, Type *t, int line) {
 
 /* -------------------------------------------------------------- the nursery ---- */
 
+/** @brief The lend stack is a stack: a nursery records its mark and unwinds to it. */
+size_t ckLendMark(Checker *c) { return c->lendRestore.len; }
+
+/**
+ * @brief Freeze the bindings a read-only lent value is rooted at (R3).
+ *
+ * The root is found with the same walk the write checks use (`placeRoot`), so "the binding the
+ * argument came from" means one thing in both places. A view built inside a call (`v.view()`),
+ * or one over storage no binding names, has no root and freezes nothing: the root-based rule
+ * cannot see it, which is the documented limit of a syntactic freeze.
+ *
+ * @param c      Checker.
+ * @param arg    Argument expression, already checked.
+ * @param ptype  Callee parameter type; NULL falls back to the argument's own type.
+ * @param line   Line of the `spawn`.
+ */
+void ckLendArg(Checker *c, Expr *arg, Type *ptype, int line) {
+    if (!arg) return;
+    Type *t = ptype ? ptype : arg->type;
+    if (!t) return;
+    bool ro = (ttIsViewType(t) && !t->mut) || (t->kind == TY_REF && !t->mut);
+    if (!ro) return;
+    Sym *root = placeRoot(c, arg);
+    if (!root) return;
+    CkLend *l = (CkLend *)vecPush(&c->lendRestore);
+    l->root = root;
+    l->prevLine = root->lentLine;
+    root->lentLine = line;
+}
+
+/** @brief Pop the lends recorded inside this nursery, restoring the previous freeze state. */
+void ckLendUnwind(Checker *c, size_t mark) {
+    while (c->lendRestore.len > mark) {
+        CkLend *l = (CkLend *)vecAt(&c->lendRestore, c->lendRestore.len - 1);
+        l->root->lentLine = l->prevLine;
+        c->lendRestore.len--;
+    }
+}
 /**
  * @brief Check one `nursery { ... }` block.
  *
@@ -488,9 +526,14 @@ void ckCheckNursery(Checker *c, Stmt *s) {
     /* The nursery's close merges each task's arena into the frame's home arena, so the frame
      * needs one: this is what makes `__extc_home` exist in the generated function. */
     planSetUsesHome(c->curFunc, true);
+    /* R3: a read-only value handed to a task stays frozen until this block ends. The mark is
+     * taken before the body, so every lend recorded while checking it is undone on the way
+     * out -- including the ones a nested nursery already undid inside. */
+    size_t lends = ckLendMark(c);
     c->nurseryDepth++;
     checkStmt(c, s->u.nursery_.body);
     c->nurseryDepth--;
+    ckLendUnwind(c, lends);
     c->nurseryLoopDepth = savedLoop;
 }
 

@@ -5632,6 +5632,13 @@ void checkStmt(Checker *c, Stmt *s) {
                         tgt->u.ident.name);
                 return;
             }
+            if (sym->lentLine) {
+                ckError(c, s->line,
+                        "a task was given a read-only view of this value and reads it until the"
+                        " nursery block ends; dropping it now would free the bytes under the task.",
+                        "cannot drop `%s`: it is lent to a nursery", tgt->u.ident.name);
+                return;
+            }
             if (sym->droppedLine) {
                 ckError(c, s->line,
                         "the hook already ran for this place; a plain assignment gives it a new"

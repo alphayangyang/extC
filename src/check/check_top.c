@@ -9053,6 +9053,7 @@ bool checkModule(Ctx *ctx, Arena *arena, TypeTable *tt, Module *m) {
     vecInit(&c.lvlRejects, arena, sizeof(void *));
     vecInit(&c.pendingRefStores, arena, sizeof(void *));   /* deferred `(*cur).f = v` verdicts */
     vecInit(&c.borrowSettled, arena, sizeof(void *));      /* borrow results whose storage moved */
+    vecInit(&c.lendRestore, arena, sizeof(CkLend));        /* values lent to the nursery being checked */
     vecInit(&c.cycleMerges, arena, sizeof(void *));        /* regions merged as candidates for writes that may close a cycle */
     vecInit(&c.callChecks, arena, sizeof(void *));   /* deferred call sites */
     vecInit(&c.narrowMarks, arena, sizeof(size_t));

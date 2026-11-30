@@ -259,7 +259,16 @@ typedef struct Sym {
     /* The module this binding belongs to; set for globals, NULL for locals. Name
      * resolution uses it to reject an unqualified reference to another module's name. */
     const char *modName;
+    /* Line of the `spawn` that lent this value to a nursery, or 0 while it is not lent. While
+     * nonzero the binding is **frozen** (R3): the parent may read it, but not write, grow, move
+     * or drop it, because a task on the other thread reads the same bytes. The nursery exit
+     * restores the value that was in force before, so nested nurseries unwind in order. */
+    int         lentLine;
 } Sym;
+
+/* One lent binding. The nursery's exit writes `prevLine` back, which keeps a nested nursery
+ * from unfreezing a value an enclosing one still holds. */
+typedef struct { Sym *root; int prevLine; } CkLend;
 
 /* Pins the binding a name resolved to onto the AST node that used it.
  *
@@ -525,6 +534,7 @@ typedef struct Checker {
     /* Borrow results whose storage reached a depth (see `BorrowSettled`): a view-returning call
      * keeps that answer even when re-deriving it from the argument's records would answer higher. */
     Vec        borrowSettled;  /* BorrowSettled* */
+    Vec        lendRestore;    /* CkLend*: values lent to the nursery being checked (R3) */
     /* Memo table of the borrow-depth walk. Keyed by (expression, hop count, phase) and
      * reset by bumping `bmemoGen`: the walk is pure within one top-level query, so the
      * entries do not have to be cleared. Grows by doubling and is never shrunk. */
@@ -3170,5 +3180,36 @@ void ckValidateThreadType(Checker *c, Type *t, int line);
 bool ckTransferable(Checker *c, Type *t);
 /** @brief Whether a task's result may cross back to its parent thread (views allowed). */
 bool ckTaskResult(Checker *c, Type *t);
+/**
+ * @brief The lend stack's current length: the mark a nursery unwinds to when its block ends.
+ *
+ * @param c  Checker.
+ * @return   Number of lends recorded so far.
+ */
+size_t ckLendMark(Checker *c);
+/**
+ * @brief Freeze one `spawn` argument for the lifetime of the enclosing nursery (R3).
+ *
+ * Only a read-only view or a read-only reference is lent; a mutable one was already rejected
+ * (R2). The bindings the argument's expression is rooted at become frozen until the nursery
+ * block ends, which the write checks consult through `Sym.lentLine`.
+ *
+ * Read-only-ness is read off the **parameter** type, not the argument's: the promise is the
+ * callee's (`ref T`, `slice<T>`), while the caller passes a plain place (`s`, `b[0..4]`) whose
+ * own type says nothing about how the callee will use it.
+ *
+ * @param c      Checker.
+ * @param arg    The argument expression, already checked.
+ * @param ptype  The callee's parameter type; NULL falls back to the argument's type.
+ * @param line   Line of the `spawn`, for diagnostics.
+ */
+void ckLendArg(Checker *c, Expr *arg, Type *ptype, int line);
+/**
+ * @brief Undo every lend recorded after `mark` (called when a nursery block ends).
+ *
+ * @param c     Checker.
+ * @param mark  Value returned by `ckLendMark` before the body was checked.
+ */
+void ckLendUnwind(Checker *c, size_t mark);
 
 #endif /* EXTC_CHECK_INTERNAL_H */

@@ -1,0 +1,19 @@
+/* R3 ends with the block: once the nursery has joined its tasks, the storage is the parent's
+   again and writing it is fine. */
+fn sum(v: slice<i64>) -> i64 effects Thread=0 {
+    var s: i64 = 0
+    for i in 0..v.len { s = s + v[i] }
+    return s
+}
+
+fn main() -> i32 {
+    var b: mut slice<i64> = new i64[8]
+    nursery {
+        let t = spawn sum(b[0..4])
+        let x: i64 = t.join()
+        println(x)
+    }
+    b[0] = 7
+    println(b[0])
+    return 0
+}
