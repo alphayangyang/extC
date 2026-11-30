@@ -1,6 +1,6 @@
 # Gate budget
 
-Status: current · measured 2026-11-30 · version 0.0.1-alpha
+Status: current · measured 2026-12-01 · version 0.0.1-alpha
 
 A gate earns its place by changing a decision: it turns "this might be broken" into a verdict before
 a commit, a push or a release. It stops earning it when the same verdict is cheaper to obtain, when
@@ -17,19 +17,20 @@ claiming that a gate or a tier got cheaper. Per-item times: `./check.sh --list` 
 | Clock | Command | Budget | Must catch |
 |---|---|---|---|
 | edit loop | `make -j"$(nproc)"` + `./check.sh smoke` | ≈21 s | build errors, warnings, crashes and wrong verdicts on the high-signal smoke set |
-| commit | `./check.sh` (default = `precommit`) | ≈2.5 min | everything a commit can break, except minute-scale deep dives and frozen snapshots |
+| commit | `./check.sh` (default = `precommit`) | ≈2.5 min | everything a commit can break, except minute-scale deep dives and frozen snapshots — including data races in the thread runtime (`gate-tsan`) |
 | push | `./check.sh nobench` | ≈2.5 min | the same, plus the corpus perturbation run |
 | daily / weekly | `./check.sh nightly` | ≈4.5 min | the whole-suite assert run, `lvl-witness`, the reclaim ledger |
 | release / codegen | `./check.sh all`, `./check.sh ratchet` | 15+ min | ASan/UBSan corpus, benchmarks, frozen-artifact drift |
 
-Measured 2026-11-30, after the tier split:
+Measured 2026-11-30, after the tier split; the `precommit` row re-measured 2026-12-01 with the
+thread suite and `gate-tsan` added:
 
 | Command | Wall | Result |
 |---|---|---|
 | `./check.sh smoke` | 21 s | 16 pass / 0 fail |
 | `./tests/run.sh` | 108 s | 380 / 0 |
 | `./tests/run.sh` with `EXTC_DBG=1` | 108 s | 380 / 0, no `[assert]`/`[fallback]` hit |
-| `./check.sh` (precommit) | 155 s | 159 pass / 2 skip / 0 fail, 161 items |
+| `./check.sh` (precommit) | 168 s | 161 pass / 2 skip / 0 fail, 163 items |
 | `./check.sh ci` | 113 s | 98 / 0 |
 | `./check.sh nobench` | 157 s | 160 pass / 2 skip / 0 fail |
 | `./check.sh nightly` | 255 s | 163 pass / 2 skip / 0 fail |
@@ -74,6 +75,14 @@ The gate set is **frozen until the next minor release (0.0.2)**: no new gate, no
 meta-gate, unless it replaces one. The bandwidth goes back to the language, the standard library and
 the paper.
 
+One exception is recorded: `gate-tsan` (2026-12-01), added as milestone M6 of the approved
+concurrency plan. It runs the runnable `tests/threads` fixtures under ThreadSanitizer and requires
+zero reports; it costs 0.8 s, owns an injection self-test (a hand-written racing program must be
+reported, so a toolchain that silently stops instrumenting turns the gate red instead of green), and
+is wired into `precommit`, `nobench` and `nightly`. It is deliberately not in `ci`: TSan aborts with
+`unexpected memory mapping` on containers with high ASLR entropy, which is the runner's property,
+not the code's.
+
 ## Audit
 
 Gates are audited by their failure history, not by counting them. Once a quarter (next: at 0.0.2),
@@ -95,3 +104,5 @@ documentation bug, fixed like any other.
   sample is not automated yet.
 * The full `tests-assert` run is nightly-only; the nodepth subset is the always-on sliver.
 * 29 baselines / 2,651 lines remain; the cap is a number to shrink, not to grow.
+* `gate-tsan` covers the thread fixtures only; the reclaim and coroutine runtimes are exercised under
+  TSan indirectly (whatever the fixtures happen to use), not by a corpus of their own.

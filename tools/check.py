@@ -2012,6 +2012,19 @@ def build_items() -> list:
         "攻击库：通过的必须是 BASELINE 里那几条（并行编译，结果集与串行逐字节一致 ⇒ 没放松）",
         fn_attacks))
 
+    # 线程运行时在 TSan 下零报告。为什么单独一条：R0–R8 只看得见检查器能看见的形状，
+    # 看不见运行期（join 时 arena 链交接、通道队列与 eventfd 计数、线程本地表）。竞争只在
+    # 某个交错下出现，单线程用例永远绿的 ⇒ 唯一可执行的判据是把真用例放进插桩构建跑。
+    # 成本 < 1s（14 个用例并行，一次插桩编译各约 0.2s），所以进 precommit；不进 CI：
+    # TSan 在高 ASLR 熵的容器里会 FATAL（unexpected memory mapping），那是环境，不是代码。
+    items.append(cmd(
+        "gate-tsan", "gate",
+        "闸门·线程安全：线程用例在 ThreadSanitizer 下零报告（注入自测：合成竞争必须被报出）",
+        sh("python3 tools/gate_tsan.py"), timeout=300,
+        ok_msg=ok_first(r"^\[tsan\] ok："),
+        bad_msg="tools/gate_tsan.py（线程用例出现 TSan 报告，或工具链没在插桩）",
+        bad_dump=dump_fail(14)))
+
     # ================= 基准（quick 跳过；显示项不计数）=================
     items.append(cmd(
         "gate-checkc", "bench",
