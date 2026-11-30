@@ -1,0 +1,12 @@
+/* A lambda carries the enclosing frame; a task block may not take one. */
+fn main() -> i32 {
+    let base: i64 = 2
+    nursery {
+        let t = spawn {
+            let f = fn(x: i64) -> i64 { return x + base }
+            println(f(1))
+        }
+        t.join()
+    }
+    return 0
+}

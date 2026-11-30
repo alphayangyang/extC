@@ -1,0 +1,26 @@
+/* Two block tasks hand their results back over a channel: a block task's type is `task<unit>`,
+   so the value travels the way it does between two named task functions. */
+fn main() -> i32 {
+    var jobs: chan<i64> = chan<i64>::withCap(4)
+    nursery {
+        let a = spawn {
+            jobs.send(3)
+        }
+        let b = spawn {
+            jobs.send(4)
+        }
+        a.join()
+        b.join()
+    }
+    var sum: i64 = 0
+    match jobs.tryRecv() {
+        some(v) => sum = sum + v
+        none => trap("missing first message")
+    }
+    match jobs.tryRecv() {
+        some(v) => sum = sum + v
+        none => trap("missing second message")
+    }
+    println(sum)
+    return 0
+}

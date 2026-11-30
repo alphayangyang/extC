@@ -1,0 +1,12 @@
+/* R4 for a block: it captures values, never the module-level storage. */
+var counter: i64 = 0
+
+fn main() -> i32 {
+    nursery {
+        let t = spawn {
+            counter = counter + 1
+        }
+        t.join()
+    }
+    return 0
+}

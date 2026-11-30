@@ -1,0 +1,11 @@
+/* R2 for a block: a captured mutable view is a mutable view handed to a task. */
+fn main() -> i32 {
+    var buf: mut slice<i64> = new i64[4]
+    nursery {
+        let t = spawn {
+            buf[0] = 1
+        }
+        t.join()
+    }
+    return 0
+}

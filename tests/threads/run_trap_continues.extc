@@ -1,0 +1,19 @@
+/* v1 does not cancel: when one task traps, the others still run to completion, the nursery joins
+   them all, and the process then exits non-zero with the first trap's message. */
+fn boom() -> i64 {
+    trap("boom happened")
+    return 0
+}
+
+fn fine() -> i64 {
+    println(7)
+    return 0
+}
+
+fn main() -> i32 {
+    nursery {
+        spawn boom()
+        spawn fine()
+    }
+    return 0
+}

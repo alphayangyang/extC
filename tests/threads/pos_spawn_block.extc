@@ -1,0 +1,14 @@
+/* A block task: the block reads a local of the enclosing body, and the compiler turns that
+   read into a parameter of the private function the block becomes. */
+fn double(x: i64) -> i64 { return x * 2 }
+
+fn main() -> i32 {
+    let base: i64 = 21
+    nursery {
+        let t = spawn {
+            println(double(base))
+        }
+        t.join()
+    }
+    return 0
+}

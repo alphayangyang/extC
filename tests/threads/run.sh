@@ -6,7 +6,8 @@
 #   ② 拒绝：R0、R1、R2、R4、R6、R7、R8 与两条运行期禁忌各一个用例，必须失败且文案稳定；
 #   ③ 真跑：spawn/join 的返回值、任务 arena 在 join 时并入父帧、trap 传播、反复 spawn、
 #      join 按调用顺序取结果——编译、运行、比 stdout / stderr / 退出码；
-#   ④ 真跑：通道的收发、有界背压、结构体消息、关闭语义、eventfd 供 epoll 用。
+#   ④ 真跑：通道的收发、有界背压、结构体消息、关闭语义、eventfd 供 epoll 用；
+#   ⑤ 块形态 spawn { ... }：捕获按值变成参数、嵌套 nursery、trap 之后其余任务照样跑完。
 set -u
 cd "$(dirname "$0")/../.."
 EXTC=${EXTC:-./build/extc}
@@ -80,6 +81,18 @@ run_trap() {
     fi
 }
 
+# run_trap_cont <name> <source> <期望 stdout> <期望 stderr 片段>：v1 不取消 —— 一个任务 trap 后其余任务跑完，
+# 进程退出码非零、stdout 有那条任务的输出。
+run_trap_cont() {
+    local name=$1 src=$2 wantOut=$3 wantErr=$4
+    build "$name" "$src" || return
+    local got; got=$("$tmp/$name" 2>"$tmp/$name.runerr"); local rc=$?
+    if [ "$rc" = 1 ] && [ "$got" = "$wantOut" ] && grep -qF -- "$wantErr" "$tmp/$name.runerr"; then
+        ok "$name -> 退出 1，先跑的仍在 [$got]，stderr 有「$wantErr」"
+    else
+        bad "$name -> 退出码 $rc，stdout [$got]，stderr [$(head -1 "$tmp/$name.runerr")]"
+    fi
+}
 # ---- ① 正例：语法与类型 ----------------
 accept pos_two_tasks      # 两个任务、各自 join、结果相加
 accept pos_chan           # 通道：任务里 send、父线程 recv
@@ -116,5 +129,14 @@ run      run_chan_many    tests/threads/run_chan_many.extc    "499500"
 run      run_chan_struct  tests/threads/run_chan_struct.extc  "66"
 run      run_chan_fd      tests/threads/run_chan_fd.extc      "$(printf -- '-1\n8\n7')"
 
+# ---- ⑤ 块形态：spawn { ... }（捕获按值进入任务） ----
+accept pos_spawn_block      # 块里读外层局部：读变成合成函数的参数
+reject neg_block_mut        'cannot lend a mutable view to a task'          # 捕获可变视图
+reject neg_block_global     'a task block cannot use the module-level binding'  # R4 对块同样成立
+reject neg_block_lambda     'a task block cannot take a lambda'             # lambda 带着外层帧
+run      run_block_chan     tests/threads/run_block_chan.extc   "7"
+run      run_block_copy     tests/threads/run_block_copy.extc   "$(printf -- '6\n5')"
+run      run_nested         tests/threads/run_nested.extc       "$(printf -- '3\n4')"
+run_trap_cont run_trap_continues tests/threads/run_trap_continues.extc "7" "trap: boom happened"
 echo "threads：通过 $pass，失败 $fail"
 [ "$fail" = 0 ]

@@ -1917,9 +1917,9 @@ def build_items() -> list:
     # ---- 任务并行：`nursery` / `spawn` / `task<T>` / `chan<T>`（检查器 + 真跑）----
     items.append(cmd(
         "threads", "tests",
-        "任务并行：R0–R8 逐条拒绝、正例通过，并真编译真跑任务、任务 arena 的并入、trap 传播、通道收发与 eventfd",
+        "任务并行：R0–R8 逐条拒绝、正例通过，并真编译真跑任务、任务 arena 的并入、trap 传播、通道收发与 eventfd、spawn { } 块形态与嵌套 nursery",
         ["./tests/threads/run.sh"], timeout=120,
-        ok_msg=ok_count_ok(" 项（4 正例 · 12 条规则反例 · 10 项真跑）"),
+        ok_msg=ok_count_ok(" 项（5 正例 · 15 条规则反例 · 14 项真跑）"),
         bad_msg="tests/threads/run.sh", bad_dump=dump_fail(8)))
 
     # ---- 元素链融合（第 2 层 S1）----

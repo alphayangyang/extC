@@ -1,0 +1,14 @@
+/* A capture is a **value**: the block owns its own copy, writes to it do not reach the parent,
+   and the parent's binding changes at neither the spawn nor the join. */
+fn main() -> i32 {
+    var n: i64 = 5
+    nursery {
+        let t = spawn {
+            n = n + 1
+            println(n)
+        }
+        t.join()
+    }
+    println(n)
+    return 0
+}

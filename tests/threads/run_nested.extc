@@ -1,0 +1,19 @@
+/* A nursery inside a task: the inner block's tasks are joined at the inner exit, the outer task
+   finishes after them, and main's nursery waits for the outer task. */
+fn add(a: i64, b: i64) -> i64 { return a + b }
+
+fn main() -> i32 {
+    nursery {
+        let outer = spawn {
+            nursery {
+                let inner = spawn {
+                    println(add(1, 2))
+                }
+                inner.join()
+            }
+            println(4)
+        }
+        outer.join()
+    }
+    return 0
+}
