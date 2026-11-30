@@ -488,22 +488,35 @@ struct string {
         let _r: i32 = bufrt::extc_buf_release(oldSlice.data, u64(old))
     }
 
-    fn push(self: mut ref string, b: u8) {
-        if self.pStale() { self.pPoison() }
-        if self.cap == 0 && self.n < 16 {
-            self.small[self.n] = b
-            self.n = self.n + 1
-            return
-        }
-        if self.n >= self.cap { self.grow() }
-        /* 走到这里 `cap != 0` ⇒ 池态。逐字节的热路径直接取载荷（`!` 是"调用者签字"，
-         * 不生成标签检查）：`match` 每字节都要拷一次切片值，实测 10M 次 push 慢 2–3×
-         * （bench/stl/string.extc）。不变式由本文件维持 —— 五个改动点
-         * （`create` / `grow` / `pPoison` / `release` / 这里的 `grow`）都同时设 `cap` 与 `big`；
-         * 若有人手工拼一个 `{ cap: 8 }`（`big` 为零值 `none`），载荷是零值切片
-         * ⇒ 下标写带位置 trap，而不是野指针。 */
+    /* 逐字节写的热路径（push 的落点）：跳过边界与空视图检查（@unchecked，手册 12.5）。
+     *
+     * 范围由哪一行保证，一个用点一行（这是这个注解的规矩：指不出那一行就不许标）：
+     *   · push 在调用前先过 if self.n >= self.cap { self.grow() }，而 grow 的每个出口都
+     *     满足 self.cap <= len(self.big!) ⇒ 这里 self.n < self.cap <= len，下标在范围内；
+     *   · 载荷非空由 grow / alloc 建立（cap != 0 ⟺ big 是 some），! 在主路径上取证。
+     * 代价写在手册里：越界从此是未定义行为，不再有带位置的 trap —— 所以这个注解只对
+     * "刚被上面两行建立过的不变式"成立，不对外。
+     *
+     * 为什么不写 match：那每字节都要拷一次切片值（实测 10M 次 push 慢 2–3×）。
+     * 逐字节 push 的检查项约占每字节 6 条指令（bench/app 场景 C：log 的记法）。 */
+    @private
+    @unchecked
+    fn pushByte(self: mut ref string, b: u8) {
         self.big![self.n] = b
         self.n = self.n + 1
+    }
+
+    fn push(self: mut ref string, b: u8) {
+        if self.pStale() { self.pPoison() }
+        if self.n >= self.cap {
+            if self.cap == 0 && self.n < 16 {
+                self.small[self.n] = b
+                self.n = self.n + 1
+                return
+            }
+            self.grow()
+        }
+        self.pushByte(b)
     }
 
     /* 追加一段字节（"序列化面"最常见的一步）。
