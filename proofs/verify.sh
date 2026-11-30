@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # verify.sh —— 复核 proofs/ 下的机械化证明（Lean + Z3 两条独立路径）。
 #
-#   1. 编译三份 Lean 文件（有错即失败）
+#   1. 按依赖顺序编译 proofs/ 下的 Lean 模块（.olean 建在临时目录，不污染工作树；有错即失败）
 #   2. 剥掉注释后扫描 `sorry` / `admit` / 自定义 `axiom`
 #   3. 检查公理依赖（不得出现 sorryAx）
 #   4. 跑 Z3 小规模交叉复核
@@ -22,32 +22,23 @@ else
 fi
 
 fail=0
+skip=0
 OUT="$(mktemp)"
-trap 'rm -f "$OUT"' EXIT
+OLEANS="$(mktemp -d)"
+trap 'rm -rf "$OUT" "$OLEANS"' EXIT
+# 清掉旧 toolchain 留下的 .olean（未入库的构建产物；Lean 4 下 lean Foo.lean 只检查、不写盘）
+rm -f ./*.olean
 
 echo "== 1/8 编译 Lean =="
-if ! "$LEAN" -o ExtCRegion.olean ExtCRegion.lean >>"$OUT" 2>&1; then
-  echo "  FAIL ExtCRegion.lean"; sed 's/^/       /' "$OUT"; exit 1
-fi
-echo "  OK   ExtCRegion.lean"
-if LEAN_PATH=. "$LEAN" ExtCIdleMax.lean >>"$OUT" 2>&1; then
-  echo "  OK   ExtCIdleMax.lean"
-else
-  echo "  FAIL ExtCIdleMax.lean"; sed 's/^/       /' "$OUT"; exit 1
-fi
-for f in ExtCPool.lean ExtCModel.lean ExtCPrecision.lean ExtCPath.lean ExtCGap.lean ExtCMemGap.lean; do
-  if LEAN_PATH=. "$LEAN" "$f" >>"$OUT" 2>&1; then
-    echo "  OK   $f"
+# 顺序即依赖：ExtCRegion 是根；ExtCModel 依赖 ExtCRegion；ExtCPath 依赖两者；
+# ExtCBlock 依赖 ExtCRegion，ExtCRuntime 依赖 ExtCBlock；ExtCPool / ExtCIdleMax 自成一体。
+# 每个模块必须用 -o 显式写 .olean —— Lean 4 的 `lean Foo.lean` 只做检查，不落盘。
+for m in ExtCRegion ExtCIdleMax ExtCPool ExtCBlock ExtCModel ExtCPrecision \
+         ExtCMechanism ExtCArenaPool ExtCReclaim ExtCRuntime ExtCGap ExtCMemGap ExtCPath; do
+  if LEAN_PATH="$OLEANS" "$LEAN" -o "$OLEANS/$m.olean" "$m.lean" >>"$OUT" 2>&1; then
+    echo "  OK   $m.lean"
   else
-    echo "  FAIL $f"; sed 's/^/       /' "$OUT"; exit 1
-  fi
-done
-
-for f in ExtCMechanism.lean ExtCArenaPool.lean ExtCReclaim.lean ExtCBlock.lean ExtCRuntime.lean; do
-  if LEAN_PATH=. "$LEAN" "$f" >>"$OUT" 2>&1; then
-    echo "  OK   $f"
-  else
-    echo "  FAIL $f"; sed 's/^/       /' "$OUT"; exit 1
+    echo "  FAIL $m.lean"; sed 's/^/       /' "$OUT"; exit 1
   fi
 done
 
@@ -69,10 +60,14 @@ grep "depends on axioms" "$OUT" | sed "s/^'/       /" || echo "       （全部�
 echo "== 4/8 Z3 交叉复核 =="
 Z3PATH=""
 [ -d /tmp/z3lib ] && Z3PATH=/tmp/z3lib
-if PYTHONPATH="$Z3PATH" python3 crosscheck_z3.py; then
+if ! PYTHONPATH="$Z3PATH" python3 -c 'import z3' >/dev/null 2>&1; then
+  # 缺依赖不是失败，但必须显式记一笔（最终汇总里数出来），不能安静跳过。
+  echo "  SKIP 未安装 z3（pip install z3-solver；或设置 PYTHONPATH 指向解包后的 wheel）"
+  skip=$((skip+1))
+elif PYTHONPATH="$Z3PATH" python3 crosscheck_z3.py; then
   echo "  OK   SMT 交叉复核一致"
 else
-  echo "  FAIL SMT 交叉复核不一致（或缺 z3：pip install z3-solver）"; fail=1
+  echo "  FAIL SMT 交叉复核不一致"; fail=1
 fi
 
 echo "== 5/8 路径敏感：接受集是否改变 =="
@@ -104,5 +99,11 @@ else
 fi
 
 echo
-if [ "$fail" -eq 0 ]; then echo "全部通过。"; else echo "有失败项。"; fi
+if [ "$fail" -ne 0 ]; then
+  echo "有失败项。"
+elif [ "$skip" -gt 0 ]; then
+  echo "Lean 侧全部通过（$skip 项跳过：Z3 未安装，可 pip install z3-solver 补跑）。"
+else
+  echo "全部通过。"
+fi
 exit "$fail"

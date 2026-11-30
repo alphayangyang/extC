@@ -3,7 +3,7 @@
 > 这份目录回答一个问题：**在什么假设下，"检查器接受的 extC 程序不会解引用已死存储"是可证的；
 > 而每一条假设各自又不可省（去掉就有反例）？**
 >
-> 证明是机器检查的：Lean 4（`lean --version` = 4.34.1），13 个模块（`ExtC*.lean`）共 2,555 行、零 `sorry`、
+> 证明是机器检查的：Lean 4（`lean --version` = 4.36.0），13 个模块（`ExtC*.lean`）共 2,555 行、零 `sorry`、
 > 零自定义 `axiom`；另有一份 Z3 小规模交叉复核（第二套工具、第二条推理路径）。
 > 复核命令：`bash proofs/verify.sh`。
 
@@ -309,6 +309,10 @@ handle_does_not_rebind : 世代不变 ⇒ 句柄仍指向签发时那个对象
 ```bash
 bash proofs/verify.sh        # 1) 编 Lean  2) 扫 sorry  3) 查公理依赖  4) Z3 交叉复核
 ```
+
+脚本自己按依赖序用 `-o` 把 `.olean` 建在临时目录（不依赖入库的 `.olean`，也不污染工作树），
+干净树直接跑即可。缺 z3 时第 4 步标 `SKIP` 并在汇总里计数，其余 7 步照跑；
+`pip install z3-solver`（或解包 wheel 后设 `PYTHONPATH`）即可补上这一步。
 
 * Lean 安装（免 root）：`curl -sSfL https://elan.lean-lang.org/elan-init.sh | sh -s -- -y`
 * Z3（可选）：`pip install z3-solver`，或把 wheel 解包后 `PYTHONPATH=<目录>`。

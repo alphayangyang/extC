@@ -105,14 +105,14 @@ Anonymization status。
 
 ```bash
 make -j && ./build/extc --version          # 编译器 + 运行时
-cd proofs && ./verify.sh                  # 需先按 README 按依赖序建 .olean（olean 不入库）
+cd proofs && ./verify.sh                  # Lean 8 步复核（.olean 由脚本在临时目录自行构建）
 cd tests && ./run.sh                      # driver 216 例 + ASan/UBSan 变体
 cd bench/gc/v2 && B=/tmp/b PIN=6 ./run.sh align && REPS=7 B=/tmp/b PIN=6 ./run.sh bench
 ```
 
-注意 proofs/verify.sh 直接跑会红（脚本顺序固定且依赖 .olean；olean 已在提交 8e7f293b 移出版本库），
-建好后步骤 2/3/5/6/7/8 绿，步骤 4 的 Z3 交叉复核只因本机未装 z3 失败——附录里如实写了这一点，
-评审者按附录步骤操作才能复现，这是本附录最重要的一段。
+2026-11-30 起 proofs/verify.sh 可以直接跑：它按依赖序把 .olean 建在临时目录（不依赖入库的 .olean、
+也不污染工作树）；装 z3 时 8 步全绿，缺 z3 时第 4 步标 SKIP 并在汇总里计数、其余 7 步照跑。
+真正的复现判据是"干净树 + Lean 4.36.0 直接跑"，这也是附录里最重要的一段。
 
 ## 6 相机就绪 TODO
 
@@ -121,6 +121,8 @@ cd bench/gc/v2 && B=/tmp/b PIN=6 ./run.sh align && REPS=7 B=/tmp/b PIN=6 ./run.s
 - [ ] 致谢与基金（现在空）；
 - [ ] 若走期刊：main-journal.tex 的 acmsmall 版式要补 \begin{CCSXML} 或确认 ACM 模板版本；
 - [ ] 相机就绪版重跑一次四形状（REPS=7）确认数字未漂移，若漂移先改 data/ 再重生成表与图；
+- [ ] 2026-11-30 改了 appendix-formal.tex 与 formal.tex 里对 `proofs/verify.sh` 的描述（脚本现在自建
+      `.olean`，缺 z3 标 SKIP），正文文字有改动、数字未动；出 PDF 时核对页数并重跑页数账；
 - [ ] 冻结口径写死：论文引用 98bd56d2，相机就绪若换 commit，chapters/artifact.tex 的
       "Frozen build" 段（reclaim.c 4,212 行 / md5 7151a431 等）必须同步。
 

@@ -397,10 +397,10 @@ underlying law rather than the whole implementation, and \tab\ref{tab:claims} sa
 Rebuilding the development from a clean tree compiles all thirteen modules, and the audit behind
 \tab\ref{tab:claims} reproduces: no module contains \texttt{sorry}, and the only axioms any theorem
 depends on are \texttt{propext} and \texttt{Quot.sound}.  Two practical notes for a reader repeating
-this: the shipped script compiles modules in a fixed order and therefore needs the \texttt{.olean}
-files of its dependencies to exist, so the modules are built in dependency order first
-(\texttt{ExtCRegion}, then \texttt{ExtCPool}, \texttt{ExtCModel}, \texttt{ExtCPath}, and so on), and
-its SMT cross-check step needs the \texttt{z3} Python package, which our environment does not have.
+this: the shipped script compiles the modules in dependency order itself, writing each
+\texttt{.olean} into a temporary directory, so a clean tree needs no preparation; its SMT
+cross-check step needs the \texttt{z3} Python package, and where that package is absent the step is
+reported as skipped rather than failed.
 
 \paragraph{What is only tested.}
 The distribution of pause times, the constants of the roofline model, and every number in

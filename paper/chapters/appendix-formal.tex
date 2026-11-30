@@ -87,11 +87,12 @@ system, so the concurrency story of \S\ref{sec:limitations} is outside them; and
 checked by a script (\code{proofs/verify.sh}) that compiles the modules, scans the source for
 \code{sorry} and for user-declared axioms, checks the axiom dependencies of the headline theorems,
 and cross-checks a family of small cases with Z3 — so "no \code{sorry}" here means the script's
-check, and the script is in the artifact.  The script compiles the modules in a fixed order and so
-assumes their \code{.olean} files exist; from a clean tree they must be built in dependency order
-first, after which all thirteen compile and the audit reports only \code{propext} and
-\code{Quot.sound} as axioms.  The Z3 step additionally needs the \code{z3-solver} Python package;
-where it is absent the remaining checks run and that one is reported as failed rather than skipped.
+check, and the script is in the artifact.  The script compiles the thirteen modules in dependency
+order, writing each module's \code{.olean} into a temporary directory, so a clean tree needs no
+preparation; all thirteen compile and the audit reports only \code{propext} and \code{Quot.sound}
+as axioms.  The Z3 step additionally needs the \code{z3-solver} Python package; where it is absent
+the remaining checks run and that step is reported as skipped (and counted in the summary) rather
+than failed.
 
 \subsection{What the numbers are, epistemically}
 
