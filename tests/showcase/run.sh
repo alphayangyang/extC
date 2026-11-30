@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# 展示代码套件：`examples/showcase-*.extc` —— 文档 ../extc-docs/archive/EXTC-SHOWCASE.md 里的六段。
+# 展示代码套件：`examples/showcase-*.extc` —— 文档归档页 ../extc-docs/archive/EXTC-SHOWCASE.md 里的展示段。
+# 归档页有六段，仓库里是五段：池与地址预留合并成一套存储之后，Pool 那一段没有对应的例子了
+# （归档页按 docs/STYLE.md「旧树快照一个字都不改」保持原样）。
 #
 # 为什么单独一套：`examples/` 里的文件此前**没有任何套件在跑**（只有已弃置的 golden 工具编译过），
 # 于是"展示代码"最容易悄悄腐烂。这里让它们每次 check.sh 都**编译并运行**，输出逐字比对。
@@ -9,6 +11,7 @@ set -u
 cd "$(dirname "$0")/../.."
 EXTC=${EXTC:-./build/extc}
 fail=0
+pass=0
 
 run_exact() {   # run_exact <名字> <文件> <期望的多行输出>
     local name=$1 f=$2 want=$3 out
@@ -16,7 +19,7 @@ run_exact() {   # run_exact <名字> <文件> <期望的多行输出>
         echo "  FAIL $name  ->  编译/运行失败"; echo "$out" | head -4 | sed 's/^/        /'; fail=1; return
     fi
     if [ "$out" = "$want" ]; then
-        echo "  ok   $name  ->  $(echo "$out" | head -1)"
+        echo "  ok   $name  ->  $(echo "$out" | head -1)"; pass=$((pass + 1))
     else
         echo "  FAIL $name  ->  输出对不上"
         diff <(printf '%s\n' "$want") <(printf '%s\n' "$out") | head -8 | sed 's/^/        /'
@@ -30,7 +33,7 @@ run_grep() {    # run_grep <名字> <文件> <必须出现的一行>
         echo "  FAIL $name  ->  编译/运行失败"; echo "$out" | head -4 | sed 's/^/        /'; fail=1; return
     fi
     if echo "$out" | grep -qF -- "$want"; then
-        echo "  ok   $name  ->  $(echo "$out" | tail -1)"
+        echo "  ok   $name  ->  $(echo "$out" | tail -1)"; pass=$((pass + 1))
     else
         echo "  FAIL $name  ->  输出里没有「$want」"; fail=1
     fi
@@ -52,4 +55,4 @@ i64::doubled=42"
 echo "== 展示代码：与 C 同层（extern! + effects）=="
 run_grep showcase-extern examples/showcase-extern.extc "pid>0=true"
 
-if [ "$fail" = 0 ]; then echo "通过 5，失败 0"; else echo "通过 $((5-1))，失败 1"; exit 1; fi
+if [ "$fail" = 0 ]; then echo "通过 $pass，失败 0"; else echo "通过 $pass，失败 1"; exit 1; fi

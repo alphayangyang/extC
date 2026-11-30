@@ -70,7 +70,7 @@ and the compiler answers `bad.extc:3:1: error: index 7 is not inside `[4]i32` (l
 | Systems and C | `extern!` for C primitives · `@export` to be called from C · dynamic loading · link switches and `--pkg-config` ([modules and C interop](../extc-docs/reference/modules-cabi.md)) |
 | Standard library | Console and files · time · terminal · JSON · Base64 · sha1/sha256/hmac · sockets · HTTP · WebSocket · processes · threads · heap slabs · dynamic loading · event loop · containers ([standard library](../extc-docs/reference/stdlib.md)) |
 
-## Four things that rarely live in one language
+## Five things that rarely live in one language
 
 ### Data parallelism the compiler can check
 
@@ -95,6 +95,35 @@ fn main() -> i32 {
 ```
 
 No lock, no atomic, no data race to reason about: the compiler proves each worker writes only its own slot and reads only shared data, and rejects the loop otherwise. The speedup and its criterion live in [`bench/par/`](bench/par/RESULTS.md).
+
+### Task parallelism with one owner per value
+
+```extc
+use std::io
+
+fn produce(out: mut ref chan<i64>, n: i64) effects Thread=0 {
+    var i: i64 = 0
+    while i < n { out.send(i * i)  i = i + 1 }
+}
+
+fn main() -> i32 {
+    var c: chan<i64> = chan<i64>::withCap(64)
+    var sum: i64 = 0
+    nursery {                                  // every task started here is joined before it ends
+        let t = spawn produce(c, 5)            // `produce` is signed `effects Thread=0`
+        var got: i64 = 0
+        while got < 5 {
+            match c.recv() { some(v) => { sum = sum + v  got = got + 1 } none => trap("closed") }
+        }
+        c.close()
+        t.join()
+    }
+    io::println(f"sum = {sum}")
+    return 0
+}
+```
+
+The user-facing rule is one sentence: **mutable data has one owner, the only thing shared is read-only, and a reference never crosses a thread**. A task is started inside a `nursery` block and joined before the block ends, so the two lifetimes cannot drift apart. A channel carries values by move when they own storage and by `clone` when they are `@value`; for read-mostly data `shared<T>` publishes a whole immutable `snapshot<T>` and for write-heavy maps `partitionedMap<K, V>` hands one shard at a time to a task. The rules and their criteria are in [`../extc-docs/design/THREADS.md`](../extc-docs/design/THREADS.md); the floors they have to hold (spawn+join, message throughput, no leaks, identical output) are in [`bench/threads/`](bench/threads/RESULTS.md).
 
 ### Coroutines without threads
 

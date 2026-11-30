@@ -70,7 +70,7 @@ fn main() -> i32 {
 | 系统与 C | `extern!` 对接 C 原语 · `@export` 被 C 调用 · 动态加载 · 链接开关与 `--pkg-config`（[模块与 C 互操作](../extc-docs/reference/modules-cabi.md)） |
 | 标准库 | 控制台与文件 · 时间 · 终端 · JSON · Base64 · sha1/sha256/hmac · socket · HTTP · WebSocket · 进程 · 线程 · 堆 slab · 动态加载 · 事件循环 · 容器（[标准库](../extc-docs/reference/stdlib.md)） |
 
-## 四件很少同处一门语言里的事
+## 五件很少同处一门语言里的事
 
 ### 编译器能检查的数据并行
 
@@ -95,6 +95,35 @@ fn main() -> i32 {
 ```
 
 没有锁、没有原子操作、没有要推理的数据竞争：编译器证明每个 worker 只写自己的槽、只读共享数据，否则直接拒绝这个循环。速率与判据在 [`bench/par/`](bench/par/RESULTS.md)。
+
+### 编译器能检查的任务并行
+
+```extc
+use std::io
+
+fn produce(out: mut ref chan<i64>, n: i64) effects Thread=0 {
+    var i: i64 = 0
+    while i < n { out.send(i * i)  i = i + 1 }
+}
+
+fn main() -> i32 {
+    var c: chan<i64> = chan<i64>::withCap(64)
+    var sum: i64 = 0
+    nursery {                                  // 这里起的每个任务都在这块结束前 join 掉
+        let t = spawn produce(c, 5)            // `produce` 签上了 `effects Thread=0`
+        var got: i64 = 0
+        while got < 5 {
+            match c.recv() { some(v) => { sum = sum + v  got = got + 1 } none => trap("closed") }
+        }
+        c.close()
+        t.join()
+    }
+    io::println(f"sum = {sum}")
+    return 0
+}
+```
+
+用户模型就一句话：**可变数据有唯一主人，能共享的只有只读，引用不过线程**。任务在 `nursery` 块里起、在块结束前 join，两个生命周期不会走岔。通道按值的归属传递：拥有存储的值是移动，`@value` 的值克隆一份；读多写少用 `shared<T>` 发布整份只读的 `snapshot<T>`，写多的键空间用 `partitionedMap<K, V>` 一次把一片交给一个任务。规则与判据在 [`../extc-docs/design/THREADS.md`](../extc-docs/design/THREADS.md)，下限（spawn+join、消息吞吐、无泄漏、输出一致）在 [`bench/threads/`](bench/threads/RESULTS.md)。
 
 ### 不用线程的协程
 
