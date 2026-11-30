@@ -202,6 +202,16 @@ typedef struct {
     bool           poolDone;
     size_t         coroDefA;  /* a coroutine is stored as a handle => emit the handle type */
     int            coroSeq;         /* names the temporaries a spawn needs (one per spawn) */
+    /* ---- the task runtime: `nursery { }` and `spawn f(..)` ---- */
+    Buf            thrDefs;        /* argument structs and trampolines of the `spawn` sites: text that must land
+                                    * **ahead** of every body (the body that spawns is emitted long before the
+                                    * preamble is assembled), appended by `emitLateRuntime` */
+    int            thrSeq;         /* names one spawn site: unit-wide, never reset per function, so two sites in
+                                    * one function cannot collide on `__extc_thr_sp<k>` */
+    int            nurserySeq;     /* names one nursery block, unit-wide; a block name is what a spawn site adds to */
+    const char    *nurseryVar;     /* the `ExtcNursery` local a spawn in this body adds its task to, NULL outside
+                                    * a nursery; saved and restored around a nested nursery */
+    bool           needThreads;    /* the unit starts a task: emit the thread runtime */
     /* Coroutine frames and step functions go here and are appended **last**, after the passes that
      * rewrite the unit by byte offset (same reason as `vtDefs` below): those passes match names, and
      * a coroutine's `counter` matches inside its own `counter$step`. Nothing calls a step function
@@ -885,6 +895,11 @@ static const char *cType(CG *g, Type *t) {
              * lets handles from different coroutines live in the same container. */
             /* `domain` is opaque to extC: one pointer, produced by the runtime. */
             if (t->sdef && t->sdef->name && strcmp(t->sdef->name, "domain") == 0) return "void *";
+            /* A task and a channel are handles: one runtime struct, whatever the element type is.
+             * Spelling the handle here is what lets a signature, a field or a container element
+             * name it -- the struct itself lives in the thread runtime, ahead of every body. */
+            if (t->sdef && t->sdef->name && strcmp(t->sdef->name, "task") == 0) { g->needThreads = true; return "ExtcThread *"; }
+            if (t->sdef && t->sdef->name && strcmp(t->sdef->name, "chan") == 0) { g->needThreads = true; return "ExtcChan *"; }
             /* Printing the handle's name **is** a use of it: whoever renders this type needs the
              * typedef. Registering the demand here (rather than only at the sites that create or
              * drive a coroutine) is what makes a data-position-only mention work: `struct holder
@@ -911,6 +926,11 @@ static const char *cType(CG *g, Type *t) {
             /* `coroutine<T>` instances are handles too (the decorated name is not emitted). */
             /* `domain` is opaque to extC: one pointer, produced by the runtime. */
             if (t->sdef && t->sdef->name && strcmp(t->sdef->name, "domain") == 0) return "void *";
+            /* A task and a channel are handles: one runtime struct, whatever the element type is.
+             * Spelling the handle here is what lets a signature, a field or a container element
+             * name it -- the struct itself lives in the thread runtime, ahead of every body. */
+            if (t->sdef && t->sdef->name && strcmp(t->sdef->name, "task") == 0) { g->needThreads = true; return "ExtcThread *"; }
+            if (t->sdef && t->sdef->name && strcmp(t->sdef->name, "chan") == 0) { g->needThreads = true; return "ExtcChan *"; }
             /* Printing the handle's name **is** a use of it: whoever renders this type needs the
              * typedef. Registering the demand here (rather than only at the sites that create or
              * drive a coroutine) is what makes a data-position-only mention work: `struct holder

@@ -1395,9 +1395,34 @@ static void genStmtInner(CG *g, Stmt *s) {
             }
             return;
         }
-        case ST_NURSERY:
-            ctxError(g->ctx, s->line, 1, NULL, "nursery blocks are checked but not yet generated: the thread runtime lands in M2");
+        case ST_NURSERY: {
+            /* `nursery { ... }`: a block that cannot end while a task it started is unfinished.
+             * Every `spawn` inside it appended its handle to the record, and closing the record
+             * joins whatever is still running -- in spawn order, which is also the order their
+             * traps are reported in. The tasks' arenas merge into this frame's home arena, so a
+             * value a task allocated lives exactly as long as the caller's frame. */
+            Stmt *body = s->u.nursery_.body;
+            EXTC_DBG_ASSERT(body != NULL && body->kind == ST_BLOCK);
+            if (!body || body->kind != ST_BLOCK) {
+                ctxError(g->ctx, s->line, 1, NULL, "nursery block: no body");
+                return;
+            }
+            const char *nv = arenaPrintf(g->arena, "__extc_nur%d", g->nurserySeq++);
+            const char *savedNur = g->nurseryVar;
+            g->needThreads = true;
+            cgLine(g, "{");
+            g->indent++;
+            cgLine(g, "ExtcNursery %s;", nv);
+            cgLine(g, "extc_nursery_open(&%s);", nv);
+            g->nurseryVar = nv;
+            genBlockBody(g, body);
+            g->nurseryVar = savedNur;
+            flushPrefix(g);
+            cgLine(g, "extc_nursery_close(&%s, %s);", nv, homeArg(g, ARENA_HOME));
+            g->indent--;
+            cgLine(g, "}");
             return;
+        }
         case ST_DOMAIN: {
             /* `d.run { ... }`: the block ends by **running its tasks to completion** -- that is what
              * makes the block structured (nothing it started is still unfinished when it exits).

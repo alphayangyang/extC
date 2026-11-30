@@ -1680,12 +1680,18 @@ static bool inTraitTable(Module *m, FuncDef *f) {
 static const PrimPiece PRIM_BLOCK[] = {
     { PRIM_SCAFFOLD, NULL, "/* Every path that ends the process on purpose goes through here. A trap path is\n * the only code that still runs when a program dies, so this is where anything the\n * process has to give back is given back. Today that is the terminal: a program\n * that traps in raw mode would otherwise leave the user's shell unable to echo\n * what they type. The hook is installed by `extc_raw_enter` (emitted only when the\n * program uses the raw-terminal primitives) and cleared before it runs, so it\n * cannot run twice. */\n" },
     { PRIM_VAR, "__extc_dying", "static int32_t (*__extc_dying)(void);\n" },
+    /* A task that traps has to get out of its own thread with the message already printed, not
+     * take the process down: the trap text is written by whoever traps, and this hook turns the
+     * next `exit` into a thread exit. Installed by the thread runtime (only a unit that spawns
+     * carries it), cleared before it runs so it cannot run twice. `__attribute__((unused))`
+     * rather than `EXTC_UNUSED`: that macro is defined further down this table. */
+    { PRIM_VAR, "extc_thrDie", "__attribute__((unused)) static _Thread_local void (*extc_thrDie)(void);\n" },
     { PRIM_SCAFFOLD, NULL, "#if defined(__GNUC__) || defined(__clang__)\n" },
     { PRIM_MACRO, NULL, "#  define EXTC_NORETURN __attribute__((noreturn))\n" },
     { PRIM_SCAFFOLD, NULL, "#else\n" },
     { PRIM_MACRO, NULL, "#  define EXTC_NORETURN _Noreturn\n" },
     { PRIM_SCAFFOLD, NULL, "#endif\n" },
-    { PRIM_FUNC, "extc_die", "EXTC_NORETURN static inline void extc_die(int code) {\n    if (__extc_dying) { int32_t (*f)(void) = __extc_dying; __extc_dying = 0; (void)f(); }\n    exit(code);\n}" },
+    { PRIM_FUNC, "extc_die", "EXTC_NORETURN static inline void extc_die(int code) {\n    /* A task's trap leaves through here: the message is already on stderr, and what is left to do\n     * is get out of this thread without ending the process. The thread runtime installs the hook\n     * and longjmp's to the task's own landing pad, which records the trap and lets the nursery\n     * report it once every task has been joined. */\n    if (extc_thrDie) { void (*f)(void) = extc_thrDie; extc_thrDie = 0; f(); }\n    if (__extc_dying) { int32_t (*f)(void) = __extc_dying; __extc_dying = 0; (void)f(); }\n    exit(code);\n}" },
     { PRIM_SCAFFOLD, NULL, "\n/* Every primitive below is `static inline`, and that is not a style choice:\n * without inlining, gcc at -O1 cannot see the body of a check, so it can neither\n * eliminate the check nor turn `i % 7` into a multiply and shift. Measured: the\n * remainder operator was 4.6x slower and a matrix multiply 1.5x slower; with\n * inlining both match C. */\n/* Out-of-range trap; the position comes from the call site via `#line`. */\n" },
     { PRIM_FUNC, "extc_trap", "EXTC_NORETURN static inline void extc_trap(const char *file, int line, int64_t i, int64_t n) {\n    fprintf(stderr, \"%s:%d: trap: index %lld out of range (length %lld)\\n\",\n            file, line, (long long)i, (long long)n);\n    extc_die(1);\n}" },
     { PRIM_SCAFFOLD, NULL, "\n/* Arithmetic failures must be loud: division by zero, the overflowing division, and\n * an over-wide shift are all undefined behaviour in C. Each one traps with a\n * source position instead of computing a wrong answer or leaving UB behind. */\n" },
@@ -1699,7 +1705,8 @@ static const PrimPiece PRIM_BLOCK[] = {
     { PRIM_SCAFFOLD, NULL, "\n#ifndef EXTC_REC_LIMIT\n" },
     { PRIM_MACRO, NULL, "#define EXTC_REC_LIMIT 100000\n" },
     { PRIM_SCAFFOLD, NULL, "#endif\n" },
-    { PRIM_VAR, "__extc_rec_depth", "static int64_t __extc_rec_depth = 0;\n" },
+    /* Thread-local: a task recurses on its own stack, so the depth of one thread says nothing about\n     * another, and a shared counter would let two well-behaved threads trap as if one of them were\n     * the runaway. */
+    { PRIM_VAR, "__extc_rec_depth", "static _Thread_local int64_t __extc_rec_depth = 0;\n" },
     { PRIM_FUNC, "extc_rec_enter", "static inline void extc_rec_enter(const char *f, int l) {\n    if (++__extc_rec_depth > EXTC_REC_LIMIT)\n        extc_trapMsg(f, l, \"recursion too deep (unbounded recursion?)\");\n}" },
     { PRIM_SCAFFOLD, NULL, "\n" },
     { PRIM_FUNC, "extc_divI", "static inline int64_t extc_divI(int64_t a, int64_t b, const char *f, int l) {\n    if (b == 0) extc_trapMsg(f, l, \"division by zero\");\n    if (a == INT64_MIN && b == -1) extc_trapMsg(f, l, \"integer overflow in division\");\n    return a / b;\n}" },
@@ -1724,6 +1731,11 @@ static const PrimPiece PRIM_BLOCK[] = {
      * runtime, before any body uses it. One row, mentioned by name, so a program without `any`
      * never carries it. */
     { PRIM_VAR, "ExtcAny", "typedef struct ExtcDesc ExtcDesc;\ntypedef struct ExtcAny { const struct ExtcDesc *desc; uint64_t u; } ExtcAny;\n" },
+    /* The handles of a task and of a channel: one pointer each, whatever the element type is. Only
+     * the forward declaration belongs in the preamble (a signature names them); the definitions
+     * are emitted with the rest of the thread runtime, ahead of every body. */
+    { PRIM_VAR, "ExtcThread", "typedef struct ExtcThread ExtcThread;\n" },
+    { PRIM_VAR, "ExtcChan", "typedef struct ExtcChan ExtcChan;\n" },
     { PRIM_SCAFFOLD, NULL, "#ifndef EXTC_ARENA_SPARE_MAX\n" },
     { PRIM_MACRO, NULL, "#define EXTC_ARENA_SPARE_MAX (1 << 20)\n" },
     { PRIM_SCAFFOLD, NULL, "#endif\n" },

@@ -433,6 +433,7 @@ static void emitProtos(CG *g, Module *m, Arena *arena) {
              * such as `push` calling `grow` is included automatically, and
              * emitting too much is the safe direction. */
             if (planCoroProto(md)) continue;   /* emitted inline at the call site */
+            if (planTaskProto(md) || planChanProto(md)) continue;   /* ditto: no body */
             if (!planUsed(md)) continue;
             if (md->owner && md->owner->typeParams.len > 0 &&
                 !planInstUsed(md, inst->name) && !planDynTable(md))

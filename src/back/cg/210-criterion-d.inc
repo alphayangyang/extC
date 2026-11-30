@@ -72,6 +72,7 @@ static bool rcInstMethodEmitted(Type *inst, FuncDef *md) {
     if (!md || !md->body) return false;
     if (inst->sdef && lamEnvNeedsVariants(inst->sdef)) return false;
     if (planCoroProto(md)) return false;
+    if (planTaskProto(md) || planChanProto(md)) return false;   /* no body: emitted inline */
     if (!planUsed(md)) return false;
     if (md->owner && md->owner->typeParams.len > 0 &&
         !planInstUsed(md, inst->name) && !planDynTable(md))
@@ -345,6 +346,13 @@ static void initRuntimeText(CG *g, Arena *arena) {
     g->lamCtx = NULL;
     bufInit(&g->desc, arena);
     bufInit(&g->rcDesc, arena);
+    /* The task runtime's preamble half: the argument structs and trampolines of the spawn sites are
+     * collected while the bodies are emitted (that is where the substitution context is right for a
+     * generic instance) and appended to the preamble afterwards. */
+    bufInit(&g->thrDefs, arena);
+    g->thrSeq = 0;
+    g->nurserySeq = 0;
+    g->nurseryVar = NULL;
     vecInit(&g->rcDescKeys, arena, sizeof(const char *));
     bufInit(&g->rt, arena);              /* print/compare runtime: emitted only if needed */
     bufInit(&g->rtPrint, arena);
@@ -355,8 +363,11 @@ static void initRuntimeText(CG *g, Arena *arena) {
         " * in the library so that the flush has a home the generator can call; the library\n"
         " * formats and calls `extc_cout_put`, which the C compiler inlines into it (same\n"
         " * translation unit, small body). */\n"
-        "static uint8_t extc_cout_buf[1 << 18];\n"
-        "static int64_t extc_cout_len = 0;\n"
+        "/* Thread-local, both of them: a task prints into its own buffer, and the thread\n"
+        " * runtime flushes it before the thread ends; a shared buffer would interleave one\n"
+        " * task's bytes with another's. */\n"
+        "static _Thread_local uint8_t extc_cout_buf[1 << 18];\n"
+        "static _Thread_local int64_t extc_cout_len = 0;\n"
         /* Prototypes ahead of the definitions: these two have external linkage on purpose (the
          * library reaches them through `extern!`, so they cannot be `static`), and clang asks for a
          * declaration in view before the definition (`-Wmissing-prototypes`). */
@@ -569,6 +580,7 @@ static void collectEmitted(CG *g, Module *m) {
         /* The coroutine protocols (`next`/`value`) are emitted inline at their call sites and have no
          * body of their own -- emitting one here hit genBlockBody with a null body. */
         if (planCoroProto(f)) continue;
+        if (planTaskProto(f) || planChanProto(f)) continue;   /* synthesized: no body */
         *(FuncDef **)vecPush(&g->funcs) = f;
     }
 }
@@ -1687,6 +1699,14 @@ static void emitLateRuntime(CG *g, Buf *out, Module *m, Arena *arena) {
     if (g->needCout || g->needPrint) bufPuts(out, bufCstr(&g->rtCout));
     if (g->needPrint)                                  bufPuts(out, bufCstr(&g->rtPrint));
     if (g->needCoutF64) bufPuts(out, bufCstr(&g->rtCoutF64));
+    /* The task runtime, then the trampolines `spawn` produced while the bodies were generated.
+     * Both belong to the preamble: a trampoline names the function it starts, whose prototype is
+     * already out, and the runtime names only primitives. This point is after every body, so
+     * `needThreads` is settled. */
+    if (g->needThreads) {
+        threadEmitRuntime(arena, out, g->needCout ? 1 : 0);
+        bufPuts(out, bufCstr(&g->thrDefs));
+    }
     if (g->needPool && !g->poolDone) placesEmitRuntime(arena, out);
     if (g->needHttpFile) fileLayerEmitRuntime(arena, out);
     if (g->needDns) dnsEmitRuntime(arena, out);

@@ -343,6 +343,26 @@ static const char *genMethodCall(CG *g, Expr *e) {
     }
     FuncDef *f = planCallee(e);
     if (!f) f = findMethod(ttBase(recvT), e->u.method.name);
+    /* `task<T>::join`: a runtime call plus a cast, so it is emitted inline. The value type comes
+     * from the receiver's own `task<T>` instance, not from the synthesized method's `ret` (that
+     * is the type parameter). A task whose body returned nothing has no value to read. */
+    if (f && planTaskProto(f) == 1) {
+        Type *tk = ttBase(recvT);
+        Type *vt = (tk && tk->targs.len) ? subst(g, *(Type **)vecAt(&tk->targs, 0)) : NULL;
+        const char *rc = genExpr(g, e->u.method.recv);
+        g->needThreads = true;
+        if (!vt || vt->kind == TY_VOID ||
+            (vt->sdef && vt->sdef->name && strcmp(vt->sdef->name, "unit") == 0))
+            return arenaPrintf(g->arena, "extc_thr_join(%s, __extc_home)", rc);
+        return arenaPrintf(g->arena, "*(%s *)extc_thr_join(%s, __extc_home)", cType(g, vt), rc);
+    }
+    /* The channel operations arrive with the channel runtime; until then say so rather than emit
+     * a call to a function nothing defines. */
+    if (f && planChanProto(f)) {
+        ctxError(g->ctx, e->line, 1, NULL,
+                 "chan methods are checked but not yet generated: the channel runtime lands in M4");
+        return "0";
+    }
     /* The **handle** protocol: the receiver is a `coroutine<T>` (the marker type, whatever the
      * resolved method's owner looks like -- instantiated copies carry a decorated name) and the
      * emitted call dispatches on `kind`. The frame protocol below is unaffected: a frame's type is
@@ -923,6 +943,119 @@ static const char *exIdent(CG *g, Expr *e) {
 }
 
 /**
+ * @brief Generate a `spawn f(args)` node: start one task and record it in the enclosing nursery.
+ *
+ * The call cannot be emitted as a plain C call, because the callee has to run on another
+ * thread: the arguments are copied into a malloc'd block first (the task's entry never reads
+ * the caller's stack), and a trampoline written per site unpacks them, calls the target with the
+ * **task's arena** as its home arena, and stores the result. Everything is decided here, while
+ * the substitution context of the enclosing instance is active; the trampoline text is only
+ * appended later, in the preamble.
+ *
+ * The site emits three statements and yields the handle:
+ *
+ *     struct __extc_thr_a3 *__extc_thr_ap3 = malloc(sizeof *__extc_thr_ap3);
+ *     __extc_thr_ap3->a0 = <arg0>;
+ *     ExtcThread *__extc_thr_t3 = extc_thr_spawn(__extc_thr_sp3, __extc_thr_ap3, sizeof(R));
+ *     extc_nursery_add(&__extc_nur0, __extc_thr_t3);
+ *
+ * @param g  The generator.
+ * @param e  The `EX_CALL` node the parser marked as a spawn.
+ * @return   The handle variable's name; `"0"` when the shape cannot be emitted.
+ */
+static const char *exSpawnCall(CG *g, Expr *e) {
+    FuncDef *ce = planCallee(e);
+    if (!ce) {
+        ctxError(g->ctx, e->line, 1, NULL, "spawn: the callee could not be resolved");
+        return "0";
+    }
+    if (!g->nurseryVar) {
+        ctxError(g->ctx, e->line, 1, NULL,
+                 "spawn outside a nursery block: the checker should have rejected this");
+        return "0";
+    }
+    /* A target that needs a place of its own, or the reclamation layer, would touch runtime state
+     * that is process-wide and single-threaded in this milestone. The checker rejects both; the
+     * generator agrees instead of emitting a lie. */
+    if (funcTakesHomeZone(ce)) {
+        ctxError(g->ctx, e->line, 1, NULL, "spawn: a task cannot make a place of its own yet");
+        return "0";
+    }
+    if (g->rc.reclaim) {
+        ctxError(g->ctx, e->line, 1, NULL, "spawn: the reclamation layer cannot cross tasks yet");
+        return "0";
+    }
+    g->needThreads = true;
+    const int k = g->thrSeq++;
+    const char *st = arenaPrintf(g->arena, "struct __extc_thr_a%d", k);
+    const char *ap = arenaPrintf(g->arena, "__extc_thr_ap%d", k);
+    const char *th = arenaPrintf(g->arena, "__extc_thr_t%d", k);
+    const char *sp = arenaPrintf(g->arena, "__extc_thr_sp%d", k);
+    const size_t n = e->u.call.args.len;
+    /* The result type as the checker wrote it: `task<T>`'s argument, so a generic instance's `T`
+     * is resolved here rather than left as a type parameter. A body that returns `unit` (or
+     * nothing) has no buffer at all. */
+    Type *tk = ttBase(e->type);
+    Type *rt = (tk && tk->targs.len) ? subst(g, *(Type **)vecAt(&tk->targs, 0)) : NULL;
+    const bool hasRet = rt && rt->kind != TY_VOID &&
+                        !(rt->sdef && rt->sdef->name && strcmp(rt->sdef->name, "unit") == 0);
+    const char *rtc = hasRet ? cType(g, rt) : "int64_t";
+
+    /* The argument block: one field per source argument, so the task reads only its own copy. */
+    Buf *td = &g->thrDefs;
+    bufPrintf(td, "\n/* spawn site %d: %s */\n", k, ce->name ? ce->name : "?");
+    bufPrintf(td, "struct __extc_thr_a%d {\n", k);
+    if (n == 0) bufPuts(td, "    char __extc_thr_pad;\n");
+    for (size_t i = 0; i < n; i++) {
+        Expr *a = *(Expr **)vecAt(&e->u.call.args, i);
+        Type *pt = (i < ce->params.len) ? (*(Param **)vecAt(&ce->params, i))->type : a->type;
+        bufPrintf(td, "    %s a%zu;\n", cType(g, subst(g, pt)), i);
+    }
+    bufPuts(td, "};\n");
+
+    /* The target's C name, spelled exactly as a call site spells it: an exported function keeps
+     * the author's spelling, an instance carries its instantiated name. */
+    const char *cname = ce->isExport ? exportName(ce)
+                                     : (planInstName(ce) ? planInstName(ce) : cSymName(g, ce->name));
+    Buf call;
+    bufInit(&call, g->arena);
+    bufPuts(&call, cname);
+    bufPutc(&call, '(');
+    for (size_t i = 0; i < n; i++) bufPrintf(&call, "%sa->a%zu", i ? ", " : "", i);
+    if (funcTakesHomeArena(ce)) {
+        if (n) bufPuts(&call, ", ");
+        bufPuts(&call, "&extc_thrSelf->arena");
+    }
+    bufPutc(&call, ')');
+
+    /* The trampoline: the thread entry for this site. */
+    bufPrintf(td, "static void *%s(void *raw) {\n", sp);
+    bufPrintf(td, "    %s *a = (%s *)raw;\n", st, st);
+    if (n == 0) bufPuts(td, "    (void)a;\n");
+    if (hasRet)
+        bufPrintf(td, "    *(%s *)extc_thrSelf->ret = %s;\n", rtc, bufCstr(&call));
+    else
+        bufPrintf(td, "    %s;\n", bufCstr(&call));
+    bufPuts(td, "    return NULL;\n}\n");
+
+    /* The site: build the block, hand it to the runtime, and register the handle with the
+     * nursery. The arguments are moved into the block (an owning argument is not dropped by the
+     * caller any more; its storage now belongs to the task). */
+    pfLine(g, "%s *%s = (%s *)malloc(sizeof *%s);", st, ap, st, ap);
+    for (size_t i = 0; i < n; i++) {
+        Expr *a = *(Expr **)vecAt(&e->u.call.args, i);
+        Type *pt = (i < ce->params.len) ? (*(Param **)vecAt(&ce->params, i))->type : a->type;
+        pt = subst(g, pt);
+        const char *av = argCopyNeedsClone(g, a, pt) ? cloneValueText(g, pt, a) : NULL;
+        if (!av) noteArgMove(g, a, pt);
+        pfLine(g, "%s->a%zu = %s;", ap, i, av ? av : genExpr(g, a));
+    }
+    pfLine(g, "ExtcThread *%s = extc_thr_spawn(%s, %s, %s);", th, sp, ap,
+           hasRet ? arenaPrintf(g->arena, "sizeof(%s)", rtc) : "0");
+    pfLine(g, "extc_nursery_add(&%s, %s);", g->nurseryVar, th);
+    return th;
+}
+/**
  * @brief Generate `EX_CALL`: dispatch to the emission path for the callee's and arguments'
  *        shapes.
  *
@@ -938,12 +1071,8 @@ static const char *exIdent(CG *g, Expr *e) {
  * @return   The call expression; `"0"` when no callee was resolved or the shape is unsupported.
  */
 static const char *exCall(CG *g, Expr *e) {
-    /* `spawn f(args)`: the checker accepts it (M1) but the thread runtime is M2's work, so say so
-     * instead of emitting a lie. */
-    if (e->isSpawn) {
-        ctxError(g->ctx, e->line, 1, NULL, "spawn is checked but not yet generated: the thread runtime lands in M2");
-        return "0";
-    }
+    /* `spawn f(args)`: one task, started here and recorded with the enclosing nursery. */
+    if (e->isSpawn) return exSpawnCall(g, e);
     /* `domain::single()`: build a domain (an opaque pointer). Recognized by the **node marker** the
      * checker stamps on it. */
     if (planDomNew(e)) { g->needDomain = true; return "extc_dom_new()"; }

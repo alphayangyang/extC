@@ -605,6 +605,10 @@ static void genFuncInner(CG *g, FuncDef *f) {
     /* The coroutine protocols (`next`/`value`) have no body: they are emitted inline at their call
      * sites (see genMethodCall). Never emit one as a function, whichever path got here. */
     if (planCoroProto(f)) return;
+    /* The `task`/`chan` methods are synthesized by the checker with no body at all: `join` is a
+     * runtime call emitted inline, and the channel operations arrive in M4. Never emit one as a
+     * function. */
+    if (planTaskProto(f) || planChanProto(f)) return;
     /* A coroutine's step is generated **through this flow**:
      * emitting a body is what registers the generic instances it calls, and a definition produced
      * outside this flow called helpers nothing ever emitted. Only two places differ -- the signature

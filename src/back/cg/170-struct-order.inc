@@ -438,6 +438,8 @@ static void scanUnitForUnits(Arena *arena, TypeTable *tt, Vec *units, SUnit *u) 
         /* The coroutine protocols (`next`/`value`, on the frame and on the handle) are emitted
          * inline at their call sites, never as real functions. */
         if (planCoroProto(f)) continue;
+        /* The `task`/`chan` protocols are synthesized with no body (emitted inline). */
+        if (planTaskProto(f) || planChanProto(f)) continue;
         for (size_t j = 0; j < f->params.len; j++) {
             Type *pt = (*(Param **)vecAt(&f->params, j))->type;
             if (tps && pt) pt = ttSubstitute(tt, pt, tps, tas);
