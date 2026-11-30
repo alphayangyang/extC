@@ -84,12 +84,15 @@ else bad borrow "期望 [$want] 实得 [$out] $(head -2 "$tmp/e")"; fi
 check_reject borrow_mut_let borrow/err_mut_let 'a `mut ref T` is write access' 'let 传 mut ref 报错：写明要用 var'
 check_reject borrow_temp borrow/err_temp 'a reference has to point at an existing place' '临时值不能当借用实参，提示先存进变量'
 
+# 判据只看**用户诊断**：断言版（EXTC_DBG=1）会把内部调试 note 也写到 stderr，
+# `[note] …` 行属于调试通道（src/base/dbg.c），不是诊断；真正的泄漏仍然出现在 error 行里。
+nodepth_diag() { grep -v '^\[note\]' "$tmp/e"; }
 check_nodepth() {
     name=$1; path=$2
     if "$EXTC" -w --no-line-map -o "$tmp/$name.c" "$path" 2>"$tmp/e"; then
         bad "$name" "应当被拒，却编过了"
-    elif grep -qi 'depth\|arena' "$tmp/e"; then
-        bad "$name" "诊断里还有 depth/arena 字样：$(grep -m1 -i 'depth\|arena' "$tmp/e")"
+    elif nodepth_diag | grep -qi 'depth\|arena'; then
+        bad "$name" "诊断里还有 depth/arena 字样：$(nodepth_diag | grep -m1 -i 'depth\|arena')"
     else
         ok "$name" "拒绝信息是行为描述，不含 depth/arena"
     fi
