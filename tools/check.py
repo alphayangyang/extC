@@ -421,11 +421,13 @@ def build_items() -> list:
         plain = ANSI_RE.sub("", p.out)
         extra = [ln for ln in plain.split("\n") if ln.startswith("  FAIL")]
         if not extra:
-            return Outcome(True, tail1(p.out) + "（只差 field-strong-update —— 见 KNOWN-ISSUES.md ✓）")
+            # 没有逐条 FAIL 行的失败（崩了 / 驱动自己出错）同样是红：不能吞掉。
+            tail = [ln for ln in plain.strip().split("\n") if ln.strip()][-12:]
+            return Outcome(False, "tests/run.sh", ind(tail or ["(无输出)"]))
         return Outcome(False, "tests/run.sh", ind([ln for ln in p.out.split("\n") if "FAIL" in ln][:5]))
     items.append(Item(
         "tests", "core",
-        "例子/反例/trap 全量；已知误拒只许以一条已记档失败出现，白名单现在是空的，多出任何别的失败即红",
+        "例子/反例/trap 全量；任何失败即红（没有白名单，也没有已记档的已知误拒）",
         fn_tests))
 
     # ---- 闸门·规模 ----
