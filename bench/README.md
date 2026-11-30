@@ -26,6 +26,7 @@
 | 目录 | 量的是什么 |
 |---|---|
 | [`par/`](par/) | `par` 数据并行：串行 vs 多线程，逐字节对拍 |
+| [`threads/`](threads/) | 通用并发的下限：`spawn`+`join` 往返、4 生产者 1M 条消息吞吐、10,000 任务 + 1,000,000 条消息的 LSan 与峰值 RSS、20 次 stdout 相同的确定性 |
 | [`fusion/`](fusion/) | 元素链融合（同一份源码编两次，默认融合 / `--no-fuse`） |
 | [`any-cost/`](any-cost/) | `any` 的成本：装箱、拆箱、动态派发、深拷贝 |
 | [`dyn/`](dyn/) | `dyn Trait` 动态派发成本 |

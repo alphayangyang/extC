@@ -1,0 +1,47 @@
+/* bench/threads/chan.extc —— 4 个生产者任务各发 25 万条 i64，主线程全部取走。
+
+   消息按值拷贝、接收即归还；通道容量 1024，所以两端都在阻塞与唤醒之间走。判据见同目录
+   SPEC.md（4 线程 1M 条的下限是 1 M/s）。 */
+use std::loop
+
+const PRODUCERS: i64 = 4
+const PER: i64 = 250000
+
+fn produce(out: mut ref chan<i64>, base: i64, n: i64) effects Thread=0 {
+    var i: i64 = 0
+    while i < n {
+        out.send(base + i)
+        i = i + 1
+    }
+}
+
+fn main() -> i32 {
+    let total: i64 = PRODUCERS * PER
+    var c: chan<i64> = chan<i64>::withCap(1024)
+    var sum: i64 = 0
+    var got: i64 = 0
+    let t0: i64 = loop::now()
+    nursery {
+        var k: i64 = 0
+        while k < PRODUCERS {
+            /* 不存句柄：nursery 关闭时按 spawn 顺序 join 掉它起的每个任务。 */
+            spawn produce(c, k * PER, PER)
+            k = k + 1
+        }
+        while got < total {
+            match c.recv() {
+                some(v) => {
+                    sum = sum + v
+                    got = got + 1
+                }
+                none => trap("closed early")
+            }
+        }
+        c.close()
+    }
+    let dt: i64 = loop::now() - t0
+    println("sum=", sum)
+    println("got=", got)
+    println("total_ns=", dt)
+    return 0
+}

@@ -1,0 +1,51 @@
+/* bench/threads/leak.extc —— 判据 7 的形状：10,000 次 spawn/join 与 1,000,000 条消息。
+
+   一个任务一条 pthread（join 即归还）、一条消息一次 malloc（接收即归还）。这个程序不打印
+   任何「计数器」：跑它是为了退出码 —— LSan 在退出时把任何没归还的分配列出来，干净才退出 0。
+   校验和打印出来是为了证明它真的干了这些活。 */
+const TASKS: i64 = 10000
+const MSGS: i64 = 1000000
+
+fn inc(x: i64) -> i64 effects Thread=0 {
+    return x + 1
+}
+
+fn produce(out: mut ref chan<i64>, n: i64) effects Thread=0 {
+    var i: i64 = 0
+    while i < n {
+        out.send(i)
+        i = i + 1
+    }
+}
+
+fn main() -> i32 {
+    var acc: i64 = 0
+    var k: i64 = 0
+    nursery {
+        while k < TASKS {
+            let t = spawn inc(k)
+            acc = acc + t.join()
+            k = k + 1
+        }
+    }
+    var c: chan<i64> = chan<i64>::withCap(64)
+    var sum: i64 = 0
+    var got: i64 = 0
+    nursery {
+        let t = spawn produce(c, MSGS)
+        while got < MSGS {
+            match c.recv() {
+                some(v) => sum = sum + v
+                none => trap("closed early")
+            }
+            got = got + 1
+        }
+        c.close()
+        t.join()
+    }
+    println("tasks=", TASKS)
+    println("msgs=", MSGS)
+    println("acc=", acc)
+    println("sum=", sum)
+    return 0
+}

@@ -1,0 +1,37 @@
+/* bench/threads/spawn.extc —— 一个任务从 spawn 到 join 的往返成本。
+
+   任务体只做一次加法：量的是「起一条 pthread、跑一格代码、join 回来、归还 arena」这条
+   路径，不是任务里干的活。判据见同目录 SPEC.md（下限 100 µs）。 */
+use std::loop
+
+const ROUNDS: i64 = 2000
+const WARM: i64 = 200
+
+fn noop(x: i64) -> i64 effects Thread=0 {
+    return x + 1
+}
+
+fn main() -> i32 {
+    var acc: i64 = 0
+    var w: i64 = 0
+    nursery {
+        while w < WARM {
+            let t = spawn noop(w)
+            acc = acc + t.join()
+            w = w + 1
+        }
+    }
+    let t0: i64 = loop::now()
+    var k: i64 = 0
+    nursery {
+        while k < ROUNDS {
+            let t = spawn noop(k)
+            acc = acc + t.join()
+            k = k + 1
+        }
+    }
+    let dt: i64 = loop::now() - t0
+    println("acc=", acc)
+    println("total_ns=", dt)
+    return 0
+}
