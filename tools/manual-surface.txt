@@ -4,6 +4,7 @@
 prelude	-	assert	fn	public
 prelude	-	assertMsg	fn	public
 prelude	-	unreachable	fn	public
+prelude	chan	unit	field	public
 prelude	coroutine	unit	field	public
 prelude	domain	unit	field	public
 prelude	pcg32	inc	field	internal
@@ -21,6 +22,7 @@ prelude	slice	hasAt	method	public
 prelude	slice	isEmpty	method	public
 prelude	slice	len	field	public
 prelude	slice	startsWith	method	public
+prelude	task	unit	field	public
 std::coro::scheduler	-	newQ	fn	public
 std::coro::scheduler	-	newRows	fn	public
 std::coro::scheduler	loop	ep	field	internal
