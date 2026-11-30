@@ -1,0 +1,44 @@
+/* 判据：拥有存储的容器可以随通道跨任务 —— 生产者在任务里建表、发出去，主线程收下、
+   查出元素，绑定离开作用域时三列块自动归还（不需要显式 release）。
+   send 把具名绑定标成 move：调用方作用域结束时不再 drop 它，消息的存储只有接收方一个主人。 */
+use std::io
+use std::data::hashMap
+
+fn produce(out: mut ref chan<hashMap<i64, i64>>, n: i64) effects Thread=0 {
+    var i: i64 = 0
+    while i < n {
+        var t: hashMap<i64, i64> = hashMap<i64, i64>::withCap(8)
+        var k: i64 = 0
+        while k < 64 {
+            t.put(k, i * 100 + k)
+            k = k + 1
+        }
+        out.send(t)
+        i = i + 1
+    }
+    out.close()
+}
+
+fn main() -> i32 {
+    var c: chan<hashMap<i64, i64>> = chan<hashMap<i64, i64>>::withCap(2)
+    nursery {
+        let p = spawn produce(c, 200)
+        var rounds: i64 = 0
+        var sum: i64 = 0
+        var last: i64 = 0
+        while true {
+            match c.recv() {
+                some(t) => {
+                    sum = sum + t.len()
+                    last = t.get(63) ?? i64(-1)
+                    rounds = rounds + 1
+                }
+                none => break
+            }
+        }
+        println("rounds=", rounds, " sum=", sum, " last=", last)
+        p.join()
+    }
+    return 0
+}
+

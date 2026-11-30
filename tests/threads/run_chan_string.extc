@@ -1,0 +1,42 @@
+/* 判据：`@value` 元素过通道时要按值造一份新串 —— send 对带 clone 钩子的元素发射 clone，
+   生产者手里的串与通道里的消息各有一片存储；不 clone 就是两个主人、一次 drop 之后接收方读悬垂。 */
+use std::text::string
+
+fn produce(out: mut ref chan<string>, n: i64) effects Thread=0 {
+    var i: i64 = 0
+    while i < n {
+        var s: string = string::withCap(4)
+        var k: i64 = 0
+        while k < 40 { s.append("a")  k = k + 1 }
+        s.append("!")
+        out.send(s)
+        i = i + 1
+    }
+    out.close()
+}
+
+fn main() -> i32 {
+    var c: chan<string> = chan<string>::withCap(4)
+    var got: i64 = 0
+    var total: i64 = 0
+    var first: i64 = 0
+    nursery {
+        let t = spawn produce(c, 5)
+        var i: i64 = 0
+        while i < 5 {
+            match c.recv() {
+                some(s) => {
+                    total = total + s.len()
+                    got = got + 1
+                    if first == 0 { first = s.len() }
+                }
+                none => trap("closed early")
+            }
+            i = i + 1
+        }
+        t.join()
+    }
+    println("msgs=", got, " total=", total, " len=", first)
+    return 0
+}
+

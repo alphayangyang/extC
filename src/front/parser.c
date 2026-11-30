@@ -933,6 +933,7 @@ bool parseModule(Ctx *ctx, Arena *arena, Vec *toks, Module *out) {
         bool fnUnchecked = false;  /* @unchecked: subscripts in this function body get no bounds checks */
         bool noCopy    = false;
         bool buffer     = false;   /* @buffer: this struct is the owning form of `new T[n]` */
+        bool owning     = false;   /* @owning: every pointer it carries points into storage it owns */
         bool sharesStorage = false; /* @sharesStorage: copying by value makes both copies share storage (containers) */
         bool valueCopy = false;     /* @value: copying from a place must call `clone` */
         bool frozen     = false;   /* @frozen: the author signs off that the layout is C's layout (ticket to cross a C       boundary by value) */
@@ -1003,6 +1004,22 @@ bool parseModule(Ctx *ctx, Arena *arena, Vec *toks, Module *out) {
              * library type by name; two user-written buffer types take the same path. */
             if (strcmp(nm->text, "buffer") == 0) {
                 buffer = true;
+                skipJunk(&p);
+                continue;
+            }
+
+            /* `@owning`: every pointer this value carries points into storage the value owns,
+             * and its `@drop` hands that storage back. It is the ticket for **crossing a
+             * thread boundary**: the receiver gets the storage along with the handle, so a view
+             * field points into the value's own storage in either thread. Same class of promise
+             * as `@frozen` -- the author signs, the compiler checks only what the owned storage
+             * holds. */
+            if (strcmp(nm->text, "owning") == 0) {
+                if (owning) {
+                    ctxError(ctx, a->line, a->col, NULL, "`@owning` appears twice");
+                    return false;
+                }
+                owning = true;
                 skipJunk(&p);
                 continue;
             }
@@ -1115,7 +1132,9 @@ bool parseModule(Ctx *ctx, Arena *arena, Vec *toks, Module *out) {
                      " `@unchecked` (on a function: its index expressions lose the bounds check),"
                      " `@noCopy` (on a struct:"
                      " it may only be passed as `ref` / `mut ref`),"
-                     " `@sharesStorage` (on a struct: a by-value copy shares storage) and"
+                     " `@sharesStorage` (on a struct: a by-value copy shares storage),"
+                     " `@owning` (on a struct: it owns the storage its pointers name, so it may"
+                     " be moved to another thread) and"
                      " `@frozen` (on a struct: its layout is the C layout, so it may cross the C"
                      " boundary by value), `@export` (on a function: it becomes a C symbol that"
                      " C can call), `@module` (on a free function: it becomes this module's"
@@ -1183,6 +1202,7 @@ bool parseModule(Ctx *ctx, Arena *arena, Vec *toks, Module *out) {
             }
             if (frozen) s->frozen = true;
             if (sharesStorage) s->sharesStorage = true;
+            if (owning) s->owning = true;
             if (valueCopy) {
                 s->valueCopy = true;
                 /* The hook is a method of this struct, so it is resolved after the body: `clone`
@@ -1215,7 +1235,7 @@ bool parseModule(Ctx *ctx, Arena *arena, Vec *toks, Module *out) {
              * `@sharesStorage` describes storage, `@inline`/`@unchecked`
              * describe bodies. The only applicable one is `@ext` (already read above); for
              * the rest, saying so is better than silently ignoring them. */
-            if (isPrivate || noCopy || sharesStorage || fnInline || fnUnchecked || frozen
+            if (isPrivate || noCopy || sharesStorage || owning || fnInline || fnUnchecked || frozen
                 || exported || moduleEntry) {
                 Token *t = cur(&p);
                 ctxError(ctx, t->line, t->col,
@@ -1233,7 +1253,7 @@ bool parseModule(Ctx *ctx, Arena *arena, Vec *toks, Module *out) {
         } else if (at(&p, "trait")) {
             /* Like an `impl` block, a trait only declares behaviour, so no annotation
              * applies. */
-            if (isPrivate || fnInline || fnUnchecked || noCopy || sharesStorage || frozen
+            if (isPrivate || fnInline || fnUnchecked || noCopy || sharesStorage || owning || frozen
                 || exported || moduleEntry) {
                 Token *t = cur(&p);
                 ctxError(ctx, t->line, t->col,
@@ -1257,6 +1277,13 @@ bool parseModule(Ctx *ctx, Arena *arena, Vec *toks, Module *out) {
                 ctxError(ctx, cur(&p)->line, cur(&p)->col,
                          "Only a `struct` has a copy to forbid; an enum is copied as a value.",
                          "`@noCopy` goes on a `struct`");
+                return false;
+            }
+            if (owning) {
+                ctxError(ctx, cur(&p)->line, cur(&p)->col,
+                         "Only a `struct` has fields that point at storage it owns; an enum is"
+                         " copied as a value and owns nothing.",
+                         "`@owning` goes on a `struct`");
                 return false;
             }
 
@@ -1312,6 +1339,13 @@ bool parseModule(Ctx *ctx, Arena *arena, Vec *toks, Module *out) {
                          "`@module` goes on a free function");
                 return false;
             }
+            if (owning) {
+                ctxError(ctx, cur(&p)->line, cur(&p)->col,
+                         "`@owning` describes the storage a **struct** owns; a global names one"
+                         " value and has no fields to promise anything about.",
+                         "`@owning` goes on a `struct`");
+                return false;
+            }
             if (frozen) {
                 ctxError(ctx, cur(&p)->line, cur(&p)->col,
                          "`@frozen` promises a byte layout for a field list; only a `struct` has one."
@@ -1350,6 +1384,13 @@ bool parseModule(Ctx *ctx, Arena *arena, Vec *toks, Module *out) {
                 ctxError(ctx, cur(&p)->line, cur(&p)->col,
                          "An `extern!` declaration has no body, so there is nothing to run.",
                          "`@module` needs a body");
+                return false;
+            }
+            if (owning) {
+                ctxError(ctx, cur(&p)->line, cur(&p)->col,
+                         "`@owning` describes the storage a **struct** owns; this declaration"
+                         " only names a function that lives in another library.",
+                         "`@owning` goes on a `struct`");
                 return false;
             }
             if (frozen) {
@@ -1391,6 +1432,13 @@ bool parseModule(Ctx *ctx, Arena *arena, Vec *toks, Module *out) {
                          "`@frozen` promises a byte layout for a field list; only a `struct` has one."
                          " A function **pointer** has a layout, and that type is `fn(A) -> R`.",
                          "`@frozen` goes on a `struct`");
+                return false;
+            }
+            if (owning) {
+                ctxError(ctx, cur(&p)->line, cur(&p)->col,
+                         "`@owning` describes the storage a **struct** owns; a function has no"
+                         " fields and owns nothing.",
+                         "`@owning` goes on a `struct`");
                 return false;
             }
             bool inl = fnInline;

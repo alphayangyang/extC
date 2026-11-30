@@ -1847,6 +1847,12 @@ static void genStmtInner(CG *g, Stmt *s) {
              * The name recorded is the source spelling; the sweep compares that too, because
              * inside a generic instance the generated name carries the instance suffix. */
             g->dropSkipName = (!cl && s->u.ret.value->kind == EX_IDENT) ? s->u.ret.value->u.ident.name : NULL;
+            /* A **parameter** handed back is moved out in the same sense, and its hook does not run
+             * from the block sweep: `genParamDrops` reaches it from the function epilogue (or from
+             * the arena-less exit), where the statement-local `dropSkipName` is gone. Record the name
+             * in the function-wide moved set as well, so the parameter epilogue skips a value the
+             * caller now owns. */
+            if (g->dropSkipName) noteMoved(g, g->dropSkipName);
             cgReturn(g, v);
             g->dropSkipName = NULL;
             return;

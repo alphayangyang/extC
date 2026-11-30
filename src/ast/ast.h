@@ -1194,6 +1194,21 @@ struct StructDef {
      * without the compiler knowing any type by name. The element type must agree with the type
      * argument, and `new T[n]` is only a view when the context asks for one. */
     bool        buffer;
+    /* `@owning`: the author signs that **every pointer this value carries points into storage
+     * the value itself owns**, and that the `@drop` hook hands that storage back. Such a value
+     * can be **moved to another thread**: the receiver gets the storage together with the
+     * handle, so nothing it can touch belongs to a frame of the sender.
+     *
+     * This is the marker the thread rule reads (`ckTransferable`). Like `@frozen` it is a
+     * signature the compiler does not second-guess field by field: what it does check is that
+     * the owned storage may travel -- a view field is judged by its **element** type (that is
+     * what the receiver will read and drop), and every other field by the ordinary rule.
+     *
+     * Division of labour with `@buffer`: `buffer` is about `new T[n]` building the owning
+     * form and needs exactly one type parameter; `owning` says nothing about `new` and applies
+     * to any struct with a drop hook. A container usually carries both, but neither implies the
+     * other. */
+    bool        owning;
     /* **Some method** of this struct builds a pool (computed along with the closure; see
      * `FuncDef.makesPool`). Why it is needed: a generic method's **template** and
      * **instance** are two FuncDefs, the closure marks only the template, and at a call site

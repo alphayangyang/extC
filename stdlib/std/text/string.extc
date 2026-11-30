@@ -55,6 +55,7 @@ use std::mem as sysmem
 @value               /* 拥有存储的值：拷贝一律深拷贝（`clone`），释放走 `@drop`。
                        * 不共享存储 ⇒ 拷贝不共用板块，也就不需要世代号：只有共享一块
                        * 存储的容器才要靠 pid/pidGen 判陈旧，值语义的 string 不在此列。 */
+@owning              /* 内联缓冲在值里、大块在基质里由 `@drop` 交还：整串可以搬到另一个线程 */
 struct string {
     @private small:  [16]u8          /* 内联缓冲：零值 = 内联空串（零分配的合法状态） */
     @private n:      i64

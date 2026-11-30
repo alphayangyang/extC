@@ -1,0 +1,45 @@
+/* 判据：分片容器的路由、按片外借与装回、聚合视图、整体释放。
+   400 个键按 (hash & MASK) % 8 落到 8 片，每片的表只装本片的键。
+   expect 行逐项：片数、总长、抽查、8 片都非空、外借后少一片、装回后复原、删除与清空。 */
+// expect: parts=8|len=400|get=369|has=true|live=8|total=400|held=true|loan=true|lent=347|back=true|loan2=false|lent2=400|drop=true|gone=false|val=1197|empty=0
+use std::io
+use std::data::hashMap
+use std::data::partitioned
+
+fn main() -> i32 {
+    var m: partitionedMap<i64, i64> = partitionedMap<i64, i64>::withCap(16)
+    println("parts=", m.parts())
+    var i: i64 = 0
+    while i < 400 {
+        m.put(i, i * 3)
+        i = i + 1
+    }
+    println("len=", m.len())
+    println("get=", m.get(123) ?? i64(-1))
+    println("has=", m.contains(399))
+    var live: i64 = 0
+    var total: i64 = 0
+    i = 0
+    while i < 8 {
+        let n: i64 = m.shard(i).len()
+        total = total + n
+        if n > 0 { live = live + 1 }
+        i = i + 1
+    }
+    println("live=", live)
+    println("total=", total)
+    let taken: hashMap<i64, i64> = m.takeShard(3)
+    println("held=", taken.len() > 0)
+    println("loan=", m.onLoan(3))
+    println("lent=", m.len())
+    println("back=", m.putShard(3, taken))
+    println("loan2=", m.onLoan(3))
+    println("lent2=", m.len())
+    println("drop=", m.remove(123))
+    println("gone=", m.contains(123))
+    println("val=", m.get(399) ?? i64(-1))
+    m.clear()
+    println("empty=", m.len())
+    m.release()
+    return 0
+}

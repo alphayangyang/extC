@@ -48,6 +48,8 @@ echo "== 遍历器：iter/next/value 迭代协议（for 与手写 while 同一�
 run_case iter
 echo "== 碰撞：线性探测 + 回移（无墓碑）+ 探测链 =="
 run_case collide
+echo "== 分片容器：N 份 + 按哈希路由 + 借出一片再装回（本身不线程安全）=="
+run_case partitioned
 
 echo "== churn：1e6 轮与 1e5 轮的峰值 RSS 必须相当 =="
 # `-fwrapv`：生成的 C 的**既定编译契约**（有符号溢出在 extC 里是有定义的绕回，见 MANUAL §8；
@@ -97,7 +99,7 @@ TMP=$(mktemp -d)
 printf 'int main(void){return 0;}\n' > "$TMP/p.c"
 if gcc -fsanitize=address -o "$TMP/p" "$TMP/p.c" >/dev/null 2>&1; then
     ok=1
-    for t in basic collide index dense value; do
+    for t in basic collide index dense value partitioned; do
         "$EXTC" "tests/hashmap/$t.extc" -o "$TMP/$t.c" >/dev/null 2>&1 \
           && gcc -O1 -g -fwrapv -fsanitize=address -o "$TMP/$t" "$TMP/$t.c" >/dev/null 2>&1 \
           && "$TMP/$t" >/dev/null 2>&1 || { echo "  FAIL $t -> ASan 报错"; fail=1; ok=0; }
@@ -105,7 +107,7 @@ if gcc -fsanitize=address -o "$TMP/p" "$TMP/p.c" >/dev/null 2>&1; then
     "$EXTC" tests/hashmap/churn.extc -o "$TMP/c.c" >/dev/null 2>&1 \
       && gcc -O1 -g -fwrapv -fsanitize=address -o "$TMP/c" "$TMP/c.c" >/dev/null 2>&1 \
       && "$TMP/c" 20000 >/dev/null 2>&1 || { echo "  FAIL churn -> ASan 报错"; fail=1; ok=0; }
-    [ "$ok" = 1 ] && echo "  ok   basic · collide · index · dense · value · churn  ->  ASan 干净"
+    [ "$ok" = 1 ] && echo "  ok   basic · collide · index · dense · value · partitioned · churn  ->  ASan 干净"
 else
     echo "  skip  gcc 不支持 -fsanitize=address"
 fi

@@ -1,0 +1,9 @@
+/* R7 的另一半：快照是字节数组，publish 只拷字节、release 只 free 数组，元素的 @drop 不会跑。
+   带钩子的元素（大串、容器）发进去，快照里的指针仍指向发布者保留的存储。 */
+use std::text::string
+
+fn main() -> i32 {
+    var c: shared<string> = shared<string>::new()
+    return 0
+}
+

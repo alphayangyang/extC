@@ -1,0 +1,234 @@
+/* std/data/partitioned.extc -- 按 key 分片的一组哈希表。
+ *
+ * 形态：`PARTS` 份独立的 `hashMap<K, V>`，加一次路由 `partOf(k)`。放进去的键落到哪一片只由
+ * 键的 `hash()` 决定，同一片内的表就是普通的哈希表 —— 分片不改变任何单表语义。
+ *
+ * 为什么是「一组普通的表」而不是一张更大的表：
+ *   - 每片各自增长、各自重哈希。一张 4M 条的大表重哈希是一次 4M 的整步；八张 500k 的表各自
+ *     重哈希时，最坏的那一步只有 500k。写路径的最坏延迟按片数缩小，代价是按片数多一点预留；
+ *   - 每片更小 ⇒ 探测链更短、工作集更集中。键空间本来就有冷热分区时，一片的工作集能整片留在
+ *     L2/L3 里，而不是被别的键的桶挤出去；
+ *   - 片边界就是「同时只能有一个主人」的边界：把一片搬给另一个任务、搬回来，键空间自动跟着走。
+ *
+ * 分片数为什么是 8、且写死在类型里：分片的存储是定长数组 `[8]hashMap<K, V>`，而元素引用
+ * （`ref m.slots[i]`、`elemTake` / `elemPut`）只给定长数组，容器视图的元素取不到引用。
+ * 数组长度必须写在字段类型里，而 `const` 泛型参数只给函数 —— 所以片数是模块里的一个常量。
+ *
+ * ## 它不是线程安全的
+ *
+ * 本容器不加锁、不保证并发访问安全。它给的是**按片的所有权形状**：一片同一时刻只在一个主人
+ * 手里。要跨任务，走 `takeShard` / `putShard` 这条搬家路线：
+ *
+ *   1. 主线程 `takeShard(i)`：把第 i 片整张表搬出来，容器里那一格变成空槽（`onLoan(i)` 为 true）；
+ *   2. 把搬出来的 `hashMap` 交给任务（作为 spawn 实参、或放进通道消息），任务里随便读写；
+ *   3. 任务把表搬回来（返回值 / 通道 / 快照发布），主线程 `putShard(i, m)` 放回空槽。
+ *
+ * 搬出去的片在容器里就是「不在」，所以 `len` / `capacity` / `bytesOf` / `clear` 只统计在家的
+ * 片；对搬出去的片调 `shard` / `shardMut` 会 trap。这套记账让「一片两个主人」在 debug 里第一
+ * 时间变成一条能读的 trap，而不是事后的一条数据竞争。
+ *
+ * 整张表自己是 `@owning`：没有片在外借时，它与它内部所有表的存储都能整体搬到另一个线程。
+ *
+ * @code
+ * use std::io
+ * use std::data::partitioned
+ *
+ * fn main() -> i32 {
+ *     var m: partitionedMap<i64, i64> = partitionedMap<i64, i64>::withCap(16)
+ *     let k: i64 = 7
+ *     let fresh: bool = m.put(k, i64(70))
+ *     io::cout << "shard=" << m.partOf(ref k) << " len=" << m.len() << "\n"
+ *     m.release()
+ *     return 0
+ * }
+ * @endcode
+ */
+
+use std::data::hashMap
+
+/* 片数。与 `slots` 的数组长度是同一个数：数组长度写在字段类型里，所以两处都写 8。 */
+const PARTS: i64 = 8
+
+/* `hash()` 只承诺返回 `i64`；路由这边负责把负数变成非负，取模才不会出负片号。 */
+const HASH_MASK: i64 = 9223372036854775807
+
+/* 八片哈希表 + 一次路由。片数固定，每片自己增长；`out` 记哪几片正被借走。 */
+@noCopy
+@owning
+struct partitionedMap<K, V> {
+    @private slots: [8]hashMap<K, V>
+    @private out: [8]bool
+
+    /** @brief 八片各自预留 `shardCap` 个桶。片数由类型定死，调用方只决定每片预留多少。 */
+    fn withCap(shardCap: i64) -> partitionedMap<K, V> {
+        var c: i64 = shardCap
+        if c < 1 { c = 1 }
+        var m: partitionedMap<K, V> = {
+            slots: [
+                hashMap<K, V>::withCap(c),
+                hashMap<K, V>::withCap(c),
+                hashMap<K, V>::withCap(c),
+                hashMap<K, V>::withCap(c),
+                hashMap<K, V>::withCap(c),
+                hashMap<K, V>::withCap(c),
+                hashMap<K, V>::withCap(c),
+                hashMap<K, V>::withCap(c),
+            ],
+            out: [false, false, false, false, false, false, false, false],
+        }
+        return m
+    }
+
+    /** @brief 片数（`PARTS`）。 */
+    fn parts(self: ref partitionedMap<K, V>) -> i64 { return 8 }
+
+    /** @brief 键 `k` 落在哪一片：`hash()` 清掉符号位，再对片数取模。 */
+    fn partOf(self: ref partitionedMap<K, V>, k: ref K) -> i64 {
+        let h: i64 = k.hash() & HASH_MASK
+        return h % 8
+    }
+
+    /** @brief 第 `i` 片正被借走（搬给了别的任务 / 在通道里 / 在快照里）。 */
+    fn onLoan(self: ref partitionedMap<K, V>, i: i64) -> bool {
+        if i < 0 || i >= 8 { trap("partitioned: no such shard") }
+        return self.out[i]
+    }
+
+    /** @brief 第 `i` 片的只读引用。片被借走时 trap —— 它不在容器里。 */
+    fn shard(self: ref partitionedMap<K, V>, i: i64) -> ref hashMap<K, V> {
+        if i < 0 || i >= 8 { trap("partitioned: no such shard") }
+        if self.out[i] { trap("partitioned: shard is out on loan") }
+        return ref self.slots[i]
+    }
+
+    /** @brief 第 `i` 片的可写引用。片被借走时 trap。 */
+    fn shardMut(self: mut ref partitionedMap<K, V>, i: i64) -> mut ref hashMap<K, V> {
+        if i < 0 || i >= 8 { trap("partitioned: no such shard") }
+        if self.out[i] { trap("partitioned: shard is out on loan") }
+        return ref self.slots[i]
+    }
+
+    /** @brief 插入或覆盖，按键路由。返回 true 表示键本来就在。 */
+    fn put(self: mut ref partitionedMap<K, V>, k: K, v: V) -> bool {
+        let i: i64 = self.partOf(ref k)
+        var r: mut ref hashMap<K, V> = self.shardMut(i)
+        return r.put(k, v)
+    }
+
+    /** @brief 读：`none` 表示没有这个键。 */
+    fn get(self: ref partitionedMap<K, V>, k: K) -> ?V {
+        let i: i64 = self.partOf(ref k)
+        var r: ref hashMap<K, V> = self.shard(i)
+        return r.get(k)
+    }
+
+    /** @brief `m[k]` 的读侧，与 `get` 同一个答案。 */
+    fn [](self: ref partitionedMap<K, V>, k: K) -> ?V { return self.get(k) }
+
+    /** @brief `m[k] = v` 的写侧，与 `put` 同一个答案。 */
+    fn []=(self: mut ref partitionedMap<K, V>, k: K, v: V) -> bool { return self.put(k, v) }
+
+    /** @brief 键是否在表里。 */
+    fn contains(self: ref partitionedMap<K, V>, k: K) -> bool {
+        let i: i64 = self.partOf(ref k)
+        var r: ref hashMap<K, V> = self.shard(i)
+        return r.contains(k)
+    }
+
+    /** @brief 移除并返回旧值。片被借走时 trap。 */
+    fn take(self: mut ref partitionedMap<K, V>, k: K) -> ?V {
+        let i: i64 = self.partOf(ref k)
+        var r: mut ref hashMap<K, V> = self.shardMut(i)
+        return r.take(k)
+    }
+
+    /** @brief 移除，返回「本来就在」。 */
+    fn remove(self: mut ref partitionedMap<K, V>, k: K) -> bool {
+        let i: i64 = self.partOf(ref k)
+        var r: mut ref hashMap<K, V> = self.shardMut(i)
+        return r.remove(k)
+    }
+
+    /** @brief 在家的片的元素总数（借出去的片不在表里，不计）。 */
+    fn len(self: ref partitionedMap<K, V>) -> i64 {
+        var sum: i64 = 0
+        var i: i64 = 0
+        while i < 8 {
+            if !self.out[i] {
+                var r: ref hashMap<K, V> = ref self.slots[i]
+                sum += r.len()
+            }
+            i += 1
+        }
+        return sum
+    }
+
+    /** @brief 在家的片的桶数之和。 */
+    fn capacity(self: ref partitionedMap<K, V>) -> i64 {
+        var sum: i64 = 0
+        var i: i64 = 0
+        while i < 8 {
+            if !self.out[i] {
+                var r: ref hashMap<K, V> = ref self.slots[i]
+                sum += r.capacity()
+            }
+            i += 1
+        }
+        return sum
+    }
+
+    /** @brief 在家的片实际握着多少字节（账本口径）。 */
+    fn bytesOf(self: ref partitionedMap<K, V>) -> i64 {
+        var sum: i64 = 0
+        var i: i64 = 0
+        while i < 8 {
+            if !self.out[i] {
+                var r: ref hashMap<K, V> = ref self.slots[i]
+                sum += r.bytesOf()
+            }
+            i += 1
+        }
+        return sum
+    }
+
+    /** @brief 清空在家的片，保留每片的容量。 */
+    fn clear(self: mut ref partitionedMap<K, V>) {
+        var i: i64 = 0
+        while i < 8 {
+            if !self.out[i] {
+                var r: mut ref hashMap<K, V> = ref self.slots[i]
+                r.clear()
+            }
+            i += 1
+        }
+    }
+
+    /** @brief 把第 `i` 片整张搬出来：容器里那一格变空槽，`onLoan(i)` 变 true。 */
+    fn takeShard(self: mut ref partitionedMap<K, V>, i: i64) -> hashMap<K, V> {
+        if i < 0 || i >= 8 { trap("partitioned: no such shard") }
+        if self.out[i] { trap("partitioned: shard is already out on loan") }
+        self.out[i] = true
+        return elemTake<hashMap<K, V>>(self.slots[..], i)
+    }
+
+    /** @brief 把搬出去的第 `i` 片放回空槽。槽里已经有表时 trap（放进去会丢掉那张表）。 */
+    fn putShard(self: mut ref partitionedMap<K, V>, i: i64, m: hashMap<K, V>) -> bool {
+        if i < 0 || i >= 8 { trap("partitioned: no such shard") }
+        if !self.out[i] { trap("partitioned: shard slot still holds a table") }
+        let ok: bool = elemPut<hashMap<K, V>>(self.slots[..], i, m)
+        self.out[i] = false
+        return ok
+    }
+
+    /** @brief 逐片交还（第二次调用是空操作）。有片在外借时 trap —— 那片会被漏掉。 */
+    @drop
+    fn release(self: mut ref partitionedMap<K, V>) {
+        var i: i64 = 0
+        while i < 8 {
+            if self.out[i] { trap("partitioned: a shard is out on loan") }
+            var r: mut ref hashMap<K, V> = ref self.slots[i]
+            r.release()
+            i += 1
+        }
+    }
+}

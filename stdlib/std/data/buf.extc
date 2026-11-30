@@ -58,6 +58,7 @@ fn bufClassBytes(want: i64) -> i64 {
 
 @noCopy
 @buffer
+@owning              /* vals/mem 指向这片预留里、由 @drop 整片交还：所以缓冲可以搬到另一个线程 */
 struct buf<T> {
     @private mem:      mut slice<u8>   /* 整片预留（len = reserved 字节）；视图不碰内存，所以 PROT_NONE 也拿得住 */
     @private vals:     mut slice<T>    /* 预留的类型化视图，len = cap */

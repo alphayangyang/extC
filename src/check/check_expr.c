@@ -266,8 +266,24 @@ static bool parBodyStmt(void *ctx, Stmt *s) {
 static bool parBodyExpr(void *ctx, Expr *e) {
     ParQ *q = (ParQ *)ctx;
     if (e->kind == EX_IDENT && !parQHas(q, e->u.ident.name)) {
+        /* A module-level `const` is immutable and settled at parse time, so reading it from a
+         * worker or a task is not a read of shared mutable state -- the very reason the name rule
+         * exists. The block form of `spawn` draws the line in the same place (`ckBlkUseExpr`). */
+        Sym *cs = lookup(q->c, e->u.ident.name);
+        if (cs && cs->declConst && !cs->mut) return true;
         if (!q->why) q->why = "it names something that is neither a parameter nor a local of the worker";
         return false;
+    }
+    /* A method call on a receiver whose type is still a parameter of the enclosing generic has no
+     * callee to read on the template: the checker records the call and re-resolves it per instance
+     * (`runMethodCheck`), so the node carries no `func`. The receiver is the worker's own parameter
+     * or local -- the name rule above is what keeps it so -- and a method of a value the worker owns
+     * cannot reach shared state, so the call is allowed. Refusing it refuses every generic body that
+     * uses its own type parameter (`k.hash()` inside a map's `put`), which is the exact shape a task
+     * needs to touch the container it was handed. */
+    if (e->kind == EX_METHOD && !planCallee(e)) {
+        AstVisit v = { parBodyExpr, parBodyStmt, ctx };
+        return astWalkExprChildren(e, &v);
     }
     /* `new` is allowed: every function on a worker chain carries parTlsArena => arenaRefAt yields
      * `(*extc_tls_arena)`; an allocation in the worker body gives it one more hidden home tail

@@ -5,7 +5,7 @@
 
 生成方式：`tools/manual_surface.py`；`check.sh` 保证本页与源码一致。
 
-公开面共 951 个成员，其中内部 179 个：
+公开面共 971 个成员，其中内部 181 个：
 
 ## prelude
 
@@ -98,6 +98,11 @@
 - `map.setVal`（方法）
 - `map.side`（字段）
 - `map.vn`（方法）
+
+## std::data::partitioned
+
+- `partitionedMap.out`（字段）
+- `partitionedMap.slots`（字段）
 
 ## std::data::vector
 

@@ -392,20 +392,49 @@ static void addInstanceUnit(Arena *arena, Vec *units, Type *t) {
  * @param depth  The recursion depth, starting at 0; the walk stops above 12, which bounds
  *               self-referential types.
  */
-static void scanTypeForUnits(Arena *arena, Vec *units, Type *t, int depth) {
+/**
+ * @brief The view type of a fixed array's elements: `slice<elem>`.
+ *
+ * An array can always be sliced, so a unit that mentions `[N]T` also needs the definition of
+ * `slice<T>`. The view type itself is made here rather than taken from the checker: inside a
+ * generic body the checker only knows `slice<hashMap<K, V>>`, and the concrete view
+ * `slice<hashMap<i64Key, i64>>` first comes into existence while an instance's body is
+ * emitted -- after the unit list was closed over fields and signatures. Without this rule the
+ * emitted C names a `slice_*` struct no definition exists for (gcc: unknown type name).
+ *
+ * @param arena  The arena for the argument vector.
+ * @param tt     The type table; the `slice` declaration comes from the prelude.
+ * @param arr    The array type.
+ * @return       The `slice<elem>` instance; NULL when `arr` is not an array or the prelude has no
+ *               `slice` declaration.
+ */
+static Type *arrayViewType(Arena *arena, TypeTable *tt, Type *arr) {
+    if (!arr || arr->kind != TY_ARRAY || !arr->inner) return NULL;
+    Type *base = ttFromName(tt, "slice");
+    if (!base || base->kind != TY_STRUCT || !base->sdef) return NULL;
+    Vec args;
+    vecInit(&args, arena, sizeof(void *));
+    *(Type **)vecPush(&args) = arr->inner;
+    return ttGeneric(tt, base->sdef, &args);
+}
+
+static void scanTypeForUnits(Arena *arena, TypeTable *tt, Vec *units, Type *t, int depth) {
     if (!t || depth > 12) return;                                    /* bounds self-reference */
     addInstanceUnit(arena, units, t);
-    if (t->inner) scanTypeForUnits(arena, units, t->inner, depth + 1);
+    /* An array brings the view of its elements: slicing is not a separate mention in the source,
+     * so without this rule the `slice<T>` struct can be missing (see arrayViewType). */
+    if (t->kind == TY_ARRAY) scanTypeForUnits(arena, tt, units, arrayViewType(arena, tt, t), depth + 1);
+    if (t->inner) scanTypeForUnits(arena, tt, units, t->inner, depth + 1);
     for (size_t i = 0; i < t->targs.len; i++)
-        scanTypeForUnits(arena, units, *(Type **)vecAt(&t->targs, i), depth + 1);
+        scanTypeForUnits(arena, tt, units, *(Type **)vecAt(&t->targs, i), depth + 1);
     /* A function type mentions its parts through `params` / `ret`, not through `inner` /
      * `targs`, so it needs its own walk: `f: fn(pair<i32, u8>) -> void` inside a struct is a
      * mention of the instance `pair_i32_u8`, and without this walk that struct is never
      * emitted. */
     if (t->kind == TY_FN) {
-        scanTypeForUnits(arena, units, t->ret, depth + 1);
+        scanTypeForUnits(arena, tt, units, t->ret, depth + 1);
         for (size_t i = 0; i < t->params.len; i++)
-            scanTypeForUnits(arena, units, *(Type **)vecAt(&t->params, i), depth + 1);
+            scanTypeForUnits(arena, tt, units, *(Type **)vecAt(&t->params, i), depth + 1);
     }
 }
 
@@ -430,7 +459,7 @@ static void scanUnitForUnits(Arena *arena, TypeTable *tt, Vec *units, SUnit *u) 
     if (sd) for (size_t i = 0; i < sd->fields.len; i++) {
         Type *ft = (*(FieldDef **)vecAt(&sd->fields, i))->type;
         if (tps && ft) ft = ttSubstitute(tt, ft, tps, tas);
-        scanTypeForUnits(arena, units, ft, 0);
+        scanTypeForUnits(arena, tt, units, ft, 0);
     }
     /* 2. method signatures: parameters and return type */
     if (sd) for (size_t i = 0; i < sd->methods.len; i++) {
@@ -443,11 +472,11 @@ static void scanUnitForUnits(Arena *arena, TypeTable *tt, Vec *units, SUnit *u) 
         for (size_t j = 0; j < f->params.len; j++) {
             Type *pt = (*(Param **)vecAt(&f->params, j))->type;
             if (tps && pt) pt = ttSubstitute(tt, pt, tps, tas);
-            scanTypeForUnits(arena, units, pt, 0);
+            scanTypeForUnits(arena, tt, units, pt, 0);
         }
         Type *rt = f->ret;
         if (tps && rt) rt = ttSubstitute(tt, rt, tps, tas);
-        scanTypeForUnits(arena, units, rt, 0);
+        scanTypeForUnits(arena, tt, units, rt, 0);
     }
     /* 3. enum payloads */
     if (u->td) for (size_t i = 0; i < u->td->variants.len; i++) {
@@ -455,7 +484,7 @@ static void scanUnitForUnits(Arena *arena, TypeTable *tt, Vec *units, SUnit *u) 
         for (size_t k = 0; k < v->types.len; k++) {
             Type *pt = *(Type **)vecAt(&v->types, k);
             if (tps && pt) pt = ttSubstitute(tt, pt, tps, tas);
-            scanTypeForUnits(arena, units, pt, 0);
+            scanTypeForUnits(arena, tt, units, pt, 0);
         }
     }
 }

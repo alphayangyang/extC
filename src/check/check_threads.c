@@ -362,6 +362,43 @@ static bool ckFieldsTransferable(Checker *c, StructDef *sd, Vec *targs, int dept
 }
 
 /**
+ * @brief Tell whether an `@owning` struct's fields may travel to another thread.
+ *
+ * The struct promises that every pointer it carries points into storage the value owns, so a
+ * **view** field is not refused the way a borrowed view is: the receiver gets the extent along
+ * with the handle. What still has to hold is that the extent's **element** type may travel --
+ * that is what the receiver reads and drops -- and that every other field obeys the ordinary
+ * rule (a `ref` field still refuses: nothing promises its target came along).
+ *
+ * `option` is transparent here: `?mut slice<u8>` (what an inline-or-heap string carries) is
+ * "maybe a view into the owned extent", so the payload is judged, exactly as a bare view is.
+ *
+ * @param c      Checker.
+ * @param sd     The owning struct.
+ * @param targs  The instance's type arguments, or NULL for a non-generic struct.
+ * @param depth  Recursion depth.
+ * @return       True when the value may be handed to another thread.
+ */
+static bool ckOwnedFieldsTransferable(Checker *c, StructDef *sd, Vec *targs, int depth) {
+    for (size_t i = 0; i < sd->fields.len; i++) {
+        FieldDef *fd = *(FieldDef **)vecAt(&sd->fields, i);
+        Type *ft = fd->type;
+        if (!ft) continue;
+        if (targs && sd->typeParams.len > 0)
+            ft = ttSubstitute(c->tt, ft, &sd->typeParams, targs);
+        while (isProtoType(ft, "option", 1) && ft->targs.len == 1)
+            ft = *(Type **)vecAt(&ft->targs, 0);
+        if (ttIsViewType(ft)) {
+            Type *elem = ft->targs.len > 0 ? *(Type **)vecAt(&ft->targs, 0) : NULL;
+            if (!ckTransferableAt(c, elem, depth + 1, false)) return false;
+            continue;
+        }
+        if (!ckTransferableAt(c, ft, depth + 1, false)) return false;
+    }
+    return true;
+}
+
+/**
  * @brief The structural rule behind `ckTransferable` (recursion with a cap).
  *
  * @param c      Checker.
@@ -422,6 +459,11 @@ static bool ckTransferableAt(Checker *c, Type *t, int depth, bool allowView) {
         if (sd->name && strcmp(sd->name, "coroutine") == 0) return false;
         if (planCoroOf(sd)) return false;
         Vec *targs = g->targs.len > 0 ? &g->targs : NULL;
+        /* An `@owning` value keeps every pointer inside storage it owns and hands that storage
+         * back in its own drop, so moving it to another thread moves the storage too. `@buffer`
+         * is the same promise stated for the `new T[n]` family (its views cover the owned
+         * extent), so it takes the same path. */
+        if (sd->owning || sd->buffer) return ckOwnedFieldsTransferable(c, sd, targs, depth);
         return ckFieldsTransferable(c, sd, targs, depth, allowView);
     }
     }
@@ -501,6 +543,17 @@ static void ckValidateTypeAt(Checker *c, Type *t, int line, int depth) {
                         " has to own everything it points at: a reference or a view would point"
                         " into the publisher's frames.",
                         "`%s` cannot be published in a snapshot", typeStr(c, elem));
+            } else if (typeHasDrop(c, elem, 0)) {
+                /* The snapshot is a byte array: publishing copies the bytes and releasing frees
+                 * the array, so a hook would never run -- and a header copied out of the
+                 * publisher's slice would name storage that slice still owns. */
+                ckError(c, line,
+                        "A snapshot stores bytes it frees itself, so it cannot run an element's"
+                        " `@drop`: the bytes published would name storage the publisher keeps."
+                        " Publish an element with no drop hook, or move an owning value to one"
+                        " thread through a channel instead.",
+                        "`%s` has a `@drop` and cannot be published in a snapshot",
+                        typeStr(c, elem));
             }
         }
         for (size_t i = 0; i < t->targs.len; i++)

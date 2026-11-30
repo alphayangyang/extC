@@ -1,0 +1,96 @@
+/* 判据：8 个 handler 任务各领一片、任务里填表、join 把表交回、主线程装回容器；
+   每片经通道报回条数，最后经 shared<i64> 快照发布汇总每一片的大小。 */
+use std::io
+use std::data::hashMap
+use std::data::partitioned
+
+const KEYS: i64 = 800
+const MASK: i64 = 9223372036854775807
+const PARTS: i64 = 8
+
+fn fill(i: i64, m: hashMap<i64, i64>, done: mut ref chan<i64>) -> hashMap<i64, i64> {
+    var k: i64 = 0
+    var n: i64 = 0
+    while k < KEYS {
+        let h: i64 = k.hash() & MASK
+        if h % PARTS == i {
+            m.put(k, k * 2)
+            n = n + 1
+        }
+        k = k + 1
+    }
+    done.send(n)
+    return m
+}
+
+fn main() -> i32 {
+    var m: partitionedMap<i64, i64> = partitionedMap<i64, i64>::withCap(16)
+    var done: chan<i64> = chan<i64>::withCap(PARTS)
+    var lens: shared<i64> = shared<i64>::new()
+    var r0: hashMap<i64, i64> = hashMap<i64, i64>::withCap(0)
+    var r1: hashMap<i64, i64> = hashMap<i64, i64>::withCap(0)
+    var r2: hashMap<i64, i64> = hashMap<i64, i64>::withCap(0)
+    var r3: hashMap<i64, i64> = hashMap<i64, i64>::withCap(0)
+    var r4: hashMap<i64, i64> = hashMap<i64, i64>::withCap(0)
+    var r5: hashMap<i64, i64> = hashMap<i64, i64>::withCap(0)
+    var r6: hashMap<i64, i64> = hashMap<i64, i64>::withCap(0)
+    var r7: hashMap<i64, i64> = hashMap<i64, i64>::withCap(0)
+    nursery {
+        let t0 = spawn fill(0, m.takeShard(0), done)
+        let t1 = spawn fill(1, m.takeShard(1), done)
+        let t2 = spawn fill(2, m.takeShard(2), done)
+        let t3 = spawn fill(3, m.takeShard(3), done)
+        let t4 = spawn fill(4, m.takeShard(4), done)
+        let t5 = spawn fill(5, m.takeShard(5), done)
+        let t6 = spawn fill(6, m.takeShard(6), done)
+        let t7 = spawn fill(7, m.takeShard(7), done)
+        r0 = t0.join()
+        r1 = t1.join()
+        r2 = t2.join()
+        r3 = t3.join()
+        r4 = t4.join()
+        r5 = t5.join()
+        r6 = t6.join()
+        r7 = t7.join()
+    }
+    m.putShard(0, r0)
+    m.putShard(1, r1)
+    m.putShard(2, r2)
+    m.putShard(3, r3)
+    m.putShard(4, r4)
+    m.putShard(5, r5)
+    m.putShard(6, r6)
+    m.putShard(7, r7)
+    var handled: i64 = 0
+    var i: i64 = 0
+    while i < PARTS {
+        match done.recv() {
+            some(n) => handled = handled + n
+            none => trap("a handler did not report")
+        }
+        i = i + 1
+    }
+    println("handled=", handled)
+    println("len=", m.len())
+    var stats: [8]i64 = [0, 0, 0, 0, 0, 0, 0, 0]
+    i = 0
+    while i < PARTS {
+        stats[i] = m.shard(i).len()
+        i = i + 1
+    }
+    lens.publish(stats[..])
+    var s: snapshot<i64> = lens.snapshot()
+    var sum: i64 = 0
+    i = 0
+    while i < s.len() {
+        sum = sum + s.at(i)
+        i = i + 1
+    }
+    s.release()
+    println("snap=", sum)
+    println("val=", m.get(399) ?? i64(-1))
+    println("gen=", lens.generation())
+    done.close()
+    m.release()
+    return 0
+}

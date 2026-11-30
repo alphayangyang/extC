@@ -1481,8 +1481,11 @@ static void genParamDrops(CG *g, FuncDef *f) {
         Param *p = *(Param **)vecAt(&f->params, i);
         if (!paramNeedsDrop(g, p)) continue;
         /* A by-value parameter whose value was moved on to another receiver is not ours to drop:
-         * the receiver owns it, and the parameter slot still holds the same state. */
-        if (isMovedName(g, p->cname)) continue;
+         * the receiver owns it, and the parameter slot still holds the same state. That includes a
+         * value handed back by `return p`, which the return site records in the moved set. Both
+         * spellings are compared: inside a generic instance the generated name carries an instance
+         * suffix, while the moved set records names as the source wrote them. */
+        if (isMovedName(g, p->cname) || (p->name && isMovedName(g, p->name))) continue;
         genDropValue(g, dropValueRef(g, p->cname), subst(g, p->type), 0);
     }
 }

@@ -730,8 +730,8 @@ static bool typeOwnsStorageAt(TypeTable *tt, Type *t, int depth);
  * The coroutine rule is about **ownership**, not about references: a local that lives across a
  * `yield` is fine when nothing it points at belongs to a frame that will be gone. A container such
  * as `buf<T>` or `vector<T>` satisfies that by construction -- its views point into the extent the
- * value owns (`@buffer` is exactly that promise) and the extent is released by the value's own drop,
- * not by a frame. A bare reference, a view handle and a `dyn` handle all borrow storage from
+ * value owns (`@buffer` and `@owning` are exactly that promise) and the extent is released by the
+ * value's own drop, not by a frame. A bare reference, a view handle and a `dyn` handle all borrow storage from
  * somewhere else, so they answer no; an aggregate answers yes only when every field does.
  *
  * The walk mirrors `typeHoldsNoCopy`: arrays, variant payloads and struct fields, with generic
@@ -773,6 +773,7 @@ static bool typeOwnsStorageAt(TypeTable *tt, Type *t, int depth) {
     StructDef *sd = structOf(t);
     if (!sd) return true;                               /* a scalar points at nothing */
     if (sd->buffer) return true;                        /* @buffer: the views point into the owned extent */
+    if (sd->owning) return true;                        /* @owning: same promise, stated for any struct */
     Vec *sp = NULL, *sa = NULL;
     if (t->kind == TY_GENERIC && t->targs.len == sd->typeParams.len) {
         sp = &sd->typeParams;

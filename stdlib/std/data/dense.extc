@@ -37,6 +37,7 @@ fn denseClassBytes(want: i64) -> i64 {
  * 它只做三件事：给定容量拿存储、按下标读写、整块还回去。增长由使用者做：
  * 先把元素一个个**搬出来**（元素可能拥有存储），再还旧块 —— 那是使用者的语义。 */
 @noCopy
+@owning              /* 指针全指向自己 drop 交还的那片存储：所以整块可以搬到另一个线程 */
 struct block<T> {
     @private mem:   mut slice<u8>   /* 同一片存储的字节视图（归还时交出 `mem.data`） */
     @private vals:  mut slice<T>    /* 类型化视图，`len == cap` */

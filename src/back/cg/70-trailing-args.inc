@@ -324,12 +324,18 @@ static const char *exChanCall(CG *g, Expr *e, FuncDef *f) {
     }
     const char *es = cType(g, elem);
     if (proto == 2) {
-        const char *v = e->u.method.args.len
-                            ? genExpr(g, *(Expr **)vecAt(&e->u.method.args, 0)) : "0";
+        Expr *va = e->u.method.args.len ? *(Expr **)vecAt(&e->u.method.args, 0) : NULL;
+        /* The message is a by-value argument like any other: an `@value` element is cloned into
+         * the channel (`send` of a big string would otherwise hand both sides one buffer), and an
+         * owning element is moved -- the name it came from must not be dropped by the caller any
+         * more, or the receiver reads storage the sender already gave back. */
+        const char *v = NULL;
+        if (va && argCopyNeedsClone(g, va, elem)) v = cloneValueText(g, elem, va);
+        else if (va) { noteArgMove(g, va, elem); v = genExpr(g, va); }
         /* A compound literal hands the runtime the bytes of one message: C11 materializes the
          * value once and passes its address, so no extra local is declared. */
         return arenaPrintf(g->arena, "extc_chan_send(%s, (%s[]){ %s }, (int64_t)sizeof(%s))", rc,
-                           es, v, es);
+                           es, v ? v : "0", es);
     }
     if (proto == 3 || proto == 4) {
         Type *ot = subst(g, e->type);
