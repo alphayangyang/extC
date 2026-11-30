@@ -3168,5 +3168,7 @@ void ckValidateThreadType(Checker *c, Type *t, int line);
  * @return   true when a copy of a value of this type can be handed to another thread.
  */
 bool ckTransferable(Checker *c, Type *t);
+/** @brief Whether a task's result may cross back to its parent thread (views allowed). */
+bool ckTaskResult(Checker *c, Type *t);
 
 #endif /* EXTC_CHECK_INTERNAL_H */

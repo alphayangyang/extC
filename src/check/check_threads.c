@@ -260,7 +260,7 @@ Type *ckTaskType(Checker *c, Type *elem) {
 
 #define CK_TRANSFER_DEPTH 8     /* structural recursion cap: a deeper type is refused, not overflowed */
 
-static bool ckTransferableAt(Checker *c, Type *t, int depth);
+static bool ckTransferableAt(Checker *c, Type *t, int depth, bool allowView);
 
 /**
  * @brief Tell whether every field of a struct instance may cross a thread boundary.
@@ -272,16 +272,19 @@ static bool ckTransferableAt(Checker *c, Type *t, int depth);
  * @param sd     The struct.
  * @param targs  The instance's type arguments, or NULL for a non-generic struct.
  * @param depth  Recursion depth.
+ * @param allowView  Judge a view as transferable (a task's result may be one: the storage it
+ *                   names is either frozen parent memory or memory the task's arena owns, and
+ *                   that arena merges into the parent at join).
  * @return       True when every field is transferable.
  */
-static bool ckFieldsTransferable(Checker *c, StructDef *sd, Vec *targs, int depth) {
+static bool ckFieldsTransferable(Checker *c, StructDef *sd, Vec *targs, int depth, bool allowView) {
     for (size_t i = 0; i < sd->fields.len; i++) {
         FieldDef *fd = *(FieldDef **)vecAt(&sd->fields, i);
         Type *ft = fd->type;
         if (!ft) continue;
         if (targs && sd->typeParams.len > 0)
             ft = ttSubstitute(c->tt, ft, &sd->typeParams, targs);
-        if (!ckTransferableAt(c, ft, depth + 1)) return false;
+        if (!ckTransferableAt(c, ft, depth + 1, allowView)) return false;
     }
     return true;
 }
@@ -292,9 +295,10 @@ static bool ckFieldsTransferable(Checker *c, StructDef *sd, Vec *targs, int dept
  * @param c      Checker.
  * @param t      Type to judge.
  * @param depth  Recursion depth.
+ * @param allowView  Judge a view as transferable.
  * @return       True when a copy of a value of this type may cross a thread boundary.
  */
-static bool ckTransferableAt(Checker *c, Type *t, int depth) {
+static bool ckTransferableAt(Checker *c, Type *t, int depth, bool allowView) {
     if (!t) return true;
     if (depth > CK_TRANSFER_DEPTH) return false;
     switch (t->kind) {
@@ -313,7 +317,7 @@ static bool ckTransferableAt(Checker *c, Type *t, int depth) {
     case TY_DYN:
         return false;
     case TY_ARRAY:
-        return ckTransferableAt(c, t->inner, depth + 1);
+        return ckTransferableAt(c, t->inner, depth + 1, allowView);
     case TY_ENUM: {
         TypeDef *ed = t->edef;
         if (!ed) return false;
@@ -324,7 +328,7 @@ static bool ckTransferableAt(Checker *c, Type *t, int depth) {
                 if (!pt) continue;
                 if (t->targs.len > 0)
                     pt = ttSubstitute(c->tt, pt, &ed->typeParams, &t->targs);
-                if (!ckTransferableAt(c, pt, depth + 1)) return false;
+                if (!ckTransferableAt(c, pt, depth + 1, allowView)) return false;
             }
         }
         return true;
@@ -334,7 +338,7 @@ static bool ckTransferableAt(Checker *c, Type *t, int depth) {
         Type *g = t;
         /* A view is a window into someone else's storage: the pointer would stay valid in the
          * sender's arena and meaningless -- or worse, still writable -- in the receiver's. */
-        if (ttIsViewType(g)) return false;
+        if (ttIsViewType(g)) return allowView;
         StructDef *sd = g->sdef;
         if (!sd) return false;
         if (sd == c->taskDef) return false;      /* a handle names one nursery; it does not travel */
@@ -344,7 +348,7 @@ static bool ckTransferableAt(Checker *c, Type *t, int depth) {
         if (sd->name && strcmp(sd->name, "coroutine") == 0) return false;
         if (planCoroOf(sd)) return false;
         Vec *targs = g->targs.len > 0 ? &g->targs : NULL;
-        return ckFieldsTransferable(c, sd, targs, depth);
+        return ckFieldsTransferable(c, sd, targs, depth, allowView);
     }
     }
     return false;
@@ -364,7 +368,7 @@ static bool ckTransferableAt(Checker *c, Type *t, int depth) {
  * @return   true when a value of this type may be handed to another thread.
  */
 bool ckTransferable(Checker *c, Type *t) {
-    return ckTransferableAt(c, t, 0);
+    return ckTransferableAt(c, t, 0, false);
 }
 
 /* ------------------------------------------------- written type annotations ---- */
@@ -481,8 +485,29 @@ void ckCheckNursery(Checker *c, Stmt *s) {
     }
     int savedLoop = c->nurseryLoopDepth;
     c->nurseryLoopDepth = 0;
+    /* The nursery's close merges each task's arena into the frame's home arena, so the frame
+     * needs one: this is what makes `__extc_home` exist in the generated function. */
+    planSetUsesHome(c->curFunc, true);
     c->nurseryDepth++;
     checkStmt(c, s->u.nursery_.body);
     c->nurseryDepth--;
     c->nurseryLoopDepth = savedLoop;
+}
+
+/**
+ * @brief Tell whether a task's result may cross back to the parent thread (R8, result side).
+ *
+ * The rule is `ckTransferable` with one relaxation: a **view** may come back. A task's result
+ * that is a view names either memory the parent lent it read-only (frozen for the nursery's
+ * lifetime, so still valid) or memory the task's own arena owns (and that arena merges into the
+ * parent's at join, so the parent's frame releases it). References are still refused: a `ref`
+ * would name a single stack slot whose owner may already be gone, and nothing in the type says
+ * which arena holds it.
+ *
+ * @param c  Checker.
+ * @param t  The result type.
+ * @return   true when the value may be read by the parent after join.
+ */
+bool ckTaskResult(Checker *c, Type *t) {
+    return ckTransferableAt(c, t, 0, true);
 }

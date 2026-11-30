@@ -1,0 +1,21 @@
+/* The parent reads its results in spawn order, whatever order the tasks finish in: join
+   waits for that one task, and the closing brace joins the rest in the order they were
+   started. The three tasks are given decreasing work so the first one finishes last. */
+fn spin(k: i64) -> i64 effects Thread=0 {
+    var acc: i64 = 0
+    var i: i64 = 0
+    while i < k { acc = acc + i; i = i + 1 }
+    return k
+}
+
+fn main() -> i32 {
+    nursery {
+        let a = spawn spin(3000000)
+        let b = spawn spin(2000000)
+        let c = spawn spin(1000000)
+        println(a.join())
+        println(b.join())
+        println(c.join())
+    }
+    return 0
+}

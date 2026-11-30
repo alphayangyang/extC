@@ -1,16 +1,15 @@
 #!/usr/bin/env bash
-# 通用并发（任务并行）的**检查器**判据：nursery + spawn + task<T> + chan<T>（设计见文档仓的并发设计页）。
-#
-# 这一档只跑类型检查（`--check-only`）：线程运行时要到 M2 才落地，所以正例"能过检查"、
-# 负例"被拒绝且文案稳定"；发射本身另外测（M1 期间必须诚实报错，M2 起改成成功）。
+# 通用并发（任务并行）的判据：nursery + spawn + task<T> + chan<T>（设计见文档仓的并发设计页）。
 #
 # 判据：
 #   ① 正例：nursery / spawn / join / 通道方法都能通过类型检查；
-#   ② 拒绝：R0、R1、R2、R4、R6、R7、R8 各一个用例，必须失败且文案稳定；
-#   ③ 诚实：M1 期间编译一个合法的 nursery 程序必须失败在"运行时未落地"那条上，不许静默生成错代码。
+#   ② 拒绝：R0、R1、R2、R4、R6、R7、R8 与两条运行期禁忌各一个用例，必须失败且文案稳定；
+#   ③ 真跑：spawn/join 的返回值、任务 arena 在 join 时并入父帧、trap 传播、反复 spawn、
+#      join 按调用顺序取结果——编译、运行、比 stdout / stderr / 退出码。
 set -u
 cd "$(dirname "$0")/../.."
 EXTC=${EXTC:-./build/extc}
+CC=${CC:-cc}
 pass=0; fail=0
 tmp=$(mktemp -d) || exit 1
 trap 'rm -rf "$tmp"' EXIT
@@ -42,6 +41,44 @@ reject() {
     fi
 }
 
+# build <name> <source>  -> 编 C + 编可执行；失败时打印前两行并返回 1
+build() {
+    local name=$1 src=$2
+    if ! "$EXTC" -w --no-line-map -o "$tmp/$name.c" "$src" >"$tmp/$name.err" 2>&1; then
+        bad "$name -> 编译失败：$(head -2 "$tmp/$name.err" | tr '\n' ' ')"
+        return 1
+    fi
+    if ! "$CC" -std=c11 -fwrapv -O2 -pthread -o "$tmp/$name" "$tmp/$name.c" 2>"$tmp/$name.cerr"; then
+        bad "$name -> C 编译失败：$(head -2 "$tmp/$name.cerr" | tr '\n' ' ')"
+        return 1
+    fi
+    return 0
+}
+
+# run <name> <source> <期望 stdout>：退出码 0 且 stdout 逐字节相等
+run() {
+    local name=$1 src=$2 want=$3
+    build "$name" "$src" || return
+    local got; got=$("$tmp/$name" 2>"$tmp/$name.runerr"); local rc=$?
+    if [ "$rc" = 0 ] && [ "$got" = "$want" ]; then
+        ok "$name -> $got"
+    else
+        bad "$name -> 退出码 $rc，stdout [$got]，stderr [$(head -1 "$tmp/$name.runerr")]"
+    fi
+}
+
+# run_trap <name> <source> <期望 stderr 片段>：退出码 1、stdout 为空、stderr 有那段文字
+run_trap() {
+    local name=$1 src=$2 want=$3
+    build "$name" "$src" || return
+    local got; got=$("$tmp/$name" 2>"$tmp/$name.runerr"); local rc=$?
+    if [ "$rc" = 1 ] && [ -z "$got" ] && grep -qF -- "$want" "$tmp/$name.runerr"; then
+        ok "$name -> 退出 1，stderr 有「$want」"
+    else
+        bad "$name -> 退出码 $rc，stdout [$got]，stderr [$(head -1 "$tmp/$name.runerr")]"
+    fi
+}
+
 # ---- ① 正例：语法与类型 ----------------
 accept pos_two_tasks      # 两个任务、各自 join、结果相加
 accept pos_chan           # 通道：任务里 send、父线程 recv
@@ -56,17 +93,15 @@ reject neg_task_escapes     'task handle escapes its nursery'
 reject neg_chan_ref         'cannot cross a channel'
 reject neg_spawn_coro       'cannot spawn a coroutine'
 reject neg_nursery_return   'cannot leave a nursery early'
+reject neg_pool_target      'a task cannot make a place of its own yet'
+reject neg_task_result_ref  'cannot come back from a task'
+reject neg_spawn_coro_make  'it creates a coroutine'
 
-# ---- ③ 诚实：M2 之前发射必须报错，不静默 ----------------
-if "$EXTC" -w --no-line-map -o "$tmp/emit.c" tests/threads/pos_two_tasks.extc >"$tmp/emit.out" 2>&1; then
-    bad "emit -> 运行时还没落地，却生成了 C"
-else
-    if grep -qF 'not yet generated' "$tmp/emit.out"; then
-        ok "emit -> 报"未落地"（M2 换成真发射）"
-    else
-        bad "emit -> 失败得不对：$(grep -m1 error "$tmp/emit.out" | sed 's/^ *//')"
-    fi
-fi
+# ---- ③ 真跑：发射与运行时 ----------------
+run      run_slice      tests/threads/run_slice.extc      "15"
+run      run_many       tests/threads/run_many.extc       "20100"
+run      run_order      tests/threads/run_order.extc      "$(printf '3000000\n2000000\n1000000')"
+run_trap run_trap       tests/threads/run_trap.extc       "trap: boom happened"
 
 echo "threads：通过 $pass，失败 $fail"
 [ "$fail" = 0 ]

@@ -1,0 +1,14 @@
+/* R8, result side: a view may come back from a task (its storage is frozen parent memory or
+   the task's own arena, which merges at join), but a reference names one stack slot whose
+   owner may already be gone. */
+fn bad() -> ?ref i64 effects Thread=0 {
+    return null
+}
+
+fn main() -> i32 {
+    nursery {
+        let t = spawn bad()
+        t.join()
+    }
+    return 0
+}

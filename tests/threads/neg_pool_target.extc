@@ -1,0 +1,19 @@
+/* A place (a pool) is one process-wide runtime object in v1: a task may take values from
+   the parent's place, but making one of its own would let two threads touch it with no rule
+   between them. */
+trait Tag { fn tag(self: ref Self) -> i64 }
+struct box { v: i64 }
+impl Tag for box { fn tag(self: ref box) -> i64 { return self.v } }
+
+fn work() -> i64 effects Thread=0 {
+    let a: dyn Tag = dyn Tag(box { v: 7 })
+    return a.tag()
+}
+
+fn main() -> i32 {
+    nursery {
+        let t = spawn work()
+        t.join()
+    }
+    return 0
+}

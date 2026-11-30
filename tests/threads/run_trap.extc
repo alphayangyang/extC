@@ -1,0 +1,21 @@
+/* A trap inside a task does not end the process: it leaves that thread, the nursery reports
+   it once every task is joined, and the process exits non-zero. */
+fn boom(x: i64) -> i64 effects Thread=0 {
+    if x > 0 { trap("boom happened") }
+    return x
+}
+
+fn fine() -> i64 effects Thread=0 {
+    return 7
+}
+
+fn main() -> i32 {
+    var t: i64 = 0
+    nursery {
+        let a = spawn fine()
+        let b = spawn boom(3)
+        t = a.join() + b.join()
+    }
+    println(t)
+    return 0
+}

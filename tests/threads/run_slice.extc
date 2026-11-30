@@ -1,0 +1,20 @@
+/* A task allocates in its own arena and hands the view back: at join the arena's blocks
+   merge into the parent's home arena, so the parent can read the data and its own frame
+   releases it. */
+fn fill(n: i64) -> slice<i64> effects Thread=0 {
+    var b: mut slice<i64> = new i64[n]
+    for i in 0..n { b[i] = i + 1 }
+    return b
+}
+
+fn main() -> i32 {
+    var total: i64 = 0
+    nursery {
+        let t = spawn fill(5)
+        let s = t.join()
+        var i: i64 = 0
+        while i < 5 { total = total + s[i]; i = i + 1 }
+    }
+    println(total)
+    return 0
+}

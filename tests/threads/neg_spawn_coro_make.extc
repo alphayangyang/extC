@@ -1,0 +1,19 @@
+/* A task may not create a coroutine: the coroutine frame table and the driver's task
+   registry are process-wide and single-threaded in v1. */
+fn echo() -> coroutine<i64> {
+    let x: i64 = yield i64(1)
+    if x < 0 { trap("negative") }
+}
+
+fn work() -> i64 effects Thread=0 {
+    var c: coroutine<i64> = echo()
+    return 0
+}
+
+fn main() -> i32 {
+    nursery {
+        let t = spawn work()
+        t.join()
+    }
+    return 0
+}

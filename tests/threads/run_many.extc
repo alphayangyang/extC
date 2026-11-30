@@ -1,0 +1,19 @@
+/* Start and join in a loop: the runtime must keep up with a task per iteration without
+   leaking the thread, the arena or the return buffer. */
+fn bump(x: i64) -> i64 effects Thread=0 {
+    return x + 1
+}
+
+fn main() -> i32 {
+    var acc: i64 = 0
+    var k: i64 = 0
+    nursery {
+        while k < 200 {
+            let t = spawn bump(k)
+            acc = acc + t.join()
+            k = k + 1
+        }
+    }
+    println(acc)
+    return 0
+}

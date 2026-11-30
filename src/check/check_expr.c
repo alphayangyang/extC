@@ -200,6 +200,10 @@ static bool parQHas(ParQ *q, const char *n);
  * @return   True when the declaration promises, or its body proves, thread safety.
  */
 static bool ckThreadSafeDecl(FuncDef *g) {
+    /* The synthesised task/channel protocol methods are the sanctioned way for a task to touch
+     * shared state: a channel object carries its own lock, and joining only blocks. They carry no
+     * effects clause of their own, so without this line they would look like Thread=1. */
+    if (planTaskProto(g) || planChanProto(g)) return true;
     if (g->extThreadMask != 0) return false;
     if (g->isExtern || g->isBuiltin || !g->body) return g->hasEffects;
     return true;
@@ -262,15 +266,41 @@ static bool parBodyExpr(void *ctx, Expr *e) {
             if (ce && ce->kind == EX_IDENT) g = findFunc(q->c, ce->u.ident.name);
         }
         if (!g) { if (!q->why) q->why = "it makes a call this check cannot resolve"; return false; }
-        if (g->isExtern) {
-            if (!ckThreadSafeDecl(g)) {
-                if (!q->why) q->why = "it calls into shared runtime state (that declaration is not signed `Thread=0`)";
+        /* The callee's own promise: only a function signed `Thread=0` may run on a worker or a task.
+         * This holds for a bodyless declaration (extern/builtin) and for an extC function
+         * alike -- a missing `effects` clause means the conservative default, Thread=1. */
+        if (!ckThreadSafeDecl(g)) {
+            if (!q->why) q->why = "it calls into shared runtime state (that declaration is not signed `Thread=0`)";
+            return false;
+        }
+        if (!g->isExtern) {
+            /* Creating a coroutine is decided by its **return type**, which needs no body walk,
+             * and it is process-wide state (the frame table and the driver's task registry): no
+             * worker and no task may do it. Asking here is what keeps the rule independent of
+             * which of the two bodies is walked first. */
+            /* planIsCoro() also covers the case where the checker already replaced the declared
+             * `coroutine<A,B>` result with the frame type it synthesised. */
+            if (planIsCoro(g) ||
+                (g->ret && (isProtoType(g->ret, "coroutine", 1) ||
+                            (g->ret->sdef && g->ret->name && strcmp(g->ret->name, "coroutine") == 0)))) {
+                if (!q->why) q->why = "it creates a coroutine (the coroutine frame and task tables are process-wide)";
                 return false;
             }
-        } else {
             const char *sub = parBodyProblemEx(q->c, g, q->depth + 1, q->markTls);
             if (sub) { if (!q->why) q->why = sub; return false; }
         }
+    }
+    /* A callee identifier names a function, not a value: the branch above has already judged that
+     * call (its promise, and for a function with a body its own body). Walking the identifier as a
+     * name would report every call as "not a parameter nor a local", which made the transitive
+     * `Thread=0` rule unreachable. Walk the arguments instead (and a callee that is not a bare
+     * name, e.g. a method receiver). */
+    if (e->kind == EX_CALL) {
+        Expr *callee = e->u.call.callee;
+        if (callee && callee->kind != EX_IDENT && !parBodyExpr(ctx, callee)) return false;
+        for (size_t i = 0; i < e->u.call.args.len; i++)
+            if (!parBodyExpr(ctx, *(Expr **)vecAt(&e->u.call.args, i))) return false;
+        return true;
     }
     AstVisit v = { parBodyExpr, parBodyStmt, ctx };
     return astWalkExprChildren(e, &v);
@@ -2698,6 +2728,18 @@ static Type *ckSpawnCall(Checker *c, Expr *e) {
                 "cannot spawn a coroutine");
         return ttError(c->tt);
     }
+    /* A place is a shared runtime object in v1 (the pool registry is process-wide), so a task
+     * cannot make one: two threads would share it with no rule saying what that means. A task
+     * *may* take values from a place the parent made. */
+    if (planMakesPool(f)) {
+        ckError(c, e->line,
+                "A place (a pool) is one process-wide runtime object in v1: building one on a task"
+                " would let two threads touch it with no rule between them. Build the place in the"
+                " parent and hand values to the tasks -- through a channel when the parent keeps"
+                " using it.",
+                "a task cannot make a place of its own yet");
+        return ttError(c->tt);
+    }
     const char *why = ckThreadSafeProblem(c, f, 0);
     if (why) {
         ckError(c, e->line,
@@ -2723,12 +2765,13 @@ static Type *ckSpawnCall(Checker *c, Expr *e) {
     }
     /* The result comes back across the thread boundary, so the same ownership rule applies to it
      * (a view would name storage that lives in the task's arena). */
-    if (rt && rt->kind != TY_VOID && !ckTransferable(c, rt)) {
+    if (rt && rt->kind != TY_VOID && !ckTaskResult(c, rt)) {
         ckError(c, e->line,
-                "The result crosses back to the parent thread, so it has to own everything it points"
-                " at. A reference or a view would name storage the task's arena owns and the parent"
-                " cannot use.",
-                "`%s` cannot cross a thread", typeStr(c, rt));
+                "The result crosses back to the parent thread. A view is fine (the storage is"
+                " either frozen parent memory or the task's own arena, which merges into the"
+                " parent's at join), but a reference would name one stack slot in a frame that may"
+                " already be gone.",
+                "`%s` cannot come back from a task", typeStr(c, rt));
         return ttError(c->tt);
     }
     return ckTaskType(c, (rt && rt->kind != TY_VOID) ? rt : NULL);
