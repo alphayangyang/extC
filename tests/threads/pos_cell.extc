@@ -1,0 +1,15 @@
+/* A cell and a snapshot are checked like any other value: `publish` takes a slice, `snapshot`
+   hands back a read-only view of the elements, and the element type has to own everything it
+   points at (R7), so a `shared<slice<i64>>` is refused at the type. This file only has to pass the
+   checker. */
+fn main() -> i32 {
+    var c: shared<i64> = shared<i64>::new()
+    var buf: mut slice<i64> = new i64[2]
+    buf[0] = 1
+    buf[1] = 2
+    c.publish(buf[0..2])
+    var s: snapshot<i64> = c.snapshot()
+    println(s.at(0) + s.len())
+    s.release()
+    return 0
+}

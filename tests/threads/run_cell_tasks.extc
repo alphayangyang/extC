@@ -1,0 +1,43 @@
+/* A writer task publishes five generations; two reader tasks wait for it and then take a
+   snapshot each. Both must see the last generation, [4, 5], whose sum is 9. */
+fn writer(c: mut ref shared<i64>, gate: mut ref chan<i64>, n: i64) {
+    var i: i64 = 0
+    while i < n {
+        var buf: mut slice<i64> = new i64[2]
+        buf[0] = i
+        buf[1] = i + 1
+        c.publish(buf[0..2])
+        i = i + 1
+    }
+    gate.send(1)
+    gate.send(1)
+}
+
+fn reader(c: mut ref shared<i64>, gate: mut ref chan<i64>) -> i64 {
+    match gate.recv() {
+        some(_) => {}
+        none => return 0 - 1
+    }
+    var s: snapshot<i64> = c.snapshot()
+    var sum: i64 = 0
+    var i: i64 = 0
+    while i < s.len() {
+        sum = sum + s.at(i)
+        i = i + 1
+    }
+    s.release()
+    return sum
+}
+
+fn main() -> i32 {
+    var c: shared<i64> = shared<i64>::new()
+    var gate: chan<i64> = chan<i64>::withCap(4)
+    nursery {
+        spawn writer(c, gate, 5)
+        let a = spawn reader(c, gate)
+        let b = spawn reader(c, gate)
+        println(a.join())
+        println(b.join())
+    }
+    return 0
+}

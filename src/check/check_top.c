@@ -119,7 +119,7 @@ void resolveSignature(Checker *c, FuncDef *f) {
      * parameters *are* the markers, and they exist exactly to give those types their
      * operations -- validating them would refuse the compiler's own protocol. The guard is the
      * plan number, not a name: a synthesized method has one, a declared one cannot. */
-    if (planTaskProto(f) == 0 && planChanProto(f) == 0) {
+    if (planTaskProto(f) == 0 && planChanProto(f) == 0 && planCellProto(f) == 0 && planSnapProto(f) == 0) {
         for (size_t i = 0; i < f->params.len; i++)
             ckValidateThreadType(c, (*(Param **)vecAt(&f->params, i))->type,
                                  (*(Param **)vecAt(&f->params, i))->line);
@@ -5136,7 +5136,7 @@ static void checkFunc(Checker *c, FuncDef *f) {
     /* Same for the task/channel protocols synthesized by `ckThreadsSetup`: `t.join()`,
      * `c.send(v)`, ... are ordinary method calls as far as resolution is concerned, and what
      * there is to check about them is the substituted signature at the call site. */
-    if (planTaskProto(f) || planChanProto(f)) return;
+    if (planTaskProto(f) || planChanProto(f) || planCellProto(f) || planSnapProto(f)) return;
     /* More parameters than the effect summary has bits would silently lose the high ones. That is
      * exactly the failure mode seen before: the same store shape with 4 parameters was rejected while its
      * 40-parameter twin was accepted, because parameter 40's `addrMask` bit fell off the end of a

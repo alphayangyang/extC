@@ -1736,6 +1736,8 @@ static const PrimPiece PRIM_BLOCK[] = {
      * are emitted with the rest of the thread runtime, ahead of every body. */
     { PRIM_VAR, "ExtcThread", "typedef struct ExtcThread ExtcThread;\n" },
     { PRIM_VAR, "ExtcChan", "typedef struct ExtcChan ExtcChan;\n" },
+    { PRIM_VAR, "ExtcCell", "typedef struct ExtcCell ExtcCell;\n" },
+    { PRIM_VAR, "ExtcSnap", "typedef struct ExtcSnap ExtcSnap;\n" },
     { PRIM_SCAFFOLD, NULL, "#ifndef EXTC_ARENA_SPARE_MAX\n" },
     { PRIM_MACRO, NULL, "#define EXTC_ARENA_SPARE_MAX (1 << 20)\n" },
     { PRIM_SCAFFOLD, NULL, "#endif\n" },

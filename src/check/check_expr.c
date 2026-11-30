@@ -205,7 +205,8 @@ static bool ckThreadSafeDecl(FuncDef *g) {
      * clause of their own, so without this line they would look like Thread=1. The coroutine
      * handle protocol (`next`/`value`/`send`) belongs here too: the frame table and the task
      * registry behind a coroutine are thread-local, so driving one is the thread's own business. */
-    if (planTaskProto(g) || planChanProto(g) || planCoroProto(g)) return true;
+    if (planTaskProto(g) || planChanProto(g) || planCoroProto(g) || planCellProto(g) || planSnapProto(g))
+        return true;
     if (g->extThreadMask != 0) return false;
     if (g->isExtern || g->isBuiltin || !g->body) return g->hasEffects;
     return true;
@@ -2646,23 +2647,25 @@ static Type *checkFallback(Checker *c, Type *want, Expr *fb) {
 }
 
 /**
- * @brief Tell whether a type is the handle of a channel (possibly behind one `ref`).
+ * @brief Tell whether a type is the handle of a channel or of a cell (possibly behind one `ref`).
  *
- * A channel is the one type in the model that two threads may both name: the object behind the
+ * These are the two types in the model that two threads may both name: the object behind the
  * handle carries its own lock, and the handle itself is a plain pointer. So R2 -- "no mutable
- * view crossed" -- does not apply to it; the method that writes through `mut ref chan<T>` writes
- * into the synchronised object, not into the caller's storage. Everything else keeps the rule.
+ * view crossed" -- does not apply to them; a method that writes through `mut ref chan<T>` or
+ * `mut ref shared<T>` writes into the synchronised object, not into the caller's storage.
+ * Everything else keeps the rule. (A `snapshot<T>` handle is deliberately not here: a copy of one
+ * would be released twice, so it stays inside the nursery.)
  *
- * @param c  Checker (owns the `chan` marker declaration).
+ * @param c  Checker (owns the `chan` and `cell` marker declarations).
  * @param t  Type to test; NULL returns false.
- * @return   True for `chan<T>` and for `ref chan<T>`.
+ * @return   True for `chan<T>`, `shared<T>`, `ref chan<T>` and `ref shared<T>`.
  */
-static bool ckChanHandle(Checker *c, Type *t) {
+static bool ckSharedHandle(Checker *c, Type *t) {
     if (!t) return false;
     if (t->kind == TY_REF) t = t->inner;
     if (!t) return false;
     if (t->kind != TY_STRUCT && t->kind != TY_GENERIC) return false;
-    return t->sdef == c->chanDef;
+    return t->sdef == c->chanDef || t->sdef == c->cellDef;
 }
 
 /**
@@ -2783,10 +2786,10 @@ static Type *ckSpawnCall(Checker *c, Expr *e) {
          * generic instantiation that did not settle) the argument's own type is the answer. */
         /* A channel handle is the one thing two threads may both hold; the object carries its own
          * lock, so `mut ref chan<T>` is a handle to share, not a view to lend. */
-        bool mutParam = pt && !ckChanHandle(c, pt) &&
+        bool mutParam = pt && !ckSharedHandle(c, pt) &&
                         ((ttIsViewType(pt) && pt->mut) || (pt->kind == TY_REF && pt->mut));
         bool mutArg = ((ttIsViewType(at) && at->mut) || (at->kind == TY_REF && at->mut)) &&
-                       !ckChanHandle(c, at);
+                       !ckSharedHandle(c, at);
         bool mutView = pt ? mutParam : mutArg;
         if (mutView) {
             ckError(c, a->line,
@@ -2802,7 +2805,7 @@ static Type *ckSpawnCall(Checker *c, Expr *e) {
          * type that points at something it does not own, so ask it about the parameter type. */
         bool readonlyParam = pt && ((ttIsViewType(pt) && !pt->mut) ||
                                     (pt->kind == TY_REF && !pt->mut));
-        if (pt && !readonlyParam && !ckChanHandle(c, pt) && !ckTransferable(c, pt)) {
+        if (pt && !readonlyParam && !ckSharedHandle(c, pt) && !ckTransferable(c, pt)) {
             ckError(c, a->line,
                     "A task runs on another thread and owns what it is given: the value has to"
                     " own everything it points at. A type carrying a view would point into the"

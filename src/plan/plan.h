@@ -1898,6 +1898,21 @@ int planTaskProto(const FuncDef *f);
  */
 int planChanProto(const FuncDef *f);
 /**
+ * @brief Get the protocol number of a synthesised `cell` method
+ *        (new/publish/snapshot/generation are 1..4).
+ *
+ * @param f  The function to query.
+ * @return   The protocol number; 0 for an ordinary function.
+ */
+int planCellProto(const FuncDef *f);
+/**
+ * @brief Get the protocol number of a synthesised `snap` method (len/at/release are 1..3).
+ *
+ * @param f  The function to query.
+ * @return   The protocol number; 0 for an ordinary function.
+ */
+int planSnapProto(const FuncDef *f);
+/**
  * @brief Tell whether a block task's captured names have been filled in as its parameters.
  *
  * A `spawn { ... }` block becomes a private function at parse time; the names the block
@@ -2071,6 +2086,20 @@ void planSetTaskProto(FuncDef *f, int v);
  * @param v  The protocol number: withCap/send/recv/tryRecv/close/fd are 1..6.
  */
 void planSetChanProto(FuncDef *f, int v);
+/**
+ * @brief Record the protocol number of a synthesised `cell` method.
+ *
+ * @param f  The synthesised protocol method.
+ * @param v  The protocol number: new/publish/snapshot/generation are 1..4.
+ */
+void planSetCellProto(FuncDef *f, int v);
+/**
+ * @brief Record the protocol number of a synthesised `snap` method.
+ *
+ * @param f  The synthesised protocol method.
+ * @param v  The protocol number: len/at/release are 1..3.
+ */
+void planSetSnapProto(FuncDef *f, int v);
 /**
  * @brief Record that a block task's captured names have been filled in as its parameters.
  *

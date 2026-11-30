@@ -7,7 +7,9 @@
 #   ③ 真跑：spawn/join 的返回值、任务 arena 在 join 时并入父帧、trap 传播、反复 spawn、
 #      join 按调用顺序取结果——编译、运行、比 stdout / stderr / 退出码；
 #   ④ 真跑：通道的收发、有界背压、结构体消息、关闭语义、eventfd 供 epoll 用；
-#   ⑤ 块形态 spawn { ... }：捕获按值变成参数、嵌套 nursery、trap 之后其余任务照样跑完。
+#   ⑤ 块形态 spawn { ... }：捕获按值变成参数、嵌套 nursery、trap 之后其余任务照样跑完；
+#   ⑥ 快照发布：cell<T> 的 publish / snapshot / generation，旧快照在最后一个读者离开时才归还，
+#      读者任务与写者任务并行。
 set -u
 cd "$(dirname "$0")/../.."
 EXTC=${EXTC:-./build/extc}
@@ -61,7 +63,8 @@ build() {
 run() {
     local name=$1 src=$2 want=$3
     build "$name" "$src" || return
-    local got; got=$("$tmp/$name" 2>"$tmp/$name.runerr"); local rc=$?
+    # 20 s 上限：死锁的用例必须报红，不能把整档挂住。
+    local got; got=$(timeout 20 "$tmp/$name" 2>"$tmp/$name.runerr"); local rc=$?
     if [ "$rc" = 0 ] && [ "$got" = "$want" ]; then
         ok "$name -> $got"
     else
@@ -73,7 +76,8 @@ run() {
 run_trap() {
     local name=$1 src=$2 want=$3
     build "$name" "$src" || return
-    local got; got=$("$tmp/$name" 2>"$tmp/$name.runerr"); local rc=$?
+    # 20 s 上限：死锁的用例必须报红，不能把整档挂住。
+    local got; got=$(timeout 20 "$tmp/$name" 2>"$tmp/$name.runerr"); local rc=$?
     if [ "$rc" = 1 ] && [ -z "$got" ] && grep -qF -- "$want" "$tmp/$name.runerr"; then
         ok "$name -> 退出 1，stderr 有「$want」"
     else
@@ -86,7 +90,8 @@ run_trap() {
 run_trap_cont() {
     local name=$1 src=$2 wantOut=$3 wantErr=$4
     build "$name" "$src" || return
-    local got; got=$("$tmp/$name" 2>"$tmp/$name.runerr"); local rc=$?
+    # 20 s 上限：死锁的用例必须报红，不能把整档挂住。
+    local got; got=$(timeout 20 "$tmp/$name" 2>"$tmp/$name.runerr"); local rc=$?
     if [ "$rc" = 1 ] && [ "$got" = "$wantOut" ] && grep -qF -- "$wantErr" "$tmp/$name.runerr"; then
         ok "$name -> 退出 1，先跑的仍在 [$got]，stderr 有「$wantErr」"
     else
@@ -138,5 +143,14 @@ run      run_block_chan     tests/threads/run_block_chan.extc   "7"
 run      run_block_copy     tests/threads/run_block_copy.extc   "$(printf -- '6\n5')"
 run      run_nested         tests/threads/run_nested.extc       "$(printf -- '3\n4')"
 run_trap_cont run_trap_continues tests/threads/run_trap_continues.extc "7" "trap: boom happened"
+
+# ---- ⑥ 快照发布：cell<T> / snap<T> ----
+accept pos_cell             # publish 收 slice、snapshot 交出只读快照，类型都对
+reject neg_cell_slice       'cannot be published in a snapshot'   # 元素必须自包含（与 R7 同一条规则）
+reject neg_snap_cross       'cannot cross a thread'              # 快照句柄是一份读者的，复制会双重 release
+run      run_cell           tests/threads/run_cell.extc           "$(printf -- '42\n1')"
+run      run_cell_swap      tests/threads/run_cell_swap.extc      "$(printf -- '1\n3\n7\n2')"
+run      run_cell_tasks     tests/threads/run_cell_tasks.extc     "$(printf -- '9\n9')"
+run      run_cell_race      tests/threads/run_cell_race.extc      "$(printf -- '1000\nok')"   # 1000 代 + 两个读者各至少 2000 次快照
 echo "threads：通过 $pass，失败 $fail"
 [ "$fail" = 0 ]

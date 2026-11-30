@@ -354,6 +354,62 @@ static const char *exChanCall(CG *g, Expr *e, FuncDef *f) {
 }
 
 /**
+ * @brief Generate one cell operation (`shared<T>` protocol 2..4) or one snapshot operation
+ *        (`snapshot<T>` protocol 1..3).
+ *
+ * A cell handle and a snapshot handle have no user-visible layout, so every operation is a call
+ * into the runtime. The element type comes from the receiver's own instance (`shared<T>` or
+ * `snapshot<T>`), not from the synthesized method, whose parameter and result are the type parameter.
+ *
+ * `publish` takes a `slice<T>` value; it is stored in a statement prefix so that the source
+ * pointer and the length are read once each, and then the runtime copies the elements into
+ * storage the cell owns. `at` is a checked read: the runtime traps on an index outside the
+ * snapshot.
+ *
+ * @param g  The generator.
+ * @param e  The `EX_METHOD` call; the receiver is a `shared<T>` or `snapshot<T>` handle.
+ * @param f  The synthesized protocol method the checker resolved.
+ * @return   The C expression of the operation.
+ */
+static const char *exCellCall(CG *g, Expr *e, FuncDef *f) {
+    const int proto = planCellProto(f) ? planCellProto(f) : planSnapProto(f);
+    Type *ct = ttBase(subst(g, e->u.method.recv->type));
+    Type *elem = (ct && ct->targs.len) ? subst(g, *(Type **)vecAt(&ct->targs, 0)) : NULL;
+    const char *rc0 = genExpr(g, e->u.method.recv);
+    const bool viaRef = e->u.method.recv->type && e->u.method.recv->type->kind == TY_REF;
+    const char *rc = viaRef ? arenaPrintf(g->arena, "(*%s)", rc0) : rc0;
+    g->needShared = true;
+    if (!elem) {
+        ctxError(g->ctx, e->line, 1, NULL, "shared: the element type is not known here");
+        return "0";
+    }
+    const bool snap = planSnapProto(f) != 0;
+    if (!snap && proto == 2) {
+        Expr *a = e->u.method.args.len ? *(Expr **)vecAt(&e->u.method.args, 0) : NULL;
+        if (!a) {
+            ctxError(g->ctx, e->line, 1, NULL, "shared: publish needs a slice");
+            return "0";
+        }
+        const char *st = cType(g, subst(g, a->type));
+        const char *tmp = arenaPrintf(g->arena, "__extc_sv%d", g->tmpSeq++);
+        pfLine(g, "%s %s = %s;", st, tmp, genExpr(g, a));
+        return arenaPrintf(g->arena, "extc_cell_publish(%s, %s.data, %s.len)", rc, tmp, tmp);
+    }
+    if (!snap && proto == 3) return arenaPrintf(g->arena, "extc_cell_snapshot(%s)", rc);
+    if (!snap && proto == 4) return arenaPrintf(g->arena, "extc_cell_gen(%s)", rc);
+    if (snap && proto == 1) return arenaPrintf(g->arena, "extc_snap_len(%s)", rc);
+    if (snap && proto == 2) {
+        const char *i = e->u.method.args.len
+                            ? genExpr(g, *(Expr **)vecAt(&e->u.method.args, 0)) : "0";
+        return arenaPrintf(g->arena, "*(%s *)extc_snap_at(%s, (int64_t)(%s))", cType(g, elem), rc,
+                           i);
+    }
+    if (snap && proto == 3) return arenaPrintf(g->arena, "extc_snap_release(%s)", rc);
+    ctxError(g->ctx, e->line, 1, NULL, "shared: unknown operation");
+    return "0";
+}
+
+/**
  * @brief Generate a method call as an ordinary function call on the receiver.
  *
  * `a.f(x)` is `f(a, x)`: the receiver is shaped to what the first parameter requires (an
@@ -422,6 +478,9 @@ static const char *genMethodCall(CG *g, Expr *e) {
     /* `chan<T>` operations are calls into the channel runtime, emitted inline: the handle has no
      * user-visible layout, so there is no library function to call. */
     if (f && planChanProto(f)) return exChanCall(g, e, f);
+    /* `shared<T>` / `snapshot<T>`: the snapshot protocol, also inlined (the handles have no
+     * user-visible layout; `publish` copies the elements into storage the cell owns). */
+    if (f && (planCellProto(f) || planSnapProto(f))) return exCellCall(g, e, f);
     /* The **handle** protocol: the receiver is a `coroutine<T>` (the marker type, whatever the
      * resolved method's owner looks like -- instantiated copies carry a decorated name) and the
      * emitted call dispatches on `kind`. The frame protocol below is unaffected: a frame's type is
@@ -1482,6 +1541,19 @@ static const char *exAssoc(CG *g, Expr *e) {
         }
         return arenaPrintf(g->arena, "extc_chan_new((int64_t)(%s), (int64_t)sizeof(%s))", cap,
                            cType(g, elem));
+    }
+    /* `shared<T>::new()` is the cell constructor: one handle, allocated by the runtime, whose
+     * element size comes from the owner instance's argument. An empty snapshot is what it starts
+     * with, so `snapshot()` is total. */
+    if (planCellProto(planCallee(e)) == 1) {
+        Type *ct = ttBase(subst(g, planAssocOwner(e)));
+        Type *elem = (ct && ct->targs.len) ? subst(g, *(Type **)vecAt(&ct->targs, 0)) : NULL;
+        g->needShared = true;
+        if (!elem) {
+            ctxError(g->ctx, e->line, 1, NULL, "shared: the element type is not known here");
+            return "0";
+        }
+        return arenaPrintf(g->arena, "extc_cell_new((int64_t)sizeof(%s))", cType(g, elem));
     }
     /* An associated function decorates its C name with the instance
      * name (`option_i64_some`), which is the same decoration rule

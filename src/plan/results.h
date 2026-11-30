@@ -72,6 +72,11 @@ typedef struct {
      * expands these inline (milestone M2), exactly like the coroutine protocol above. */
     int  taskProto;
     int  chanProto;
+    /* The synthesised protocol number of a `cell`/`snap` method (see `planCellProto` /
+     * `planSnapProto`): `new` / `publish` / `snapshot` / `generation` on a cell are 1..4;
+     * `len` / `at` / `release` on a snapshot are 1..3. */
+    int  cellProto;
+    int  snapProto;
     /* A `spawn { ... }` block is parsed into a private function and the checker fills its
      * parameters with the block's captures. "The captures have been filled" is a **result**
      * (it depends on a site in another body), so it is recorded here rather than on the AST;

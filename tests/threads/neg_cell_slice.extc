@@ -1,0 +1,6 @@
+/* A snapshot copies its elements into storage of its own, so an element that points at the
+   publisher's frames cannot be published. A `slice<i64>` is exactly that. */
+fn main() -> i32 {
+    var c: shared<slice<i64>> = shared<slice<i64>>::new()
+    return 0
+}

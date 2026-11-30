@@ -15,6 +15,7 @@ prelude	pcg32	seeded	method	public
 prelude	pcg32	shuffle	method	public
 prelude	pcg32	state	field	public
 prelude	pcg32	withStream	method	public
+prelude	shared	unit	field	public
 prelude	slice	data	field	public
 prelude	slice	find	method	public
 prelude	slice	get	method	public
@@ -22,6 +23,7 @@ prelude	slice	hasAt	method	public
 prelude	slice	isEmpty	method	public
 prelude	slice	len	field	public
 prelude	slice	startsWith	method	public
+prelude	snapshot	unit	field	public
 prelude	task	unit	field	public
 std::coro::scheduler	-	newQ	fn	public
 std::coro::scheduler	-	newRows	fn	public

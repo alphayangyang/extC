@@ -72,7 +72,7 @@ static bool rcInstMethodEmitted(Type *inst, FuncDef *md) {
     if (!md || !md->body) return false;
     if (inst->sdef && lamEnvNeedsVariants(inst->sdef)) return false;
     if (planCoroProto(md)) return false;
-    if (planTaskProto(md) || planChanProto(md)) return false;   /* no body: emitted inline */
+    if (planTaskProto(md) || planChanProto(md) || planCellProto(md) || planSnapProto(md)) return false;   /* no body: emitted inline */
     if (!planUsed(md)) return false;
     if (md->owner && md->owner->typeParams.len > 0 &&
         !planInstUsed(md, inst->name) && !planDynTable(md))
@@ -543,7 +543,7 @@ static void collectEmitted(CG *g, Module *m) {
         for (size_t j = 0; j < sd->methods.len; j++) {
             FuncDef *md = *(FuncDef **)vecAt(&sd->methods, j);
             if (planCoroProto(md)) continue;      /* emitted inline at the call site, not here */
-            if (planTaskProto(md) || planChanProto(md)) continue;   /* same: the thread runtime emits them */
+            if (planTaskProto(md) || planChanProto(md) || planCellProto(md) || planSnapProto(md)) continue;   /* same: the thread runtime emits them */
             /* Reachability pruning: a method nobody calls is not emitted. The
              * checker already marks every call site with `planUsed`, so a small
              * program does not drag in the whole prelude and library. */
@@ -580,7 +580,7 @@ static void collectEmitted(CG *g, Module *m) {
         /* The coroutine protocols (`next`/`value`) are emitted inline at their call sites and have no
          * body of their own -- emitting one here hit genBlockBody with a null body. */
         if (planCoroProto(f)) continue;
-        if (planTaskProto(f) || planChanProto(f)) continue;   /* synthesized: no body */
+        if (planTaskProto(f) || planChanProto(f) || planCellProto(f) || planSnapProto(f)) continue;   /* synthesized: no body */
         *(FuncDef **)vecPush(&g->funcs) = f;
     }
 }
@@ -609,7 +609,7 @@ static void emitInstanceBodies(CG *g) {
         for (size_t j = 0; j < inst->sdef->methods.len; j++) {
             FuncDef *md = *(FuncDef **)vecAt(&inst->sdef->methods, j);
             if (planCoroProto(md)) continue;   /* emitted inline at the call site */
-            if (planTaskProto(md) || planChanProto(md)) continue;   /* inline in the thread runtime */
+            if (planTaskProto(md) || planChanProto(md) || planCellProto(md) || planSnapProto(md)) continue;   /* inline in the thread runtime */
             if (!planUsed(md)) continue;      /* called methods only */
             if (md->owner && md->owner->typeParams.len > 0 &&
                 !planInstUsed(md, inst->name) && !planDynTable(md))
@@ -1711,6 +1711,9 @@ static void emitLateRuntime(CG *g, Buf *out, Module *m, Arena *arena) {
      * unit with both wants `ExtcThread` spelled first. Same point in the order, same reason:
      * every body is out, so `needChannels` is settled, and the text names only primitives. */
     if (g->needChannels) channelEmitRuntime(out);
+    /* The snapshot runtime goes after the channel one for the same reason: both are handles a
+     * task carries, and every body is out by now, so `needShared` is settled. */
+    if (g->needShared) sharedEmitRuntime(out);
     if (g->needPool && !g->poolDone) placesEmitRuntime(arena, out);
     if (g->needHttpFile) fileLayerEmitRuntime(arena, out);
     if (g->needDns) dnsEmitRuntime(arena, out);

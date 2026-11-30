@@ -724,6 +724,8 @@ typedef struct Checker {
      * makes `spawn` illegal and what makes a `task<T>` handle in an annotation an escape. */
     StructDef *taskDef;         /* prelude `task<T>` */
     StructDef *chanDef;         /* prelude `chan<T>` */
+    StructDef *cellDef;         /* prelude `cell<T>`: the single-writer snapshot cell */
+    StructDef *snapDef;         /* prelude `snap<T>`: one reader's read-only snapshot */
     Type      *tUnit;           /* prelude `unit`: the element of a `task` whose call returns void */
     int        nurseryDepth;    /* > 0 inside a `nursery { ... }` body */
 

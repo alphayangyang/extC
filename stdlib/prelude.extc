@@ -249,6 +249,17 @@ struct domain { unit: bool }
 struct task<T> { unit: bool }
 struct chan<T> { unit: bool }
 
+/* 读写共享的快照发布：`shared<T>` 是**单写者**的格子，`snapshot<T>` 是读者手里的一份只读快照。
+ *
+ * - `shared<T>::new()` 建格；`publish(v)` 把一段只读视图拷进格子自己的堆存（换掉上一份）；
+ *   `snapshot()` 拿到当前快照并给它的引用计数加一；`generation()` 是发布次数。
+ * - `snapshot<T>::len()/at(i)` 读快照；`release()` 是读者离开：计数减到零时整块归还。
+ *
+ * 与 `task`/`chan` 一样是语言级特殊对象：形状在这里，方法由编译器合成（发布与快照要真的
+ * 读写共享存储，库函数写不出来）。设计见文档仓的并发设计页。 */
+struct shared<T> { unit: bool }
+struct snapshot<T> { unit: bool }
+
 // ---------------------------------------------------------------------------
 // assert / unreachable
 //

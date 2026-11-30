@@ -608,7 +608,7 @@ static void genFuncInner(CG *g, FuncDef *f) {
     /* The `task`/`chan` methods are synthesized by the checker with no body at all: `join` is a
      * runtime call emitted inline, and the channel operations arrive in M4. Never emit one as a
      * function. */
-    if (planTaskProto(f) || planChanProto(f)) return;
+    if (planTaskProto(f) || planChanProto(f) || planCellProto(f) || planSnapProto(f)) return;
     /* A coroutine's step is generated **through this flow**:
      * emitting a body is what registers the generic instances it calls, and a definition produced
      * outside this flow called helpers nothing ever emitted. Only two places differ -- the signature

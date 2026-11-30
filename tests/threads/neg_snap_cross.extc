@@ -1,0 +1,14 @@
+/* A snapshot handle is one reader's; a copy of it would be released twice. It stays inside the
+   nursery instead of crossing to a task. */
+fn look(s: snapshot<i64>) -> i64 { return s.len() }
+
+fn main() -> i32 {
+    var c: shared<i64> = shared<i64>::new()
+    var s: snapshot<i64> = c.snapshot()
+    nursery {
+        let t = spawn look(s)
+        t.join()
+    }
+    s.release()
+    return 0
+}

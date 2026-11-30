@@ -7,8 +7,12 @@
  * static question -- that is why they live here and not in the runtime:
  *
  *   R6  a `task<T>` handle never leaves its `nursery`, and `spawn` is legal only inside one;
- *   R7  only types that own everything they point at may cross a channel;
+ *   R7  only types that own everything they point at may cross a channel (and a snapshot);
  *   R8  references and views never cross a thread, in either direction.
+ *
+ * The shared-read half of the design (`shared<T>` / `snapshot<T>`, snapshot publication) lives here
+ * too: it is the same protocol arrangement, and the safety question it answers -- what may be
+ * copied into a snapshot's own storage -- is the channel rule applied again.
  *
  * The marker types `task<T>` and `chan<T>` are declared in the prelude (`stdlib/prelude.extc`),
  * exactly like `domain`: the shape is a contract, and the operations on it are *synthesized*
@@ -168,20 +172,27 @@ void ckThreadsSetup(Checker *c) {
     Type *unitT = ttFromName(c->tt, "unit");
     Type *taskT = ttFromName(c->tt, "task");
     Type *chanT = ttFromName(c->tt, "chan");
+    Type *cellT = ttFromName(c->tt, "shared");
+    Type *snapT = ttFromName(c->tt, "snapshot");
     bool ok = unitT && unitT->kind == TY_STRUCT && unitT->sdef &&
               taskT && taskT->kind == TY_STRUCT && taskT->sdef &&
-              chanT && chanT->kind == TY_STRUCT && chanT->sdef;
+              chanT && chanT->kind == TY_STRUCT && chanT->sdef &&
+              cellT && cellT->kind == TY_STRUCT && cellT->sdef &&
+              snapT && snapT->kind == TY_STRUCT && snapT->sdef;
     if (!ok) {
         ckError(c, 1,
                 "The marker types are part of the language contract, the same way `domain` is: their"
                 " shape lives in stdlib/prelude.extc and their methods are synthesized by the"
                 " compiler.",
-                "the prelude (stdlib/prelude.extc) must declare `task<T>` and `chan<T>`");
+                "the prelude (stdlib/prelude.extc) must declare `task<T>`, `chan<T>`, `shared<T>`"
+                " and `snapshot<T>`");
         return;
     }
     c->tUnit   = unitT;
     c->taskDef = taskT->sdef;
     c->chanDef = chanT->sdef;
+    c->cellDef = cellT->sdef;
+    c->snapDef = snapT->sdef;
     /* Types are interned in one table for the whole program, so the *second* module checked finds
      * the same `task` struct the first one already gave a protocol to; the methods are the one
      * thing that must not be pushed twice. */
@@ -241,6 +252,67 @@ void ckThreadsSetup(Checker *c) {
         planSetChanProto(pm, 6);
         *(Param **)vecPush(&pm->params) = ckParam(c, "self", ro, line);
         *(FuncDef **)vecPush(&c->chanDef->methods) = pm;
+    }
+    /* `shared<T>` / `snapshot<T>`: the shared-read half. The protocol is
+     *
+     *   shared<T>::new() -> shared<T>                            -- the one constructor; associated call
+     *   shared<T>::publish(self: mut ref shared<T>, v: slice<T>) -- copy n elements in, swap, release
+     *   shared<T>::snapshot(self: ref shared<T>) -> snapshot<T>      -- take the current one, count a reader
+     *   shared<T>::generation(self: ref shared<T>) -> i64        -- how many publishes so far
+     *   snapshot<T>::len(self: ref snapshot<T>) -> i64
+     *   snapshot<T>::at(self: ref snapshot<T>, i: i64) -> T
+     *   snapshot<T>::release(self: mut ref snapshot<T>)              -- the reader leaves
+     *
+     * `snapshot` takes the cell by `ref`: the reader does not change the cell, it only counts
+     * itself on the snapshot the cell currently holds. `release` takes `mut ref` because it
+     * gives the count back. The element type is the cell rule applied again: what may be copied
+     * in is exactly what may cross a channel (R7). */
+    {
+        Type *cellIns = ckInstance(c, c->cellDef, tp);
+        Type *snapIns = ckInstance(c, c->snapDef, tp);
+        Type *mutc    = ckRefType(c, cellIns, true);
+        Type *roc     = ckRefType(c, cellIns, false);
+        Type *ros     = ckRefType(c, snapIns, false);
+        Type *muts    = ckRefType(c, snapIns, true);
+        Type *sliceBase = ttFromName(c->tt, "slice");
+        Type *sliceT  = (sliceBase && sliceBase->sdef) ? ckInstance(c, sliceBase->sdef, tp) : tp;
+        int line      = c->cellDef->line;
+
+        FuncDef *pm = ckMethod(c, c->cellDef, "new", cellIns, line);
+        planSetCellProto(pm, 1);
+        *(FuncDef **)vecPush(&c->cellDef->methods) = pm;
+
+        pm = ckMethod(c, c->cellDef, "publish", NULL, line);
+        planSetCellProto(pm, 2);
+        *(Param **)vecPush(&pm->params) = ckParam(c, "self", mutc, line);
+        *(Param **)vecPush(&pm->params) = ckParam(c, "v", sliceT, line);
+        *(FuncDef **)vecPush(&c->cellDef->methods) = pm;
+
+        pm = ckMethod(c, c->cellDef, "snapshot", snapIns, line);
+        planSetCellProto(pm, 3);
+        *(Param **)vecPush(&pm->params) = ckParam(c, "self", roc, line);
+        *(FuncDef **)vecPush(&c->cellDef->methods) = pm;
+
+        pm = ckMethod(c, c->cellDef, "generation", ti64, line);
+        planSetCellProto(pm, 4);
+        *(Param **)vecPush(&pm->params) = ckParam(c, "self", roc, line);
+        *(FuncDef **)vecPush(&c->cellDef->methods) = pm;
+
+        pm = ckMethod(c, c->snapDef, "len", ti64, line);
+        planSetSnapProto(pm, 1);
+        *(Param **)vecPush(&pm->params) = ckParam(c, "self", ros, line);
+        *(FuncDef **)vecPush(&c->snapDef->methods) = pm;
+
+        pm = ckMethod(c, c->snapDef, "at", tp, line);
+        planSetSnapProto(pm, 2);
+        *(Param **)vecPush(&pm->params) = ckParam(c, "self", ros, line);
+        *(Param **)vecPush(&pm->params) = ckParam(c, "i", ti64, line);
+        *(FuncDef **)vecPush(&c->snapDef->methods) = pm;
+
+        pm = ckMethod(c, c->snapDef, "release", NULL, line);
+        planSetSnapProto(pm, 3);
+        *(Param **)vecPush(&pm->params) = ckParam(c, "self", muts, line);
+        *(FuncDef **)vecPush(&c->snapDef->methods) = pm;
     }
 }
 
@@ -343,6 +415,8 @@ static bool ckTransferableAt(Checker *c, Type *t, int depth, bool allowView) {
         if (!sd) return false;
         if (sd == c->taskDef) return false;      /* a handle names one nursery; it does not travel */
         if (sd == c->chanDef) return true;       /* the one shareable handle: internally synchronized */
+        if (sd == c->cellDef) return true;       /* sharing the cell is what a snapshot is for */
+        if (sd == c->snapDef) return false;      /* one reader's handle: a copy would release twice */
         /* A coroutine handle (or a coroutine frame) is a resumable control flow; it has no meaning
          * on another thread in v1. */
         if (sd->name && strcmp(sd->name, "coroutine") == 0) return false;
@@ -417,6 +491,16 @@ static void ckValidateTypeAt(Checker *c, Type *t, int line, int depth) {
                         " References and views point into the sender's frames, which the receiver"
                         " cannot use -- and must not be able to write.",
                         "`%s` cannot cross a channel", typeStr(c, elem));
+            }
+        }
+        if ((sd == c->cellDef || sd == c->snapDef) && t->targs.len > 0) {
+            Type *elem = *(Type **)vecAt(&t->targs, 0);
+            if (!ckTransferable(c, elem)) {
+                ckError(c, line,
+                        "A snapshot copies its elements into storage of its own, so an element"
+                        " has to own everything it points at: a reference or a view would point"
+                        " into the publisher's frames.",
+                        "`%s` cannot be published in a snapshot", typeStr(c, elem));
             }
         }
         for (size_t i = 0; i < t->targs.len; i++)

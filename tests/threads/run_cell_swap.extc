@@ -1,0 +1,25 @@
+/* A snapshot outlives the publish that replaces it: the reader counted itself on the old
+   storage, so swapping the cell cannot free the bytes under it. This is the property the reader
+   count exists for, checked on one thread where the order is exact. */
+fn main() -> i32 {
+    var c: shared<i64> = shared<i64>::new()
+    var first: mut slice<i64> = new i64[3]
+    first[0] = 1
+    first[1] = 2
+    first[2] = 3
+    c.publish(first[0..3])
+    var old: snapshot<i64> = c.snapshot()
+    var second: mut slice<i64> = new i64[3]
+    second[0] = 7
+    second[1] = 7
+    second[2] = 7
+    c.publish(second[0..3])
+    println(old.at(0))
+    println(old.len())
+    var fresh: snapshot<i64> = c.snapshot()
+    println(fresh.at(0))
+    println(c.generation())
+    old.release()
+    fresh.release()
+    return 0
+}

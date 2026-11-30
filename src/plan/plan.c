@@ -82,6 +82,8 @@
 #define PLAN_TASK_PROTO          69
 #define PLAN_CHAN_PROTO          70
 #define PLAN_TASK_BLOCK_LOWERED 100   /* a `spawn { ... }` block's captures are filled in as its parameters */
+#define PLAN_CELL_PROTO         101   /* a synthesized `shared<T>` method: see planSetCellProto */
+#define PLAN_SNAP_PROTO         102   /* a synthesized `snapshot<T>` method: see planSetSnapProto */
 #define PLAN_IS_EXT_TARGET       57
 #define PLAN_IS_PAR_WORKER       58
 #define AN_ADDR_MASK             59
@@ -403,6 +405,35 @@ void planSetChanProto(FuncDef *f, int v) {
     NodeResults *s = resultsAs(f, true, RKIND_FUNC, __LINE__);
     if (s->chanProto != v) resultsNoteMutation();
     s->chanProto = v; resultsSetBit(s, PLAN_CHAN_PROTO);
+}
+
+/**
+ * @brief Record the protocol number of a synthesised `cell` method.
+ *
+ * `shared<T>` is a marker type too; the number says which operation it is, so code generation
+ * emits the snapshot runtime call for `new`/`publish`/`snapshot`/`generation` (1..4).
+ *
+ * @param f  The synthesised protocol method.
+ * @param v  The protocol number: new/publish/snapshot/generation are 1..4.
+ */
+void planSetCellProto(FuncDef *f, int v) {
+    if (!f) return;
+    NodeResults *s = resultsAs(f, true, RKIND_FUNC, __LINE__);
+    if (s->cellProto != v) resultsNoteMutation();
+    s->cellProto = v; resultsSetBit(s, PLAN_CELL_PROTO);
+}
+
+/**
+ * @brief Record the protocol number of a synthesised `snap` method.
+ *
+ * @param f  The synthesised protocol method.
+ * @param v  The protocol number: len/at/release are 1..3.
+ */
+void planSetSnapProto(FuncDef *f, int v) {
+    if (!f) return;
+    NodeResults *s = resultsAs(f, true, RKIND_FUNC, __LINE__);
+    if (s->snapProto != v) resultsNoteMutation();
+    s->snapProto = v; resultsSetBit(s, PLAN_SNAP_PROTO);
 }
 
 /**
@@ -2404,6 +2435,28 @@ int planTaskProto(const FuncDef *f) {
 int planChanProto(const FuncDef *f) {
     NodeResults *s = resultsAs(f, false, RKIND_FUNC, __LINE__);
     return s && resultsBit(s, PLAN_CHAN_PROTO) ? s->chanProto : 0;
+}
+
+/**
+ * @brief Get the protocol number of a synthesised `cell` method.
+ *
+ * @param f  The function to query.
+ * @return   The protocol number; 0 for an ordinary function.
+ */
+int planCellProto(const FuncDef *f) {
+    NodeResults *s = resultsAs(f, false, RKIND_FUNC, __LINE__);
+    return s && resultsBit(s, PLAN_CELL_PROTO) ? s->cellProto : 0;
+}
+
+/**
+ * @brief Get the protocol number of a synthesised `snap` method.
+ *
+ * @param f  The function to query.
+ * @return   The protocol number; 0 for an ordinary function.
+ */
+int planSnapProto(const FuncDef *f) {
+    NodeResults *s = resultsAs(f, false, RKIND_FUNC, __LINE__);
+    return s && resultsBit(s, PLAN_SNAP_PROTO) ? s->snapProto : 0;
 }
 /**
  * @brief Tell whether a block task's captured names have been filled in as its parameters.
