@@ -1015,6 +1015,8 @@ const char *scrutVar = (!payload && scrut->kind == EX_ENUMVAL &&
                            ? scrut->u.enumval.variant
                            : NULL;
 const char *subj = genExpr(g, scrut);
+flushPrefix(g);   /* a scrutinee that needed a temporary (a channel receive, say) put it in the
+                     statement prefix: it has to be computed before the line that reads it */
 if (payload) {
     const char *tmp = arenaPrintf(g->arena, "__extc_m%d", g->tmpSeq++);
     cgLine(g, "%s %s = %s;", cType(g, et), tmp, subj);

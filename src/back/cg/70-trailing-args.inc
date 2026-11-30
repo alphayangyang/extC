@@ -291,6 +291,69 @@ static bool argCopyNeedsClone(CG *g, Expr *a, Type *pt);
 static Type *methodParamType(CG *g, Type *recvT, FuncDef *f, size_t i);
 
 /**
+ * @brief Generate one channel operation (`chan<T>` protocol 2..6).
+ *
+ * The six operations that reach here are `send`, `recv`, `tryRecv`, `close` and `fd`; they are
+ * not library functions but calls into the channel runtime, because the handle has no
+ * user-visible layout. The element type comes from the receiver's own `chan<T>` instance, not
+ * from the synthesized method: its parameter and result are the type parameter.
+ *
+ * `recv`/`tryRecv` return `option<T>`; the runtime writes the payload and returns whether it did,
+ * so the result is built as a temporary whose tag starts at `none` and is raised to the payload
+ * variant when a message came out. The temporary goes into the statement prefix, which is what
+ * lets a receive appear inside a larger expression.
+ *
+ * @param g  The generator.
+ * @param e  The `EX_METHOD` call; the receiver is a `chan<T>` handle.
+ * @param f  The synthesized protocol method the checker resolved.
+ * @return   The C expression of the operation.
+ */
+static const char *exChanCall(CG *g, Expr *e, FuncDef *f) {
+    const int proto = planChanProto(f);
+    Type *ct = ttBase(subst(g, e->u.method.recv->type));
+    Type *elem = (ct && ct->targs.len) ? subst(g, *(Type **)vecAt(&ct->targs, 0)) : NULL;
+    const char *rc0 = genExpr(g, e->u.method.recv);
+    /* A `mut ref chan<T>` parameter is a pointer to the handle; a plain handle is the handle.
+     * Everything below wants the handle itself. */
+    const bool viaRef = e->u.method.recv->type && e->u.method.recv->type->kind == TY_REF;
+    const char *rc = viaRef ? arenaPrintf(g->arena, "(*%s)", rc0) : rc0;
+    g->needChannels = true;
+    if (!elem) {
+        ctxError(g->ctx, e->line, 1, NULL, "chan: the element type is not known here");
+        return "0";
+    }
+    const char *es = cType(g, elem);
+    if (proto == 2) {
+        const char *v = e->u.method.args.len
+                            ? genExpr(g, *(Expr **)vecAt(&e->u.method.args, 0)) : "0";
+        /* A compound literal hands the runtime the bytes of one message: C11 materializes the
+         * value once and passes its address, so no extra local is declared. */
+        return arenaPrintf(g->arena, "extc_chan_send(%s, (%s[]){ %s }, (int64_t)sizeof(%s))", rc,
+                           es, v, es);
+    }
+    if (proto == 3 || proto == 4) {
+        Type *ot = subst(g, e->type);
+        const char *on = cType(g, ot);
+        const char *vn = "some";
+        if (ot && ot->edef) {
+            for (size_t i = 0; i < ot->edef->variants.len; i++) {
+                Variant *v = *(Variant **)vecAt(&ot->edef->variants, i);
+                if (v->types.len > 0) { vn = v->name; break; }
+            }
+        }
+        const char *tmp = arenaPrintf(g->arena, "__extc_chv%d", g->tmpSeq++);
+        pfLine(g, "%s %s = (%s){ .tag = %s_none };", on, tmp, on, on);
+        pfLine(g, "if (extc_chan_take(%s, &%s.u.%s._0, %d)) %s.tag = %s_%s;", rc, tmp, vn,
+               proto == 3 ? 1 : 0, tmp, on, vn);
+        return tmp;
+    }
+    if (proto == 5) return arenaPrintf(g->arena, "extc_chan_close(%s)", rc);
+    if (proto == 6) return arenaPrintf(g->arena, "extc_chan_fd(%s)", rc);
+    ctxError(g->ctx, e->line, 1, NULL, "chan: unknown operation");
+    return "0";
+}
+
+/**
  * @brief Generate a method call as an ordinary function call on the receiver.
  *
  * `a.f(x)` is `f(a, x)`: the receiver is shaped to what the first parameter requires (an
@@ -356,13 +419,9 @@ static const char *genMethodCall(CG *g, Expr *e) {
             return arenaPrintf(g->arena, "extc_thr_join(%s, __extc_home)", rc);
         return arenaPrintf(g->arena, "*(%s *)extc_thr_join(%s, __extc_home)", cType(g, vt), rc);
     }
-    /* The channel operations arrive with the channel runtime; until then say so rather than emit
-     * a call to a function nothing defines. */
-    if (f && planChanProto(f)) {
-        ctxError(g->ctx, e->line, 1, NULL,
-                 "chan methods are checked but not yet generated: the channel runtime lands in M4");
-        return "0";
-    }
+    /* `chan<T>` operations are calls into the channel runtime, emitted inline: the handle has no
+     * user-visible layout, so there is no library function to call. */
+    if (f && planChanProto(f)) return exChanCall(g, e, f);
     /* The **handle** protocol: the receiver is a `coroutine<T>` (the marker type, whatever the
      * resolved method's owner looks like -- instantiated copies carry a decorated name) and the
      * emitted call dispatches on `kind`. The frame protocol below is unaffected: a frame's type is
@@ -1408,6 +1467,22 @@ static const char *exAssoc(CG *g, Expr *e) {
     /* A module-qualified call goes through an assoc node => domain construction is handled here
      * too (as in `exCall`, by node marker). */
     if (planDomNew(e)) { g->needDomain = true; return "extc_dom_new()"; }
+    /* `chan<T>::withCap(n)` is the channel constructor: a handle, allocated by the runtime. The
+     * element type is the owner instance's argument, so `chan<i64>::withCap(4)` allocates a
+     * channel of 8-byte messages without naming `i64` anywhere in the emitted text. */
+    if (planChanProto(planCallee(e)) == 1) {
+        Type *ct = ttBase(subst(g, planAssocOwner(e)));
+        Type *elem = (ct && ct->targs.len) ? subst(g, *(Type **)vecAt(&ct->targs, 0)) : NULL;
+        const char *cap = e->u.assoc.args.len
+                              ? genExpr(g, *(Expr **)vecAt(&e->u.assoc.args, 0)) : "0";
+        g->needChannels = true;
+        if (!elem) {
+            ctxError(g->ctx, e->line, 1, NULL, "chan: the element type is not known here");
+            return "0";
+        }
+        return arenaPrintf(g->arena, "extc_chan_new((int64_t)(%s), (int64_t)sizeof(%s))", cap,
+                           cType(g, elem));
+    }
     /* An associated function decorates its C name with the instance
      * name (`option_i64_some`), which is the same decoration rule
      * methods follow, so cMethodName is reused directly. */

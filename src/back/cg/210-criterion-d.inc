@@ -1707,6 +1707,10 @@ static void emitLateRuntime(CG *g, Buf *out, Module *m, Arena *arena) {
         threadEmitRuntime(arena, out, g->needCout ? 1 : 0);
         bufPuts(out, bufCstr(&g->thrDefs));
     }
+    /* The channel runtime goes after the task one: a channel is a handle a task carries, so a
+     * unit with both wants `ExtcThread` spelled first. Same point in the order, same reason:
+     * every body is out, so `needChannels` is settled, and the text names only primitives. */
+    if (g->needChannels) channelEmitRuntime(out);
     if (g->needPool && !g->poolDone) placesEmitRuntime(arena, out);
     if (g->needHttpFile) fileLayerEmitRuntime(arena, out);
     if (g->needDns) dnsEmitRuntime(arena, out);

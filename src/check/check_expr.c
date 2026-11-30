@@ -227,6 +227,16 @@ static bool parBodyStmt(void *ctx, Stmt *s);
 static bool parLocalStmt(void *ctx, Stmt *s) {
     ParQ *q = (ParQ *)ctx;
     if (s->kind == ST_VAR && s->u.var.name) *(const char **)vecPush(&q->names) = s->u.var.name;
+    /* A `match` arm binds the payload of its variant: `some(x) => ...` makes `x` a local of the
+     * body exactly as a `let` does, so the walk below would otherwise read it as a name that is
+     * neither a parameter nor a local, and refuse every `match` inside a task. */
+    if (s->kind == ST_MATCH) {
+        for (size_t i = 0; i < s->u.match.arms.len; i++) {
+            MatchArm *arm = *(MatchArm **)vecAt(&s->u.match.arms, i);
+            for (size_t k = 0; k < arm->binds.len; k++)
+                *(const char **)vecPush(&q->names) = *(const char **)vecAt(&arm->binds, k);
+        }
+    }
     AstVisit v = { NULL, parLocalStmt, ctx };
     return astWalkStmtChildren(s, &v);
 }

@@ -212,6 +212,7 @@ typedef struct {
     const char    *nurseryVar;     /* the `ExtcNursery` local a spawn in this body adds its task to, NULL outside
                                     * a nursery; saved and restored around a nested nursery */
     bool           needThreads;    /* the unit starts a task: emit the thread runtime */
+    bool           needChannels;   /* the unit names a `chan<T>`: emit the channel runtime */
     /* Coroutine frames and step functions go here and are appended **last**, after the passes that
      * rewrite the unit by byte offset (same reason as `vtDefs` below): those passes match names, and
      * a coroutine's `counter` matches inside its own `counter$step`. Nothing calls a step function
@@ -899,7 +900,7 @@ static const char *cType(CG *g, Type *t) {
              * Spelling the handle here is what lets a signature, a field or a container element
              * name it -- the struct itself lives in the thread runtime, ahead of every body. */
             if (t->sdef && t->sdef->name && strcmp(t->sdef->name, "task") == 0) { g->needThreads = true; return "ExtcThread *"; }
-            if (t->sdef && t->sdef->name && strcmp(t->sdef->name, "chan") == 0) { g->needThreads = true; return "ExtcChan *"; }
+            if (t->sdef && t->sdef->name && strcmp(t->sdef->name, "chan") == 0) { g->needChannels = true; return "ExtcChan *"; }
             /* Printing the handle's name **is** a use of it: whoever renders this type needs the
              * typedef. Registering the demand here (rather than only at the sites that create or
              * drive a coroutine) is what makes a data-position-only mention work: `struct holder
@@ -930,7 +931,7 @@ static const char *cType(CG *g, Type *t) {
              * Spelling the handle here is what lets a signature, a field or a container element
              * name it -- the struct itself lives in the thread runtime, ahead of every body. */
             if (t->sdef && t->sdef->name && strcmp(t->sdef->name, "task") == 0) { g->needThreads = true; return "ExtcThread *"; }
-            if (t->sdef && t->sdef->name && strcmp(t->sdef->name, "chan") == 0) { g->needThreads = true; return "ExtcChan *"; }
+            if (t->sdef && t->sdef->name && strcmp(t->sdef->name, "chan") == 0) { g->needChannels = true; return "ExtcChan *"; }
             /* Printing the handle's name **is** a use of it: whoever renders this type needs the
              * typedef. Registering the demand here (rather than only at the sites that create or
              * drive a coroutine) is what makes a data-position-only mention work: `struct holder
