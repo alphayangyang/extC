@@ -213,6 +213,7 @@ static bool ckThreadSafeDecl(FuncDef *g) {
 static const char *parBodyProblemEx(Checker *c, FuncDef *f, int depth, bool markTls);
 static const char *parBodyProblem(Checker *c, FuncDef *f, int depth);
 const char *ckThreadSafeProblem(Checker *c, FuncDef *f, int depth);
+static bool isPrintBuiltinName(const char *name);
 static bool parLocalStmt(void *ctx, Stmt *s);
 static bool parBodyExpr(void *ctx, Expr *e);
 static bool parBodyStmt(void *ctx, Stmt *s);
@@ -272,25 +273,34 @@ static bool parBodyExpr(void *ctx, Expr *e) {
      * parameter, and the trampoline passes the same thread-local arena. Safety comes from the
      * signature: it can only write `out` and only return i64 => an allocation cannot escape. */
     if (exprIsCallKind(e)) {
+        Expr *ce = e->u.call.callee;
         FuncDef *g = planCallee(e);
+        if (!g && ce && ce->kind == EX_IDENT) g = findFunc(q->c, ce->u.ident.name);
         if (!g) {
-            Expr *ce = e->u.call.callee;
-            if (ce && ce->kind == EX_IDENT) g = findFunc(q->c, ce->u.ident.name);
-        }
-        if (!g) { if (!q->why) q->why = "it makes a call this check cannot resolve"; return false; }
-        /* The callee's own promise: only a function signed `Thread=0` may run on a worker or a task.
-         * This holds for a bodyless declaration (extern/builtin) and for an extC function
-         * alike -- a missing `effects` clause means the conservative default, Thread=1. */
-        if (!ckThreadSafeDecl(g)) {
-            if (!q->why) q->why = "it calls into shared runtime state (that declaration is not signed `Thread=0`)";
-            return false;
-        }
-        if (!g->isExtern) {
-            /* A coroutine created on a task is fine: the frame table, the task registry and the
-             * place table behind them are thread-local, so the task's coroutines are its own.
-             * (A `par` worker cannot get here at all -- it may not call a function.) */
-            const char *sub = parBodyProblemEx(q->c, g, q->depth + 1, q->markTls);
-            if (sub) { if (!q->why) q->why = sub; return false; }
+            /* `print` and `println` are dispatched by the checker and by the code generator, so they
+             * have no declaration to read a promise from. They are safe on a worker or a task all the
+             * same: the buffer they write into is thread-local, and each thread flushes its own before
+             * it ends. Any other name with no declaration is a call this walk cannot judge, and an
+             * unjudged call is refused. */
+            if (!(ce && ce->kind == EX_IDENT && isPrintBuiltinName(ce->u.ident.name))) {
+                if (!q->why) q->why = "it makes a call this check cannot resolve";
+                return false;
+            }
+        } else {
+            /* The callee's own promise: only a function signed `Thread=0` may run on a worker or a task.
+             * This holds for a bodyless declaration (extern/builtin) and for an extC function
+             * alike -- a missing `effects` clause means the conservative default, Thread=1. */
+            if (!ckThreadSafeDecl(g)) {
+                if (!q->why) q->why = "it calls into shared runtime state (that declaration is not signed `Thread=0`)";
+                return false;
+            }
+            if (!g->isExtern) {
+                /* A coroutine created on a task is fine: the frame table, the task registry and the
+                 * place table behind them are thread-local, so the task's coroutines are its own.
+                 * (A `par` worker cannot get here at all -- it may not call a function.) */
+                const char *sub = parBodyProblemEx(q->c, g, q->depth + 1, q->markTls);
+                if (sub) { if (!q->why) q->why = sub; return false; }
+            }
         }
     }
     /* A callee identifier names a function, not a value: the branch above has already judged that
@@ -2696,6 +2706,14 @@ static Type *ckSpawnCall(Checker *c, Expr *e) {
                 "`spawn` runs a top-level function, so what follows it is the function's name");
         return ttError(c->tt);
     }
+    /* `spawn { ... }`: the parser left the block -- and a private function for it -- behind this
+     * call. The names the block captures become that function's parameters and this call's
+     * arguments, so everything below (R2, R8, the lend mark, the ordinary call check) sees one
+     * ordinary call instead of a second kind of task. */
+    if (e->spawnBlock) {
+        FuncDef *bf = findFunc(c, cal->u.ident.name);
+        if (bf && bf->isNurseryBlock && !ckTaskBlockLower(c, e, bf)) return ttError(c->tt);
+    }
     /* The ordinary call check runs first: it resolves the callee through the loader naming
      * (names are mangled, so that lookup is the one that agrees with what will be called) and it
      * types the arguments, which R2 reads below. `inSpawnCall` is what tells the recursion inside
@@ -2743,7 +2761,10 @@ static Type *ckSpawnCall(Checker *c, Expr *e) {
                 "a task cannot make a place of its own yet");
         return ttError(c->tt);
     }
-    const char *why = ckThreadSafeProblem(c, f, 0);
+    /* A `spawn { ... }` block became a private function whose parameters are the block's
+     * captures; this walk reads types inside the body, and those types are settled by the body
+     * check that runs once that function is reached. The second pass below walks it there. */
+    const char *why = f->isNurseryBlock ? NULL : ckThreadSafeProblem(c, f, 0);
     if (why) {
         ckError(c, e->line,
                 "A task body may touch only its own parameters and locals -- not a module-level"
@@ -2773,6 +2794,20 @@ static Type *ckSpawnCall(Checker *c, Expr *e) {
                     " keeps using it, and two writers are what the model forbids. Lend a readonly"
                     " view, or send the value through a channel.",
                     "cannot lend a mutable view to a task");
+            return ttError(c->tt);
+        }
+        /* R8 by value. R2 judges the parameter's top level, but a **value** type can hide a view
+         * inside it (a struct with a `slice` field), which would carry a read window into the
+         * caller's storage across the boundary. The transferability rule already refuses every
+         * type that points at something it does not own, so ask it about the parameter type. */
+        bool readonlyParam = pt && ((ttIsViewType(pt) && !pt->mut) ||
+                                    (pt->kind == TY_REF && !pt->mut));
+        if (pt && !readonlyParam && !ckChanHandle(c, pt) && !ckTransferable(c, pt)) {
+            ckError(c, a->line,
+                    "A task runs on another thread and owns what it is given: the value has to"
+                    " own everything it points at. A type carrying a view would point into the"
+                    " caller's frames, whose lifetime the task cannot see.",
+                    "`%s` cannot cross a thread", typeStr(c, pt));
             return ttError(c->tt);
         }
         /* R3: from here to the end of the nursery the parent may read `a`'s storage but not

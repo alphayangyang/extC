@@ -3181,6 +3181,43 @@ bool ckTransferable(Checker *c, Type *t);
 /** @brief Whether a task's result may cross back to its parent thread (views allowed). */
 bool ckTaskResult(Checker *c, Type *t);
 /**
+ * @brief Tell whether a function may run on a task, by the same walk `par` uses.
+ *
+ * The walk reads the body and follows calls: a name that is neither a parameter nor a local is
+ * refused (a module-level `var` falls in that class), and a call must target a declaration signed
+ * `effects Thread=0` or another function that passes this same gate.
+ *
+ * @param c      Checker.
+ * @param f      Function to walk.
+ * @param depth  Recursion depth, starting at 0.
+ * @return       NULL when it passes; otherwise the reason, as English text.
+ */
+const char *ckThreadSafeProblem(Checker *c, FuncDef *f, int depth);
+/**
+ * @brief Fill a block task's parameters with the names its block captures.
+ *
+ * `spawn { ... }` is parsed into a private function whose body is the block (see
+ * `parseSpawnBlock`); the names the block reads from its surroundings are only knowable while
+ * the enclosing body is being checked, and this is that moment. Each captured name becomes one
+ * parameter of the block task and one argument at the spawn site, so every rule that already
+ * judges a `spawn` argument -- R2 (no mutable view), R8 (only types that own what they point at),
+ * R3 (a read-only view is frozen for the nursery) and the ordinary call check -- applies without
+ * a second copy. That is the whole reason the block is lowered into a call instead of given a
+ * path of its own.
+ *
+ * Two things a block task cannot capture, both refused here: a module-level binding that is not
+ * a `const` (it is not a value to copy but storage shared with every thread, which is what R4
+ * forbids), and a lambda (its environment points into the enclosing frame).
+ *
+ * @param c  Checker.
+ * @param e  The `spawn { ... }` call expression.
+ * @param f  The private function the parser made for that block.
+ * @return   True when the capture set was filled in completely; false after a diagnostic (the
+ *           caller then reports the expression's type as an error).
+ */
+bool ckTaskBlockLower(Checker *c, Expr *e, FuncDef *f);
+
+/**
  * @brief The lend stack's current length: the mark a nursery unwinds to when its block ends.
  *
  * @param c  Checker.

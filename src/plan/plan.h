@@ -1898,6 +1898,17 @@ int planTaskProto(const FuncDef *f);
  */
 int planChanProto(const FuncDef *f);
 /**
+ * @brief Tell whether a block task's captured names have been filled in as its parameters.
+ *
+ * A `spawn { ... }` block becomes a private function at parse time; the names the block
+ * captures are only known once the enclosing body is checked, so that function is checked in a
+ * second body pass, and only when this bit is set.
+ *
+ * @param f  The function to query.
+ * @return   True when the checker has filled the captures in.
+ */
+bool planTaskBlockLowered(const FuncDef *f);
+/**
  * @brief Tell whether a coroutine's frame is ever converted into a handle at an assignment.
  *
  * A boxed coroutine always gets a task, so it counts as needing a zone of its own; this fact is
@@ -2060,6 +2071,13 @@ void planSetTaskProto(FuncDef *f, int v);
  * @param v  The protocol number: withCap/send/recv/tryRecv/close/fd are 1..6.
  */
 void planSetChanProto(FuncDef *f, int v);
+/**
+ * @brief Record that a block task's captured names have been filled in as its parameters.
+ *
+ * @param f  The block task's private function.
+ * @param v  True once the checker has filled the captures in.
+ */
+void planSetTaskBlockLowered(FuncDef *f, bool v);
 /**
  * @brief Record whether a coroutine was ever boxed into a handle.
  *

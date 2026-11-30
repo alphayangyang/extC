@@ -81,6 +81,7 @@
 /* Task/chan protocol methods (M1): numbers are per kind, so `task` and `chan` both start at 1. */
 #define PLAN_TASK_PROTO          69
 #define PLAN_CHAN_PROTO          70
+#define PLAN_TASK_BLOCK_LOWERED 100   /* a `spawn { ... }` block's captures are filled in as its parameters */
 #define PLAN_IS_EXT_TARGET       57
 #define PLAN_IS_PAR_WORKER       58
 #define AN_ADDR_MASK             59
@@ -402,6 +403,19 @@ void planSetChanProto(FuncDef *f, int v) {
     NodeResults *s = resultsAs(f, true, RKIND_FUNC, __LINE__);
     if (s->chanProto != v) resultsNoteMutation();
     s->chanProto = v; resultsSetBit(s, PLAN_CHAN_PROTO);
+}
+
+/**
+ * @brief Record that a block task's captured names have been filled in as its parameters.
+ *
+ * @param f  The block task's private function; NULL ignores this write.
+ * @param v  True once the checker has filled the captures in.
+ */
+void planSetTaskBlockLowered(FuncDef *f, bool v) {
+    if (!f) return;
+    NodeResults *s = resultsAs(f, true, RKIND_FUNC, __LINE__);
+    if (s->taskBlockLowered != v) resultsNoteMutation();
+    s->taskBlockLowered = v; resultsSetBit(s, PLAN_TASK_BLOCK_LOWERED);
 }
 
 /**
@@ -2390,6 +2404,16 @@ int planTaskProto(const FuncDef *f) {
 int planChanProto(const FuncDef *f) {
     NodeResults *s = resultsAs(f, false, RKIND_FUNC, __LINE__);
     return s && resultsBit(s, PLAN_CHAN_PROTO) ? s->chanProto : 0;
+}
+/**
+ * @brief Tell whether a block task's captured names have been filled in as its parameters.
+ *
+ * @param f  The function to query.
+ * @return   True when the checker has filled the captures in.
+ */
+bool planTaskBlockLowered(const FuncDef *f) {
+    NodeResults *s = resultsAs(f, false, RKIND_FUNC, __LINE__);
+    return s && resultsBit(s, PLAN_TASK_BLOCK_LOWERED) ? s->taskBlockLowered : false;
 }
 /**
  * @brief Tell whether a coroutine's frame is ever converted into a handle at an assignment.

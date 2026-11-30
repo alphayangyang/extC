@@ -415,6 +415,13 @@ struct Expr {
      * ordinary calls. A field of its own starts out false and stays false unless the
      * parser says otherwise. */
     bool      isSpawn;
+    /* `spawn { ... }`: the block itself, when the task is a **block** rather than a call.
+     * The parser turns the block into a private top-level function -- so its body is checked
+     * and emitted like any other function -- and leaves the block here. The checker fills
+     * that function's parameters with the names the block captures, which is what keeps the
+     * capture rule (by value, read-only views lent to the nursery) in one place instead of
+     * two. NULL for `spawn f(...)`. */
+    Stmt     *spawnBlock;
     /* Did this identifier come from rewriting a qualified name, `io::readLine` into
      * its flat form? The loader sets this flag on that path only, which is how the
      * checker tells "the user wrote a qualified name" apart from "the user forgot the
@@ -1227,6 +1234,12 @@ struct FuncDef {
      * node, so the file has to travel with the function -- otherwise a check emitted inside a
      * library helper names the entry file of the program that happened to include it. */
     const char *srcPath;
+    /* A block task: `spawn { ... }` is parsed into a private top-level function of its own.
+     * The body is the block, and the parameters are **filled in by the checker** from the names
+     * the block captures -- so this function is not checked in the first body pass (its
+     * signature does not exist until a `spawn` site is checked) and is checked in a second
+     * pass instead. */
+    bool        isNurseryBlock;
     Vec         params;          /* Param* */
     /* The binding each parameter resolved to, in declaration order. `void *` because `Sym` is
      * defined in the checker's own header, which ast.h does not see; only the checker reads this.

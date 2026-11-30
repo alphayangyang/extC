@@ -9556,8 +9556,48 @@ bool checkModule(Ctx *ctx, Arena *arena, TypeTable *tt, Module *m) {
         if (i + 4 < m->funcs.len) __builtin_prefetch(*(FuncDef **)vecAt(&m->funcs, i + 4), 0, 0);
         FuncDef *fx = *(FuncDef **)vecAt(&m->funcs, i);
         if (planTemplate(fx)) continue;      /* covered by the per-instance recheck */
+        /* A block task has no signature yet: its parameters are the names its block captures,
+         * and those are only known once the body holding the `spawn { ... }` is checked. The
+         * second pass below checks it, after that fill-in. */
+        if (fx->isNurseryBlock) continue;
         tt->curModName = fx->modName;
         checkFunc(&c, fx);
+    }
+
+    /* Block tasks. A block's parameters are the names its body captures, and those are only
+     * known once the body that holds its `spawn { ... }` site has been checked -- so which block
+     * is ready first is not a matter of parse order (a block nested in another one becomes ready
+     * only after the outer body is checked). Sweep until nothing new becomes ready; each block is
+     * checked once. One that never becomes ready belongs to a body that failed before reaching
+     * its spawn site, and checking it would only repeat that diagnostic. */
+    Vec blkDone;
+    vecInit(&blkDone, c.arena, sizeof(FuncDef *));
+    bool grew = true;
+    while (grew) {
+        grew = false;
+        for (size_t i = 0; i < m->funcs.len; i++) {
+            FuncDef *fx = *(FuncDef **)vecAt(&m->funcs, i);
+            if (!fx->isNurseryBlock || !planTaskBlockLowered(fx)) continue;
+            bool seen = false;
+            for (size_t k = 0; k < blkDone.len; k++)
+                if (*(FuncDef **)vecAt(&blkDone, k) == fx) { seen = true; break; }
+            if (seen) continue;
+            *(FuncDef **)vecPush(&blkDone) = fx;
+            tt->curModName = fx->modName;
+            checkFunc(&c, fx);
+            /* Now that the body has types, run the same walk a `spawn` of a named function takes:
+             * only the function's own parameters and locals, and only calls signed `Thread=0`.
+             * The spawn site cannot do it, because the captures that become these parameters are
+             * what the site itself fills in. */
+            const char *why = ckThreadSafeProblem(&c, fx, 0);
+            if (why)
+                ckError(&c, fx->line,
+                        "A task body may touch only its own parameters and locals -- not a module-level"
+                        " variable, and not a call that is not itself signed `Thread=0`.",
+                        "this function cannot run on a task: %s", why);
+            grew = true;
+            break;      /* the check may have readied more blocks: start the sweep again */
+        }
     }
 
     tt->curModName = NULL;

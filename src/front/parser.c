@@ -60,6 +60,10 @@ typedef struct {
     /* Counter for synthesized `__extc_t<N>` names: one block may hold several parallel
      * assignments, whose names must not collide. */
     int    sugarSeq;
+    /* Counter for the private function a `spawn { ... }` block becomes
+     * (`__extc_taskblk<N>`). One number per file is enough: the loader prefixes a module's
+     * declarations with its name, so two files cannot collide. */
+    int    spawnSeq;
     /* The `const` parameters of the function whose signature is being parsed, so an array
      * length can name one (`fn dot<const N: i64>(a: [N]f64)`). Empty outside a signature. */
     Vec    constParams;
@@ -2903,6 +2907,68 @@ static Stmt *parseBlockInner(Parser *p) {
 }
 
 /**
+ * @brief Parse a `spawn { ... }` block into a call of a private function it creates.
+ *
+ * A block task is lowered here, at parse time, instead of in the checker: the block body is a
+ * function body, and giving it a FuncDef of its own means the ordinary passes (body check,
+ * capture analysis, emission) apply without any of them learning a second shape. The
+ * parameters are **empty at this point** -- the names the block captures are only knowable
+ * once the enclosing body is checked, and the checker fills them in from the `spawn` site
+ * (see `ckTaskBlockLower` in check_threads.c). That is also why such a function is checked in a
+ * second body pass.
+ *
+ * The function is pushed into the module being parsed; the module loader renames it with its
+ * module prefix on the same path as every other declaration, and rewrites this reference
+ * together with the declaration, so the call site and the definition keep agreeing.
+ *
+ * @param p   Parser.
+ * @param kw  The `spawn` token, for the line number and the token after it.
+ * @return    The call expression whose `spawnBlock` is the block and whose `isSpawn` is set;
+ *            `NULL` on error (the diagnostic has been reported).
+ */
+static Expr *parseSpawnBlock(Parser *p, Token *kw) {
+    if (p->inCond) {
+        ctxError(p->ctx, kw->line, kw->col,
+                 "In a condition a `{` starts the body block, so a block task written there has"
+                 " nowhere to end. Write `spawn f(...)` in the condition, or move the block out"
+                 " to a statement of its own.",
+                 "a `spawn` block cannot be written inside a condition");
+        return NULL;
+    }
+    Stmt *body = parseBlock(p);
+    if (!body) return NULL;
+
+    FuncDef *f = (FuncDef *)arenaAllocZero(p->arena, sizeof(FuncDef));
+    f->name  = arenaPrintf(p->arena, "__extc_taskblk%d", p->spawnSeq++);
+    f->line  = kw->line;
+    f->ret   = NULL;                          /* a block returns nothing: the task's result is `unit` */
+    f->ctx   = p->ctx;                        /* so later passes report in this file */
+    f->srcPath = p->ctx ? p->ctx->path : NULL; /* the file a run-time check will name */
+    vecInit(&f->params, p->arena, sizeof(void *));
+    vecInit(&f->typeParams, p->arena, sizeof(void *));
+    vecInit(&f->constParams, p->arena, sizeof(void *));
+    vecInit(&f->targs, p->arena, sizeof(void *));
+    vecInit(&f->coroFrame, p->arena, sizeof(void *));
+    vecInit(&f->callees, p->arena, sizeof(void *));
+    f->body = body;
+    f->isPrivate = true;                      /* no name in the source: nobody can refer to it */
+    f->isNurseryBlock = true;
+    if (p->mod) {
+        *(FuncDef **)vecPush(&p->mod->funcs) = f;
+    } else {
+        ctxError(p->ctx, kw->line, kw->col, NULL,
+                 "a `spawn` block needs a module to live in");
+        return NULL;
+    }
+
+    Expr *call = exprCallNew(p->arena, exprIdent(p->arena, f->name, kw->line), kw->line);
+    call->spawnBlock = body;
+    call->isSpawn = true;
+    return call;
+}
+
+
+/**
  * @brief Make an empty `{ }` block.
  *
  * `if let` without `else` uses it as its fallback `_` arm body; `while let`'s `_` arm body is
@@ -5183,11 +5249,14 @@ static Expr *parseUnaryInner(Parser *p) {
      * call to the enclosing **nursery**. The node stays an ordinary call with a flag, so the
      * callee, the arguments and every existing call check apply unchanged; the checker turns its
      * type into `task<T>` and enforces the nursery rule. */
-    /* The token after `spawn` must name the function, which also keeps an ordinary call to a
-     * function *called* `spawn` (stdlib/std/proc.extc starts a process with `spawn()`) parsing as
-     * a call: only `spawn <name> (` is the prefix form. */
-    if (at(p, "spawn") && pk(p, 1) && pk(p, 1)->kind == TK_IDENT) {
+    /* The token after `spawn` must name the function or open a block, which also keeps an
+     * ordinary call to a function *called* `spawn` (stdlib/std/proc.extc starts a process with
+     * `spawn()`) parsing as a call: only `spawn <name> (` and `spawn { ... }` are the prefix
+     * forms. */
+    if (at(p, "spawn") && pk(p, 1) &&
+        (pk(p, 1)->kind == TK_IDENT || strcmp(pk(p, 1)->text, "{") == 0)) {
         Token *kw = take(p);
+        if (strcmp(cur(p)->text, "{") == 0) return parseSpawnBlock(p, kw);
         Expr *inner = parseUnary(p);
         if (!inner) return NULL;
         if (inner->kind != EX_CALL) {

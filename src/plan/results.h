@@ -72,6 +72,11 @@ typedef struct {
      * expands these inline (milestone M2), exactly like the coroutine protocol above. */
     int  taskProto;
     int  chanProto;
+    /* A `spawn { ... }` block is parsed into a private function and the checker fills its
+     * parameters with the block's captures. "The captures have been filled" is a **result**
+     * (it depends on a site in another body), so it is recorded here rather than on the AST;
+     * the second body pass reads it to know which block tasks have a signature to check. */
+    bool taskBlockLowered;
     /* identity */
     const char *instName;
     FuncDef    *tmpl;          /* instance -> template */

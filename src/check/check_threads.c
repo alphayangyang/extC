@@ -491,6 +491,172 @@ void ckLendUnwind(Checker *c, size_t mark) {
         c->lendRestore.len--;
     }
 }
+/* ------------------------------------------------------- block tasks (spawn { ... }) ---- */
+
+/**
+ * @brief What a block task's capture walk needs: the block's own names, and the names it has
+ *        already been given.
+ */
+typedef struct {
+    Checker *c;
+    Expr    *site;       /* the `spawn { ... }` call, which receives the captures as arguments */
+    FuncDef *f;          /* the private function the block became */
+    Vec      declared;   /* const char*: names the block itself declares */
+    Vec      captured;   /* const char*: names handed over so far, in first-use order */
+} CkBlockQ;
+
+/**
+ * @brief Tell whether a name is in one of the walk's name tables.
+ *
+ * @param names  Table of `const char *`.
+ * @param n      Name to look for.
+ * @return       True when the table holds the name.
+ */
+static bool ckBlockNamed(Vec *names, const char *n) {
+    for (size_t i = 0; i < names->len; i++)
+        if (strcmp(*(const char **)vecAt(names, i), n) == 0) return true;
+    return false;
+}
+
+/**
+ * @brief Tell whether a binding is a **module-level** one (the table `lookup` falls back to).
+ *
+ * Identity, not a depth: a global has no scope of its own precisely so that a function body does
+ * not gain a level, which leaves no mark on the symbol to test.
+ *
+ * @param c    Checker.
+ * @param sym  Binding to test.
+ * @return     True when the binding lives in `c->globals`.
+ */
+static bool ckBlockIsGlobal(Checker *c, Sym *sym) {
+    for (size_t i = 0; i < c->globals.len; i++)
+        if (*(Sym **)vecAt(&c->globals, i) == sym) return true;
+    return false;
+}
+
+/**
+ * @brief Collect the names a block task's body declares itself.
+ *
+ * A name declared inside the block is not a capture: it comes into existence on the task's own
+ * stack. `match` arm payloads count as declarations for the same reason a `let` does.
+ *
+ * @param ctx  The `CkBlockQ` owning the tables.
+ * @param s    Statement to inspect.
+ * @return     True to keep walking; collection never rejects.
+ */
+static bool ckBlkDeclStmt(void *ctx, Stmt *s) {
+    CkBlockQ *q = (CkBlockQ *)ctx;
+    if (s->kind == ST_VAR && s->u.var.name) *(const char **)vecPush(&q->declared) = s->u.var.name;
+    if (s->kind == ST_MATCH) {
+        for (size_t i = 0; i < s->u.match.arms.len; i++) {
+            MatchArm *arm = *(MatchArm **)vecAt(&s->u.match.arms, i);
+            for (size_t k = 0; k < arm->binds.len; k++)
+                *(const char **)vecPush(&q->declared) = *(const char **)vecAt(&arm->binds, k);
+        }
+    }
+    AstVisit v = { NULL, ckBlkDeclStmt, ctx };
+    return astWalkStmtChildren(s, &v);
+}
+
+static bool ckBlkUseStmt(void *ctx, Stmt *s);
+static bool ckBlkUseExpr(void *ctx, Expr *e);
+
+/**
+ * @brief Walk a statement's children and hand every expression to `ckBlkUseExpr`.
+ *
+ * @param ctx  The `CkBlockQ` owning the tables.
+ * @param s    Statement to walk.
+ * @return     False when a child was refused, which stops the walk.
+ */
+static bool ckBlkUseStmt(void *ctx, Stmt *s) {
+    AstVisit v = { ckBlkUseExpr, ckBlkUseStmt, ctx };
+    return astWalkStmtChildren(s, &v);
+}
+
+/**
+ * @brief Record one name the block task's body reads from its surroundings as a capture.
+ *
+ * The value is handed over at the spawn site, so it is the ordinary `spawn` argument rules that
+ * judge it (R2 and R8 at the call, R3's freeze through `ckLendArg`); this walk only decides
+ * *what* is captured and refuses the two things that have no value to hand over.
+ *
+ * @param ctx  The `CkBlockQ` owning the tables.
+ * @param e    Expression node to inspect.
+ * @return     False when the walk must stop (a diagnostic was reported).
+ */
+static bool ckBlkUseExpr(void *ctx, Expr *e) {
+    CkBlockQ *q = (CkBlockQ *)ctx;
+    if (e->kind == EX_LAMBDA) {
+        ckError(q->c, e->line,
+                "A lambda carries a pointer to the frame it was written in, so handing it to a"
+                " task would hand over a stack the task does not own. Call a top-level function"
+                " instead, or send the value the lambda would have read.",
+                "a task block cannot take a lambda");
+        return false;
+    }
+    if (e->kind == EX_IDENT && e->u.ident.name && !ckBlockNamed(&q->declared, e->u.ident.name)) {
+        const char *n = e->u.ident.name;
+        Sym *sym = lookup(q->c, n);
+        /* An unknown name is the ordinary check's diagnostic ("unknown name"), with a better
+         * message than this walk could give; leave it to that pass. */
+        if (sym && ckBlockIsGlobal(q->c, sym) && (!sym->declConst || sym->mut)) {
+            ckError(q->c, e->line,
+                    "A task runs on another thread, so a module-level binding is storage shared"
+                    " with every thread rather than a value to copy -- that is exactly what the"
+                    " concurrency model keeps out of a task body. Pass the value in at the spawn"
+                    " site, or send it over a channel.",
+                    "a task block cannot use the module-level binding `%s`", n);
+            return false;
+        }
+        if (sym && !ckBlockNamed(&q->captured, n)) {
+            *(const char **)vecPush(&q->captured) = n;
+            *(Param **)vecPush(&q->f->params) = paramNew(q->c->arena, n, sym->type, q->site->line);
+            *(Expr **)vecPush(&q->site->u.call.args) = exprIdent(q->c->arena, n, q->site->line);
+        }
+    }
+    AstVisit v = { ckBlkUseExpr, ckBlkUseStmt, ctx };
+    return astWalkExprChildren(e, &v);
+}
+
+/**
+ * @brief Fill a block task's parameters with the names its block captures.
+ *
+ * The block was parsed into a private function (`parseSpawnBlock`), which is the reason this can
+ * be done at all: the block's body already has a function of its own, so the captures become
+ * parameters and the spawn site becomes an ordinary call with arguments. Every rule that judges a
+ * `spawn` argument then applies unchanged, and the second body pass checks the block like any
+ * other function body.
+ *
+ * @param c  Checker.
+ * @param e  The `spawn { ... }` call expression.
+ * @param f  The private function the parser made for that block.
+ * @return   True when the capture set was filled in; false after a diagnostic.
+ */
+bool ckTaskBlockLower(Checker *c, Expr *e, FuncDef *f) {
+    if (c->curParams && c->curParams->len > 0) {
+        ckError(c, e->line,
+                "A generic body is checked once per instantiation and a capture's type can name a"
+                " type parameter, so a block task inside one would need its own per-instance"
+                " function. The first version keeps block tasks out of generics.",
+                "cannot use a `spawn` block inside a generic function");
+        return false;
+    }
+    CkBlockQ q;
+    q.c = c;
+    q.site = e;
+    q.f = f;
+    vecInit(&q.declared, c->arena, sizeof(const char *));
+    vecInit(&q.captured, c->arena, sizeof(const char *));
+    { AstVisit v = { NULL, ckBlkDeclStmt, &q }; astWalkStmtChildren(f->body, &v); }
+    bool ok;
+    { AstVisit v = { ckBlkUseExpr, ckBlkUseStmt, &q }; ok = astWalkStmtChildren(f->body, &v); }
+    if (!ok) return false;
+    /* Marked last, so a block whose capture walk stopped early is not checked in the second body
+     * pass with half a signature. */
+    planSetTaskBlockLowered(f, true);
+    return true;
+}
+
 /**
  * @brief Check one `nursery { ... }` block.
  *
