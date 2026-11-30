@@ -816,6 +816,7 @@ std::proc	-	wait	fn	public
 std::sys::domain	-	single	fn	public
 std::sys::file	-	open	fn	public
 std::sys::file	-	openAt	fn	public
+std::sys::heap	-	extc_viewOf	fn	public
 std::text::string	-	classBytes	fn	internal
 std::text::string	-	decode	fn	public
 std::text::string	-	decodeUrl	fn	public
@@ -882,6 +883,7 @@ std::text::string	string	pPoison	method	public
 std::text::string	string	pStale	method	public
 std::text::string	string	pins	field	internal
 std::text::string	string	push	method	public
+std::text::string	string	pushByte	method	internal
 std::text::string	string	release	method	public
 std::text::string	string	removeFront	method	public
 std::text::string	string	replace	method	public

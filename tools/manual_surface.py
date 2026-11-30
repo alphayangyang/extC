@@ -8,7 +8,7 @@
     tools/manual_surface.py --check   与清单不一致则失败（check.sh 调用）
     tools/manual_surface.py --worklist   列出"名字像内部、但源码没写 `@private`"的成员（收口清单）
 """
-import re, sys, glob, os
+import re, sys, glob, os, tempfile
 
 # 名称启发式：**只**给 `--worklist` 用。它找出"按名字看是内部齿轮、但源码没写 `@private`"的成员，
 # 供一次性收口；分类的真凭据是源码里的 `@private`，这里不做判断。
@@ -56,7 +56,8 @@ def has_private_before(src, idx):
     """`@private` 贴在声明同一行，或写在紧邻的注解块里（`@inline` / `@unchecked` 等可与之同行）。"""
     line_start = src.rfind('\n', 0, idx) + 1
     same = src[line_start:idx]
-    if re.fullmatch(r'[ \t]*@private[ \t]+', same) or re.fullmatch(r'[ \t]*@private[ \t]*', same):
+    # 同一行可以排一串注解（`@private @unchecked fn f(...)`）：链里有 `@private` 就算内部。
+    if re.fullmatch(r'[ \t]*(?:@\w+[ \t]+)*@private(?:[ \t]+@\w+)*[ \t]*', same):
         return True
     if same.strip():
         return False
@@ -142,31 +143,63 @@ def members(path, rel):
         ob = src.index('{', m.end())
         start, end = body_of(src, ob)
         for idx, text in top_level_lines(src, start, end):
-            fm = re.match(r'[ \t]*(@private[ \t]+)?([a-z]\w*)\s*:\s*(?!:)', text)
+            fm = re.match(r'[ \t]*((?:@\w+[ \t]+)*)([a-z]\w*)\s*:\s*(?!:)', text)
             if fm:
-                priv = bool(fm.group(1)) or has_private_before(src, idx)
+                priv = '@private' in fm.group(1) or has_private_before(src, idx)
                 out.append((m.group(1), fm.group(2), 'field', priv, line_of(src, idx)))
                 continue
-            mm = re.match(r'[ \t]*(@private[ \t]+)?fn\s+(\w+)\s*\(', text)
+            mm = re.match(r'[ \t]*((?:@\w+[ \t]+)*)fn\s+(\w+)\s*\(', text)
             if mm:
-                priv = bool(mm.group(1)) or has_private_before(src, idx)
+                priv = '@private' in mm.group(1) or has_private_before(src, idx)
                 out.append((m.group(1), mm.group(2), 'method', priv, line_of(src, idx)))
     # impl 块：只可能是方法
-    for m in re.finditer(r'^(?:@private[ \t]+)?impl\s+([\w:]+)\s*\{', src, re.M):
+    for m in re.finditer(r'^((?:@\w+[ \t]+)*)impl\s+([\w:]+)\s*\{', src, re.M):
         ob = src.index('{', m.end())
         start, end = body_of(src, ob)
         for idx, text in top_level_lines(src, start, end):
-            mm = re.match(r'[ \t]*(@private[ \t]+)?fn\s+(\w+)\s*\(', text)
+            mm = re.match(r'[ \t]*((?:@\w+[ \t]+)*)fn\s+(\w+)\s*\(', text)
             if mm:
-                priv = bool(mm.group(1)) or has_private_before(src, idx)
-                out.append((m.group(1), mm.group(2), 'method', priv, line_of(src, idx)))
+                priv = '@private' in mm.group(1) or has_private_before(src, idx)
+                out.append((m.group(2), mm.group(2), 'method', priv, line_of(src, idx)))
     # 顶层**自由函数**：同样是可供使用者调用的公开面（`sort<T>`、`copyInto<T>` 一类）。
     # 约定：结构体体与 impl 块内的成员缩进书写，因此列首的 `fn` 即顶层声明。
-    for fm in re.finditer(r'(?m)^(@private[ \t]+)?fn\s+(\w+)\s*\(', src):
+    for fm in re.finditer(r'(?m)^((?:@\w+[ \t]+)*)fn\s+(\w+)\s*\(', src):
         idx = fm.start()
-        priv = bool(fm.group(1)) or has_private_before(src, idx)
+        priv = '@private' in fm.group(1) or has_private_before(src, idx)
         out.append(('-', fm.group(2), 'fn', priv, line_of(src, idx)))
     return [(rel, t, n, k, 'internal' if p else 'public', ln) for t, n, k, p, ln in out]
+
+
+def selftest() -> int:
+    """自测：成员扫描认得出"同行注解链里的 `@private`"（与 `--check` 的准入同一判据）。
+
+    合成源码走与真树同一条扫描路径（临时文件 + `members()`），不读也不写真树。
+    """
+    cases = [
+        ('@private @unchecked fn f(self: ref T) { }', 'internal'),
+        ('@private\n    @unchecked\n    fn f(self: ref T) { }', 'internal'),
+        ('@unchecked fn f(self: ref T) { }', 'public'),
+        ('fn f(self: ref T) { }', 'public'),
+        ('@private\n    g: i64', 'internal'),
+    ]
+    bad = 0
+    for body, want in cases:
+        src = 'struct T {\n' + '\n'.join('    ' + ln if ln.strip() else ln for ln in body.split('\n')) + '\n}\n'
+        f = tempfile.NamedTemporaryFile('w', suffix='.extc', delete=False, encoding='utf-8')
+        try:
+            f.write(src)
+            f.close()
+            got = members(f.name, 't')
+        finally:
+            os.unlink(f.name)
+        vis = got[0][4] if got else '(none)'
+        if len(got) != 1 or vis != want:
+            print('FAIL 成员扫描：%r ⇒ %r（期望 1 条 %s）' % (body, got, want))
+            bad += 1
+    if bad:
+        return 1
+    print('ok  成员扫描自测：%d 条（同行/分行注解链、字段、公开对照）' % len(cases))
+    return 0
 
 
 rows = []
@@ -209,7 +242,11 @@ def internals_page():
 
 page = internals_page()
 PAGE = 'docs/surface.md'
+if '--selftest' in sys.argv:
+    sys.exit(selftest())
 if '--check' in sys.argv:
+    if selftest() != 0:
+        sys.exit(1)
     cur = open('tools/manual-surface.txt', encoding='utf-8').read() if os.path.exists('tools/manual-surface.txt') else ''
     curp = open(PAGE, encoding='utf-8').read() if os.path.exists(PAGE) else ''
     if cur != text or curp != page:
