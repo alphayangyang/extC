@@ -3,8 +3,8 @@
 # What this job judges: **does it build, and are the results correct**.  Nothing here
 # judges speed.  No benchmark runs, no callgrind item runs, and no BLAS/ggml acceleration
 # ratio is checked -- those numbers move with the compiler, the valgrind version and the
-# machine, so they belong on a machine kept for that purpose (local ./check.sh nobench
-# or the full tier), not on a shared runner.  See the CI tuple in tools/check.py: the "ci"
+# machine, so they belong on a machine kept for that purpose (local ./check.sh all
+# or the ratchet tier), not on a shared runner.  See the CI tuple in tools/check.py: the "ci"
 # tier is an explicit allowlist of correctness items, and tools/check.py refuses to run
 # a benchmark/callgrind/perf item in it.
 #

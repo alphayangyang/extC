@@ -76,11 +76,15 @@ test: $(BIN)
 # 重取 `docs/README.md` 里那几个数字。**数字只由命令产生，不手抄** —— 本仓库以前每一份过期的
 # 状态，都是在别的文档里手抄的一份副本。rc 不过管道（`cmd | tail -1; echo $?` 拿到的是 `tail` 的），
 # 所以先把输出落盘再取末行。
+# 只跑 precommit 一档：它已经覆盖 tests/run.sh 的全部 380 例（以前这里把同一套跑两遍，白花 ≈110s）。
+# 顺便记两个时间：本次墙钟、上一次全绿时间（build/status-last-green 只在 rc=0 时更新）。
 status: $(BIN)
-	@./tests/run.sh > $(BUILDDIR)/status-tests.log 2>&1; rc=$$?; \
-	  printf 'tests/run.sh    : %s   (rc=%d)\n' "$$(tail -1 $(BUILDDIR)/status-tests.log)" "$$rc"
-	@./check.sh precommit > $(BUILDDIR)/status-check.log 2>&1; rc=$$?; \
-	  printf 'check.sh precommit: %s   (rc=%d)\n' "$$(tail -1 $(BUILDDIR)/status-check.log)" "$$rc"
+	@start=$$(date +%s); \
+	  ./check.sh precommit > $(BUILDDIR)/status-check.log 2>&1; rc=$$?; \
+	  end=$$(date +%s); \
+	  printf 'check.sh precommit: %s   (rc=%d, 墙钟 %ds)\n' "$$(tail -1 $(BUILDDIR)/status-check.log)" "$$rc" "$$((end-start))"; \
+	  if [ $$rc -eq 0 ]; then date '+%Y-%m-%d %H:%M:%S' > $(BUILDDIR)/status-last-green; fi
+	@printf '上次全绿       : %s\n' "$$(cat $(BUILDDIR)/status-last-green 2>/dev/null || echo '（无记录 —— 本机还没跑绿过 precommit）')"
 	@printf 'git 未 push     : %s 个 commit\n' "$$(git rev-list --count @{u}..HEAD 2>/dev/null || echo '无上游')"
 
 # `make install PREFIX=~/.local` puts the binary in <prefix>/bin and the standard library

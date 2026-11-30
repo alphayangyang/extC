@@ -8,9 +8,11 @@
 /tmp/extc-check-times.tsv）。
 
 用法（`./check.sh` 现在只是 exec 到本文件的 shim；README 与 CI 用的就是下面这几条）：
-    ./check.sh                 全部（含基准；几十分钟）
-    ./check.sh precommit       提交前档：nobench 去掉分钟级深水项（≈3min）
-    ./check.sh nobench         非基准全量（≈6min；push 前跑；`quick` 是同义历史别名）
+    ./check.sh                 **默认 = precommit**（提交前档，≈2–3min）
+    ./check.sh all             全部（含基准；十几分钟到几十分钟 —— 显式才跑）
+    ./check.sh precommit       提交前档：nightly 去掉分钟级深水项（≈2–3min）
+    ./check.sh nobench         push 前档：非基准 + 去掉整轮断言版与 ledger/lvl 深水项（≈3min）
+    ./check.sh nightly         非基准全量（含 tests-assert / lvl-witness / gate-reclaim-ledger；≈4min）
     ./check.sh ratchet         棘轮项：生成物哈希 / 发射身份 / idle 指纹（只在改 codegen 后跑）
     ./check.sh ci              CI 档：精简正确性集（只判跑通/结果正确，不判性能与指令数）
     ./check.sh docs            只跑文档/工具项（秒级）
@@ -32,7 +34,7 @@
 打印一行 `  --   跳过：<原因>` 并退出 0 ⇒ 该项记 `skip`、**不计数**，但汇总里单列「跳过 N」——
 绝不让"没验"混进"通过"。CI 跑 `ci` 档：显式列出的**精简正确性子集**（见 CI 集）——不选基准、
 不选任何以时间为判据的项（callgrind 项 + 标了 Item.perf 的 BLAS/ggml/llm 收益线），也不选
-作者机专属或分钟级的深水项；那些仍在本机 nobench/全量里跑。CI 仍装 valgrind，让只靠它取
+作者机专属或分钟级的深水项；那些仍在本机 nightly/全量里跑。CI 仍装 valgrind，让只靠它取
 内存错误的功能项真跑，并有一条相反方向的判据：装了 valgrind 却仍跳过 ⇒ CI 失败。
 """
 
@@ -455,6 +457,23 @@ def build_items() -> list:
         "tests-assert", "gate",
         "断言版全量：EXTC_DBG=1 跑 tests/run.sh（断言/兜底被走到即 abort），再验闸门⑤ gate_escape",
         fn_assert))
+
+    # 断言版**子集**：完整 tests-assert 是分钟级深水项（只在 nightly），但"断言/兜底被走到"
+    # 与"诊断里不许出现 depth/arena"这两条信号必须每轮都有。features 套件 3 秒；断言版跑它
+    # 一次拿到两条 —— 完整套件里唯一因此假红的项（nodepth 把 [note] 调试行当诊断）已在
+    # tests/features/run.sh 修掉：判据只看非 [note] 行。
+    def fn_assert_nodepth(ctx: Runner, it: Item) -> Outcome:
+        p = ctx.run(["./tests/features/run.sh"], timeout=120, env={"EXTC_DBG": "1"})
+        if p.rc == 0:
+            return Outcome(True, tail1(p.out) + "（断言版子集；[note] 是调试通道，nodepth 判据只看诊断行）")
+        return Outcome(False, "断言版 tests/features/run.sh 变红",
+                       ind([ln for ln in p.out.split("\n")
+                            if "FAIL" in ln or re.search(r"assert\]|fallback\]", ln)][:5]))
+    items.append(Item(
+        "tests-assert-nodepth", "gate",
+        "断言版子集（≈3s）：EXTC_DBG=1 跑 tests/features/run.sh（断言/兜底 0 命中 + nodepth 判据）；"
+        "完整 tests-assert 在 nightly",
+        fn_assert_nodepth))
 
     # ---- 闸门·逃逸健全性 ----
     items.append(cmd(
@@ -2189,22 +2208,27 @@ def write_times(path: str, results: dict) -> None:
 # --------------------------------------------------------------------------
 # 分档（名字要与实际相符）：
 #   smoke   —— 快速高信号集，改完代码第一件事跑这个（见 SMOKE，≈10s）
-#   precommit —— 提交前档：nobench 去掉分钟级深水项（见 PRECOMMIT_DROP，≈2–3min）
-#   nobench —— 非基准全量；`quick` 是它的历史别名（会自己说明一句）。push 前跑这档
+#   precommit —— 提交前档：nightly 去掉分钟级深水项（见 PRECOMMIT_DROP，≈2–3min）
+#   nobench —— push 前档：非基准，去掉整轮断言版/ledger/lvl（见 NOBENCH_DROP，≈3min）
+#   nightly —— 非基准全量（含上面三项深水项，≈4min）；每天/每周跑一次
 #   ratchet —— 棘轮项（生成物哈希 / 发射身份 / idle 指纹）；只在改 codegen 或检查器 plan
 #              标志后跑，用来确认"变化面是不是预期的那一批"，然后再重冻
 #   ci      —— 精简正确性子集（CI 跑这档：不判性能/指令数，见 CI 集）
 #   all     —— 含基准（`full` 同义）
 #   docs    —— 只要文档/工具项（秒级）
 MODE_TOKENS = {"all", "full", "smoke", "precommit", "nobench", "quick",
-               "ratchet", "ci", "docs"}
+               "nightly", "ratchet", "ci", "docs"}
 
-# precommit 去掉的深水项：分钟级、或判据绑本机负载。它们仍留在 nobench（push 前跑）与 all。
+# precommit 去掉的深水项：分钟级、或判据绑本机负载。它们仍留在 nightly（非基准全量）与 all。
 # 为什么这几项：lvl-witness ≈5min、gate-reclaim-ledger ≈2.5min、tests-assert ≈2.5min
 # （整套 tests 的断言档重跑）、gate-perturb-run ≈1min（扰动回归，频率可以低一档）。
 PRECOMMIT_DROP = (
     "lvl-witness", "tests-assert", "gate-reclaim-ledger", "gate-perturb-run",
 )
+
+# nobench（push 前档）去掉的三项：整轮重跑/分钟级，只在 nightly 跑。注意断言通道仍每轮有信号：
+# tests-assert-nodepth（≈3s 的 features 子集）留在 precommit/nobench/CI。
+NOBENCH_DROP = ("tests-assert", "lvl-witness", "gate-reclaim-ledger")
 
 # smoke 集：**编译 + 改动面最相关的高信号判据**，按"改名要一起改这里"维护。
 # 选的标准是"能在 10 秒内给出'这次改动有没有把地基弄坏'的信号"，
@@ -2239,7 +2263,7 @@ SMOKE = (
 #     等留给本机 nobench / 全量）。
 # 词条可以是项名，也可以是组名（如 docs 展开成该组全部项）。
 CI = (
-    "build", "check-source-split", "tests", "docs",
+    "build", "check-source-split", "tests", "tests-assert-nodepth", "docs",
     # ---- 结构门禁（纯静态 + 红自测：不跑目标程序，秒级）----
     "gate-callsite", "gate-rt-defaults", "gate-rc-plan", "gate-slot-unit",
     "gate-module-tramp", "gate-buf-mt", "gate-shade-cache", "gate-mark-batch",
@@ -2267,18 +2291,26 @@ def select(items: list, mode: Optional[str], only: list) -> list:
         sel = list(items)
     elif mode in ("nobench", "quick"):
         if mode == "quick":
-            print("注：`quick` 就是 `nobench`（非基准**全量**）—— 名字不实，"
-                  "要快请用 `./check.sh smoke`（≈10s）。", flush=True)
-        sel = [it for it in items if not it.bench and not it.ratchet]
+            print("注：`quick` 就是 `nobench`（push 前档）—— 名字不实，"
+                  "要快请用 `./check.sh smoke`（≈20s）。", flush=True)
+        sel = [it for it in items
+               if not it.bench and not it.ratchet and it.name not in NOBENCH_DROP]
+        print(f"注：nobench = nightly 去掉 {len(NOBENCH_DROP)} 个整轮/分钟级深水项"
+              f"（tests-assert、lvl-witness、gate-reclaim-ledger）；"
+              f"每天/每周跑一次 `./check.sh nightly` 补回它们", flush=True)
         if any(it.ratchet for it in items):
             n = sum(1 for it in items if it.ratchet)
             print(f"注：棘轮 {n} 项不在本档（判据是冻结快照，只在改 codegen 后跑 "
                   f"`./check.sh ratchet`）", flush=True)
+    elif mode == "nightly":
+        sel = [it for it in items if not it.bench and not it.ratchet]
+        print(f"注：nightly = 非基准全量 {len(sel)} 项（含 tests-assert、lvl-witness、"
+              f"gate-reclaim-ledger 三项深水项，≈4min）；建议每天/每周跑一次", flush=True)
     elif mode == "precommit":
         sel = [it for it in items
                if not it.bench and not it.ratchet and it.name not in PRECOMMIT_DROP]
-        print(f"注：precommit = nobench 去掉 {len(PRECOMMIT_DROP)} 个分钟级深水项与棘轮项；"
-              f"push 前跑一次 `./check.sh nobench`", flush=True)
+        print(f"注：precommit = nightly 去掉 {len(PRECOMMIT_DROP)} 个分钟级深水项与棘轮项；"
+              f"push 前跑一次 `./check.sh nobench`（≈3min）", flush=True)
     elif mode == "ratchet":
         sel = [it for it in items if it.ratchet]
     elif mode == "ci":
@@ -2324,7 +2356,7 @@ def select(items: list, mode: Optional[str], only: list) -> list:
     elif mode == "docs":
         sel = [it for it in items if it.group == "docs"]
     else:
-        raise SystemExit(f"未知模式：{mode}（可用：all / precommit / nobench / ratchet / ci / smoke / docs）")
+        raise SystemExit(f"未知模式：{mode}（可用：all / precommit / nobench / nightly / ratchet / ci / smoke / docs）")
 
     if only:
         known_names = {it.name for it in items}
@@ -2683,13 +2715,13 @@ def do_list(items: list, tpath: str, mode: Optional[str] = None,
         shown += f"（档位 {mode} ⇒ 基准项已隐藏"
         if mode == "ci":
             shown += "、callgrind 项按档位隐藏"
-        if mode in ("nobench", "quick", "precommit"):
+        if mode in ("nobench", "quick", "precommit", "nightly"):
             shown += "、棘轮项按档位隐藏（`ratchet` 档单跑）"
         shown += "；--all 或去掉档位看全部）"
     elif total is not None and total != len(items):
         shown += f"（全部 {total} 项）"
     else:
-        shown += "（nobench/quick 跳过带 bench 标记的项；`--list nobench` 只看非基准）"
+        shown += "（nobench/nightly 跳过带 bench 标记的项；`--list nobench` 只看非基准）"
     print(f"\n{shown}")
     n_cg = cg_total if cg_total is not None else sum(1 for it in items if it.callgrind)
     print(f"（smoke = 快速高信号集 {len(SMOKE)} 项；docs = {sum(1 for it in items if it.group == 'docs')} 项文档/工具；"
@@ -2737,7 +2769,7 @@ def recommend(paths: list):
     if docs:
         return "docs", "只有文档改动 ⇒ docs（秒级）", docs, bench, code, self_
     if self_:
-        return "nobench", "只有编排层自身改动 ⇒ nobench（被改的就是 runner，值得完整验一遍）", docs, bench, code, self_
+        return "nightly", "只有编排层自身改动 ⇒ nightly（被改的就是 runner，值得完整验一遍）", docs, bench, code, self_
     return "docs", "工作区相对 HEAD 没有改动 ⇒ docs（秒级自检）", docs, bench, code, self_
 
 
@@ -2777,7 +2809,7 @@ def resolve_mode(all_items: list, mode: Optional[str], only_in: list) -> tuple:
                                                           | {it.group for it in all_items}), n=5)
             hint = ("；相近的有：" + " ".join(near)) if near else ""
             raise SystemExit(f"选不出来：位置参数 {mode!r} 既不是模式"
-                                 f"(all/precommit/nobench/ratchet/ci/smoke/docs) 也不是名字/组{hint}")
+                                 f"(all/precommit/nobench/nightly/ratchet/ci/smoke/docs) 也不是名字/组{hint}")
     return mode, only
 
 
@@ -2786,9 +2818,9 @@ def main(argv=None) -> int:
         prog="./check.sh", add_help=True,
         description="extC 自检编排层：检查项是数据，runner 负责选/跑/计时/统计。")
     ap.add_argument("mode", nargs="?", default=None,
-                    help="all（默认，含基准）/ precommit（提交前档，≈2–3min）"
-                         " / nobench（非基准全量，别名 quick；push 前跑）/ ratchet（棘轮：生成物/发射身份/idle 指纹）"
-                         " / ci（精简正确性集，CI 用这档）/ smoke（快速高信号集，≈10s）/ docs（文档·工具，秒级）")
+                    help="precommit（默认，提交前档，≈2–3min）/ all（显式：含基准）/ nobench（push 前档，≈3min）"
+                         " / nightly（非基准全量，≈4min）/ ratchet（棘轮：生成物/发射身份/idle 指纹）"
+                         " / ci（精简正确性集，CI 用这档）/ smoke（快速高信号集，≈20s）/ docs（文档·工具，秒级）")
     ap.add_argument("--only", action="append", default=[], metavar="名或组",
                     help="只跑这些项（名字或组；可多次）")
     ap.add_argument("-j", "--jobs", type=int, default=None, metavar="N",
@@ -2825,6 +2857,8 @@ def main(argv=None) -> int:
         return do_changed(all_items, args, all_items)
 
     mode, only = resolve_mode(all_items, args.mode, args.only)
+    if mode is None and not only:
+        mode = "precommit"   # 默认档：提交前自检；含基准的 all 必须显式写
 
     sel = select(all_items, mode, only)
     if not sel:

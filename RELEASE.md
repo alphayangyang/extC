@@ -73,10 +73,11 @@ make install PREFIX="$HOME/.local"     # installs extc, the runtime headers and 
 
 1. Bump [`VERSION`](VERSION) in one commit; `make` rebuilds `build/extc` without warnings.
 2. `make -j"$(nproc)" && ./tests/run.sh` — expect `通过 380，失败 0`.
-3. `./check.sh nobench` — all gates green, including the documentation gates for this repository.
-   (CI runs only the slim `ci` tier; a release must also judge the gates whose lines are
-   calibrated on a lab machine, which is what `nobench` adds. Neither tier judges benchmarks:
-   those need a quiet machine, so `full` is a separate, non-CI run.)
+3. `./check.sh nightly` — all non-benchmark gates green, including the documentation gates for
+   this repository. (CI runs only the slim `ci` tier; a release must also judge the gates whose
+   lines are calibrated on a lab machine — `nightly` adds the whole-suite assert run,
+   `lvl-witness` and the reclaim ledger, which the push-time `nobench` tier leaves out. Neither
+   one judges benchmarks: those need a quiet machine, so `all` is a separate, non-CI run.)
    If this release touched codegen, first run `./check.sh ratchet` and confirm every diff in the
    frozen artifacts is the intended one (then re-freeze deliberately, and record it below).
 4. With the documentation project checked out next to it: `./check.sh docs` — the five

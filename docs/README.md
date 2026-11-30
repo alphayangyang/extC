@@ -17,15 +17,17 @@ make -j"$(nproc)"                          # 只需要 cc，产出 build/extc
 ./build/extc --version
 ./build/extc --run examples/hello-world.extc
 ./tests/run.sh                             # 全量回归（正例跑对 / 反例被拦 / 运行期错误真的 trap）
-./check.sh precommit                       # 回归 + 闸门 + 各子系统套件（要 cc 和 python3）
-./check.sh nobench                         # push 前：precommit 全部 + 分钟级深水项
+./check.sh                                 # 默认 = precommit：回归 + 闸门 + 各子系统套件（≈2–3min）
+./check.sh nobench                         # push 前：加回语料扰动轮（≈3min）
+./check.sh nightly                         # 每天/每周：补回整轮断言版 / lvl-witness / 回收账本（≈4min）
 ./check.sh ratchet                         # 只在改 codegen 后：生成物/发射身份/idle 指纹
 ./check.sh docs                            # 只跑文档闸门（含文档项目）
-./check.sh                                 # 全量验收（含 ASan/UBSan 与基准）
+./check.sh all                             # 全量验收（含 ASan/UBSan 与基准 —— 显式才跑，十几分钟起）
 ```
 
 依赖只有 `cc` 与 `python3`；跨语言基准另需 `g++` / `rustc` / `go` / `java` / `gfortran`。
-支持平台、alpha 承诺边界与版本策略见根 [RELEASE.md](../RELEASE.md)。
+支持平台、alpha 承诺边界与版本策略见根 [RELEASE.md](../RELEASE.md)；门禁的时间预算与准入规则见
+[GATE-BUDGET.md](../GATE-BUDGET.md)。
 
 ## 能力简表
 

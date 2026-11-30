@@ -163,14 +163,19 @@ Run these and the numbers are fresh (`make status` prints pass/fail counts and u
 ```sh
 make -j"$(nproc)"     # needs only cc; produces build/extc
 ./tests/run.sh        # regressions: positive cases must run right, compile-error cases must be caught, run-time error cases must really trap with a source position
-./check.sh precommit  # the above + gates + per-subsystem suites, minus the minute-scale deep dives (≈3 min)
+./check.sh            # = precommit: the above + gates + per-subsystem suites, minus the minute-scale deep dives (≈2–3 min)
 ./check.sh ci         # CI tier: the slim correctness subset (no performance or instruction-count criteria)
-./check.sh nobench    # before pushing: everything precommit has, plus the deep dives (≈6 min)
+./check.sh nobench    # before pushing: adds back the corpus perturbation run (≈3 min)
+./check.sh nightly    # once a day or week: adds back whole-suite asserts, lvl-witness, the reclaim ledger (≈4 min)
 ./check.sh ratchet    # only after touching codegen: frozen artifact / emission-identity / idle fingerprints
-./check.sh            # full acceptance: also the whole corpus under ASan/UBSan plus benchmarks (needs g++, rustc)
+./check.sh all        # full acceptance: also the whole corpus under ASan/UBSan plus benchmarks (needs g++, rustc) — explicit only
 ```
 
-The gates in `precommit` / `nobench` are invariants checked one by one, not samples: size (any input must produce a verdict — no crash, no hang) · escape soundness · differential (extC and equivalent C must reach the same verdict) · instance wiring · attack library (the accept set compared line by line against a baseline). Above those sit meta-gates: manual coverage · the driver-flags page matching `extc --help` · type-branch exhaustiveness · include guards · concurrency guards, plus the gates that read the separate documentation project when it is checked out. Ratchet material (public-surface coverage, Doxygen debt) may only shrink.
+The gates in the default (precommit) tier and in `nightly` are invariants checked one by one, not samples: size (any input must produce a verdict — no crash, no hang) · escape soundness · differential (extC and equivalent C must reach the same verdict) · instance wiring · attack library (the accept set compared line by line against a baseline). Above those sit meta-gates: manual coverage · the driver-flags page matching `extc --help` · type-branch exhaustiveness · include guards · concurrency guards, plus the gates that read the separate documentation project when it is checked out. Ratchet material (public-surface coverage, Doxygen debt) may only shrink.
+
+The gate budget — the three clocks and the admission rules (the gate set is frozen until the next
+minor: a new gate must cite the real bug it caught or cost ≤2 s, and baselines are net-zero) — is in
+[`GATE-BUDGET.md`](GATE-BUDGET.md).
 
 `ratchet` is a separate tier because its criteria are **frozen snapshots**, not pass/fail: it
 answers "is the blast radius of this codegen change the batch I expected?". Run it when you touch

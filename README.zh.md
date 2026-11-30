@@ -163,14 +163,18 @@ fn main() -> i32 {
 ```sh
 make -j"$(nproc)"     # 只需要 cc；产物 build/extc
 ./tests/run.sh        # 回归：正例必须跑对，编译错误例必须被拦，运行期错误例必须真的带源位置陷阱
-./check.sh precommit  # 上面这些 + 闸门 + 分项子系统用例，去掉分钟级深水项（≈3 分钟）
+./check.sh            # = precommit：上面这些 + 闸门 + 分项子系统用例，去掉分钟级深水项（≈2–3 分钟）
 ./check.sh ci         # CI 档：精简正确性子集（不判性能与指令数）
-./check.sh nobench    # push 前跑这档：precommit 的全部再加深水项（≈6 分钟）
+./check.sh nobench    # push 前跑这档：加回语料扰动轮（≈3 分钟）
+./check.sh nightly    # 每天/每周跑这档：补回整轮断言版 / lvl-witness / 回收账本（≈4 分钟）
 ./check.sh ratchet    # 只在改 codegen 后跑：冻结的生成物 / 发射身份 / idle 指纹
-./check.sh            # 全量验收：再加上整套 ASan/UBSan 语料与基准（需要 g++、rustc）
+./check.sh all        # 全量验收：再加上整套 ASan/UBSan 语料与基准（需要 g++、rustc）—— 显式才跑
 ```
 
-`precommit` / `nobench` 里的闸门不是抽样，而是一条条核对的不变量：尺寸（任何输入都必须出结论 —— 不崩、不挂） · 逃逸可靠性 · 差分（extC 与等价 C 必须同结论） · 实例接线 · 攻击库（接受集与基线逐行比对）。再上面是元闸门：手册覆盖 · 驱动开关页与 `extc --help` 一致 · 类型分支穷尽 · include guard · 并发守卫，以及检出文档项目时读文档项目的闸门。棘轮类（公开面覆盖、Doxygen 欠账）只许变小。
+默认档（precommit）与 `nightly` 里的闸门不是抽样，而是一条条核对的不变量：尺寸（任何输入都必须出结论 —— 不崩、不挂） · 逃逸可靠性 · 差分（extC 与等价 C 必须同结论） · 实例接线 · 攻击库（接受集与基线逐行比对）。再上面是元闸门：手册覆盖 · 驱动开关页与 `extc --help` 一致 · 类型分支穷尽 · include guard · 并发守卫，以及检出文档项目时读文档项目的闸门。棘轮类（公开面覆盖、Doxygen 欠账）只许变小。
+
+门禁的时间预算 —— 三层时钟与准入规则（门禁集冻结到下个 minor：新闸门必须引用它抓到的真 bug
+或成本 ≤2 秒；基线数量净零）—— 见 [`GATE-BUDGET.md`](GATE-BUDGET.md)。
 
 `ratchet` 单列一档，是因为它的判据是**冻结快照**而不是对错：它回答的是「这次 codegen 改动的
 波及面，是不是我预期的这一批」。改到 `src/back/` 或 `src/check/` `src/plan/` 里的 plan 标志时

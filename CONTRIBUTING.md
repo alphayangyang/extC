@@ -27,15 +27,15 @@ mechanisms, plans and history belongs in the documentation project.
 make -j"$(nproc)"                            # needs only cc
 ./build/extc --run examples/hello-world.extc  # generate C, compile, run
 ./tests/run.sh                               # regressions only (fast)
-./check.sh precommit                         # regressions + gates + subsystem suites (≈3 min, commit-time)
+./check.sh                                   # = precommit: regressions + gates + subsystem suites (≈2–3 min, commit-time)
 ```
 
 | Task | Needs |
 |---|---|
 | `make` | `cc` (gcc 11+ or clang 14+), `make` |
 | `./tests/run.sh` | `python3` (3.8+) |
-| `./check.sh precommit` / `nobench` / `ci` | `cc`, `python3` |
-| `./check.sh` (full) | also `g++`, `rustc` (the corpus runs under ASan/UBSan) |
+| `./check.sh` (default) / `precommit` / `nobench` / `nightly` / `ci` | `cc`, `python3` |
+| `./check.sh all` (full) | also `g++`, `rustc` (the corpus runs under ASan/UBSan) |
 | `bench/bigmatrix/` | also `go`, `java`; `bench/fortran/` needs `gfortran` |
 
 ## Before you change something
@@ -57,8 +57,10 @@ make -j"$(nproc)"                            # needs only cc
 2. Run the regression directories you touched, then `./tests/run.sh` — the whole suite must stay
    green (positive cases run right, compile-error cases are caught, run-time cases trap with a
    source position).
-3. `./check.sh precommit` — gates, meta-gates and the subsystem suites, minus the
-   minute-scale deep dives. Before pushing, run `./check.sh nobench` (adds them back).
+3. `./check.sh` (default tier: precommit) — gates, meta-gates and the subsystem suites,
+   minus the minute-scale deep dives. Before pushing, run `./check.sh nobench`; the three
+   deep dives it also leaves out (whole-suite asserts, `lvl-witness`, the reclaim ledger) run
+   in `./check.sh nightly` — once a day or week, not per commit.
    If you touched codegen (`src/back/`) or the plan flags in `src/check/` `src/plan/`,
    also run `./check.sh ratchet` and explain every diff before re-freezing.
 4. Update the documentation where it lives: a code-coupled fact goes into this repo's `docs/`;
@@ -84,15 +86,23 @@ make -j"$(nproc)"                            # needs only cc
 
 ## Gates
 
+The tiers exist so that expensive criteria do not run on every edit; the budget, the three clocks
+(edit / commit / push) and the admission rules live in [GATE-BUDGET.md](GATE-BUDGET.md).
+
 ```sh
 ./tests/run.sh          # 380 cases: behaviour only
-./check.sh precommit    # + static gates and subsystem suites (commit-time)
-./check.sh nobench      # + the minute-scale deep dives (before pushing)
+./check.sh              # = precommit: gates + subsystem suites, minus minute-scale deep dives (commit-time)
+./check.sh nobench      # push-time: adds back the corpus perturbation run
+./check.sh nightly      # daily/weekly: adds back whole-suite asserts, lvl-witness, the reclaim ledger
 ./check.sh ratchet      # frozen artifact / emission-identity / idle fingerprints (codegen changes)
 ./check.sh ci           # CI tier: slim correctness subset (no performance criteria)
 ./check.sh docs         # documentation gates (also the doc-project-* gates when the docs project is checked out)
-./check.sh              # full acceptance (ASan/UBSan corpus + benchmarks)
+./check.sh all          # full acceptance (ASan/UBSan corpus + benchmarks) — explicit only
 ```
+
+The gate set is frozen until the next minor release: a new gate must cite the real bug it caught or
+cost ≤2 s, a gate that fires in neither `precommit` nor `ci` does not count, and the number of
+frozen baselines is net-zero (add one, delete one).
 
 The invariants (size, escape soundness, differential, instance wiring, attack library) are not
 samples: each gate compares against a baseline, and ratchet baselines may only shrink. A red gate
