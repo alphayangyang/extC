@@ -86,7 +86,16 @@ fi
 
 # ASan/UBSan 是**额外的**一遍：分配器自己管 slab，越界与 use-after-free 必须真的干净。
 echo "== ASan / UBSan（内存安全形状要真的跑得干净）=="
-if "$CC" -std=c11 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -I "$work" \
+# 先确认这套工具链**跑得起来** ASan：musl-gcc 这类编译器能链上 libasan，但那是给 glibc 编的，
+# 运行期加载失败（Error loading shared library）。编得过 ≠ 跑得起来，所以探针要跑一遍。
+asan_ready=0
+printf 'int main(void) { return 0; }\n' >"$work/asan_probe.c"
+if "$CC" -fsanitize=address,undefined -o "$work/asan_probe" "$work/asan_probe.c" >/dev/null 2>&1 \
+        && ASAN_OPTIONS=detect_leaks=0 "$work/asan_probe" >/dev/null 2>&1; then
+    asan_ready=1
+fi
+if [ "$asan_ready" = 1 ] \
+        && "$CC" -std=c11 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -I "$work" \
         tests/reclaim/driver.c -o "$work/driver-asan" 2>"$work/asan-build.log"; then
     # detect_leaks=0：slab 登记表的**旧代永不 free**（按代发布协议的一部分，寿命到进程结束），
     # LeakSanitizer 会把它们当泄漏；这里要抓的是越界与 use-after-free，泄漏由「界不随轮数涨」
@@ -98,7 +107,7 @@ if "$CC" -std=c11 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -I
         sed 's/^/    /' "$work/asan.err" | head -20
     fi
 else
-    echo "  skip ASan/UBSan（本机工具链不支持，不算失败）"
+    echo "  skip ASan/UBSan（$CC 跑不起来 ASan：本机工具链没给这套 libc 编的运行时，不算失败）"
 fi
 
 # 着色缓存自检（EXTC_RC_SHADE_GUARD=1）：命中时重做一遍"确实还黑"的判定。它验证的是

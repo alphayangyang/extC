@@ -14,6 +14,8 @@
 #      共享标注与值类型不符）必须被编译期挡住，而且消息能认出问题 ✓
 #   ⑥ 区间循环的循环变量按上界放宽：`for i in 0..n`（`n: i64`）里 `i` 是 `i64`（`i * i`
 #      到 46342 也不按 `i32` 回绕）；`hi` 是 `i32` 时不动（照旧回绕）✓
+#   ⑦ 长链的生成物括号嵌套有上限：1500 个操作数的合法链要发成扁平的 C（≤ 64 层），
+#      不能撞 clang 默认的 -fbracket-depth=256 ✓
 #
 # 反例本体在 tests/errors/multi_*.extc —— 那里是全局拒绝语料，tools/parrun.py 会自动收；
 # 本脚本把它们再钉一遍，好让「只跑这一套」也能验收糖的完整边界。消息期望写在各自的
@@ -67,6 +69,29 @@ for f in tests/sugar/assign_*.extc; do run_case "$f"; done
 
 echo "== 3 糖在 match 臂体与 for 头里 =="
 for f in tests/sugar/sugar_*.extc; do run_case "$f"; done
+
+echo "== 3b 长链的生成物：括号嵌套不撞 C 编译器的深度上限 =="
+# sugar_long_chain 是 1500 个操作数的合法链（语言侧预算 2048）。同算符左脊在 C 里的分组与 AST
+# 相同，所以生成物把它发成扁平形式；若退回逐层加括号，gcc 还能过，clang 在默认
+# -fbracket-depth=256 处直接拒收 —— 一个 extC 合法的程序不该因为 C 编译器的实现上限而红。
+# 这里量生成物本身，跟用哪个 C 编译器无关。
+if "$EXTC" -w --no-line-map -o build/sugar_long_chain.c tests/sugar/sugar_long_chain.extc 2>build/sugar_long_chain.err; then
+    depth=$(awk '{
+        d = 0
+        for (i = 1; i <= length($0); i++) {
+            c = substr($0, i, 1)
+            if (c == "(") { d++; if (d > m) m = d }
+            else if (c == ")") d--
+        }
+    } END { print m + 0 }' build/sugar_long_chain.c)
+    if [ "$depth" -le 64 ]; then
+        ok "sugar_long_chain 的生成物最大括号嵌套 $depth（上限 64；clang -fbracket-depth 默认 256）"
+    else
+        bad "sugar_long_chain 的生成物最大括号嵌套 $depth > 64（clang 默认 -fbracket-depth 256 会拒收）"
+    fi
+else
+    bad "sugar_long_chain 发不出 C"; sed 's/^/        /' build/sugar_long_chain.err | head -6
+fi
 
 echo "== 4 长 else-if 链 / 深表达式链：超预算的编译期挡住（合法的在 §3 的 sugar_* 里）=="
 check_err tests/errors/elseif_chain_too_deep.extc

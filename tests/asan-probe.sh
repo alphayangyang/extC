@@ -18,9 +18,9 @@
 asan_probe() {
     _tmp=$(mktemp -d) || return 1
     printf 'int main(void) { return 0; }\n' >"$_tmp/p.c"
-    if ! gcc -fwrapv -fsanitize=address -o "$_tmp/p" "$_tmp/p.c" >/dev/null 2>&1; then
+    if ! "${CC:-cc}" -fwrapv -fsanitize=address -o "$_tmp/p" "$_tmp/p.c" >/dev/null 2>&1; then
         rm -rf "$_tmp"
-        echo "  skip  gcc 不支持 -fsanitize=address（缺 libasan？）"
+        echo "  skip  ${CC:-cc} 不支持 -fsanitize=address（缺 libasan？）"
         return 1
     fi
     _runs=${EXTC_ASAN_PROBE_RUNS:-8}
@@ -30,7 +30,14 @@ asan_probe() {
         _out=$(ASAN_OPTIONS="detect_leaks=0" timeout 20 "$_tmp/p" 2>&1)
         _rc=$?
         if [ "$_rc" -ne 0 ] || printf '%s' "$_out" | grep -q 'AddressSanitizer'; then
+            _first=$(printf '%s' "$_out" | head -1)
             rm -rf "$_tmp"
+            if printf '%s' "$_first" | grep -qE 'Error loading shared library|error while loading shared';
+            then
+                echo "  skip  ASan 运行时不属于这套 libc（$_first）"
+                echo "        典型是 musl-gcc：它链上的 libasan 是给 glibc 编的。这一支对当前工具链不适用，不算失败。"
+                return 1
+            fi
             cat >&2 <<MSG
   skip  ASan 运行时在这台机器上不可靠（探针第 $_i/$_runs 次: rc=$_rc, $(printf '%s' "$_out" | head -1)）
         原因通常是 gcc<=12 的 libasan 遇到 vm.mmap_rnd_bits=32 的新内核：偶发在启动阶段自己

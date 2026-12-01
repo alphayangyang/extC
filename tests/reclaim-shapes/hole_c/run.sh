@@ -55,6 +55,7 @@ CF=tests/reclaim-shapes/hole_c/caller_frame.extc
 WANT="n = 131071"                      # 2^17 - 1 个节点（深度 16 的满二叉树）
 CF_WANT="n = 70000"
 TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
+. tests/asan-probe.sh                # ② 那一格要先问“这台机器的 ASan 运行时可用吗”
 
 pass=0; fail=0
 ok()  { printf '  ok   %s\n' "$1"; pass=$((pass+1)); }
@@ -118,7 +119,11 @@ else
 fi
 
 # ── ② 开档 + ASan ───────────────────────────────────────────────────────────
-if gen 开 ona "$SRC" && cc_build ona asan; then
+# 先过运行时可用性探针：缺 compiler-rt 的 clang（如平台矩阵的 ubuntu 24.04 镜像）会在链接
+# -fsanitize=address 时就失败，那是工具链缺件不是悬垂；探针说话，这一格 skip 而不是 FAIL。
+if ! asan_probe; then
+    echo "  skip 开档（ASan）：ASan 运行时不可用（探针见 tests/asan-probe.sh），这一格不算失败"
+elif gen 开 ona "$SRC" && cc_build ona asan; then
     run ona asan; asan_rc=$R_RC
     if [ "$asan_rc" = 0 ] && ! grep -qE 'SEGV|heap-use-after-free|DEADLYSIGNAL|AddressSanitizer: (stack|global)' "$TMP/ona.err"; then
         ok "开档（ASan）：rc=0，无 SEGV / UAF 报告"
