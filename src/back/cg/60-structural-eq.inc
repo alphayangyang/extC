@@ -120,6 +120,30 @@ static const char *narrowWrap(CG *g, Type *t, const char *code) {
 }
 
 /**
+ * @brief Whether the emitted C for `op` may be chained without parentheses.
+ *
+ * A left spine of one left-associative operator - the AST of `a op b op c` - groups the same way
+ * in C whether it is written `((a op b) op c)` or `a op b op c`, so the parentheses around the
+ * left half are noise. They are not free: a chain of 1500 operands nests 1500 parentheses deep,
+ * and clang stops at its `-fbracket-depth` default of 256 where gcc has no such small limit, so the
+ * legal-in-extC chain would not compile as C. Flattening the spine keeps the emitted C inside both
+ * compilers' limits and shortens the line.
+ *
+ * Comparisons are left out: chaining them (`a < b < c`) is what `-Wparentheses` warns about.
+ * Integer division, modulo and shifts never reach the chain path - they are emitted as helper
+ * calls - so their entries here only describe the unchecked and floating-point forms.
+ *
+ * @param op  The operator spelling.
+ * @return true when a left spine of the same operator may be emitted flat.
+ */
+static bool binChainOp(const char *op) {
+    return strcmp(op, "+") == 0 || strcmp(op, "-") == 0 || strcmp(op, "*") == 0 ||
+           strcmp(op, "/") == 0 || strcmp(op, "%") == 0 ||
+           strcmp(op, "&") == 0 || strcmp(op, "|") == 0 || strcmp(op, "^") == 0 ||
+           strcmp(op, "&&") == 0 || strcmp(op, "||") == 0;
+}
+
+/**
  * @brief Emit a binary operation.
  *
  * An overloadable operator the checker already resolved carries the method to call in
@@ -129,11 +153,14 @@ static const char *narrowWrap(CG *g, Type *t, const char *code) {
  * resolvable at that point. Array equality becomes one generic `extc_eq` call; integer division, modulo
  * and shifts go through the trapping helpers unless `@unchecked` is in effect.
  *
- * @param g  The generator.
- * @param e  The binary expression.
- * @return A C expression; the caller supplies the surrounding syntax.
+ * @param g     The generator.
+ * @param e     The binary expression.
+ * @param wrap  Whether the plain-operator path must wrap its result in parentheses because the
+ *              caller uses it as one C operand. Every other path returns text that is already
+ *              self-contained, so only the last `return` reads this.
+ * @return A C expression; with `wrap` set it is safe as a whole operand.
  */
-static const char *genBin(CG *g, Expr *e) {
+static const char *genBinCore(CG *g, Expr *e, bool wrap) {
     const char *op = e->u.bin.op;
     /* An array has no `sdef` and therefore no method: `==` and `!=` on arrays are emitted here
      * through `extc_eq`. The condition must not also require `!planNeedOp(e)`: a comparison
@@ -278,10 +305,25 @@ static const char *genBin(CG *g, Expr *e) {
         }
     }
 
-    return narrowWrap(g, e->type,
-                      arenaPrintf(g->arena, "(%s %s %s)",
-                                  genExpr(g, e->u.bin.left), op, genExpr(g, e->u.bin.right)));
+    /* The left spine of a chain of one operator is emitted flat: the parentheses the recursive
+     * path would add are redundant (see `binChainOp`). Only the left half can be flattened -
+     * `a op (b op c)` is a different tree and keeps its parentheses. */
+    const char *l = (binChainOp(op) && e->u.bin.left->kind == EX_BIN && e->u.bin.left->u.bin.op &&
+                     strcmp(e->u.bin.left->u.bin.op, op) == 0)
+                    ? genBinCore(g, e->u.bin.left, false)
+                    : genExpr(g, e->u.bin.left);
+    const char *body = arenaPrintf(g->arena, "%s %s %s", l, op, genExpr(g, e->u.bin.right));
+    return narrowWrap(g, e->type, wrap ? arenaPrintf(g->arena, "(%s)", body) : body);
 }
+
+/**
+ * @brief Emit a binary operation as a self-contained C operand.
+ *
+ * @param g  The generator.
+ * @param e  The binary expression.
+ * @return A C expression the caller may use as one operand.
+ */
+static const char *genBin(CG *g, Expr *e) { return genBinCore(g, e, true); }
 
 /* C expression for the zero value of a type.
  *
