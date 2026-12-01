@@ -13,7 +13,7 @@ make -j"$(nproc)"                             # needs only cc; produces build/ex
 make install PREFIX="$HOME/.local"            # optional: install as the `extc` command
 ```
 
-Only **Linux / WSL2** is supported (the coroutine runtime is bound to epoll); supported platforms, the alpha promise and the version policy are in [`RELEASE.md`](RELEASE.md). The guided tour is [`../extc-docs/guide/getting-started.md`](../extc-docs/guide/getting-started.md).
+**Linux / WSL2** is the supported host (the coroutine runtime is bound to epoll); [`tools/platform/run.sh`](tools/platform/run.sh) runs the same acceptance in containers on ubuntu-22.04/24.04, clang, musl and aarch64. Supported platforms, the alpha promise and the version policy are in [`RELEASE.md`](RELEASE.md). The guided tour is [`../extc-docs/guide/getting-started.md`](../extc-docs/guide/getting-started.md).
 
 ## Shape of the thing
 

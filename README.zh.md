@@ -13,7 +13,7 @@ make -j"$(nproc)"                             # 只需要 cc；产物是 build/e
 make install PREFIX="$HOME/.local"            # 可选：装成 extc 命令
 ```
 
-只支持 **Linux / WSL2**（协程运行时绑定在 epoll 上）；支持面、alpha 承诺与版本策略见 [`RELEASE.md`](RELEASE.md)。入门导览见 [`../extc-docs/guide/getting-started.md`](../extc-docs/guide/getting-started.md)。
+宿主平台是 **Linux / WSL2**（协程运行时绑定在 epoll 上）；[`tools/platform/run.sh`](tools/platform/run.sh) 在容器里对 ubuntu-22.04/24.04、clang、musl 与 aarch64 跑同一档验收。支持面、alpha 承诺与版本策略见 [`RELEASE.md`](RELEASE.md)。入门导览见 [`../extc-docs/guide/getting-started.md`](../extc-docs/guide/getting-started.md)。
 
 ## 它的形状
 

@@ -10174,7 +10174,6 @@ bool checkModule(Ctx *ctx, Arena *arena, TypeTable *tt, Module *m) {
             if (f->isExtern || !f->body) continue;
             computeEscapesMode(&c, f, true);   /* union mode: keeps what earlier functions added */
         }
-        int eFixed = 0;
         for (size_t i = 0; i < c.eSites.len; i++) {
             EArenaSite *rec = *(EArenaSite **)vecAt(&c.eSites, i);
             if (!rec || !rec->call) continue;
@@ -10206,7 +10205,7 @@ bool checkModule(Ctx *ctx, Arena *arena, TypeTable *tt, Module *m) {
                 int cur = planArenaArg(rec->call);
                 if (cur == ARENA_HOME || (cur >= 1 && cur < want)) want = cur;
             }
-            if (planArenaArg(rec->call) != want) { planSetArenaArg(rec->call, want); eFixed++; }
+            if (planArenaArg(rec->call) != want) planSetArenaArg(rec->call, want);
             rec->call->arenaArgPending = false;
         }
 

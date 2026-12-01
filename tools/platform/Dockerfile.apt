@@ -1,0 +1,32 @@
+# 平台矩阵：glibc 族（Debian/Ubuntu）的构建与验收镜像。
+# 基础镜像由 tools/platform/run.sh 用 --build-arg BASE 选（22.04 / 24.04），一个 Dockerfile 覆盖两个基线。
+# 只装"构建 + 验收"要用的东西：判据本身会自己报跳过，缺件不会被静默当成通过。
+ARG BASE=ubuntu:24.04
+FROM ${BASE}
+
+# cc/make 构建；python3 跑判据；git 给树卫生判据；valgrind、time 给内存与计时判据。
+# clang 是**验收工具**而不是平台 cc：tests/cbindgen 用 `clang -ast-dump` 读 C 头，
+# tests/extbind 的绑定生成器同理 —— 镜像里没有 clang，这两套在 ci 档会红成「生成失败」。
+# 平台 cc 仍由 run.sh 的 CC 决定（gcc / clang / musl-gcc），这里只保证工具在场。
+# libcairo2 是 tests/cabi/outframe 要 dlopen 的库（缺它那套不是 skip 而是 FAIL）。
+# python3-tomli 只有 22.04 的 3.10 需要（没有 tomllib），装不上也不该挡住镜像。
+ARG EXTRA_PKGS=""
+# apt 会偶发连不上 archive.ubuntu.com（受限网络 / 镜像抖动），所以整段重试几次。
+# 一次拉不到不等于这个平台有问题；把网络抖动留给重试，别让它变成"平台构建失败"。
+RUN set -eu; ok=0; \
+    for i in 1 2 3 4; do \
+      if apt-get update -qq \
+       && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+            build-essential python3 git valgrind time ca-certificates libcairo2 clang ${EXTRA_PKGS}; \
+      then ok=1; break; fi; \
+      echo "apt attempt ${i} failed, retrying"; sleep 10; \
+    done; \
+    [ "${ok}" = 1 ] || exit 1; \
+    (DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3-tomli || true); \
+    if command -v clang >/dev/null 2>&1; then \
+      v=$(clang --version | sed -n '1s/.*clang version \([0-9][0-9]*\).*/\1/p'); \
+      if [ -z "$v" ] || ! DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "libclang-rt-$v-dev"; then \
+        echo "note: libclang-rt-$v-dev unavailable -- ASan checks will skip with their own reason"; \
+      fi; \
+    fi; \
+    rm -rf /var/lib/apt/lists/*

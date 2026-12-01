@@ -43,11 +43,16 @@ multi-threaded reclamation work that is not done.
 |---|---|
 | Linux x86_64, glibc ≥ 2.35 | supported; CI runs ubuntu-22.04 (glibc 2.35, gcc 11) and ubuntu-24.04 (glibc 2.39, gcc 13) |
 | WSL2 (x86_64 Linux) | supported |
-| aarch64 Linux | builds, but untested: no CI, and the coroutine runtime assumes epoll with the x86_64 calling convention |
+| Linux x86_64, clang ≥ 14 | supported; a CI job builds and runs the ci tier with `clang` on ubuntu-24.04, and the platform matrix runs the whole test suite with it |
+| Linux x86_64, musl | builds and runs the test suite with `musl-gcc`; no CI |
+| Linux aarch64 | builds and runs the test suite in an arm64 container under qemu-user; no CI, no real-hardware run |
 | macOS, Windows | not supported (no epoll, and the driver installs POSIX paths) |
 
 The coroutine runtime is bound to epoll; a platform without epoll cannot run the scheduler. Cross
-compilation is not supported — build on the target.
+compilation is not supported — build on the target. [`tools/platform/run.sh`](tools/platform/run.sh)
+reproduces these checks in containers (both glibc baselines, clang, musl, aarch64 through qemu-user).
+CI runs the two glibc baselines plus clang, while musl and aarch64 stay in the manual matrix; that
+[README](tools/platform/README.md) records how each target is built and what it does not cover.
 
 ## Dependencies
 

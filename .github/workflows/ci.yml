@@ -8,9 +8,12 @@
 # tier is an explicit allowlist of correctness items, and tools/check.py refuses to run
 # a benchmark/callgrind/perf item in it.
 #
-# The matrix covers the two supported C-library baselines, nothing else:
-#   ubuntu-22.04 = oldest supported (glibc 2.35, gcc 11, Python 3.10)
-#   ubuntu-24.04 = current (glibc 2.39, gcc 13, Python 3.12)
+# The matrix covers the two supported C-library baselines and the two supported compilers:
+#   ubuntu-22.04      = oldest supported (glibc 2.35, gcc 11, Python 3.10)
+#   ubuntu-24.04      = current (glibc 2.39, gcc 13, Python 3.12)
+#   ubuntu-24.04 clang = same libc, the other supported cc
+# The rest of the platform surface (musl, aarch64) needs images and binfmt, so it lives in
+# tools/platform/run.sh rather than here -- see tools/platform/README.md.
 # Different cc versions are the point: the promise is "C the type checker passed is C
 # every supported cc compiles", and gcc 11 vs 13 is where that can break.  A Debian
 # bookworm container was dropped: it lacks /usr/bin/time, a TTY and the sanitizer runtime,
@@ -22,6 +25,13 @@
 # it for the map / pool functional suites and then turns a skip into a failure:
 # "installed but not effective" is a broken state.  Python 3.10 has no tomllib; the
 # extpkg suite needs it, so tomli is installed there.
+#
+# Two more packages are acceptance inputs rather than conveniences: tests/cabi/outframe
+# dlopen()s libcairo.so.2 (the suite fails, not skips, when the library is absent), and the
+# clang job needs the matching compiler-rt package -- Ubuntu's clang package does not pull it,
+# so -fsanitize=address fails at link with "cannot find libclang_rt.asan-*.a".  The clang job
+# installs that runtime from the version clang reports, and says so when apt has no such
+# package, because the ASan item then skips with its own reason instead of failing.
 name: ci
 
 on:
@@ -44,10 +54,18 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, ubuntu-24.04]
-    name: acceptance (${{ matrix.os }})
+        include:
+          - os: ubuntu-22.04
+            cc: gcc
+          - os: ubuntu-24.04
+            cc: gcc
+          - os: ubuntu-24.04
+            cc: clang
+    name: acceptance (${{ matrix.os }}, ${{ matrix.cc }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
+    env:
+      CC: ${{ matrix.cc }}
     steps:
       - uses: actions/checkout@v4
 
@@ -63,8 +81,15 @@ jobs:
       - name: test tooling (valgrind for map/pool; tomli for extpkg on Python 3.10)
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq valgrind
+          sudo apt-get install -y -qq valgrind libcairo2
+          if [ "$CC" = clang ]; then
+            sudo apt-get install -y -qq clang
+            v=$(clang --version | sed -n '1s/.*clang version \([0-9][0-9]*\).*/\1/p')
+            sudo apt-get install -y -qq "libclang-rt-$v-dev" \
+              || echo "::warning::libclang-rt-$v-dev 装不上：ASan 判据会 skip（判据自己报原因）"
+          fi
           valgrind --version
+          $CC --version | head -1
           if ! python3 -c "import tomllib" 2>/dev/null; then
             sudo apt-get install -y -qq python3-tomli || python3 -m pip install --user tomli
           fi
