@@ -1515,7 +1515,13 @@ typedef struct {
     const char *modName;
     bool        isPrivate;
     int         line;
+    /* The parser folded this `const` to an integer value (`foldKnown`). The loader reads the
+     * pair to register an imported array length, so an initializer written as an expression is
+     * registered exactly like an integer literal. */
+    bool        foldKnown;
+    long long   foldValue;
 } GlobalDef;
+
 
 /* A semantic import, not a textual include the way C does it:
  *     use std::io   =>  the loader finds std/io.extc, parses it, and rewrites every

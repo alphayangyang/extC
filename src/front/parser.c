@@ -15,16 +15,21 @@
 #include <string.h>
 
 #include "lexer.h"
+#include "constfold.h"
 
-/* One module-level `const` whose value is known while types are still being parsed
- * (`const N: i64 = 15`). Kept as a plain name -> number pair: a fixed array's length has to
- * be decided in `parseType`, which runs before the checker could fold any expression, so the
- * only initializers recorded here are integer **literals**. Everything else about the
- * declaration (type, evaluation order, code generation) is an ordinary global. */
+/* One module-level `const` whose value the parser already knows: `const N: i64 = 15`, or
+ * `const N: i64 = 1 + 2` now that integer initializers are folded here. A fixed array length
+ * has to be decided in `parseType`, which runs before the checker, so this table is the only
+ * source of those numbers; `bits` and `isSigned` are kept so a later length is normalized
+ * exactly as the checker would normalize it. Everything else about the declaration (type,
+ * evaluation order, code generation) is an ordinary global. */
 typedef struct {
+
     const char *name;
     long long   value;
-    bool        usable;   /* integer-typed and written as an (optionally negated) int literal */
+    bool        usable;   /* an integer type and a constant initializer: a length may use it */
+    int         bits;     /* the value width, when usable */
+    bool        isSigned; /* the value signedness, when usable */
 } ConstInt;
 
 typedef struct {
@@ -481,6 +486,111 @@ static const char *qualifiedLenKey(Parser *p, const char *path, const char *name
         }
     }
     return arenaPrintf(p->arena, "%s::%s", path, name);
+}
+/* ---- constant folding for array lengths and global initializers ---------------------- */
+
+/**
+ * @brief Resolve one name for the constant evaluator.
+ *
+ * @param ctx   Parser.
+ * @param name  Identifier as written.
+ * @param out   Receives the value.
+ * @param why   Receives a reason when the name is known but not usable.
+ * @return      `true` when the name has a compile-time value.
+ */
+static bool foldConstLookup(void *ctx, const char *name, CxFoldValue *out, const char **why) {
+    Parser *p = (Parser *)ctx;
+    const ConstInt *ci = constFind(p, name);
+    if (!ci) {
+        *why = arenaPrintf(p->arena, "`%s` is not a `const` declared above in this file", name);
+        return false;
+    }
+    if (!ci->usable) {
+        *why = arenaPrintf(p->arena,
+                           "`%s` is a `const`, but its initializer is not an integer constant",
+                           name);
+        return false;
+    }
+    out->v = (uint64_t)ci->value;
+    out->bits = ci->bits;
+    out->isSigned = ci->isSigned;
+    out->name = cxIntTypeSpelling(ci->bits, ci->isSigned);
+    return true;
+}
+
+/**
+ * @brief Evaluate an expression over the `const`s this file has already parsed.
+ *
+ * @param p  Parser.
+ * @param e  The expression.
+ * @return   The value, or the reason there is none.
+ */
+static CxFold parserFold(Parser *p, Expr *e) {
+    CxFoldEnv env;
+    env.lookup = foldConstLookup;
+    env.ctx = p;
+    env.arena = p->arena;
+    return cxFoldExpr(&env, e);
+}
+
+/**
+ * @brief Parse and evaluate one `[...]` dimension written as an expression.
+ *
+ * @param p    Parser, positioned at the first token of the length.
+ * @param out  Receives the positive length.
+ * @return     `true` on success; otherwise the diagnostic has been reported.
+ */
+static bool parseArrayLength(Parser *p, int64_t *out) {
+    int line = cur(p)->line;
+    Expr *e = parseExpr(p);
+    if (!e) return false;
+    CxFold f = parserFold(p, e);
+    if (f.status == CXF_TRAP) {
+        ctxError(p->ctx, line, 0,
+                 "A length is computed before the program runs, so a value that would trap at"
+                 " run time is a compile error here.",
+                 "array length would trap: %s", f.why);
+        return false;
+    }
+    if (f.status != CXF_OK) {
+        ctxError(p->ctx, line, 0,
+                 "A fixed array length is a number known before the program runs: an integer"
+                 " literal, a `const` with a constant initializer, or arithmetic on those.",
+                 "array length: %s", f.why);
+        return false;
+    }
+    if (f.value.bits == 64 && !f.value.isSigned && f.value.v > 9223372036854775807ULL) {
+        ctxError(p->ctx, line, 0, NULL,
+                 "array length is too large: the longest length this compiler supports is %lld",
+                 (long long)9223372036854775807LL);
+        return false;
+    }
+    long long v = (long long)f.value.v;
+    if (v <= 0) {
+        ctxError(p->ctx, line, 0, NULL, "array length must be positive, got %lld", v);
+        return false;
+    }
+    *out = (int64_t)v;
+    return true;
+}
+
+/**
+ * @brief Check that a dimension written as a name is the whole dimension.
+ *
+ * Arithmetic over a name needs a value the parser can read; an imported `const` has none until
+ * the modules are loaded, so the shape is refused here instead of half-evaluated.
+ *
+ * @param p  Parser, positioned after the name.
+ * @return   `true` when the next token ends the dimension.
+ */
+static bool arrayLengthNameIsWhole(Parser *p) {
+    if (at(p, ",") || at(p, "]")) return true;
+    ctxError(p->ctx, cur(p)->line, cur(p)->col,
+             "A length written as a name has to be the whole length. Arithmetic is evaluated"
+             " here only over `const`s of this file; the value of an imported `const` is not"
+             " known until the modules are loaded.",
+             "array length: arithmetic after a name is not evaluated here");
+    return false;
 }
 static Expr *parseStructLit(Parser *p, const char *name);
 static int   looksLikeAssoc(Parser *p);
@@ -2635,6 +2745,7 @@ static Type *parseTypeInner(Parser *p) {
                 }
                 dims[ndim] = -2;
                 symDims[ndim] = qualifiedLenKey(p, bufCstr(&path), parts[nparts - 1]);
+                if (!arrayLengthNameIsWhole(p)) return NULL;
                 ndim++;
             } else if (atKind(p, TK_IDENT)) {
                 Token *cp = cur(p);
@@ -2649,24 +2760,35 @@ static Type *parseTypeInner(Parser *p) {
                     dims[ndim] = -1;
                     symDims[ndim] = cp->text;
                 } else if (ci && ci->usable) {
-                    /* A module-level `const` with an integer literal: the parser already knows the
-                     * number, so the type is the same as if it had been written literally. */
-                    take(p);
-                    if (ci->value <= 0) {
-                        ctxError(p->ctx, cp->line, cp->col, NULL,
-                                 "array length must be positive, got %lld", (long long)ci->value);
-                        return NULL;
+                    /* A module-level `const` with a known value: when the whole length is the
+                     * name, the parser uses the number directly; otherwise the expression is
+                     * folded over this file table of `const`s. */
+                    Token *next = pk(p, 1);
+                    if (next && (strcmp(next->text, ",") == 0 || strcmp(next->text, "]") == 0)) {
+                        take(p);
+                        if (ci->value <= 0) {
+                            ctxError(p->ctx, cp->line, cp->col, NULL,
+                                     "array length must be positive, got %lld", (long long)ci->value);
+                            return NULL;
+                        }
+                        dims[ndim] = ci->value;
+                        symDims[ndim] = NULL;
+                    } else {
+                        int64_t folded = 0;
+                        if (!parseArrayLength(p, &folded)) return NULL;
+                        dims[ndim] = folded;
+                        symDims[ndim] = NULL;
                     }
-                    dims[ndim] = ci->value;
-                    symDims[ndim] = NULL;
                 } else if (ci) {
                     /* The name is a module-level `const`, but not a number the parser can read:
                      * the promise is half kept, so say which half. */
                     ctxError(p->ctx, cp->line, cp->col,
                              "A fixed array's length is a number known before the program runs."
                              " A `const` can supply it only when its type is an integer type and"
-                             " its value is written as an integer literal.",
-                             "array length: `%s` is a `const`, but not an integer literal",
+                             " its initializer is an integer constant (a literal, or arithmetic on"
+                             " other `const`s of this file).",
+                             "array length: `%s` is a `const`, but its value is not an integer"
+                             " constant",
                              shown(cp));
                     return NULL;
                 } else {
@@ -2683,34 +2805,39 @@ static Type *parseTypeInner(Parser *p) {
                         ctxError(p->ctx, cp->line, cp->col,
                                  "A fixed array's length is a number known before the program runs: an"
                                  " integer literal, a `const` parameter of this signature, or a"
-                                 " module-level `const` with an integer literal initializer written"
+                                 " module-level `const` with an integer constant initializer written"
                                  " above the type.",
-                                 "array length must be an integer literal or a `const`, found `%s`",
+                                 "array length must be an integer constant or a `const`, found `%s`",
                                  shown(cp));
                         return NULL;
                     }
                 }
+                if (!arrayLengthNameIsWhole(p)) return NULL;
                 ndim++;
             } else if (atKind(p, TK_INT)) {
-                Token *n = take(p);
-                if (n->ival <= 0) {
-                    ctxError(p->ctx, br->line, br->col, NULL,
-                             "array length must be positive, got %lld", (long long)n->ival);
-                    return NULL;
+                if (at(p, ",") || at(p, "]")) {
+                    Token *n = take(p);
+                    if (n->ival <= 0) {
+                        ctxError(p->ctx, br->line, br->col, NULL,
+                                 "array length must be positive, got %lld", (long long)n->ival);
+                        return NULL;
+                    }
+                    dims[ndim] = n->ival;
+                    symDims[ndim] = NULL;
+                    ndim++;
+                } else {
+                    int64_t folded = 0;
+                    if (!parseArrayLength(p, &folded)) return NULL;
+                    dims[ndim] = folded;
+                    symDims[ndim] = NULL;
+                    ndim++;
                 }
-                dims[ndim] = n->ival;
+            } else {
+                int64_t folded = 0;
+                if (!parseArrayLength(p, &folded)) return NULL;
+                dims[ndim] = folded;
                 symDims[ndim] = NULL;
                 ndim++;
-            } else {
-                Token *bad = cur(p);
-                ctxError(p->ctx, bad->line, bad->col,
-                         "A fixed array's length is a number known before the program runs: an"
-                         " integer literal, a `const` parameter of this signature, or a"
-                         " module-level `const` with an integer literal initializer written above"
-                         " the type.",
-                         "array length must be an integer literal or a `const`, found `%s`",
-                         shown(bad));
-                return NULL;
             }
             if (accept(p, ",")) continue;
             break;
@@ -3787,24 +3914,49 @@ static GlobalDef *parseGlobalDecl(Parser *p, bool isConst) {
          * checker would fold later, long after the type was parsed). Every `const` with an
          * initializer is recorded, usable or not, so the length diagnostic can say which half
          * is missing instead of "no such name". */
-        if (isConst && g->init) {
-            ConstInt ci;
-            ci.name   = g->name;
-            ci.value  = 0;
-            ci.usable = false;
-            if (constIsIntAnn(g->ann)) {
-                Expr *v = g->init;
-                long long sign = 1;
-                if (v->kind == EX_UN && v->u.un.op && strcmp(v->u.un.op, "-") == 0) {
-                    sign = -1;
-                    v = v->u.un.operand;
-                }
-                if (v && v->kind == EX_INT) {
-                    ci.value  = sign * v->u.ival;
-                    ci.usable = true;
-                }
+        /* Record the value for `[N]` and for an imported length. The initializer is folded
+         * here, with the `const`s above it, because a fixed array type is built before the
+         * checker runs: `const N: i64 = 1 + 2` has to be a number by then.
+         * A trap in an integer initializer is reported here as well: a global initializer is
+         * evaluated before the program runs, so `const N: i64 = 1 / 0` could never become a C
+         * constant expression, and the C compiler would reject the generated file instead. */
+        if (g->init && (isConst || !g->ann || constIsIntAnn(g->ann))) {
+            CxFold f = parserFold(p, g->init);
+            if (f.status == CXF_TRAP) {
+                ctxError(p->ctx, g->line, 0,
+                         "A global initializer is computed before the program runs, so a value"
+                         " that would trap at run time is reported here.",
+                         "initializer would trap: %s", f.why);
+                return NULL;
             }
-            *(ConstInt *)vecPush(&p->constInts) = ci;
+            if (isConst) {
+                ConstInt ci;
+                ci.name = g->name;
+                ci.value = 0;
+                ci.bits = 32;
+                ci.isSigned = true;
+                ci.usable = false;
+                if (constIsIntAnn(g->ann) && f.status == CXF_OK) {
+                    int bits = f.value.bits;
+                    bool isSigned = f.value.isSigned;
+                    bool typed = g->ann ? cxIntTypeName(g->ann->name, &bits, &isSigned) : true;
+                    if (typed && g->ann) {
+                        ci.usable = g->init->kind == EX_INT
+                                    ? cxLiteralFitsInt(g->init->u.ival, bits, isSigned)
+                                    : cxCanWidenTo(&f.value, bits, isSigned);
+                    } else {
+                        ci.usable = typed;
+                    }
+                    if (ci.usable) {
+                        ci.value = (long long)cxNormalizeValue(f.value.v, bits, isSigned);
+                        ci.bits = bits;
+                        ci.isSigned = isSigned;
+                        g->foldKnown = true;
+                        g->foldValue = ci.value;
+                    }
+                }
+                *(ConstInt *)vecPush(&p->constInts) = ci;
+            }
         }
         if (i == 0) first = g;
         else *(GlobalDef **)vecPush(&p->pendingGlobals) = g;

@@ -531,9 +531,9 @@ Type *ttResolve(TypeTable *tt, Ctx *ctx, Type *t, int line, Vec *params) {
                     ctxError(ctx, line, 1,
                              "A fixed array's length is a number known before the program runs."
                              " An imported `const` can supply it only when the module declares it"
-                             " with an integer type and an integer literal initializer, and the"
+                             " with an integer type and an integer constant initializer, and the"
                              " importing file lists it (`use mod::{N}` or `use mod::*`).",
-                             "array length: `%s` is not a `const` with an integer literal"
+                             "array length: `%s` is not a `const` with an integer constant"
                              " initializer in the module it is imported from", t->param);
                     return tt->tError;
                 }

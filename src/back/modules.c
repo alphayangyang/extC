@@ -2226,13 +2226,12 @@ static void addOpensFor(Loader *L, Module *out, const char *importer, UseDecl *u
  * @brief Read the integer value of a `const` declaration, when it has one.
  *
  * The parser applies the same rule when it records a local `const`: an integer type (or none)
- * and an integer literal initializer, optionally negated. An imported `const` has to keep
- * exactly that promise, or a fixed array's length would differ depending on which module it
- * came from.
+ * and an initializer it could fold. An imported `const` has to keep exactly that promise, or a
+ * fixed array length would differ depending on which module it came from.
  *
  * @param g    The declaration.
  * @param out  Receives the value.
- * @return     `true` when the declaration is a public `const` with an integer literal.
+ * @return     `true` when the declaration is a public integer `const` with a known value.
  */
 static bool constIntValue(const GlobalDef *g, long long *out) {
     if (!g->isConst || g->isPrivate || !g->init) return false;
@@ -2242,6 +2241,10 @@ static bool constIntValue(const GlobalDef *g, long long *out) {
         bool ok = false;
         for (size_t i = 0; N[i]; i++) if (strcmp(N[i], g->ann->name) == 0) ok = true;
         if (!ok) return false;
+    }
+    if (g->foldKnown) {
+        *out = g->foldValue;
+        return true;
     }
     Expr *v = g->init;
     long long sign = 1;
