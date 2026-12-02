@@ -1,0 +1,16 @@
+/* 递归函数可以作为 spawn 目标：被调函数自己进自己不算「调用链太深」，环上的第二次进入直接
+   判为安全（同一个函数体正在被查）。这里在有界递归里算 1+2+...+1000，验证放行之后运行也对。 */
+fn sumDown(n: i64) -> i64 effects Thread=0 {
+    if n == 0 { return 0 }
+    return n + sumDown(n - 1)
+}
+
+fn main() -> i32 {
+    var total: i64 = 0
+    nursery {
+        let t = spawn sumDown(1000)
+        total = t.join()
+    }
+    println(total)
+    return 0
+}

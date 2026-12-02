@@ -41,7 +41,20 @@ def san_hit(line):
 
 
 def is_trap_case(path):
-    return "tests/traps/" in path or "/errors/" in path
+    """True for a program that is *supposed* to trap. Two declarations count: living in a
+    trap corpus (tests/traps/, /errors/), or carrying a "// trap:" line of its own -- that
+    is the marker tests/ops/run.sh reads, and it is the only way a trap-by-design fixture
+    outside those two directories can say so. Without the marker the three hoisting
+    fixtures (tests/ops/hoist_trap*.extc) read as "unexpected trap" forever after their
+    suite passed, which is gate rot, not a finding."""
+    if "tests/traps/" in path or "/errors/" in path:
+        return True
+    try:
+        with open(path, encoding="utf-8") as f:
+            head = [next(f, "") for _ in range(20)]
+    except OSError:
+        return False
+    return any(line.startswith("// trap:") for line in head)
 
 
 def check_one(f):

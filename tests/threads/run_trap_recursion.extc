@@ -1,0 +1,17 @@
+/* 任务里的递归：任务有自己的一条线程、栈是 512 KB。探针比较帧地址与这条栈的栈底，
+   所以越界时给的是带源码位置的 trap，而不是一条 Segmentation fault。 */
+fn deep(n: i64) -> i64 effects Thread=0 {
+    var pad: [16]i64
+    pad[n & 15] = n
+    return deep(n + 1) + deep(n + 2) + pad[0]
+}
+
+fn main() -> i32 {
+    var sum: i64 = 0
+    nursery {
+        let t = spawn deep(0)
+        sum = t.join()
+    }
+    println(sum)
+    return 0
+}

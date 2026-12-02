@@ -42,6 +42,7 @@ import gatecommon as G
 EXPECT = {
     "run_trap": 1,
     "run_trap_continues": 1,
+    "run_trap_recursion": 1,
 }
 
 CC_FLAGS = ["-std=c11", "-fwrapv", "-O1", "-g", "-fsanitize=thread", "-pthread"]

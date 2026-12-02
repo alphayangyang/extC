@@ -1,0 +1,16 @@
+/* 环检测放行的是「同一个函数体正在被查」，不是把整条规则关掉：递归函数碰模块级变量仍然被拒。 */
+var hits: i64 = 0
+
+fn walk(n: i64) -> i64 effects Thread=0 {
+    hits = hits + 1
+    if n == 0 { return 0 }
+    return walk(n - 1)
+}
+
+fn main() -> i32 {
+    nursery {
+        let t = spawn walk(3)
+        t.join()
+    }
+    return 0
+}

@@ -1,0 +1,10 @@
+// 大帧无界递归：旧实现靠「深度计数」猜，帧一大就永远到不了 100000 层 —— 先 SIGSEGV，
+// 用户看到的是 OS 的 Segmentation fault，没有 extC 的消息、没有源码位置 ✗
+//
+// 栈探针按**字节**判：一帧 16 KB，涨到栈底附近就 trap。树形递归同样是为了不被折成循环。
+fn sink(n: i64) -> i64 {
+    var pad: [2048]i64
+    pad[n & 2047] = n
+    return sink(n + 1) + sink(n + 2) + pad[0]
+}
+fn main() -> i32 { println(sink(0)); return 0 }

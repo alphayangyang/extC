@@ -116,6 +116,7 @@ reject neg_shared_state     'this function cannot run on a task'
 reject neg_task_escapes     'task handle escapes its nursery'
 reject neg_chan_ref         'cannot cross a channel'
 reject neg_spawn_coro       'cannot spawn a coroutine'
+reject neg_spawn_recursive_global 'this function cannot run on a task'  # 环检测只放行递归本身，不放行 R1/R4
 reject neg_nursery_return   'cannot leave a nursery early'
 reject neg_pool_target      'a task cannot make a place of its own yet'
 reject neg_task_result_ref  'cannot come back from a task'
@@ -130,6 +131,8 @@ run      run_many       tests/threads/run_many.extc       "20100"
 run      run_coro       tests/threads/run_coro.extc       "10"   # 任务里驱动协程：表是线程本地的
 run      run_order      tests/threads/run_order.extc      "$(printf '3000000\n2000000\n1000000')"
 run_trap run_trap       tests/threads/run_trap.extc       "trap: boom happened"
+run      run_spawn_recursive tests/threads/run_spawn_recursive.extc "500500"  # 递归函数可以是 spawn 目标
+run_trap run_trap_recursion tests/threads/run_trap_recursion.extc "trap: recursion too deep"  # 任务的 512 KB 栈到头时 trap 而不是 SIGSEGV
 
 # ---- ④ 真跑：通道 ----------------
 run      run_chan_basic   tests/threads/run_chan_basic.extc   "$(printf -- '10\nfalse\n-1')"
