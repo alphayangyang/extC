@@ -22,6 +22,7 @@
 
 临时文件写在 `/tmp/extc-docex/`。
 """
+import os
 import re
 import subprocess
 import sys
@@ -32,6 +33,7 @@ import docroot
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 EXTC = ROOT / "build" / "extc"
 TMP = pathlib.Path("/tmp/extc-docex")
+ENV = dict(os.environ, EXTC_COMPTIME_CACHE_DIR=str(TMP / "cache"))
 SKIP_PARTS = {"archive", "manual", "changelog"}
 SKIP_NAMES = {"CHANGELOG.md"}
 
@@ -96,7 +98,7 @@ def main():
             src = TMP / f"{p.stem}-{n}.extc"
             src.write_text(body if body.endswith("\n") else body + "\n", encoding="utf-8")
             r = subprocess.run([str(EXTC if EXTC.exists() else "build/extc"), "--check-c", str(src)],
-                               capture_output=True, text=True)
+                               capture_output=True, text=True, env=ENV)
             if tag == "must-fail":
                 negative += 1
                 if r.returncode != 0:
@@ -105,7 +107,7 @@ def main():
                     bad.append(f"{rel}:{n}: 标了 `<!-- must-fail -->`，但片段既没编失败、也没有 `fn main`")
                     continue
                 rr = subprocess.run([str(EXTC if EXTC.exists() else "build/extc"), "--run", str(src)],
-                                    capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=30)
+                                    capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=30, env=ENV)
                 if rr.returncode == 0:
                     bad.append(f"{rel}:{n}: 标了 `<!-- must-fail -->`，但示例编过且运行成功"
                                f"（退出码 0）—— 要么改标注，要么改例子")
