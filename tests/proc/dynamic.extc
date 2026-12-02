@@ -1,0 +1,33 @@
+// tests/proc/dynamic.extc -- 命令名与参数都是运行时拼出来的 string（不保证 NUL 结尾）。
+//
+// spawn 现在自己把命令行拷进一块 NUL 结尾的缓冲，所以 env::getenv 读到的值可以直接当
+// 命令名。EXTC_PROC_PATH 由 run.sh 设成 /bin/echo。期望 stdout：
+// out:dyn:amic|code:0
+use std::env
+use std::io
+use std::proc
+use std::text::string
+
+fn main() -> i32 {
+    // 命令名：环境变量的值（arena 里的字符串，末尾没有 0）
+    var cmd = string::withCap(i64(32))
+    if let some(v) = env::getenv("EXTC_PROC_PATH") {
+        cmd.append(v.view())
+    } else {
+        cmd.append("/bin/echo")
+    }
+    // 参数：两段拼起来，同样只活在这个作用域里
+    var arg = string::withCap(i64(16))
+    arg.append("dyn")
+    arg.append(":amic")
+    var args: [1]slice<u8> = [arg.view()]
+    var c = proc::child::spawn(cmd.view(), args[..])!
+    match c.readLine() {
+        some(line) => { io::cout << "out:" << line.view() << "\n" }
+        none => { io::cout << "out:<none>\n" }
+    }
+    let code = c.wait()
+    c.close()
+    io::cout << "code:" << code << "\n"
+    return 0
+}

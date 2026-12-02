@@ -1,0 +1,18 @@
+// tests/modules/tui-loop/main.extc -- `use std::tui` 与 `use std::loop` 必须能同处一个程序。
+//
+// 两者曾经各带一份 `ioctl` 声明：tui 的 sys 层发定长原型，loop 的运行期文本带
+// <sys/epoll.h>，而 epoll.h 拉进 glibc 的变参 `ioctl(int, unsigned long, ...)` ——
+// 同一个生成 C 文件里两种原型冲突，程序编不过。修法是把调用挪进运行期 os.c 垫片。
+// expect: size:80x24|after
+use std::io
+use std::loop
+use std::tui
+
+fn main() -> i32 {
+    // fd -1 不是终端：ioctl 失败，给 80x24 —— 这个答案与运行环境无关。
+    let d = tui::termSize(i32(-1))
+    io::cout << "size:" << d.cols << "x" << d.rows << "\n"
+    loop::sleepMs(i64(1))
+    io::cout << "after\n"
+    return 0
+}

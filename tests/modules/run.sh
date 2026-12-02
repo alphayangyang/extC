@@ -21,6 +21,9 @@
 #      `m$wait` 后检查器扫不到，把局部读成函数值（`found `fn(i32) -> i32``）✗
 #   ④ 正例 `qn-local`：本模块声明了同名函数时，`a::who()` 仍必须调到 **a 的**那个
 #      —— PLAN #56（修复前它会变成调自己 ⇒ 静默无限递归 ✗）✓
+#   ⑨ 正例 `tui-loop`：**两个标准库模块同时 import** 时各自的平台声明不得打架
+#      （tui 的定长 `ioctl` vs loop 经 <sys/epoll.h> 拉来的变参 `ioctl`；缺陷已在
+#      tui 侧修好，声明挪进运行期 os.c 垫片）✓
 set -u
 cd "$(dirname "$0")/../.."
 
@@ -28,7 +31,7 @@ EXTC=./build/extc
 fail=0
 
 echo "== 正例（多文件程序：一个模块 = 一个文件）=="
-for d in tests/modules/manydecls tests/modules/impl-stdlib tests/modules/hello tests/modules/chain tests/modules/samenames tests/modules/crossmod tests/modules/namedlit tests/modules/qn-local tests/modules/open tests/modules/selective tests/modules/qn-array tests/modules/export-cross tests/modules/facade tests/modules/moddecl tests/modules/io-split tests/modules/ext-impl tests/modules/nameshadow; do
+for d in tests/modules/manydecls tests/modules/impl-stdlib tests/modules/hello tests/modules/chain tests/modules/samenames tests/modules/crossmod tests/modules/namedlit tests/modules/qn-local tests/modules/open tests/modules/selective tests/modules/qn-array tests/modules/export-cross tests/modules/facade tests/modules/moddecl tests/modules/io-split tests/modules/ext-impl tests/modules/nameshadow tests/modules/tui-loop; do
     name=$(basename "$d")
     if ! out=$("$EXTC" --run "$d/main.extc" 2>&1); then
         echo "  FAIL $name  ->  编译/运行失败"; echo "$out" | sed 's/^/        /' | head -6; fail=1; continue
