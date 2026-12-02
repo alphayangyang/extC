@@ -19,6 +19,8 @@
 #   ⑨ 设计判据：一张表的两个站点共用一份常量对象且与运行期逐位相同、读入文件改/删
 #      分别让产物变化和构建失败（并指出路径）、构建目录里的溯源清单列出摘要、
 #      --check-only 不执行求值、8 MiB 结果走侧文件且生成的 C 仍很小。
+#   ⑩ 缓存的键与完整性：相对路径读到哪个文件由工作目录决定，所以工作目录进键；
+#      缓存负载带摘要，翻一个字节就不再命中。
 set -u
 cd "$(dirname "$0")/../.."
 EXTC=${EXTC:-./build/extc}
@@ -508,7 +510,75 @@ criteria_checks() {
         bad "big8 -> 运行输出 [$(timeout 20 "$b8/big8.bin")]"
     fi
 }
+# ---- ⑩ 缓存的键与完整性：相对路径随工作目录、负载摘要 ----
+cache_integrity_checks() {
+    local dir="$tmp/cacheint"
+    mkdir -p "$dir/a" "$dir/b" "$dir/cache"
+    printf 'ABCD' > "$dir/a/data.bin"
+    printf 'ZZZZ' > "$dir/b/data.bin"
+    cat > "$dir/rel.extc" <<'EOF'
+use std::fs
+
+@comptime fn firstByte() -> i64 {
+    var f = fs::openRead("data.bin")!
+    var buf: [4]u8
+    let n = f.readAll(buf[..])!
+    f.close()!
+    return i64(buf[0])
+}
+
+fn main() {
+    println(firstByte())
+}
+EOF
+    local xabs=$EXTC
+    case $xabs in /*) ;; *) xabs=$(pwd)/${xabs#./} ;; esac
+    if ( cd "$dir/a" && EXTC_COMPTIME_CACHE_DIR="$dir/cache" "$xabs" -w --no-line-map -o "$dir/a.c" "$dir/rel.extc" >"$dir/a.log" 2>&1 && "$CC" -std=c11 -fwrapv -O2 -pthread -o "$dir/a.bin" "$dir/a.c" && [ "$("$dir/a.bin")" = 65 ] ); then
+        ok "cwd -> 工作目录 a 读到 65"
+    else
+        bad "cwd -> 工作目录 a 的构建或结果不对：$(cat "$dir/a.log" 2>/dev/null | head -1)"
+    fi
+    if ( cd "$dir/b" && EXTC_COMPTIME_CACHE_DIR="$dir/cache" "$xabs" -w --no-line-map -o "$dir/b.c" "$dir/rel.extc" >"$dir/b.log" 2>&1 && "$CC" -std=c11 -fwrapv -O2 -pthread -o "$dir/b.bin" "$dir/b.c" && [ "$("$dir/b.bin")" = 90 ] ); then
+        ok "cwd -> 工作目录 b 读到 90（没有复用 a 的值）"
+    else
+        bad "cwd -> 工作目录 b 的构建或结果不对：$(cat "$dir/b.log" 2>/dev/null | head -1)"
+    fi
+    local n
+    n=$(ls "$dir/cache"/*.bin 2>/dev/null | wc -l)
+    if [ "$n" = 2 ]; then
+        ok "cwd -> 两个工作目录是两个缓存键"
+    else
+        bad "cwd -> 缓存键 $n 个，应为 2"
+    fi
+    local cdir="$dir/corrupt"
+    mkdir -p "$cdir"
+    if ! EXTC_COMPTIME_CACHE_DIR="$cdir" "$xabs" -w --no-line-map -o "$dir/basic.c" tests/comptime/pos_basic.extc >"$dir/basic.log" 2>&1; then
+        bad "cache-int -> 首次构建失败：$(head -1 "$dir/basic.log")"
+        return
+    fi
+    local f
+    f=$(ls "$cdir"/*.bin 2>/dev/null | head -1)
+    if [ -z "$f" ]; then
+        bad "cache-int -> 首次构建没有写缓存"
+        return
+    fi
+    cp "$f" "$dir/keep.bin"
+    printf '\\xff' | dd of="$f" bs=1 seek=64 conv=notrunc status=none
+    if EXTC_COMPTIME_CACHE_DIR="$cdir" CC=/bin/false "$xabs" -w --no-line-map -o "$dir/bad.c" tests/comptime/pos_basic.extc >"$dir/bad.log" 2>&1; then
+        bad "cache-int -> 负载翻了一个字节仍被当成命中"
+    else
+        ok "cache-int -> 负载摘要不符时重新求值"
+    fi
+    cp "$dir/keep.bin" "$f"
+    if EXTC_COMPTIME_CACHE_DIR="$cdir" CC=/bin/false "$xabs" -w --no-line-map -o "$dir/good.c" tests/comptime/pos_basic.extc >"$dir/good.log" 2>&1; then
+        ok "cache-int -> 摘要恢复后重新命中"
+    else
+        bad "cache-int -> 恢复后的缓存没有命中"
+    fi
+}
+
 criteria_checks
+cache_integrity_checks
 
 echo
 echo "$pass 通过 / $fail 失败"

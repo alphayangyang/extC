@@ -642,14 +642,16 @@ static unsigned char *ctCacheLoad(const char *path, size_t *vn, Arena *arena, Ve
     size_t         fn = 0;
     unsigned char *f = ctReadAll(path, &fn);
     if (!f) return NULL;
-    if (fn < 16 || memcmp(f, "EXTCCAC2", 8) != 0) {
+    if (fn < 48 || memcmp(f, "EXTCCAC3", 8) != 0) {
         free(f);
         return NULL;
     }
-    unsigned int payloadLen = 0, depCount = 0;
+    unsigned int  payloadLen = 0, depCount = 0;
+    unsigned char payloadDigest[32];
     memcpy(&payloadLen, f + 8, 4);
     memcpy(&depCount, f + 12, 4);
-    size_t off = 16;
+    memcpy(payloadDigest, f + 16, 32);
+    size_t off = 48;
     for (unsigned int i = 0; i < depCount; i++) {
         if (off + 4 > fn) goto bad;
         unsigned int pl = 0;
@@ -688,6 +690,12 @@ static unsigned char *ctCacheLoad(const char *path, size_t *vn, Arena *arena, Ve
     }
     if (off + payloadLen != fn) goto bad;
     {
+        unsigned char gotPayload[32];
+        Sha256        ps;
+        sha256Init(&ps);
+        sha256Update(&ps, f + off, payloadLen);
+        sha256Final(&ps, gotPayload);
+        if (memcmp(gotPayload, payloadDigest, 32) != 0) goto bad;
         unsigned char *vals = (unsigned char *)malloc(payloadLen ? payloadLen : 1);
         if (!vals) goto bad;
         memcpy(vals, f + off, payloadLen);
@@ -721,15 +729,23 @@ static void ctCacheStore(const char *dir, const char *path, const unsigned char 
         CtDep *d = *(CtDep **)vecAt(deps, i);
         depBytes += 4 + strlen(d->depPath) + 32 + 8;
     }
-    size_t         total = 16 + depBytes + vn;
+    size_t         total = 48 + depBytes + vn;
     unsigned char *buf = (unsigned char *)malloc(total);
     if (!buf) return;
-    memcpy(buf, "EXTCCAC2", 8);
+    memcpy(buf, "EXTCCAC3", 8);
     unsigned int payloadLen = (unsigned int)vn;
     unsigned int depCount = (unsigned int)deps->len;
     memcpy(buf + 8, &payloadLen, 4);
     memcpy(buf + 12, &depCount, 4);
-    size_t off = 16;
+    {
+        unsigned char pd[32];
+        Sha256        ps;
+        sha256Init(&ps);
+        sha256Update(&ps, vals, vn);
+        sha256Final(&ps, pd);
+        memcpy(buf + 16, pd, 32);
+    }
+    size_t off = 48;
     for (size_t i = 0; i < deps->len; i++) {
         CtDep       *d = *(CtDep **)vecAt(deps, i);
         size_t       pl = strlen(d->depPath);
@@ -788,7 +804,8 @@ static void ctCacheStore(const char *dir, const char *path, const unsigned char 
  * @param want  Number of sites the checker recorded.
  * @return      true when every site has one record that fits the file.
  */
-static bool ctValuesValid(const unsigned char *v, size_t vn, int want) {
+static bool ctValuesValid(const unsigned char *v, size_t vn, int want, const char **why) {
+    if (why) *why = "malformed";
     if (!v || want <= 0 || vn < 8 || memcmp(v, "EXTCCMP1", 8) != 0) return false;
     bool *seen = (bool *)calloc((size_t)want, sizeof *seen);
     if (!seen) return false;
@@ -799,7 +816,12 @@ static bool ctValuesValid(const unsigned char *v, size_t vn, int want) {
         memcpy(&id, v + off, sizeof id);
         memcpy(&n, v + off + 4, sizeof n);
         off += 8;
-        if (off + n > vn || n > EXTC_CT_MAX_RESULT || (int)id >= want || seen[id]) {
+        if (n > EXTC_CT_MAX_RESULT) {
+            if (why) *why = "too-big";
+            ok = false;
+            break;
+        }
+        if (off + n > vn || (int)id >= want || seen[id]) {
             ok = false;
             break;
         }
@@ -1021,11 +1043,22 @@ static bool runComptimePass(Ctx *ctx, Arena *arena, TypeTable *tt, Module *m,
     unsigned char digest[32];
     Sha256        sh;
     sha256Init(&sh);
-    sha256Update(&sh, "extc-comptime-cache-v1", 22);
+    sha256Update(&sh, "extc-comptime-cache-v2", 22);
     sha256Update(&sh, "\0", 1);
     sha256Update(&sh, EXTC_VERSION, strlen(EXTC_VERSION));
     sha256Update(&sh, "\0", 1);
     sha256Update(&sh, ctHostId(), strlen(ctHostId()));
+    sha256Update(&sh, "\0", 1);
+    /* A relative path inside the program is resolved against the directory the compiler
+     * runs in, so one source file can read two different files from two directories. The
+     * key names the directory for the same reason it names the host. */
+    char cwd[4096];
+    if (!getcwd(cwd, sizeof cwd)) {
+        useCache = false;
+    } else {
+        sha256Update(&sh, cwd, strlen(cwd));
+        sha256Update(&sh, "\0", 1);
+    }
     sha256Update(&sh, "\0", 1);
     /* The runner is compiled with the command line's and the modules' own C flags, so a flag
      * that changes arithmetic changes the bytes and belongs in the key. */
@@ -1055,7 +1088,7 @@ static bool runComptimePass(Ctx *ctx, Arena *arena, TypeTable *tt, Module *m,
         vals = ctCacheLoad(cachePath, &vn, arena, &deps);
         /* A cache file is a hint, not a fact: one truncated by a crash or written by an older
          * format is thrown away, and the pass evaluates again. */
-        if (vals && !ctValuesValid(vals, vn, want)) {
+        if (vals && !ctValuesValid(vals, vn, want, NULL)) {
             free(vals);
             vals = NULL;
             vn = 0;
@@ -1147,10 +1180,19 @@ static bool runComptimePass(Ctx *ctx, Arena *arena, TypeTable *tt, Module *m,
                 ok = false;
             }
         }
-        if (ok && !ctValuesValid(vals, vn, want)) {
-            ctxError(ctx, 1, 1, NULL,
-                     "The build-time evaluation did not write a usable value file.");
-            ok = false;
+        if (ok) {
+            const char *vwhy = NULL;
+            if (!ctValuesValid(vals, vn, want, &vwhy)) {
+                if (vwhy && strcmp(vwhy, "too-big") == 0)
+                    ctxError(ctx, 1, 1, NULL,
+                             "One build-time value is larger than %u MiB, the limit for a "
+                             "single value.",
+                             (unsigned)(EXTC_CT_MAX_RESULT >> 20));
+                else
+                    ctxError(ctx, 1, 1, NULL,
+                             "The build-time evaluation did not write a usable value file.");
+                ok = false;
+            }
         }
         if (ok) {
             bool wrote = false;
