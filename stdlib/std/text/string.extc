@@ -992,7 +992,7 @@ fn toF64(b: slice<u8>) -> ?f64 {
     while i < b.len {
       let c: u8 = b[i]
       if c < u8(48) || c > u8(57) { return none }
-      ed = ed * 10 + i64(c - u8(48))
+      ed = ed * 10 + (i64(c) - u8(48))
       if ed > 400 { return none }
       edigits = edigits + 1
       i = i + 1
@@ -1109,7 +1109,7 @@ fn toI64(b: slice<u8>) -> ?i64 {
     var c: u8 = b[i]
     if c < u8(48) || c > u8(57) { return none }
     if acc > u64(1844674407370955161) { return none }   /* acc*10 会超过 u64 */
-    acc = acc * u64(10) + u64(c - u8(48))
+    acc = acc * u64(10) + (u64(c) - u64(48))
     i = i + 1
   }
   var lim: u64 = u64(9223372036854775807)              /* 2^63-1 */

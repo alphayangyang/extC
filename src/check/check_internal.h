@@ -2698,6 +2698,19 @@ int valDepthForStore (Checker *, Expr *);
  */
  void ckWarn  (Checker *c, int line, const char *note, const char *fmt, ...);
 /**
+ * @brief Warn when narrow arithmetic (`+`, `-`, `*`) is widened at a use site.
+ *
+ * extC does not promote narrow integers to `int` the way C does: `x * 8` with `x: i8` is an
+ * `i8` expression that wraps at 8 bits before anything widens it. The two languages agree while
+ * the result stays narrow and disagree the moment it is widened, which is where this fires.
+ *
+ * @param c     Checker.
+ * @param want  Type the use site expects.
+ * @param node  The expression being used.
+ * @param other The other operand of a comparison, or NULL for an assignment / argument / return.
+ */
+void ckWarnNarrowWiden(Checker *c, Type *want, Expr *node, Expr *other);
+/**
  * @brief Resolve a compound assignment's operator and return the type of `target op value`.
  *
  * The statement stays as written and the operation goes through the same arithmetic check `x + y`

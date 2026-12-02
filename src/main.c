@@ -426,6 +426,7 @@ static void usage(const char *argv0) {
         "                   step wants: link flags from <module>.link, no execution)\n"
         "  --check-c        syntax-check the generated C with `$CC -fsyntax-only`\n"
         "  -w               suppress warnings\n"
+        "  -Wno-narrow-arith  do not warn when narrow i8/i16 arithmetic is widened\n"
         "  -I <dir>         add a module search directory (for `use a::b`)\n"
         "  -l <name>        link with `-l<name>` (repeatable; e.g. `-l z`)\n"
         "  -L <dir>         add a library search directory (repeatable)\n"
@@ -790,6 +791,7 @@ int main(int argc, char **argv) {
     const char *outPath = NULL;
     const char *optLevel = NULL;     /* `-O0` .. `-O3`; the default is `-O2` */
     bool        warnOwnedView = false; /* `-Wowned-view`: stage one of the `slice` migration */
+    bool        noNarrowArith = false; /* `-Wno-narrow-arith`: silence the widened-narrow warning */
     bool        noWarn = false;      /* `-w`: recorded here because the Ctx does not
                                       * exist yet */
     bool marchNative = false;        /* `-march=native`, off by default: it trades
@@ -867,6 +869,7 @@ int main(int argc, char **argv) {
         if (strcmp(argv[i], "-march=native") == 0) { marchNative = true; continue; }
         if (strcmp(argv[i], "-w") == 0) { noWarn = true; continue; }
         if (strcmp(argv[i], "-Wowned-view") == 0) { warnOwnedView = true; continue; }
+        if (strcmp(argv[i], "-Wno-narrow-arith") == 0) { noNarrowArith = true; continue; }
         if (strcmp(argv[i], "--dump-tokens") == 0) {
             dumpTokens = true;
         } else if (strcmp(argv[i], "--dump-effects") == 0) {
@@ -1059,6 +1062,7 @@ int main(int argc, char **argv) {
     ctxInit(&ctx, &arena, path, src, srcLen);
     ctx.noWarn = noWarn;
     ctx.warnOwnedView = warnOwnedView;
+    ctx.noNarrowArith = noNarrowArith;
 
     Vec toks;
     vecInit(&toks, &arena, sizeof(Token));

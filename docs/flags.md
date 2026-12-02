@@ -2,7 +2,7 @@
 
 本页由编译器自身的 `--help` 生成（`tools/gen_flags.py`），因此与实现同步：`check.sh` 在本页与 `extc --help` 不一致时会失败。
 
-开关共 30 个：`--build` · `--ccflag` · `--cflags` · `--check-c` · `--check-only` · `--diagnostics-json` · `--dump-effects` · `--dump-tokens` · `--help` · `--libs` · `--no-fuse` · `--no-line-map` · `--pkg-config` · `--run` · `--source-stdin` · `--symbols-json` · `--version` · `-I` · `-L` · `-O0` · `-O2` · `-O3` · `-V` · `-fsyntax-only` · `-h` · `-l` · `-m` · `-march` · `-o` · `-w`
+开关共 31 个：`--build` · `--ccflag` · `--cflags` · `--check-c` · `--check-only` · `--diagnostics-json` · `--dump-effects` · `--dump-tokens` · `--help` · `--libs` · `--no-fuse` · `--no-line-map` · `--pkg-config` · `--run` · `--source-stdin` · `--symbols-json` · `--version` · `-I` · `-L` · `-O0` · `-O2` · `-O3` · `-V` · `-Wno-narrow-arith` · `-fsyntax-only` · `-h` · `-l` · `-m` · `-march` · `-o` · `-w`
 
 ```text
 extC compiler 0.0.1-alpha
@@ -30,6 +30,7 @@ options:
                    step wants: link flags from <module>.link, no execution)
   --check-c        syntax-check the generated C with `$CC -fsyntax-only`
   -w               suppress warnings
+  -Wno-narrow-arith  do not warn when narrow i8/i16 arithmetic is widened
   -I <dir>         add a module search directory (for `use a::b`)
   -l <name>        link with `-l<name>` (repeatable; e.g. `-l z`)
   -L <dir>         add a library search directory (repeatable)

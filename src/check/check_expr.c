@@ -3096,6 +3096,13 @@ static Type *checkExprInner(Checker *c, Expr *e) {
             if (isCmpOp(op)) {
                 if (ttIsError(lt) || ttIsError(rt)) return c->tBool;
 
+                /* `x * 8 == 160` pits an `i8` expression against a value `i8` cannot hold:
+                 * C would compare the value promoted to `int`, so the warning belongs here. */
+                if (ttIsNumeric(lt) && ttIsNumeric(rt)) {
+                    ckWarnNarrowWiden(c, rt, e->u.bin.left, e->u.bin.right);
+                    ckWarnNarrowWiden(c, lt, e->u.bin.right, e->u.bin.left);
+                }
+
                 bool isEqOp = isEqualityOp(op);
 
                 /* `==` / `!=`: builtins compare natively; a struct goes through its
@@ -4101,6 +4108,9 @@ static Type *checkExprInner(Checker *c, Expr *e) {
              * as in C). Everything else -- narrowing, a sign change, float to integer -- is
              * checked. */
             bool lossless = (si && ti && ttCanWiden(src, t)) || (sf && tf) || (si && tf);
+            /* `i64(x * 8)` widens the expression, not the operands: the wrap happened at `i8`
+             * first. The warning names the expression's own width. */
+            if (si && ti && !ttEquals(src, t)) ckWarnNarrowWiden(c, t, e->u.conv.operand, NULL);
             planSetConvCheck(e, !lossless);
             return t;
         }

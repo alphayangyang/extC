@@ -442,6 +442,49 @@ static bool typeLendsView(Type *t) {
 }
 
 /**
+ * @brief Warn when narrow arithmetic is immediately widened at a use site.
+ *
+ * extC has no integer promotion: `x * 8` with `x: i8` is computed as an `i8` and wraps there,
+ * while C computes it in `int` and only the assignment narrows. The two agree when the value
+ * stays narrow, and disagree the moment the wrapped result is used at a wider width -- `var z:
+ * i64 = x * 8` is -96 here and 160 in C. This warning fires at exactly that use.
+ *
+ * The rule stays narrow on purpose, because a warning that fires on ordinary wiring is noise:
+ * only `+`, `-`, and `*` of a `i8`/`i16`/`u8`/`u16` expression that is then widened can
+ * disagree with C; a division cannot wrap past its operand width, a bitwise operator is written
+ * at the width it acts on, and a comparison against a literal that fits the narrow type means
+ * the same thing in both languages. `-w` and `-Wno-narrow-arith` silence it.
+ *
+ * @param c     Checker.
+ * @param want  Type the use site expects.
+ * @param node  The expression being used.
+ * @param other The other operand of a comparison, or NULL for an assignment / argument / return.
+ */
+void ckWarnNarrowWiden(Checker *c, Type *want, Expr *node, Expr *other) {
+    if (!c || !c->ctx || c->ctx->noNarrowArith) return;
+    if (!node || node->kind != EX_BIN || !want) return;
+    Type *nt = node->type;
+    if (!nt || !ttIsInteger(nt) || !ttIsInteger(want)) return;
+    /* Narrow means a width C promotes to `int` before doing the arithmetic. */
+    bool narrow = ttIs(nt, "i8") || ttIs(nt, "i16") || ttIs(nt, "u8") || ttIs(nt, "u16");
+    if (!narrow) return;
+    /* Only an immediate widening use can disagree: if the type stays as it is, both languages
+     * hand the same wrapped value to the next step. */
+    if (ttEquals(nt, want) || !ttCanWiden(nt, want)) return;
+    const char *op = node->u.bin.op;
+    if (!op || (strcmp(op, "+") != 0 && strcmp(op, "-") != 0 && strcmp(op, "*") != 0)) return;
+    /* Two literals are folded; an overflow there is reported as an error. */
+    if (node->u.bin.left->kind == EX_INT && node->u.bin.right->kind == EX_INT) return;
+    /* A comparison against a literal that fits the narrow type means the same thing in both
+     * languages; only a literal outside it shows the difference. */
+    if (other && other->kind == EX_INT && literalFits(other, nt)) return;
+    ckWarn(c, node->line,
+           "write `i64(x) * 8` -- convert an operand, so the arithmetic runs at the wider width",
+           "narrow arithmetic is computed as `%s` and then widened to `%s`, where C"
+           " computes it in `int`", typeStr(c, nt), typeStr(c, want));
+}
+
+/**
  * @brief Check whether a value of type `got` may be assigned where `want` is expected.
  *
  * Only lossless conversions are implicit: widening, non-null reference to nullable reference,
@@ -488,6 +531,10 @@ bool checkAssignable(Checker *c, Type *want, Type *got, Expr *node, const char *
     /* A type parameter is equally unknown at this point; at instantiation the recorded pair pins
      * down the real type, and a mismatch is reported there, naming the instance. */
     if (got && (got->kind == TY_PARAM || mentionsParam(got))) return true;
+
+    /* The assignment / argument / return site is where a narrow arithmetic expression gets
+     * widened; see `ckWarnNarrowWiden`. */
+    ckWarnNarrowWiden(c, want, node, NULL);
 
     /* ---- Boxing: putting a coroutine's frame value where a handle type is expected ----
      * The surface type is only `coroutine<T>`; the representation is the compiler's business.

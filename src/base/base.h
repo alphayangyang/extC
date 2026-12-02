@@ -219,6 +219,7 @@ typedef struct {
     int  warnCount;
     bool noWarn;      /* `-w`: do not print any warning */
     bool warnOwnedView; /* `-Wowned-view`: warn when `new T[n]` is held as a bare view */
+    bool noNarrowArith; /* `-Wno-narrow-arith`: silence the widened-narrow-arithmetic warning */
     Diag diags[EXTC_MAX_DIAGS];   /* recorded in the order they were found */
     int  diagCount;               /* how many slots of `diags` are live */
     bool diagOverflow;            /* a diagnostic was dropped because the cap was reached */
