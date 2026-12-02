@@ -246,12 +246,17 @@ typedef struct {
      * front of the step and `continue` becomes `goto` that label. */
     int         forStepSeq;
     /* Is this function self-recursive, that is, does it reach itself, possibly
-     * through other calls? If so the prologue increments `__extc_rec_depth`,
-     * every exit decrements it, and the recursion guard turns a stack overflow
-     * into a clean error. The answer comes from the call graph computed by
-     * funcCallsItself: that costs compile time, while the two runtime
-     * statements land only in functions that really need a guard. */
+     * through other calls? If so its prologue probes this thread's stack floor, and a program
+     * that recurses anywhere sets `needRecProbe` (see scanRecursionUse) so the floor is
+     * established before the first call. The answer comes from the call graph computed by
+     * funcCallsItself: that costs compile time, while the probe lands only in functions that
+     * really need a guard. */
     bool        isRecursive;
+    /* Does any function of this unit get a stack probe? One is enough to need the floor
+     * machinery, and it must stay out of a unit that never recurses. Decided before the
+     * preamble is written, because the floor helper is a primitive like any other and the
+     * preamble decides whether it is emitted. */
+    bool        needRecProbe;
     /* The `@overwrite` sites of this function (`Stmt*`, in order of
      * appearance). The prologue emits one storage cell per site - a pointer
      * plus a lazily allocated flag - because such a declaration reuses a single

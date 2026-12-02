@@ -18,9 +18,12 @@
  * Emitted once per unit, ahead of every function body, and only when the unit starts a task.
  * @param a         Allocator for the runtime text.
  * @param out       The unit text the runtime is appended to (the preamble, before the bodies).
- * @param needCout  Whether the buffered console output is emitted: a task flushes its own share of
- *                  it before the thread ends, and the prototype has to be in view for that.
+ * @param needCout    Whether the buffered console output is emitted: a task flushes its own share
+ *                    of it before the thread ends, and the prototype has to be in view for that.
+ * @param stackFloor  Whether the unit recurses. A task then records where its own stack ends, so
+ *                    the probe a recursive function emits can tell when that stack is about to run
+ *                    out; without recursion nothing is emitted.
  */
-void threadEmitRuntime(Arena *a, Buf *out, int needCout);
+void threadEmitRuntime(Arena *a, Buf *out, int needCout, int stackFloor);
 
 #endif

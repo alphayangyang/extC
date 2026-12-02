@@ -518,6 +518,35 @@ static void scanConsoleUse(CG *g) {
 }
 
 /**
+ * @brief Decide in advance whether any function of this unit gets a stack probe.
+ *
+ * A probe is emitted in every self-recursive function (see `emitFunc`), but the floor it compares
+ * against is set once, at startup, by a primitive that must not be emitted for a unit without
+ * recursion. This answers that question before the preamble is written. It scans the module rather
+ * than `g->funcs` because the bodies of a generic template are emitted later, once per instance:
+ * a recursive method of a generic struct has no entry in `g->funcs` at this point, and missing it
+ * would leave its instances with a probe and no floor (which is safe -- the probe is skipped when
+ * the floor is zero -- but silently drops the guard for that program).
+ *
+ * @param g  The code generation state; sets `needRecProbe`.
+ * @param m  The module being generated: its free functions and every struct's methods.
+ */
+static void scanRecursionUse(CG *g, Module *m) {
+    for (size_t i = 0; i < m->funcs.len && !g->needRecProbe; i++) {
+        FuncDef *f = *(FuncDef **)vecAt(&m->funcs, i);
+        if (f && f->body && funcCallsItself(g, f)) g->needRecProbe = true;
+    }
+    for (size_t i = 0; i < m->structs.len && !g->needRecProbe; i++) {
+        StructDef *sd = *(StructDef **)vecAt(&m->structs, i);
+        if (!sd) continue;
+        for (size_t k = 0; k < sd->methods.len && !g->needRecProbe; k++) {
+            FuncDef *mf = *(FuncDef **)vecAt(&sd->methods, k);
+            if (mf && mf->body && funcCallsItself(g, mf)) g->needRecProbe = true;
+        }
+    }
+}
+
+/**
  * @brief Filter out, by reachability pruning, the structs, methods and free functions that really get
  *        emitted.
  *
@@ -1053,7 +1082,13 @@ static void emitParallelRuntime(CG *g, Buf *out) {
             "EXTC_UNUSED static void *extc_pool_worker(void *p) {\n"
             "    extc_pool_slot *s = (extc_pool_slot *)p;\n"
             "    int64_t seen = 0, spin;\n"
-            "    extc_pool_inside = 1;\n"
+            "    extc_pool_inside = 1;\n");
+        if (g->needRecProbe)
+            bufPuts(out,
+            "    /* A worker's stack is whatever pthread gave it, which is RLIMIT_STACK by default;\n"
+            "     * a recursive function in this worker probes it like any other thread. */\n"
+            "    extc_stack_floor_rlimit();\n");
+        bufPuts(out,
             "    for (;;) {\n"
             "        int64_t v = __atomic_load_n(&s->seq, __ATOMIC_ACQUIRE);\n"
             "        if (v == seen) {\n"
@@ -1704,7 +1739,7 @@ static void emitLateRuntime(CG *g, Buf *out, Module *m, Arena *arena) {
      * already out, and the runtime names only primitives. This point is after every body, so
      * `needThreads` is settled. */
     if (g->needThreads) {
-        threadEmitRuntime(arena, out, g->needCout ? 1 : 0);
+        threadEmitRuntime(arena, out, g->needCout ? 1 : 0, g->needRecProbe ? 1 : 0);
         bufPuts(out, bufCstr(&g->thrDefs));
     }
     /* The channel runtime goes after the task one: a channel is a handle a task carries, so a
@@ -2028,6 +2063,9 @@ bool generateC(Ctx *ctx, Arena *arena, TypeTable *tt, Module *m, bool lineMap, B
      * `atexit(extc_cout_flush)` from it, and without it a program that exits or traps halfway loses the
      * bytes in the buffer. */
     scanConsoleUse(&g);
+    /* The stack probe needs the floor machinery in the unit, and main has to establish it before
+     * the first recursive call; both are emitted only when some function really recurses. */
+    scanRecursionUse(&g, m);
     rcPlanDecide(&g, m);
     /* The event tier (the automatic half of `EXTC_RC_SWEEPFREE`): the whole unit is proved "acyclic and
      * references live only in counted slots" => every unreachable object is eventually freed on the spot

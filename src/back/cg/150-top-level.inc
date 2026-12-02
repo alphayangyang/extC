@@ -884,16 +884,22 @@ static void genFuncInner(CG *g, FuncDef *f) {
     /* Registered after the flush, so atexit's LIFO order runs the hooks first and the flush still
      * gets the last word on anything they printed. */
     if (isMain && g->needGlobalDrops && !g->needModuleTramp) cgLine(g, "atexit(extc_drop_globals);");
-    /* Only a self-recursive function needs the depth guard; see
-     * funcCallsItself. Entering increments, every exit decrements, and
-     * `extc_rec_enter` traps with a position once the limit is passed.
+    /* A program that recurses probes the stack from its recursive functions; the floor those
+     * probes compare against is set here, at the first line of the program's own code. A program
+     * with no recursion has no probe and emits nothing (and the whole primitive stays out of the
+     * product). */
+    if (isMain && g->needRecProbe && !g->needModuleTramp) cgLine(g, "extc_stack_floor_rlimit();");
+    /* Only a self-recursive function needs the probe; see funcCallsItself. A depth counter would
+     * have to pick a frame count, which is wrong for a fat frame and for a small stack; the probe
+     * compares this frame with the thread's real floor instead, so it traps at the overflow itself.
      *
      * The position reported is the line of the function declaration. The line of
      * the call site is what a user would rather see, but recursion comes back
      * around, so pointing at the declaration is the most readable choice. */
     g->isRecursive = funcCallsItself(g, f);
     if (g->isRecursive)
-        cgLine(g, "extc_rec_enter(\"%s\", %d);", g->path, f->line);
+        cgLine(g, "{ if (__extc_stack_floor && (uintptr_t)__builtin_frame_address(0) < __extc_stack_floor) extc_trapMsg(\"%s\", %d, \"recursion too deep (unbounded recursion?)\"); }",
+               g->path, f->line);
     /* The owning depth of the thread-local arena (see `rcOwnKind`): a whole worker call chain
      * shares `extc_tls_arena`, and the entry frame reads 0 => it owns that region (its caller is
      * only the C runtime, so the static root table is the complete seed), while an inner frame only
@@ -970,12 +976,8 @@ static void genFuncInner(CG *g, FuncDef *f) {
     }
     g->curFuncName = savedFuncName;
     g->curFunc = savedFuncDef;
-    /* Falling off the end of the body is an exit too, so the depth is
-     * decremented here as well; otherwise the depth would only grow and a
-     * legitimate program would be reported as a stack overflow. A function with
-     * `noArena` has no epilogue below, so it must return on its own here, or the
-     * trailing return would never be reached and the counter would never come
-     * down. */
+    /* Falling off the end of the body is an exit too. A function that recurses needs nothing
+     * extra here: the probe runs at the entrance, so the epilogue has no bookkeeping to undo. */
     bool fallsOff = !(f->body && f->body->kind == ST_BLOCK && f->body->u.block.stmts.len > 0
                       && stmtIsDefiniteReturn(*(Stmt **)vecAt(&f->body->u.block.stmts,
                                                               f->body->u.block.stmts.len - 1)));
@@ -986,18 +988,8 @@ static void genFuncInner(CG *g, FuncDef *f) {
         genReturnDrops(g);
         genParamDrops(g, f);
     }
-    if (g->isRecursive) {
-        cgRecLeave(g);
-        /* This return is emitted only when the body can fall off its end. When
-         * the last statement already returns, it is unreachable, and in a
-         * function with `noArena` it would name `__extc_ret_v`, which is not
-         * declared there, so gcc reported an error; in every other case it is
-         * dead code and is left out. */
-        if (fallsOff && g->noArena && retVoid) cgLine(g, "return;");
-        /* When a non-void `noArena` function falls off the end, `__extc_ret_v` does not exist there: the
-         * `extc_trapMsg` below (noreturn) closes the function instead -- do not invent a
-         * `return __extc_ret_v;`. */
-    }
+    /* A non-void `noArena` function that falls off the end has no `__extc_ret_v`: the trap below
+     * (`noreturn`) closes the function instead -- do not invent a `return __extc_ret_v;`. */
     /* A body that runs off its end must not fall through: a non-void one would return whatever
      * the register happened to hold, or -- with an arena -- the return slot that no return
      * statement ever wrote. clang reports that as `-Wreturn-type`, and one shape it cannot see

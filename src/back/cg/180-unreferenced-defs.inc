@@ -1702,12 +1702,37 @@ static const PrimPiece PRIM_BLOCK[] = {
      * it cannot keep one alive through the mention count. */
     { PRIM_FUNC, "extc_refAssert", "/* `!` on a nullable reference: the signature is checked at runtime, and a wrong\n * one traps with a source position. The pointer is returned, so the operand is\n * evaluated once. An `@unchecked` body never calls this at all. */\nstatic inline void *extc_refAssert(void *p, const char *file, int line) {\n    if (!p) extc_trapMsg(file, line, \"the nullable reference was asserted non-null but is null\");\n    return p;\n}" },
     { PRIM_FUNC, "extc_tagAssert", "/* `!` on an `option` / `result`: the tag is asserted before the payload is read,\n * so a `none` / failed arm traps with a position instead of handing back a zero\n * value. The tag is returned, so the operand is evaluated once. */\nstatic inline int extc_tagAssert(int tag, int want, const char *file, int line) {\n    if (tag != want) extc_trapMsg(file, line, \"the variant was asserted to hold a value but is none or failure\");\n    return tag;\n}" },
-    { PRIM_SCAFFOLD, NULL, "\n#ifndef EXTC_REC_LIMIT\n" },
-    { PRIM_MACRO, NULL, "#define EXTC_REC_LIMIT 100000\n" },
+    /* How close to the end of its stack a recursive function may get. The probe a recursive
+     * function emits compares its own frame against this thread's floor; the margin is what the
+     * trap path itself needs (the fprintf chain plus the handler), so it has to stay larger than a
+     * frame plus that chain. */
+    { PRIM_SCAFFOLD, NULL, "\n#ifndef EXTC_STACK_MARGIN\n" },
+    { PRIM_MACRO, NULL, "#define EXTC_STACK_MARGIN (64 * 1024)\n" },
     { PRIM_SCAFFOLD, NULL, "#endif\n" },
-    /* Thread-local: a task recurses on its own stack, so the depth of one thread says nothing about\n     * another, and a shared counter would let two well-behaved threads trap as if one of them were\n     * the runaway. */
-    { PRIM_VAR, "__extc_rec_depth", "static _Thread_local int64_t __extc_rec_depth = 0;\n" },
-    { PRIM_FUNC, "extc_rec_enter", "static inline void extc_rec_enter(const char *f, int l) {\n    if (++__extc_rec_depth > EXTC_REC_LIMIT)\n        extc_trapMsg(f, l, \"recursion too deep (unbounded recursion?)\");\n}" },
+    /* Where this thread's stack ends, as an address. A depth counter can only guess: it has to pick
+     * a number of frames without knowing the frame size or the stack size, so it fires too late on a
+     * fat frame and too early on a thin one. This measures the thing that actually overflows.
+     * The address is a **frame** address, never a local's: ASan's "use after return" fake stack
+     * moves address-taken locals into a region of its own, so a local's address would be compared
+     * against the real stack's floor and never trip -- the guard would be silently off in every
+     * sanitizer build. `__builtin_frame_address(0)` is the real stack on GCC and on Clang.
+     * Thread-local because every thread owns its stack, and zero means "this thread's stack is
+     * unknown" -- the probe then does nothing (a thread this program did not start, for instance a C
+     * thread that calls an exported function). */
+    { PRIM_VAR, "__extc_stack_floor", "static _Thread_local uintptr_t __extc_stack_floor = 0;\n" },
+    /* The two ways a floor is set, and why "entry frame minus the size we asked for" is not one of
+     * them. The rlimit one is for a thread whose stack the C runtime sized (main and the par
+     * workers: the default is RLIMIT_STACK). The other is for a thread whose stack this program
+     * asked pthread for (spawn), and there the arithmetic is wrong: the static TLS block sits at
+     * the top of the very same stack, and this program's console buffer alone is 256 KB of it, so
+     * the estimate lands *below* the mapping. The probe then compares a real frame against an
+     * address that can never be reached, never fires, and a task that recurse too far still dies
+     * of SIGSEGV -- measured at 1463 frames with 266 KB of TLS. Asking pthread for the mapping is
+     * the only way to learn where the usable end really is. The includes live inside these
+     * definitions rather than in the preamble, so a program without recursion keeps the product it
+     * had. */
+    { PRIM_FUNC, "extc_stack_floor_rlimit", "#include <sys/resource.h>\nstatic void extc_stack_floor_rlimit(void) {\n    struct rlimit rl;\n    if (getrlimit(RLIMIT_STACK, &rl) != 0 || rl.rlim_cur == RLIM_INFINITY) return;\n    if ((int64_t)rl.rlim_cur <= (EXTC_STACK_MARGIN)) return;\n    __extc_stack_floor = (uintptr_t)__builtin_frame_address(0) - ((uintptr_t)rl.rlim_cur - (uintptr_t)(EXTC_STACK_MARGIN));\n}" },
+    { PRIM_FUNC, "extc_stack_floor_here", "\n#include <pthread.h>\nextern int pthread_getattr_np(pthread_t, pthread_attr_t *);\nextern int pthread_attr_getstack(const pthread_attr_t *, void **, size_t *);\nstatic void extc_stack_floor_here(void) {\n    pthread_attr_t at;\n    void *base = NULL;\n    size_t size = 0;\n    if (pthread_getattr_np(pthread_self(), &at) != 0) return;\n    if (pthread_attr_getstack(&at, &base, &size) == 0 && base != NULL && size > (size_t)(EXTC_STACK_MARGIN))\n        __extc_stack_floor = (uintptr_t)base + (uintptr_t)(EXTC_STACK_MARGIN);\n    (void)pthread_attr_destroy(&at);\n}" },
     { PRIM_SCAFFOLD, NULL, "\n" },
     { PRIM_FUNC, "extc_divI", "static inline int64_t extc_divI(int64_t a, int64_t b, const char *f, int l) {\n    if (b == 0) extc_trapMsg(f, l, \"division by zero\");\n    if (a == INT64_MIN && b == -1) extc_trapMsg(f, l, \"integer overflow in division\");\n    return a / b;\n}" },
     { PRIM_SCAFFOLD, NULL, "\n" },
@@ -1810,8 +1835,8 @@ static void primEmit(CG *g) {
  * @brief Count how many times a name occurs in one piece of scaffolding text.
  *
  * A guard line (`#ifndef X` / `#ifdef X`) only asks whether a macro is defined, which is not a use, so
- * those lines are skipped whole when `skipGuards` is true: `#ifndef EXTC_REC_LIMIT` must not keep the
- * macro alive.
+ * those lines are skipped whole when `skipGuards` is true: `#ifndef EXTC_STACK_MARGIN` must not keep
+ * the macro alive.
  *
  * @param g           The code generation state, passed through to `countMentionsIn`.
  * @param text        One piece of scaffolding text.

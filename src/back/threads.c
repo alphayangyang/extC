@@ -32,9 +32,12 @@
  *
  * @param a        Allocator for the text.
  * @param out      The unit text (the preamble: ahead of every body).
- * @param needCout Whether a task flushes the buffered console output before its thread ends.
+ * @param needCout   Whether a task flushes the buffered console output before its thread ends.
+ * @param stackFloor Whether the unit recurses: a task then records where its own stack ends, so
+ *                   the probe emitted in a recursive function can tell when that stack is about
+ *                   to run out.
  */
-void threadEmitRuntime(Arena *a, Buf *out, int needCout) {
+void threadEmitRuntime(Arena *a, Buf *out, int needCout, int stackFloor) {
     (void)a;
     bufPuts(out,
         "/* ---- tasks: nursery { } and spawn f(..) [thread] ----\n"
@@ -128,7 +131,15 @@ void threadEmitRuntime(Arena *a, Buf *out, int needCout) {
         "    ExtcThread *savedSelf = extc_thrSelf;\n"
         "    void (*savedDie)(void) = extc_thrDie;\n"
         "    extc_thrSelf = t;\n"
-        "    extc_arena_init(&t->arena);\n"
+        "    extc_arena_init(&t->arena);\n");
+    if (stackFloor)
+        bufPuts(out,
+        "    /* A task runs on the stack this program asked pthread for, but the static TLS block sits\n"
+        "     * at the top of that same stack, so the usable end has to be asked for rather than\n"
+        "     * computed from the size: see extc_stack_floor_here. An inline task borrowed its\n"
+        "     * caller's stack, and the caller's floor stays in place for it. */\n"
+        "    if (!t->inlined) extc_stack_floor_here();\n");
+    bufPuts(out,
         "    if (setjmp(t->jb) == 0) {\n"
         "        extc_thrDie = extc_thrDieTask;\n"
         "        t->fn(t->arg);\n"

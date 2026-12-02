@@ -76,23 +76,6 @@ static const char *genTryFail(CG *g, TryInfo *ti) {
                        ti->tmp, ti->failVar);
 }
 
-/**
- * @brief Decrement the recursion depth counter on one exit path.
- *
- * The decrement must come after the return value is computed and never before it: decrementing
- * first turns `return spin(n)` into `--depth; return spin(n);`, so every tail-call frame resets
- * the counter and the guard never fires (at -O0 gcc folds that shape into a tail call and the
- * program exits at once with no output).
- *
- * A `return` is not the only exit: the implicit return at the end of the body is one too, so the
- * depth is also decremented where the body ends; an explicit return that already decremented
- * through cgReturn does not decrement a second time.
- *
- * @param g  The generator state; nothing is emitted when the function is not self-recursive.
- */
-static void cgRecLeave(CG *g) {
-    if (g->isRecursive) cgLine(g, "--__extc_rec_depth;");
-}
 
 /** @brief Run the `@drop` hooks of every local still in scope (see the definition). */
 static void genReturnDrops(CG *g);
@@ -114,8 +97,8 @@ static void genParamDrops(CG *g, FuncDef *f);
  * @brief Return a value from the current function.
  *
  * Every exit funnels into one epilogue instead of repeating the arena release sequence at each
- * return: the value is stored into `__extc_ret_v`, the recursion depth is decremented, and control
- * jumps to `__extc_ret`, where that release sequence appears once.
+ * return: the value is stored into `__extc_ret_v` and control jumps to `__extc_ret`, where that
+ * release sequence appears once.
  *
  * The value is computed before the arenas are released, slightly more conservative than
  * "release, then evaluate".
@@ -143,7 +126,6 @@ static void cgReturn(CG *g, const char *val) {
             genReturnDrops(g);
             genParamDrops(g, cur);
             cgTaskRootPopsForReturn(g);
-            if (g->isRecursive) cgLine(g, "--__extc_rec_depth;");
             cgLine(g, "return __r;");
             g->indent--;
             cgLine(g, "}");
@@ -152,16 +134,8 @@ static void cgReturn(CG *g, const char *val) {
         genReturnDrops(g);
         genParamDrops(g, cur);
         cgTaskRootPopsForReturn(g);
-        if (g->isRecursive) {
-            /* The return type need not be scalar: a self-recursive function may return `option<T>` or a
-             * struct. The temporary is therefore declared with the real return type and **no cast**
-             * is added (C does not allow a cast to a struct type, and a scalar assignment converts
-             * implicitly anyway). */
-            if (val) cgLine(g, "{ %s __r = %s; --__extc_rec_depth; return __r; }",
-                            cType(g, g->curFunc->ret), val);
-            else     cgLine(g, "{ --__extc_rec_depth; return; }");
-        } else if (val) cgLine(g, "return %s;", val);
-        else            cgLine(g, "return;");
+        if (val) cgLine(g, "return %s;", val);
+        else     cgLine(g, "return;");
         return;
     }
     if (val) cgLine(g, "__extc_ret_v = %s;", val);
@@ -169,7 +143,6 @@ static void cgReturn(CG *g, const char *val) {
      * hands it back on the way out, innermost block first. */
     genReturnDrops(g);
     cgTaskRootPopsForReturn(g);
-    cgRecLeave(g);
     cgLine(g, "goto __extc_ret;");
 }
 

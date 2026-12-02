@@ -190,6 +190,10 @@ static void emitModuleTramp(CG *g) {
     cgLine(g, "}");
     cgLine(g, "");
     cgLine(g, "int main(int argc, char **argv) {");
+    /* The dispatcher is the program's real entry, so this is where a probing unit learns where the
+     * main thread's stack ends (see `emitFunc`: a recursive function is emitted only when some
+     * function recurses, and then every entry path has to set the floor). */
+    if (g->needRecProbe) cgLine(g, "    extc_stack_floor_rlimit();");
     cgLine(g, "    if (argc > 1 && (strcmp(argv[1], \"--help\") == 0 || strcmp(argv[1], \"-h\") == 0)) {");
     cgLine(g, "        extc_module_usage(argv[0]);");
     cgLine(g, "        return 0;");

@@ -535,6 +535,10 @@ typedef struct Checker {
      * keeps that answer even when re-deriving it from the argument's records would answer higher. */
     Vec        borrowSettled;  /* BorrowSettled* */
     Vec        lendRestore;    /* CkLend*: values lent to the nursery being checked (R3) */
+    /* Functions the `par` / `spawn` safety walk is currently inside. A recursive target re-enters
+     * a body that is already being checked; the property under test is the same one, so the walk
+     * answers "safe" there instead of refusing at the depth cap. */
+    Vec        parChain;       /* FuncDef* */
     /* Memo table of the borrow-depth walk. Keyed by (expression, hop count, phase) and
      * reset by bumping `bmemoGen`: the walk is pure within one top-level query, so the
      * entries do not have to be cleared. Grows by doubling and is never shrunk. */

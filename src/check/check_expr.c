@@ -354,9 +354,11 @@ static bool parQHas(ParQ *q, const char *n) {
  *
  * Rules: the body touches only its own parameters and locals (a module-level `var` is neither, so it
  * falls in the rejected class without any separate global analysis); a call may only target an extern
- * signed `Thread=0`, or another top-level function that passes this same gate. The recursion is
- * depth-limited, and past the limit it answers "unsafe" (the conservative direction). On success every
- * function on the chain is marked as having a thread-local arena.
+ * signed `Thread=0`, or another top-level function that passes this same gate. Re-entering a function
+ * that is already on this walk is a cycle, and a cycle answers "safe": its body is being checked right
+ * now under this same rule, so refusing there would make every recursive target unusable. What remains
+ * is depth-limited, and past the limit the answer is "unsafe" (the conservative direction). On success
+ * every function on the chain is marked as having a thread-local arena.
  *
  * @param c      Checker; allocates the name table.
  * @param f      Function being checked; a body-less function (extern/builtin) passes directly.
@@ -366,8 +368,12 @@ static bool parQHas(ParQ *q, const char *n) {
  */
 static const char *parBodyProblemEx(Checker *c, FuncDef *f, int depth, bool markTls) {
     ParQ q;
-    if (depth > PAR_DEPTH_LIMIT) return "the call chain is too deep to check (conservative refusal)";
+    const char *why;
     if (!f->body) return NULL;                       /* extern/builtin: governed by the rules at the call site */
+    if (!c->parChain.arena) vecInit(&c->parChain, c->arena, sizeof(FuncDef *));
+    for (size_t i = 0; i < c->parChain.len; i++)
+        if (*(FuncDef **)vecAt(&c->parChain, i) == f) return NULL;  /* cycle: the same body is being checked right now */
+    if (depth > PAR_DEPTH_LIMIT) return "the call chain is too deep to check (conservative refusal)";
     vecInit(&q.names, c->arena, sizeof(const char *));
     q.why = NULL; q.depth = depth; q.c = c; q.markTls = markTls;
     {
@@ -376,11 +382,13 @@ static const char *parBodyProblemEx(Checker *c, FuncDef *f, int depth, bool mark
     }
     for (size_t i = 0; i < f->params.len; i++)
         *(const char **)vecPush(&q.names) = (*(Param **)vecAt(&f->params, i))->name;
+    *(FuncDef **)vecPush(&c->parChain) = f;
     {
         AstVisit v = { parBodyExpr, parBodyStmt, &q };
-        if (!astWalkStmtChildren(f->body, &v))
-            return q.why ? q.why : "an unsupported construct";
+        why = astWalkStmtChildren(f->body, &v) ? NULL : (q.why ? q.why : "an unsupported construct");
     }
+    c->parChain.len--;                   /* the walk is over: f may appear again in a sibling chain */
+    if (why) return why;
     if (markTls)
         planSetParTlsArena(f, true);    /* every function on this chain: `new` goes to the thread-local arena */
     return NULL;
