@@ -17,23 +17,24 @@ claiming that a gate or a tier got cheaper. Per-item times: `./check.sh --list` 
 | Clock | Command | Budget | Must catch |
 |---|---|---|---|
 | edit loop | `make -j"$(nproc)"` + `./check.sh smoke` | ≈21 s | build errors, warnings, crashes and wrong verdicts on the high-signal smoke set |
-| commit | `./check.sh` (default = `precommit`) | ≈2.5 min | everything a commit can break, except minute-scale deep dives and frozen snapshots — including data races in the thread runtime (`gate-tsan`) |
+| commit | `./check.sh` (default = `precommit`) | ≈2.5 min | everything a commit can break, except minute-scale deep dives and frozen snapshots — including data races in the thread runtime (`gate-tsan`) and the generated-C prologue in a non-GNU dialect (`gate-prologue`) |
 | push | `./check.sh nobench` | ≈2.5 min | the same, plus the corpus perturbation run |
 | daily / weekly | `./check.sh nightly` | ≈4.5 min | the whole-suite assert run, `lvl-witness`, the reclaim ledger |
 | release / codegen | `./check.sh all`, `./check.sh ratchet` | 15+ min | ASan/UBSan corpus, benchmarks, frozen-artifact drift |
 
 Measured 2026-11-30, after the tier split; the `precommit` row re-measured 2026-12-01 with the
-thread suite and `gate-tsan` added:
+thread suite and `gate-tsan` added, and the four lower rows re-measured 2026-12-02 with
+`gate-prologue` added:
 
 | Command | Wall | Result |
 |---|---|---|
 | `./check.sh smoke` | 21 s | 16 pass / 0 fail |
 | `./tests/run.sh` | 108 s | 380 / 0 |
 | `./tests/run.sh` with `EXTC_DBG=1` | 108 s | 380 / 0, no `[assert]`/`[fallback]` hit |
-| `./check.sh` (precommit) | 168 s | 161 pass / 2 skip / 0 fail, 163 items |
-| `./check.sh ci` | 113 s | 98 / 0 |
-| `./check.sh nobench` | 157 s | 160 pass / 2 skip / 0 fail |
-| `./check.sh nightly` | 255 s | 163 pass / 2 skip / 0 fail |
+| `./check.sh` (precommit) | 150 s | 164 pass / 2 skip / 0 fail, 166 items |
+| `./check.sh ci` | 117 s | 100 / 0 |
+| `./check.sh nobench` | 154 s | 165 pass / 2 skip / 0 fail, 167 items |
+| `./check.sh nightly` | 254 s | 168 pass / 2 skip / 0 fail, 170 items |
 | `./check.sh all` | ≥853 s lower bound | full corpus + benchmarks |
 | `make status` | ≈155 s | precommit once, then the last-green timestamp |
 
@@ -75,13 +76,21 @@ The gate set is **frozen until the next minor release (0.0.2)**: no new gate, no
 meta-gate, unless it replaces one. The bandwidth goes back to the language, the standard library and
 the paper.
 
-One exception is recorded: `gate-tsan` (2026-12-01), added as milestone M6 of the approved
+Two exceptions are recorded. `gate-tsan` (2026-12-01) was added as milestone M6 of the approved
 concurrency plan. It runs the runnable `tests/threads` fixtures under ThreadSanitizer and requires
 zero reports; it costs 0.8 s, owns an injection self-test (a hand-written racing program must be
 reported, so a toolchain that silently stops instrumenting turns the gate red instead of green), and
 is wired into `precommit`, `nobench` and `nightly`. It is deliberately not in `ci`: TSan aborts with
 `unexpected memory mapping` on containers with high ASLR entropy, which is the runner's property,
 not the code's.
+
+`gate-prologue` (2026-12-02) came out of the tcc build-speed survey: the generated prologue defined
+`EXTC_INLINE` / `EXTC_UNUSED` / `EXTC_MALLOC` / `EXTC_NOINLINE` only inside
+`#if defined(__GNUC__) || defined(__clang__)`, so `EXTC_UNUSED static ...` in the coroutine, par and
+plate text was fatal to any other C compiler (`';' expected (got "static")`). It preprocesses a few
+generated files in two dialects (`-U__GNUC__ -U__clang__` selects the non-GNU branch), requires zero
+leftover `EXTC_` identifiers, owns an injection self-test (delete the `#else` definition, require
+red), costs 0.2 s, and is wired into `ci`, `precommit`, `nobench` and `nightly`.
 
 ## Audit
 
