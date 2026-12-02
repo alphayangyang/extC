@@ -1752,6 +1752,12 @@ static void emitLateRuntime(CG *g, Buf *out, Module *m, Arena *arena) {
     if (g->needPool && !g->poolDone) placesEmitRuntime(arena, out);
     if (g->needHttpFile) fileLayerEmitRuntime(arena, out);
     if (g->needDns) dnsEmitRuntime(arena, out);
+    /* The platform shims: the C body behind each `extern!("extc-runtime")` declaration in a
+     * privilege-layer module. Same point in the order as the file layer, same reason: the bodies
+     * are plain text and name only primitives. */
+    if (g->needOsEnv) osEnvEmitRuntime(out);
+    if (g->needOsWait) osWaitEmitRuntime(out);
+    if (g->needOsSigpipe) osSigpipeEmitRuntime(out);
     /* The byte-search runtime, for a program that declares `extern!("extc-mem")`. Its trigger
      * also decided the `_GNU_SOURCE` preamble above; here only the bodies are appended. */
     if (g->needMemFind) memfindEmitRuntime(arena, out);

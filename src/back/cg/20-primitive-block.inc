@@ -195,6 +195,9 @@ typedef struct {
     bool           needCoroHandle;
     bool           needHttpFile;      /* the file-layer shim (open/fstat/sendfile/HTTP date) has been declared */
     bool           needDns;           /* `extc_dns_lookup` has been declared (synchronous getaddrinfo) */
+    bool           needOsEnv;         /* `extc_os_envGet` has been declared (`std::env`) */
+    bool           needOsWait;        /* `extc_os_waitReadable` has been declared (`std::io`/`std::tui`/`std::proc`) */
+    bool           needOsSigpipe;     /* `extc_os_sigpipe` has been declared (`std::proc`) */
     bool           needDomain;       /* the program starts a task (`ext` inside a domain block) */
     bool           coroDefPrinted;
     bool           coroDeclsDone;

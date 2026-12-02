@@ -41,3 +41,37 @@ extern!("libc") fn getpid() -> i32
  * `std::proc::pin` hands over. POSIX; on Linux this is `sched_setaffinity`. */
 extern!("libc") fn sched_setaffinity(pid: i32, cpusetsize: i64, mask: ref u8) -> i32
     effects Addr=0 Cont=0
+
+/* Create a pipe: `fds[0]` is the read end and `fds[1]` the write end. Returns 0 or -1. */
+extern!("libc") fn pipe(fds: mut ref i32) -> i32
+    effects Addr=0 Cont=0
+
+/* Duplicate `oldfd` onto `newfd` (closing `newfd` first). Returns the new descriptor, or -1. */
+extern!("libc") fn dup2(oldfd: i32, newfd: i32) -> i32
+    effects Addr=0 Cont=0
+
+/* Replace this process with the program at `path`. `path` and every `argv` entry must be
+ * NUL-terminated, and the slot after the last argument must be NULL. Only returns on
+ * failure (-1); a successful `execv` never comes back. */
+extern!("libc") fn execv(path: ref u8, argv: ref ?ref u8) -> i32
+    effects Addr=0 Cont=0
+
+/* Send `sig` to `pid` (0 = this process, -1 = every process we may signal). */
+extern!("libc") fn kill(pid: i32, sig: i32) -> i32
+    effects Addr=0 Cont=0
+
+/* SIGPIPE policy. `ignore=1` turns a write to a dead pipe into an EPIPE return instead of
+ * a dead process; `ignore=0` restores the default. A runtime shim because `signal` takes a
+ * pointer to a function type extC cannot spell, and because `<signal.h>` cannot be included:
+ * it pulls `<unistd.h>` in, whose `read`/`write`/`execv` prototypes conflict with the
+ * types this layer spells. The signal number therefore arrives from here. */
+extern!("extc-runtime") fn extc_os_sigpipe(sig: i32, ignore: i32) -> void
+    effects Addr=0 Cont=0
+
+/* `waitpid` options and the signals this layer names. Signal numbers are the platform's:
+ * POSIX leaves the values to the implementation, and every Unix extC targets (Linux, the
+ * BSD family, macOS) numbers them as here. */
+const WNOHANG: i32 = 1
+const SIGPIPE: i32 = 13
+const SIGTERM: i32 = 15
+const SIGKILL: i32 = 9

@@ -168,6 +168,22 @@ fn readKey(fd: i32) -> key {
     return key.rune(u8(b))
 }
 
+/* 在 `timeoutMs` 毫秒内等一个按键：等到了就解码并返回 `some(k)`，没等到返回 `none`。
+ * `timeoutMs` 0 是「只看一眼」，负数是一直等（此时与 `readKey` 同语义）。
+ *
+ * 与 `readKey` 的区别只有一个：**它不改 fd 的模式**，先用 `poll(2)` 问一句「可读了吗」，
+ * 可读才走同一条解码路径。事件的等待时间落在 poll 上，而不是把 fd 切成非阻塞再猜。
+ * 终端已经关掉（read 返回 0）也读作 `none`：调用方分不清「没按键」和「没有终端了」，
+ * 但一个 TUI 在这两种情况下都该退出。 */
+fn pollKey(fd: i32, timeoutMs: i32) -> ?key {
+    if !io::waitReadable(fd, timeoutMs) { return none }
+    var k: key = readKey(fd)
+    match k {
+        none => { return none }
+        _ => { return some(k) }
+    }
+}
+
 /* ESC 之后：非阻塞地收后续字节，再按 CSI（`ESC [`）/ SS3（`ESC O`）解码。 */
 @private
 fn readEscape(fd: i32) -> key {
@@ -306,6 +322,10 @@ struct screen {
 
     /* 读一个按键（与下面的自由函数 `readKey` 是同一份实现）。 */
     fn nextKey(self: ref screen) -> key { return readKey(self.fd) }
+
+    /* 在 `timeoutMs` 毫秒内等一个按键，没等到返回 `none`（同一件事的自由函数版本叫
+     * `pollKey`）。一帧里「该画的画完，剩下时间等一个键」用这个，别用阻塞的 `nextKey`。 */
+    fn pollKey(self: ref screen, timeoutMs: i32) -> ?key { return pollKey(self.fd, timeoutMs) }
 
     @private
     fn enterAlt(self: ref screen) { io::writeBytes("\x1b[?1049h") }

@@ -189,6 +189,15 @@ fn readSome(fd: i32, buf: mut slice<u8>) -> i64 {
     return sysio::read(fd, buf.data, buf.len)
 }
 
+/* Would a read on `fd` return without blocking?
+ *
+ * `timeoutMs < 0` waits forever and `0` polls once. This is **readiness**, not data: a
+ * `true` answer still needs a `read` (which may return 0 at EOF). A hang-up counts as
+ * ready, so an ended pipe is reported here rather than hidden behind a blocking read. */
+fn waitReadable(fd: i32, timeoutMs: i32) -> bool {
+    return sysio::extc_os_waitReadable(fd, timeoutMs) != i32(0)
+}
+
 /* ================================================================ reader */
 
 @noCopy

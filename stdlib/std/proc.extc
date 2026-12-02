@@ -3,7 +3,11 @@
  * A thin layer over `std::sys::proc` so user code never writes `std::sys::*` itself
  *.
  */
+use std::io
 use std::sys::proc as sysproc
+use std::sys::io as sysio
+use std::sys::time as extctime
+use std::text::string
 
 /* End the program with this status now. `0` means success and anything else means
  * failure, exactly as C's `exit` and the shell see it.
@@ -55,4 +59,288 @@ fn pin(cpu: i64) -> i32 {
         mask[byte] = u8(i32(mask[byte]) | (i32(1) << i32(bit)))
     }
     return sysproc::sched_setaffinity(i32(0), 8, mask.data)
+}
+/* ---------------------------------------------------------------- Child：一条管道后面的程序
+ *
+ * `child::spawn` 是 fork + 两条 pipe + dup2 + execv，在这里写一次，用户代码就再也不用写 libc
+ * 原型（`extern!` 只住 `std::sys::` 层）。三件事值得先看清楚：
+ *
+ * 1. **没有 PATH 查找**：`execv` 收的是路径。要按名字找程序，先在 `std::env::getenv("PATH")`
+ *    上自己找 —— 少一个答案（决定 5）。
+ * 2. **`cmd` 和每个 `args` 条目必须以 NUL 结尾**。字面量和 `main(args)` 拿到的都满足；
+ *    运行时拼出来的 `slice` 不保证。
+ * 3. **SIGPIPE 是进程级策略**：父进程在这一层忽略它（写死掉的子进程得到 -1，而不是自己死），
+ *    子进程在 `execv` 之前恢复默认（不能把父进程的选择带进别人的程序）。这会影响整个进程，
+ *    文档说在这里，是因为它是这个 API 的一部分。
+ *
+ * 行读取是**缓冲**的：`chunk` 从子进程读一块，`line` 是还没凑成完整行的字节。
+ * `readLineTimeout` 的 `none` 意思是“到现在还没有一整行”而不是“没有更多数据”；
+ * 分清这两件事用 `eof()`。
+ *
+ * **关句柄是程序的事**（决定 79，与 `std::fs` 同一条规矩）：`wait()` 会关，`close()` 手动关。
+ * 一个既不 close 也不 wait 的 `child` 在离开作用域时是编译期错误（“opened and never closed”，
+ * 认的是这个类型上的 `close` 方法）。
+ */
+
+/* `child::spawn` 的两条失败路径。 */
+type procError = | pipeFailed | spawnFailed
+
+/* 每次从子进程读多少字节凑行（与 `io` 的 64KB 缓冲不同：这里只需要装下若干行）。 */
+const CHILD_CHUNK: i64 = 8192
+
+@noCopy
+struct child {
+    @private cpid: i32
+    @private inFd: i32
+    @private outFd: i32
+    @private line: string
+    @private chunk: mut slice<u8>
+    @private sawEof: bool
+    @private reaped: bool
+    @private code: i32
+
+    /* 启动 `cmd`，`argv[0]` 就是 `cmd` 本身；`args` 是后面的参数。成功拿到一个 `child`
+     * （它的 stdin 是那条可写的管道，stdout 是那条可读的管道）。
+     *
+     * 子进程继承父进程的 stderr / 其余描述符 —— 这是“驱动一个协议引擎”想要的形状。
+     * 没有任何 shell 参与：参数不会被再分词，引号就是字节。 */
+    fn spawn(cmd: slice<u8>, args: slice<slice<u8>>) -> result<child, procError> {
+        var inPipe: [2]i32
+        var outPipe: [2]i32
+        if sysproc::pipe(ref inPipe[0]) < i32(0) { return failure(procError.pipeFailed) }
+        if sysproc::pipe(ref outPipe[0]) < i32(0) {
+            sysio::close(inPipe[0])
+            sysio::close(inPipe[1])
+            return failure(procError.pipeFailed)
+        }
+        var argv: mut slice<?ref u8> = new ?ref u8[args.len + 2]
+        argv[0] = cmd.data
+        var i: i64 = 0
+        while i < args.len {
+            argv[i + 1] = args[i].data
+            i = i + 1
+        }
+        let pid: i32 = sysproc::fork()
+        if pid < i32(0) {
+            sysio::close(inPipe[0])
+            sysio::close(inPipe[1])
+            sysio::close(outPipe[0])
+            sysio::close(outPipe[1])
+            return failure(procError.spawnFailed)
+        }
+        if pid == i32(0) {
+            sysproc::dup2(inPipe[0], i32(0))
+            sysproc::dup2(outPipe[1], i32(1))
+            sysio::close(inPipe[0])
+            sysio::close(inPipe[1])
+            sysio::close(outPipe[0])
+            sysio::close(outPipe[1])
+            sysproc::extc_os_sigpipe(sysproc::SIGPIPE, i32(0))
+            sysproc::execv(cmd.data, argv.data)
+            sysproc::exit(i32(127))
+            return failure(procError.spawnFailed)
+        }
+        sysio::close(inPipe[0])
+        sysio::close(outPipe[1])
+        sysproc::extc_os_sigpipe(sysproc::SIGPIPE, i32(1))
+        return success(child {
+            cpid: pid,
+            inFd: inPipe[1],
+            outFd: outPipe[0],
+            line: string::withCap(i64(0)),
+            chunk: new u8[CHILD_CHUNK],
+            sawEof: false,
+            reaped: false,
+            code: i32(0)
+        })
+    }
+
+    /* 子进程的 id。 */
+    fn pid(self: ref child) -> i32 { return self.cpid }
+
+    /* 往子进程的 stdin 写一块字节。返回写出的字节数；管道没了（子进程已经退出）返回 -1。
+     * 这是不缓冲的裸写：一次调用一次 `write`（可能只写出一部分，返回值告诉你是多少）。 */
+    fn write(self: ref child, data: slice<u8>) -> i64 {
+        if self.inFd < i32(0) { return i64(-1) }
+        return sysio::write(self.inFd, data.data, data.len)
+    }
+
+    /* 写一块字节，再写一个换行；返回这次写出的总字节数，-1 表示管道没了。 */
+    fn writeLine(self: ref child, data: slice<u8>) -> i64 {
+        let n: i64 = self.write(data)
+        if n < i64(0) { return i64(-1) }
+        var nl: [1]u8
+        nl[0] = u8(10)
+        let m: i64 = self.write(nl[..])
+        if m < i64(0) { return i64(-1) }
+        return n + m
+    }
+
+    /* 缓冲里下一个换行的位置，没有就是 -1。 */
+    @private fn lineBreak(self: ref child) -> i64 {
+        let v = self.line.view()
+        var i: i64 = 0
+        while i < v.len {
+            if v[i] == u8(10) { return i }
+            i = i + 1
+        }
+        return i64(-1)
+    }
+
+    /* 取走缓冲里的一整行（不含换行；行尾的 `\\r` 也去掉）。调用者先确认 `lineBreak() >= 0`。 */
+    @private fn takeLine(self: mut ref child) -> string {
+        let v = self.line.view()
+        let k: i64 = self.lineBreak()
+        var n: i64 = k
+        if n > i64(0) && v[n - 1] == u8(13) { n = n - 1 }
+        var out = string::withCap(n)
+        out.append(v[0..n])
+        var rest = string::withCap(v.len - k - i64(1))
+        rest.append(v[k + 1..v.len])
+        self.line = rest
+        return out
+    }
+
+    /* 取走缓冲里的全部字节（EOF 时最后一行没有换行）；行尾的 `\\r` 也去掉。 */
+    @private fn takeWhole(self: mut ref child) -> string {
+        let v = self.line.view()
+        var n: i64 = v.len
+        if n > i64(0) && v[n - 1] == u8(13) { n = n - 1 }
+        var out = string::withCap(n)
+        out.append(v[0..n])
+        self.line = string::withCap(i64(0))
+        return out
+    }
+
+    /* 等最多 `timeoutMs` 毫秒拿一整行（`< 0` 等到底）。
+     *
+     * 返回 `none` 有两种意思：**现在还没有一整行**，或者子进程结束后缓冲也空了。
+     * 想分清它们用 `eof()`；想“没数据就回去干别的”用 `timeoutMs = 0`。 */
+    fn readLineTimeout(self: mut ref child, timeoutMs: i32) -> ?string {
+        var wait: i32 = timeoutMs
+        while true {
+            if self.lineBreak() >= i64(0) { return some(self.takeLine()) }
+            if self.sawEof {
+                if self.line.len() > i64(0) { return some(self.takeWhole()) }
+                return none
+            }
+            if self.outFd < i32(0) { return none }
+            if !io::waitReadable(self.outFd, wait) { return none }
+            let n: i64 = sysio::read(self.outFd, self.chunk.data, self.chunk.len)
+            if n < i64(0) { return none }
+            if n == i64(0) {
+                self.sawEof = true
+            } else {
+                self.line.append(self.chunk[0..n])
+            }
+            wait = i32(0)
+        }
+        return none
+    }
+
+    /* 等一整行，等到底（`readLineTimeout(-1)` 的别名）。 */
+    fn readLine(self: mut ref child) -> ?string { return self.readLineTimeout(i32(-1)) }
+
+    /* 不阻塞地试一行（`readLineTimeout(0)` 的别名）。 */
+    fn tryReadLine(self: mut ref child) -> ?string { return self.readLineTimeout(i32(0)) }
+
+    /* 子进程的 stdout 已经结束、并且缓冲里没有半行了吗？这是 `readLineTimeout` 的 `none`
+     * 的第二种意思 —— 用它可以区分“等会儿还有数据”和“再也不会有了”。 */
+    fn eof(self: ref child) -> bool { return self.sawEof && self.line.len() == i64(0) }
+
+    /* 等子进程结束，返回它的退出码（被信号杀掉报 128 + 信号号）。
+     * 幂等：重复调用返回同一个码；第一次返回时关掉两个管道。 */
+    fn wait(self: mut ref child) -> i32 {
+        if self.reaped { return self.code }
+        var st: i32 = 0
+        let r: i32 = sysproc::waitpid(self.cpid, ref st, i32(0))
+        self.reaped = true
+        if r < i32(0) {
+            self.code = i32(-1)
+        } else {
+            self.code = statusCode(st)
+        }
+        self.closeFds()
+        return self.code
+    }
+
+    /* 等最多 `timeoutMs` 毫秒让子进程结束（`< 0` 等到底）；结束返回 `some(退出码)`，
+     * 没结束返回 `none`（子进程还在跑，句柄还能用）。
+     *
+     * 用 1ms 的睡眠轮询 `waitpid(WNOHANG)`：没有可移植的“等这个 pid 或超时”原语，
+     * 这是最诚实的那条路，且不会在一条忙等指令上烧掉一个核。 */
+    fn waitTimeout(self: mut ref child, timeoutMs: i32) -> ?i32 {
+        if self.reaped { return some(self.code) }
+        var st: i32 = 0
+        let start: i64 = extctime::extc_time_mono_ns()
+        while true {
+            let r: i32 = sysproc::waitpid(self.cpid, ref st, sysproc::WNOHANG)
+            if r == self.cpid {
+                self.reaped = true
+                self.code = statusCode(st)
+                self.closeFds()
+                return some(self.code)
+            }
+            if r < i32(0) {
+                self.reaped = true
+                self.code = i32(-1)
+                self.closeFds()
+                return some(self.code)
+            }
+            if timeoutMs >= i32(0) {
+                let elapsed: i64 = (extctime::extc_time_mono_ns() - start) / i64(1000000)
+                if elapsed >= i64(timeoutMs) { return none }
+            }
+            extctime::extc_time_sleep_ns(i64(1000000))
+        }
+        return none
+    }
+
+    /* 发 SIGTERM（请求结束）。返回 0 或 -1。 */
+    fn terminate(self: ref child) -> i32 { return sysproc::kill(self.cpid, sysproc::SIGTERM) }
+
+    /* 发 SIGKILL（立刻结束，没有收尾机会）。返回 0 或 -1。 */
+    fn kill(self: ref child) -> i32 { return sysproc::kill(self.cpid, sysproc::SIGKILL) }
+
+    /* 关掉子进程的 stdin（写端）。子进程读到 EOF 就自己收尾 -- 这是把「我说完了」告诉一个
+     * 读 stdin 的程序（`cat`、`sed`、一个 REPL）的唯一办法，不加它的话 `wait` 会一直等一个
+     * 永远等不到输入的孩子。之后 `write` 返回 -1。幂等；返回 close 的错误或 0。 */
+    fn closeInput(self: mut ref child) -> i32 {
+        if self.inFd < i32(0) { return i32(0) }
+        let e: i32 = sysio::close(self.inFd)
+        self.inFd = i32(-1)
+        return e
+    }
+
+    /* 关掉子进程的 stdout（读端）：之后不再读它的输出。幂等；返回 close 的错误或 0。 */
+    fn closeOutput(self: mut ref child) -> i32 {
+        if self.outFd < i32(0) { return i32(0) }
+        let e: i32 = sysio::close(self.outFd)
+        self.outFd = i32(-1)
+        return e
+    }
+
+    /* 关掉两个管道（不 wait）。幂等；返回最后一个 close 的错误或 0。 */
+    fn close(self: mut ref child) -> i32 { return self.closeFds() }
+
+    @private fn closeFds(self: mut ref child) -> i32 {
+        var err: i32 = 0
+        if self.inFd >= i32(0) {
+            err = sysio::close(self.inFd)
+            self.inFd = i32(-1)
+        }
+        if self.outFd >= i32(0) {
+            let e: i32 = sysio::close(self.outFd)
+            if e < i32(0) { err = e }
+            self.outFd = i32(-1)
+        }
+        return err
+    }
+}
+
+/* 原始 wait 状态 -> 命令行看到的退出码：被信号终止是 128 + 信号号。 */
+@private fn statusCode(st: i32) -> i32 {
+    let sig: i32 = st & i32(127)
+    if sig != i32(0) { return i32(128) + sig }
+    return (st >> i32(8)) & i32(255)
 }

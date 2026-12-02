@@ -742,6 +742,11 @@ static void scanUnitNeeds(CG *g, Module *m) {
                         strncmp(f->name, "extc_sendfile", 13) == 0 ||
                         strncmp(f->name, "extc_http_", 10) == 0))  g->needHttpFile = true;
         if (f->name && strcmp(f->name, "extc_dns_lookup") == 0)  g->needDns = true;
+        /* The platform shims (`std::env`, the readiness wait, SIGPIPE): declarations, like the
+         * file layer above, because the C body is supplied by codegen rather than by the library. */
+        if (f->name && strcmp(f->name, "extc_os_envGet") == 0)       g->needOsEnv = true;
+        if (f->name && strcmp(f->name, "extc_os_waitReadable") == 0) g->needOsWait = true;
+        if (f->name && strcmp(f->name, "extc_os_sigpipe") == 0)      g->needOsSigpipe = true;
     }
     /* The JSON half of the `any` runtime is the one place the generated C calls **extC** code: the
      * descriptor walk hands each integer to `json$fmtI64`/`json$fmtU64`, which are ordinary digit

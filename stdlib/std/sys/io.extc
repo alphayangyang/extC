@@ -38,6 +38,17 @@ extern!("libc") fn write(fd: i32, buf: ref u8, n: i64) -> i64
  * the shim and every caller want them. */
 extern!("libc") fn close(fd: i32) -> i32
 
+/* Is a read on `fd` ready? 1 = yes, 0 = timed out (or `fd` is unusable). `timeoutMs < 0`
+ * waits forever and `0` polls once.
+ *
+ * NOTE: this is a runtime shim, not a libc extern: `struct pollfd` is a platform
+ * layout, and the standard library never lets a platform layout into extC (the same
+ * rule as `struct epoll_event`). The C side owns the struct; extC sees only the answer.
+ * Hang-up and error count as ready: the caller must reach its `read` and see EOF, not
+ * wait forever on a pipe whose writer is gone. */
+extern!("extc-runtime") fn extc_os_waitReadable(fd: i32, timeoutMs: i32) -> i32
+    effects Addr=0 Cont=0
+
 /* 控制台**缓冲**输出：格式化在库里、缓冲在运行期。
  * 为什么缓冲放运行期：这样这个函数是 `static inline`（生成的那份 C 里）⇒ C 编译器
  * 能把它**内联**进库的 `<<` ⇒ 每个操作数**一次调用都没有** ✓ 而缓冲的收尾（程序退出前
