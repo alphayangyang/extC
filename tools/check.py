@@ -1804,8 +1804,16 @@ def build_items() -> list:
         "值级 comptime：边界（int/struct/数组/f64/enum/模块级绑定）逐条接受或拒绝，站点在构建期求值并回填"
         "成去重的常量对象，产物单独可编；构建期 trap 与预算超时让构建失败，--check-only 不执行求值",
         ["./tests/comptime/run.sh"], timeout=120,
-        ok_msg=ok_count_ok(" 项（9 正例 · 10 项真跑与去重 · 8 条边界反例 · trap/超时/trap · 只检查不执行）"),
+        ok_msg=ok_count_ok(" 项（10 正例 · 11 项真跑与去重 · 8 条边界反例 · trap/超时/只检查不执行 · 4 项缓存 · 6 项侧文件）"),
         bad_msg="tests/comptime/run.sh", bad_dump=dump_fail(8)))
+
+    # ---- 编译器内部的 SHA-256：缓存键与读文件摘要的地基 ----
+    items.append(cmd(
+        "sha256", "tests",
+        "编译器内部的 SHA-256：FIPS 180-4 六条已知答案向量逐字节对齐（缓存键与读文件摘要都靠它）",
+        ["./tests/sha256/run.sh"], timeout=120,
+        ok_msg=lambda out: (f"{count_matching(out, '^  ok')} 项（{first_substring(out, r'[0-9]+ vectors, [0-9]+ failed')}）"),
+        bad_msg="tests/sha256/run.sh", bad_dump=dump_all))
 
     # ---- 全局数组字面量：表就是数据 ----
     items.append(cmd(
@@ -2336,7 +2344,7 @@ CI = (
     "gate-rc-idle-corpus", "gate-perturb-orphans", "gate-release", "gate-shard",
     # ---- 关键行为套件（语言 / 库 / ABI / 工具，自带期望输出）----
     "copy", "drop", "nocopy", "weak", "hashmap", "map", "json", "cabi", "cgen",
-    "constgen", "comptime", "tablelit", "generics", "extern", "ctor", "defaults", "iflet", "sugar",
+    "constgen", "comptime", "sha256", "tablelit", "generics", "extern", "ctor", "defaults", "iflet", "sugar",
     "fuse", "par", "threads", "modules", "any", "impl", "genmatrix", "showcase", "dense",
     "b64", "linmap", "extpkg-chain", "extpkg-honest", "extpkg-keeper",
     "extpkg-system", "extbind", "cbindgen", "fs-shape", "argv", "voidret",

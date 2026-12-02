@@ -55,6 +55,7 @@ int planCtAddCall(FuncDef *fn, Expr *call, Type *type, int line, const char *pat
     s->siteType = type;
     s->line = line;
     s->siteFile = path;
+    s->extSym = NULL;
     return g_count++;
 }
 
@@ -130,6 +131,28 @@ void planCtSetResult(int id, const void *bytes, size_t n) {
     free((void *)g_sites[id].res);
     g_sites[id].res = copy;
     g_sites[id].resLen = n;
+}
+
+/**
+ * @brief Mark a site's value as living outside the generated C.
+ *
+ * @param id   Site id; out of range ignores this call.
+ * @param sym  The C symbol that holds the bytes; NULL puts the value back inline.
+ */
+void planCtSetExternal(int id, const char *sym) {
+    if (id < 0 || id >= g_count) return;
+    g_sites[id].extSym = sym;
+}
+
+/**
+ * @brief The side-file symbol of a site, if it has one.
+ *
+ * @param id  Site id; out of range answers NULL.
+ * @return    The symbol name, or NULL when the value is emitted inline.
+ */
+const char *planCtExternal(int id) {
+    if (id < 0 || id >= g_count) return NULL;
+    return g_sites[id].extSym;
 }
 
 /**

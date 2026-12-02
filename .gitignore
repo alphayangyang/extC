@@ -6,6 +6,9 @@ venv/
 
 # extC 构建产物
 build/
+
+# 构建期求值的结果缓存（comptime；能重新算出来，不入库）
+.extc-cache/
 *.o
 *.out
 a.out

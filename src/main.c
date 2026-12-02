@@ -47,6 +47,7 @@
  * for a lower header again here costs nothing at runtime but does make the preprocessor
  * walk that file a second time, and gcc then reports its prototypes as redundant. */
 #include "base.h"
+#include "sha256.h"
 #include "check.h"
 #include "codegen.h"
 #include "plan.h"      /* planBuiltinHolder: a builtin-name struct needs no C definition */
@@ -289,36 +290,353 @@ static int ctRunChild(char *const argv[], const char *outPath) {
     return -2;
 }
 
+/* A build-time value larger than this goes to a side file and is linked in, instead of being
+ * written as a C initializer: a big initializer costs the C compiler real time and makes the
+ * generated C enormous, while a side file costs the linker one entry. */
+#define EXTC_CT_SIDE_FILE_MIN (256u * 1024u)
+/* The largest value one site may produce, and the largest total one build may produce: a
+ * table bigger than this is a data set, and the C compiler and linker are the bottleneck
+ * long before this compiler is. */
+#define EXTC_CT_MAX_RESULT (64u * 1024u * 1024u)
+
+#if defined(__x86_64__)
+#  define EXTC_CT_ARCH "x86_64"
+#elif defined(__aarch64__)
+#  define EXTC_CT_ARCH "aarch64"
+#elif defined(__i386__)
+#  define EXTC_CT_ARCH "i386"
+#else
+#  define EXTC_CT_ARCH "unknown-arch"
+#endif
+
+#if defined(__GLIBC__)
+#  define EXTC_CT_STR_(x) #x
+#  define EXTC_CT_STR(x) EXTC_CT_STR_(x)
+#  define EXTC_CT_LIBC "glibc-" EXTC_CT_STR(__GLIBC__) "." EXTC_CT_STR(__GLIBC_MINOR__)
+#else
+#  define EXTC_CT_LIBC "other-libc"
+#endif
+
 /**
- * @brief Produce the value of every recorded `@comptime` site.
+ * @brief Identity of the host the build-time evaluator runs on.
+ *
+ * A cached value is only reused where the same program produces the same bytes. Integer
+ * arithmetic and the bit patterns of data are reproducible across hosts, but transcendental
+ * libm functions and the C library's own behaviour are not, so the key names the architecture,
+ * the data model and the libc.
+ *
+ * @return A static string; never NULL.
+ */
+static const char *ctHostId(void) {
+    static char id[96];
+    static int  ready = 0;
+    if (!ready) {
+        snprintf(id, sizeof id, "%s/%u/%s", EXTC_CT_ARCH,
+                 (unsigned)(sizeof(void *) * 8), EXTC_CT_LIBC);
+        ready = 1;
+    }
+    return id;
+}
+
+/**
+ * @brief Create a directory and every missing parent of it.
+ *
+ * @param dir  Directory path; an existing directory is success.
+ * @return     true when the directory exists afterwards.
+ */
+static bool mkdirParents(const char *dir) {
+    size_t n = strlen(dir);
+    char  *buf = (char *)malloc(n + 1);
+    if (!buf) return false;
+    memcpy(buf, dir, n + 1);
+    for (size_t i = 1; i <= n; i++) {
+        if (buf[i] != '/' && buf[i] != '\0') continue;
+        char c = buf[i];
+        buf[i] = '\0';
+        if (mkdir(buf, 0777) != 0 && errno != EEXIST) {
+            free(buf);
+            return false;
+        }
+        buf[i] = c;
+    }
+    free(buf);
+    return true;
+}
+
+/**
+ * @brief The directory build-time values are cached in.
+ *
+ * @return EXTC_COMPTIME_CACHE_DIR when set and non-empty, else the project-local default.
+ */
+static const char *ctCacheDir(void) {
+    const char *d = getenv("EXTC_COMPTIME_CACHE_DIR");
+    return (d && *d) ? d : ".extc-cache/comptime";
+}
+
+/**
+ * @brief Read a cache file and return its payload.
+ *
+ * @param path  Cache file path.
+ * @param vn    Out-parameter: payload byte count.
+ * @return      A malloc'd payload the caller frees, or NULL when the file is absent,
+ *              unreadable, or does not carry the cache header.
+ */
+static unsigned char *ctCacheLoad(const char *path, size_t *vn) {
+    size_t         fn = 0;
+    unsigned char *f = ctReadAll(path, &fn);
+    if (!f) return NULL;
+    if (fn < 12 || memcmp(f, "EXTCCAC1", 8) != 0) {
+        free(f);
+        return NULL;
+    }
+    unsigned int n = 0;
+    memcpy(&n, f + 8, 4);
+    if ((size_t)n + 12 != fn) {
+        free(f);
+        return NULL;
+    }
+    unsigned char *vals = (unsigned char *)malloc(n ? n : 1);
+    if (!vals) {
+        free(f);
+        return NULL;
+    }
+    memcpy(vals, f + 12, n);
+    free(f);
+    *vn = n;
+    return vals;
+}
+
+/**
+ * @brief Write a cache file, atomically and best effort.
+ *
+ * A failed write is not a failed build: the value is in hand, and the only loss is that the
+ * next build evaluates again.
+ *
+ * @param dir   Cache directory; created when missing.
+ * @param path  Cache file path.
+ * @param vals  Value file bytes (the value file's own header included).
+ * @param vn    Byte count.
+ */
+static void ctCacheStore(const char *dir, const char *path, const unsigned char *vals,
+                         size_t vn) {
+    if (!mkdirParents(dir)) return;
+    size_t tlen = strlen(path) + 16;
+    char  *tmp = (char *)malloc(tlen);
+    if (!tmp) return;
+    snprintf(tmp, tlen, "%s.tmp.XXXXXX", path);
+    int fd = mkstemp(tmp);
+    if (fd < 0) {
+        free(tmp);
+        return;
+    }
+    unsigned char hdr[12];
+    memcpy(hdr, "EXTCCAC1", 8);
+    unsigned int n = (unsigned int)vn;
+    memcpy(hdr + 8, &n, 4);
+    size_t         total = 12 + vn;
+    unsigned char *buf = (unsigned char *)malloc(total);
+    bool           ok = buf != NULL;
+    if (ok) {
+        memcpy(buf, hdr, 12);
+        memcpy(buf + 12, vals, vn);
+        const unsigned char *p = buf;
+        size_t               left = total;
+        while (left > 0) {
+            ssize_t w = write(fd, p, left);
+            if (w < 0) {
+                if (errno == EINTR) continue;
+                ok = false;
+                break;
+            }
+            p += (size_t)w;
+            left -= (size_t)w;
+        }
+    }
+    if (close(fd) != 0) ok = false;
+    if (ok && rename(tmp, path) != 0) ok = false;
+    if (!ok) unlink(tmp);
+    free(buf);
+    free(tmp);
+}
+
+/**
+ * @brief Check that a value file carries exactly one well-formed record per site.
+ *
+ * This runs before the records are handed to the plan, so a cache file that was truncated or
+ * written by an older format is rejected as a whole instead of half-used.
+ *
+ * @param v     Value file bytes.
+ * @param vn    Byte count.
+ * @param want  Number of sites the checker recorded.
+ * @return      true when every site has one record that fits the file.
+ */
+static bool ctValuesValid(const unsigned char *v, size_t vn, int want) {
+    if (!v || want <= 0 || vn < 8 || memcmp(v, "EXTCCMP1", 8) != 0) return false;
+    bool *seen = (bool *)calloc((size_t)want, sizeof *seen);
+    if (!seen) return false;
+    size_t off = 8;
+    bool   ok = true;
+    while (off + 8 <= vn) {
+        unsigned int id = 0, n = 0;
+        memcpy(&id, v + off, sizeof id);
+        memcpy(&n, v + off + 4, sizeof n);
+        off += 8;
+        if (off + n > vn || n > EXTC_CT_MAX_RESULT || (int)id >= want || seen[id]) {
+            ok = false;
+            break;
+        }
+        seen[id] = true;
+        off += n;
+    }
+    if (ok && off != vn) ok = false;
+    for (int i = 0; i < want && ok; i++)
+        if (!seen[i]) ok = false;
+    free(seen);
+    return ok;
+}
+
+/** @brief One value that lives in a side file rather than in a C initializer. */
+typedef struct {
+    Type                *constType;  /**< Layout the bytes belong to. */
+    const unsigned char *b;          /**< The bytes, owned by the plan. */
+    size_t               n;          /**< Byte count. */
+    const char          *objName;    /**< The linker-visible symbol. */
+    const char          *blobPath;   /**< The file the assembler includes. */
+} CtSidecar;
+
+/**
+ * @brief Turn the build directory into an absolute path for the assembler.
+ *
+ * The assembler resolves an include path against its own working directory, which is not
+ * necessarily the compiler's; an absolute path keeps the two in step.
+ *
+ * @param arena  Arena for the new string.
+ * @param dir    Directory path, possibly relative.
+ * @return       An absolute path when the working directory can be read, else dir.
+ */
+static const char *ctAbsDir(Arena *arena, const char *dir) {
+    if (dir[0] == '/') return dir;
+    char cwd[4096];
+    if (!getcwd(cwd, sizeof cwd)) return dir;
+    return arenaPrintf(arena, "%s/%s", cwd, dir);
+}
+
+/**
+ * @brief Write the values too large for an initializer into side files.
+ *
+ * Each distinct value gets one binary file and one symbol, and one assembly file includes
+ * every blob into a read-only section. The symbol is declared by the generated C, so the
+ * product never carries the bytes as C text. Distinct values share a symbol and a blob: the
+ * driver compares type and bytes, the same rule the inline path uses.
+ *
+ * @param ctx         Compilation context; diagnostics are reported through it.
+ * @param arena       Arena for every string this function builds.
+ * @param dir         Directory for the side files (the build directory).
+ * @param base        Base name for side files, taken from the source path.
+ * @param keyHex      Cache key; its first bytes make the symbols unique per program.
+ * @param linkExtra   Receives the path of the assembly file.
+ * @return            true when every side file was written.
+ */
+static bool ctEmitSidecars(Ctx *ctx, Arena *arena, const char *dir, const char *base,
+                           const char *keyHex, Vec *linkExtra) {
+    if (!mkdirParents(dir)) {
+        ctxError(ctx, 1, 1, NULL, "The build-time evaluation needs a writable build directory.");
+        return false;
+    }
+    const char *absDir = ctAbsDir(arena, dir);
+    Vec         done;
+    vecInit(&done, arena, sizeof(CtSidecar));
+    int want = planCtCount();
+    for (int id = 0; id < want; id++) {
+        size_t               n = 0;
+        const unsigned char *b = planCtResult(id, &n);
+        const CtSite        *s = planCtAt(id);
+        if (!b || !s || !s->siteType || n <= EXTC_CT_SIDE_FILE_MIN) continue;
+        int at = -1;
+        for (size_t k = 0; k < done.len; k++) {
+            const CtSidecar *c = (const CtSidecar *)vecAt(&done, k);
+            if (c->constType == s->siteType && c->n == n && memcmp(c->b, b, n) == 0) {
+                at = (int)k;
+                break;
+            }
+        }
+        if (at < 0) {
+            at = (int)done.len;
+            CtSidecar sc;
+            sc.constType = s->siteType;
+            sc.b = b;
+            sc.n = n;
+            sc.objName = arenaPrintf(arena, "__extc_ct_%.8s_%d", keyHex, at);
+            sc.blobPath = arenaPrintf(arena, "%s/%s.ct%d.bin", absDir, base, at);
+            *(CtSidecar *)vecPush(&done) = sc;
+            if (!writeFile(sc.blobPath, (const char *)b, n)) {
+                ctxError(ctx, 1, 1, NULL, "The build-time evaluation could not write %s.",
+                         sc.blobPath);
+                return false;
+            }
+        }
+        planCtSetExternal(id, ((const CtSidecar *)vecAt(&done, (size_t)at))->objName);
+    }
+    if (done.len == 0) return true;
+    const char *sp = arenaPrintf(arena, "%s/%s.ct.s", dir, base);
+    Buf         t;
+    bufInit(&t, arena);
+    for (size_t k = 0; k < done.len; k++) {
+        const CtSidecar *c = (const CtSidecar *)vecAt(&done, k);
+        bufPrintf(&t,
+                  "\t.section .rodata\n\t.balign 16\n\t.globl %s\n%s:\n\t.incbin \"%s\"\n"
+                  "\t.size %s, %lu\n",
+                  c->objName, c->objName, c->blobPath, c->objName, (unsigned long)c->n);
+    }
+    if (!writeFile(sp, t.data, t.len)) {
+        ctxError(ctx, 1, 1, NULL, "The build-time evaluation could not write %s.", sp);
+        return false;
+    }
+    *(char **)vecPush(linkExtra) = (char *)sp;
+    return true;
+}
+
+/**
+ * @brief Produce the value of every recorded comptime site.
  *
  * The plan holds the sites the checker recorded. This pass emits the same program again with
- * the entry body replaced by the runner (`Ctx.ctRunner`), compiles that second unit with the
+ * the entry body replaced by the runner (Ctx.ctRunner), compiles that second unit with the
  * host C compiler, runs it, and hands each record back to the plan. The product is generated
  * afterwards and reads the values out of the plan, so the bytes cross the boundary once and
  * no type layout enters the compiler.
  *
- * The temporary directory holds a C file, an executable, and the value file; every path out
- * of this function removes all three, because a build that leaves them behind fills `/tmp`.
+ * The digest of the runner's own C text is the cache key: the runner is the whole closed-over
+ * program and its arguments already flattened, so the same text means the same records. The
+ * key also names the compiler version and the host, because a value computed by libm on one
+ * host need not be the value another host computes.
  *
- * @param ctx      Compilation context; diagnostics are reported through it.
- * @param arena    Arena for every string this pass builds.
- * @param tt       Type table, needed by the second emission.
- * @param m        Module, needed by the second emission.
- * @param ccExtra  Link and include flags from the command line.
- * @param modExtra Link and include flags the loaded modules asked for.
- * @return         true when every site has a value; false after reporting why not.
+ * The temporary directory holds a C file, an executable, and the value file; every path out
+ * of this function removes all three, because a build that leaves them behind fills /tmp.
+ *
+ * @param ctx          Compilation context; diagnostics are reported through it.
+ * @param arena        Arena for every string this pass builds.
+ * @param tt           Type table, needed by the second emission.
+ * @param m            Module, needed by the second emission.
+ * @param ccExtra      Link and include flags from the command line.
+ * @param modExtra     Link and include flags the loaded modules asked for.
+ * @param useCache     false for --no-comptime-cache: neither read nor write the cache.
+ * @param sidecarDir   Directory for side files, or NULL to keep every value inline.
+ * @param sidecarBase  Base name for side files, taken from the source path.
+ * @param linkExtra    Receives the path of an assembly file the product must link.
+ * @return             true when every site has a value; false after reporting why not.
  */
 static bool runComptimePass(Ctx *ctx, Arena *arena, TypeTable *tt, Module *m,
-                            Vec *ccExtra, Vec *modExtra) {
+                            Vec *ccExtra, Vec *modExtra, bool useCache,
+                            const char *sidecarDir, const char *sidecarBase,
+                            Vec *linkExtra) {
     int want = planCtCount();
     if (want == 0) return true;
 
     Buf runner;
     bufInit(&runner, arena);
     /* The evaluator is a program, so it needs an entry point; a library unit that only uses
-     * `@comptime` has none. Add one for the length of this generation and take it back out
-     * afterwards, so the product never sees a `main` the source did not write. */
+     * comptime has none. Add one for the length of this generation and take it back out
+     * afterwards, so the product never sees a main the source did not write. */
     FuncDef *synthMain = astModuleAddRunnerMain(m, arena);
     ctx->ctRunner = true;
     bool emitted = generateC(ctx, arena, tt, m, false, &runner);
@@ -326,103 +644,184 @@ static bool runComptimePass(Ctx *ctx, Arena *arena, TypeTable *tt, Module *m,
     if (synthMain) m->funcs.len--;
     if (!emitted) return false;
 
-    char tmpl[] = "/tmp/extc-comptime-XXXXXX";
-    if (!mkdtemp(tmpl)) {
-        ctxError(ctx, 1, 1, NULL, "The build-time evaluation needs a temporary directory.");
-        return false;
+    char          keyHex[65];
+    unsigned char digest[32];
+    Sha256        sh;
+    sha256Init(&sh);
+    sha256Update(&sh, "extc-comptime-cache-v1", 22);
+    sha256Update(&sh, "\0", 1);
+    sha256Update(&sh, EXTC_VERSION, strlen(EXTC_VERSION));
+    sha256Update(&sh, "\0", 1);
+    sha256Update(&sh, ctHostId(), strlen(ctHostId()));
+    sha256Update(&sh, "\0", 1);
+    /* The runner is compiled with the command line's and the modules' own C flags, so a flag
+     * that changes arithmetic changes the bytes and belongs in the key. */
+    for (size_t k = 0; k < ccExtra->len; k++) {
+        const char *f = *(const char **)vecAt(ccExtra, k);
+        sha256Update(&sh, f, strlen(f));
+        sha256Update(&sh, "\0", 1);
     }
-    const char *cPath = arenaPrintf(arena, "%s/ct.c", tmpl);
-    const char *exePath = arenaPrintf(arena, "%s/ct", tmpl);
-    const char *valPath = arenaPrintf(arena, "%s/values.bin", tmpl);
+    for (size_t k = 0; k < modExtra->len; k++) {
+        const char *f = *(const char **)vecAt(modExtra, k);
+        sha256Update(&sh, f, strlen(f));
+        sha256Update(&sh, "\0", 1);
+    }
+    sha256Update(&sh, runner.data, runner.len);
+    sha256Final(&sh, digest);
+    sha256Hex(digest, keyHex);
 
-    bool ok = writeFile(cPath, runner.data, runner.len);
-    if (!ok) ctxError(ctx, 1, 1, NULL, "The build-time evaluation needs a writable temporary directory.");
-    if (ok) {
-        const char *cc = getenv("CC");
-        if (!cc || !*cc) cc = "cc";
-        Vec av;
-        vecInit(&av, arena, sizeof(char *));
-        *(char **)vecPush(&av) = (char *)cc;
-        *(char **)vecPush(&av) = (char *)"-std=c11";
-        *(char **)vecPush(&av) = (char *)"-O2";
-        *(char **)vecPush(&av) = (char *)"-fwrapv";
-        *(char **)vecPush(&av) = (char *)"-w";
-        *(char **)vecPush(&av) = (char *)"-pthread";
-        *(char **)vecPush(&av) = (char *)"-o";
-        *(char **)vecPush(&av) = (char *)exePath;
-        *(char **)vecPush(&av) = (char *)cPath;
-        for (size_t k = 0; k < ccExtra->len; k++)
-            *(char **)vecPush(&av) = *(char **)vecAt(ccExtra, k);
-        for (size_t k = 0; k < modExtra->len; k++)
-            *(char **)vecPush(&av) = *(char **)vecAt(modExtra, k);
-        *(char **)vecPush(&av) = NULL;
-        if (runCmd((char **)av.data) != 0) {
-            fprintf(stderr, "extc: the build-time evaluation program does not compile -- "
-                            "this is an extc bug, not a mistake in your program\n");
-            ok = false;
-        }
-    }
+    const char *cacheDir  = ctCacheDir();
+    const char *cachePath = arenaPrintf(arena, "%s/%s.bin", cacheDir, keyHex);
 
     unsigned char *vals = NULL;
-    size_t vn = 0;
-    if (ok) {
-        char *rav[2];
-        rav[0] = (char *)exePath;
-        rav[1] = NULL;
-        int st = ctRunChild((char *const *)rav, valPath);
-        if (st == -2) {
-            const char *ts = getenv("EXTC_COMPTIME_TIMEOUT");
-            const char *ms = getenv("EXTC_COMPTIME_MEM");
-            fprintf(stderr, "extc: the build-time evaluation was killed. The evaluator allows "
-                            "%s seconds of CPU and %s MiB of memory by default; raise "
-                            "EXTC_COMPTIME_TIMEOUT or EXTC_COMPTIME_MEM if the work is honest.\n",
-                    (ts && *ts) ? ts : "10", (ms && *ms) ? ms : "1024");
-            ok = false;
-        } else if (st != 0) {
-            fprintf(stderr, "extc: the build-time evaluation failed; the message above comes "
-                            "from the build-time evaluator, not from a run of your program\n");
-            ok = false;
+    size_t         vn = 0;
+    bool           ok = true;
+    if (useCache) {
+        vals = ctCacheLoad(cachePath, &vn);
+        /* A cache file is a hint, not a fact: one truncated by a crash or written by an older
+         * format is thrown away, and the pass evaluates again. */
+        if (vals && !ctValuesValid(vals, vn, want)) {
+            free(vals);
+            vals = NULL;
+            vn = 0;
         }
     }
-    if (ok) {
-        vals = ctReadAll(valPath, &vn);
-        if (!vals || vn < 8 || memcmp(vals, "EXTCCMP1", 8) != 0) {
+    bool        fromCache = vals != NULL;
+    char        tmpl[32];
+    const char *cPath = NULL;
+    const char *exePath = NULL;
+    const char *valPath = NULL;
+
+    if (!fromCache) {
+        snprintf(tmpl, sizeof tmpl, "/tmp/extc-comptime-XXXXXX");
+        if (!mkdtemp(tmpl)) {
+            ctxError(ctx, 1, 1, NULL, "The build-time evaluation needs a temporary directory.");
+            return false;
+        }
+        cPath   = arenaPrintf(arena, "%s/ct.c", tmpl);
+        exePath = arenaPrintf(arena, "%s/ct", tmpl);
+        valPath = arenaPrintf(arena, "%s/values.bin", tmpl);
+
+        ok = writeFile(cPath, runner.data, runner.len);
+        if (!ok)
+            ctxError(ctx, 1, 1, NULL,
+                     "The build-time evaluation needs a writable temporary directory.");
+        if (ok) {
+            const char *cc = getenv("CC");
+            if (!cc || !*cc) cc = "cc";
+            Vec av;
+            vecInit(&av, arena, sizeof(char *));
+            *(char **)vecPush(&av) = (char *)cc;
+            *(char **)vecPush(&av) = (char *)"-std=c11";
+            *(char **)vecPush(&av) = (char *)"-O2";
+            *(char **)vecPush(&av) = (char *)"-fwrapv";
+            *(char **)vecPush(&av) = (char *)"-w";
+            *(char **)vecPush(&av) = (char *)"-pthread";
+            *(char **)vecPush(&av) = (char *)"-o";
+            *(char **)vecPush(&av) = (char *)exePath;
+            *(char **)vecPush(&av) = (char *)cPath;
+            for (size_t k = 0; k < ccExtra->len; k++)
+                *(char **)vecPush(&av) = *(char **)vecAt(ccExtra, k);
+            for (size_t k = 0; k < modExtra->len; k++)
+                *(char **)vecPush(&av) = *(char **)vecAt(modExtra, k);
+            *(char **)vecPush(&av) = NULL;
+            if (runCmd((char **)av.data) != 0) {
+                fprintf(stderr, "extc: the build-time evaluation program does not compile -- "
+                                "this is an extc bug, not a mistake in your program\n");
+                ok = false;
+            }
+        }
+
+        if (ok) {
+            char *rav[2];
+            rav[0] = (char *)exePath;
+            rav[1] = NULL;
+            int st = ctRunChild((char *const *)rav, valPath);
+            if (st == -2) {
+                const char *ts = getenv("EXTC_COMPTIME_TIMEOUT");
+                const char *ms = getenv("EXTC_COMPTIME_MEM");
+                fprintf(stderr, "extc: the build-time evaluation was killed. The evaluator allows "
+                                "%s seconds of CPU and %s MiB of memory by default; raise "
+                                "EXTC_COMPTIME_TIMEOUT or EXTC_COMPTIME_MEM if the work is honest.\n",
+                        (ts && *ts) ? ts : "10", (ms && *ms) ? ms : "1024");
+                ok = false;
+            } else if (st != 0) {
+                fprintf(stderr, "extc: the build-time evaluation failed; the message above comes "
+                                "from the build-time evaluator, not from a run of your program\n");
+                ok = false;
+            }
+        }
+        if (ok) {
+            vals = ctReadAll(valPath, &vn);
+            if (!vals) {
+                ctxError(ctx, 1, 1, NULL,
+                         "The build-time evaluation did not write a value file.");
+                ok = false;
+            }
+        }
+        if (ok && !ctValuesValid(vals, vn, want)) {
             ctxError(ctx, 1, 1, NULL,
                      "The build-time evaluation did not write a usable value file.");
             ok = false;
         }
+        if (ok && useCache) ctCacheStore(cacheDir, cachePath, vals, vn);
     }
+
     if (ok) {
         int *seen = arenaAllocZero(arena, (size_t)want * sizeof *seen);
         size_t off = 8;
+        unsigned long long total = 0;
         while (off + 8 <= vn) {
             unsigned int id = 0, n = 0;
             memcpy(&id, vals + off, sizeof id);
             memcpy(&n, vals + off + 4, sizeof n);
             off += 8;
             if (off + n > vn) break;
+            total += n;
             if ((int)id < want) {
                 planCtSetResult((int)id, vals + off, n);
                 seen[id] = 1;
             }
             off += n;
         }
-        for (int i = 0; i < want; i++) {
+        if (total > EXTC_CT_MAX_RESULT) {
+            ctxError(ctx, 1, 1, NULL,
+                     "One build cannot produce more than %u MiB of build-time values.",
+                     (unsigned)(EXTC_CT_MAX_RESULT >> 20));
+            ok = false;
+        }
+        for (int i = 0; i < want && ok; i++) {
             if (seen[i]) continue;
             const CtSite *s = planCtAt(i);
             ctxError(ctx, s && s->line ? s->line : 1, 1, NULL,
                      "The build-time evaluation produced no value for the site at %s:%d.",
                      s && s->siteFile ? s->siteFile : "?", s && s->line ? s->line : 0);
             ok = false;
-            break;
         }
     }
 
+    if (ok && sidecarDir)
+        ok = ctEmitSidecars(ctx, arena, sidecarDir, sidecarBase, keyHex, linkExtra);
+    if (ok && !sidecarDir) {
+        unsigned long long inlineBytes = 0;
+        for (int i = 0; i < want; i++) {
+            size_t n = 0;
+            planCtResult(i, &n);
+            inlineBytes += n;
+        }
+        if (inlineBytes > EXTC_CT_SIDE_FILE_MIN)
+            fprintf(stderr, "extc: %llu KiB of build-time values are written inline into the "
+                            "generated C; --build keeps values above %u KiB in side files instead\n",
+                    inlineBytes / 1024, (unsigned)(EXTC_CT_SIDE_FILE_MIN / 1024));
+    }
+
     if (vals) free(vals);
-    unlink(cPath);
-    unlink(exePath);
-    unlink(valPath);
-    rmdir(tmpl);
+    if (cPath) {
+        unlink(cPath);
+        unlink(exePath);
+        unlink(valPath);
+        rmdir(tmpl);
+    }
     return ok;
 }
 
@@ -645,6 +1044,8 @@ static void usage(const char *argv0) {
         "                   given, otherwise build/<name> (this is what a package's build\n"
         "                   step wants: link flags from <module>.link, no execution)\n"
         "  --check-c        syntax-check the generated C with `$CC -fsyntax-only`\n"
+        "  --no-comptime-cache  evaluate every build-time call again instead of reusing the\n"
+        "                   value the last build stored\n"
         "  -w               suppress warnings\n"
         "  -Wno-narrow-arith  do not warn when narrow i8/i16 arithmetic is widened\n"
         "  -I <dir>         add a module search directory (for `use a::b`)\n"
@@ -703,6 +1104,8 @@ static void usage(const char *argv0) {
         "  EXTC_COMPTIME_TIMEOUT=S  build-time evaluation budget: CPU seconds, default 10. Raising it\n"
         "                       only matters for an honest `@comptime` that does real work\n"
         "  EXTC_COMPTIME_MEM=M  build-time evaluation budget: address space in MiB, default 1024\n"
+        "  EXTC_COMPTIME_CACHE_DIR=DIR  where build-time values are cached; default\n"
+        "                       .extc-cache/comptime under the working directory\n"
         "  EXTC_COMPTIME_OUT=F  internal: where the build-time evaluator writes its values. The compiler\n"
         "                       sets it for the child process; do not set it yourself\n"        "  EXTC_ARENA_FILL=NN   diagnostic only: fill every **non-zeroed** arena allocation with the\n"
         "                       byte NN (0-255), so \"read of never-written arena memory\" becomes\n"
@@ -1032,6 +1435,10 @@ int main(int argc, char **argv) {
     bool doCheckC = false;
     bool lineMap = true;
     bool noFuse = false;       /* `--no-fuse`: turn off S1 element-chain fusion */
+    /* --no-comptime-cache: run every build-time call again instead of reusing the
+     * value the last build stored. The cache is best effort; this switch is how a
+     * build that suspects the cache asks for the honest answer. */
+    bool noComptimeCache = false;
     /* Editor integration (`tools/extc-lsp.py`). `--diagnostics-json` makes every diagnostic
      * a JSON object on stdout (see `ctxSetDiagJson`); `--symbols-json` prints the declaration
      * table of the named file instead of generating C; `--check-only` stops after the
@@ -1112,6 +1519,8 @@ int main(int argc, char **argv) {
             doRun = true;
         } else if (strcmp(argv[i], "--build") == 0) {
             doBuild = true;
+        } else if (strcmp(argv[i], "--no-comptime-cache") == 0) {
+            noComptimeCache = true;
         } else if (strcmp(argv[i], "--no-fuse") == 0) {
             /* Fusion (the level-2 S1 element chain) is on by default; this switch is for
              * differential testing and debugging: with it off, the same source takes the
@@ -1426,8 +1835,16 @@ int main(int argc, char **argv) {
      * code, and each of them needs a value before the product can be written. The pass
      * runs the program's own runner, so a site's value is produced by the same code that
      * would have produced it at run time. */
+    /* Side files land in the run directory, which the product build chooses later; choose
+     * the same values here, with the same default, so both halves agree. */
+    const char *ctBase = path ? baseName(&arena, path) : "stdin";
+    const char *ctRunDir = getenv("EXTC_RUN_DIR");
+    if (!ctRunDir || !*ctRunDir) ctRunDir = "build";
+    Vec ctLink;
+    vecInit(&ctLink, &arena, sizeof(char *));
     if (!ctx.hasError && !bodyDiag && planCtCount() > 0) {
-        if (!runComptimePass(&ctx, &arena, tt, &m, &ccExtra, &modExtra)) {
+        if (!runComptimePass(&ctx, &arena, tt, &m, &ccExtra, &modExtra, !noComptimeCache,
+                             (doRun || doBuild) ? ctRunDir : NULL, ctBase, &ctLink)) {
             Buf rd;
             bufInit(&rd, &arena);
             ctxRenderDiag(&ctx, &rd);
@@ -1638,6 +2055,10 @@ int main(int argc, char **argv) {
     *(char **)vecPush(&ccArgv) = (char *)"-o";
     *(char **)vecPush(&ccArgv) = (char *)binPath;
     *(char **)vecPush(&ccArgv) = (char *)cPath;
+    /* Side files hold build-time values too large for a C initializer; the assembler
+     * already made them objects, and they sit with the product's own object. */
+    for (size_t k = 0; k < vecLen(&ctLink); k++)
+        *(char **)vecPush(&ccArgv) = *(char **)vecAt(&ctLink, k);
     /* Order on the link line: **what the user wrote, then what the modules need**.
      * The linker resolves left to right with `--as-needed`, so a library placed before
      * the object that needs it is dropped: `app.c --ccflag shim.c` (a source the user

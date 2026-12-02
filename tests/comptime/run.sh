@@ -8,7 +8,11 @@
 #   ③ 拒绝：运行期取值、非常量实参、view 进/出边界、unit 结果、带载荷 enum、方法上的标注、
 #      重复标注 —— 每条一个用例，文案稳定；
 #   ④ 构建期失败：trap 与超时都必须让构建失败，并且消息说明是构建期求值器而不是用户程序；
-#   ⑤ --check-only 只检查边界，不执行：会 trap 的程序在 --check-only 下必须通过。
+#   ⑤ --check-only 只检查边界，不执行：会 trap 的程序在 --check-only 下必须通过；
+#   ⑥ 结果缓存：命中时不编译也不运行构建期求值（CC 不存在也照样构建、产物逐字节相同），
+#      实参变了就不命中，--no-comptime-cache 强制重新求值；
+#   ⑦ 大块数据：>256 KiB 的值在 --build 下走侧文件（incbin + extern 声明），
+#      -o 模式仍然自包含（内联 + 体积提示），两种模式运行结果相同。
 set -u
 cd "$(dirname "$0")/../.."
 EXTC=${EXTC:-./build/extc}
@@ -16,6 +20,8 @@ CC=${CC:-cc}
 pass=0; fail=0
 tmp=$(mktemp -d) || exit 1
 trap 'rm -rf "$tmp"' EXIT
+# 缓存默认会写进仓根的 .extc-cache/；套件里一律放到临时目录，跑完就没了。
+export EXTC_COMPTIME_CACHE_DIR="$tmp/cache"
 
 ok()  { echo "  ok   $1"; pass=$((pass+1)); }
 bad() { echo "  FAIL $1"; fail=$((fail+1)); }
@@ -173,6 +179,109 @@ if "$EXTC" --check-only tests/comptime/run_trap.extc >"$tmp/co.out" 2>&1; then
 else
     bad "--check-only -> 检查期执行了求值：$(head -1 "$tmp/co.out")"
 fi
+
+# ---- ⑥ 结果缓存：命中时不编译、不运行构建期求值 ----------------
+cache_checks() {
+    local cache="$tmp/cachehit" a="$tmp/cache_a.c" b="$tmp/cache_b.c" c="$tmp/cache_c.c"
+    local src=tests/comptime/pos_multi.extc n
+    rm -rf "$cache"
+    if ! EXTC_COMPTIME_CACHE_DIR="$cache" "$EXTC" -w --no-line-map -o "$a" "$src" 2>"$tmp/cache.err"; then
+        bad "cache -> 首次构建失败：$(head -1 "$tmp/cache.err")"
+        return
+    fi
+    n=$(find "$cache" -name '*.bin' 2>/dev/null | wc -l)
+    if [ "$n" -ge 1 ]; then
+        ok "cache -> 首次构建写下 $n 个结果文件"
+    else
+        bad "cache -> 首次构建没写结果文件"
+        return
+    fi
+    if ! CC=/bin/false EXTC_COMPTIME_CACHE_DIR="$cache" "$EXTC" -w --no-line-map -o "$b" "$src" 2>"$tmp/cache2.err"; then
+        bad "cache -> 命中时仍调用 C 编译器：$(head -1 "$tmp/cache2.err")"
+        return
+    fi
+    if cmp -s "$a" "$b"; then
+        ok "cache -> 命中时 CC=/bin/false 仍构建，产物逐字节相同"
+    else
+        bad "cache -> 命中与未命中的产物不同"
+    fi
+    if CC=/bin/false EXTC_COMPTIME_CACHE_DIR="$cache" "$EXTC" --no-comptime-cache -w --no-line-map -o "$c" "$src" 2>"$tmp/cache3.err"; then
+        bad "cache -> --no-comptime-cache 仍然用了缓存"
+    else
+        ok "cache -> --no-comptime-cache 强制重新求值"
+    fi
+    sed 's/sq(5)/sq(6)/' "$src" >"$tmp/cache_src.extc"
+    if CC=/bin/false EXTC_COMPTIME_CACHE_DIR="$cache" "$EXTC" -w --no-line-map -o "$c" "$tmp/cache_src.extc" 2>"$tmp/cache4.err"; then
+        bad "cache -> 实参变了还命中旧值"
+    else
+        ok "cache -> 实参变了就不命中"
+    fi
+}
+cache_checks
+
+# ---- ⑦ 大块数据：>256 KiB 的值走侧文件 ----------------
+cat >"$tmp/only-runner-refused.sh" <<'WRAP'
+#!/bin/sh
+for a in "$@"; do
+  case "$a" in
+    *extc-comptime-*) echo "runner compile refused" >&2; exit 1 ;;
+  esac
+done
+exec cc "$@"
+WRAP
+chmod +x "$tmp/only-runner-refused.sh"
+big_checks() {
+    local dir="$tmp/side" src=tests/comptime/pos_big.extc want=33749634 got
+    mkdir -p "$dir"
+    if ! EXTC_RUN_DIR="$dir/build" EXTC_COMPTIME_CACHE_DIR="$dir/cache" "$EXTC" --build -o "$dir/big.bin" "$src" 2>"$dir/build.err"; then
+        bad "pos_big -> --build 失败：$(head -2 "$dir/build.err" | tr '
+' ' ')"
+        return
+    fi
+    if [ -s "$dir/build/pos_big.ct0.bin" ] && grep -q 'incbin' "$dir/build/pos_big.ct.s"         && grep -q 'extern const union' "$dir/build/pos_big.c"; then
+        ok "pos_big -> --build 用侧文件（incbin + extern 声明）"
+    else
+        bad "pos_big -> 产物里没有侧文件"
+        return
+    fi
+    got=$(timeout 20 "$dir/big.bin" 2>"$dir/run.err")
+    if [ "$got" = "$want" ]; then
+        ok "pos_big -> 侧文件的值正确（$got）"
+    else
+        bad "pos_big -> 运行时输出 [$got]"
+    fi
+    rm -rf "$dir/build"
+    if ! CC="$tmp/only-runner-refused.sh" EXTC_RUN_DIR="$dir/build" EXTC_COMPTIME_CACHE_DIR="$dir/cache"             "$EXTC" --build -o "$dir/big2.bin" "$src" 2>"$dir/build2.err"; then
+        bad "pos_big -> 缓存命中时仍编译构建期程序：$(head -2 "$dir/build2.err" | tr '
+' ' ')"
+    elif cmp -s "$dir/big.bin" "$dir/big2.bin"; then
+        ok "pos_big -> 缓存命中重建侧文件，二进制逐字节相同"
+    else
+        bad "pos_big -> 缓存命中后二进制不同"
+    fi
+    if ! "$EXTC" -w --no-line-map -o "$dir/inline.c" "$src" 2>"$dir/inline.err"; then
+        bad "pos_big -> -o 模式失败：$(head -1 "$dir/inline.err")"
+        return
+    fi
+    if grep -q 'extern const union' "$dir/inline.c"; then
+        bad "pos_big -> -o 模式产出了外部 blob（应当自包含）"
+    elif grep -q 'written inline into the generated C' "$dir/inline.err"; then
+        ok "pos_big -> -o 模式内联并提示体积"
+    else
+        bad "pos_big -> -o 模式没有体积提示"
+    fi
+    if ! "$CC" -std=c11 -fwrapv -O2 -pthread -o "$dir/inline" "$dir/inline.c" 2>"$dir/inline.cerr"; then
+        bad "pos_big -> 内联产物编不过：$(head -1 "$dir/inline.cerr")"
+        return
+    fi
+    got=$(timeout 20 "$dir/inline" 2>"$dir/inline.runerr")
+    if [ "$got" = "$want" ]; then
+        ok "pos_big -> 内联产物运行结果相同"
+    else
+        bad "pos_big -> 内联运行输出 [$got]"
+    fi
+}
+big_checks
 
 echo
 echo "$pass 通过 / $fail 失败"

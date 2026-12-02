@@ -197,6 +197,8 @@ typedef struct {
     Type                *constType;
     const unsigned char *b;
     size_t               n;
+    const char          *objName;  /* the C object the site reads through .v */
+    const char          *extSym;   /* non-NULL when an assembly side file defines the bytes */
 } CtConst;
 
 /**
@@ -216,6 +218,8 @@ typedef struct {
 static void ctEmitConstants(CG *g) {
     int sites = planCtCount();
     g->ctConstOf = arenaAllocZero(g->arena, (size_t)(sites > 0 ? sites : 1) * sizeof *g->ctConstOf);
+    g->ctSiteName = arenaAllocZero(g->arena,
+                                   (size_t)(sites > 0 ? sites : 1) * sizeof *g->ctSiteName);
     Vec done;
     vecInit(&done, g->arena, sizeof(CtConst));
     for (int id = 0; id < sites; id++) {
@@ -229,10 +233,20 @@ static void ctEmitConstants(CG *g) {
                      "comptime site %d has no value", id);
             continue;
         }
+        /* A side-file value already has its name and does not pay for the bytes twice; an
+         * inline value is named by its object number. Two side-file sites share an object when
+         * the driver gave them the same symbol (it deduplicates by type and bytes), so the
+         * string is the identity there. */
+        const char *extSym = planCtExternal(id);
         int obj = -1;
         for (size_t k = 0; k < done.len; k++) {
             const CtConst *c = (const CtConst *)vecAt(&done, k);
-            if (c->constType == s->siteType && c->n == n && memcmp(c->b, b, n) == 0) { obj = (int)k; break; }
+            if (extSym || c->extSym) {
+                if (extSym && c->extSym && strcmp(c->extSym, extSym) == 0) { obj = (int)k; break; }
+            } else if (c->constType == s->siteType && c->n == n && memcmp(c->b, b, n) == 0) {
+                obj = (int)k;
+                break;
+            }
         }
         if (obj < 0) {
             obj = (int)done.len;
@@ -240,25 +254,33 @@ static void ctEmitConstants(CG *g) {
             c.constType = s->siteType;
             c.b = b;
             c.n = n;
+            c.extSym = extSym;
+            c.objName = extSym ? extSym : arenaPrintf(g->arena, "__extc_ct_%d", obj);
             *(CtConst *)vecPush(&done) = c;
             cgLine(g, "");
             cgLine(g, "/* comptime: %s:%d */", s->siteFile ? s->siteFile : "?", s->line);
-            cgLine(g, "static EXTC_UNUSED const union { unsigned char b[%lu]; %s v; } __extc_ct_%d = { .b = {",
-                   (unsigned long)n, cType(g, s->siteType), obj);
-            g->indent++;
-            Buf row;
-            bufInit(&row, g->arena);
-            for (size_t i = 0; i < n; i++) {
-                bufPrintf(&row, "0x%02x,", (unsigned)b[i]);
-                if ((i + 1) % 16 == 0 || i + 1 == n) {
-                    cgLine(g, "%s", bufCstr(&row));
-                    bufInit(&row, g->arena);
+            if (extSym) {
+                cgLine(g, "extern const union { unsigned char b[%lu]; %s v; } %s;",
+                       (unsigned long)n, cType(g, s->siteType), extSym);
+            } else {
+                cgLine(g, "static EXTC_UNUSED const union { unsigned char b[%lu]; %s v; } %s = { .b = {",
+                       (unsigned long)n, cType(g, s->siteType), c.objName);
+                g->indent++;
+                Buf row;
+                bufInit(&row, g->arena);
+                for (size_t i = 0; i < n; i++) {
+                    bufPrintf(&row, "0x%02x,", (unsigned)b[i]);
+                    if ((i + 1) % 16 == 0 || i + 1 == n) {
+                        cgLine(g, "%s", bufCstr(&row));
+                        bufInit(&row, g->arena);
+                    }
                 }
+                g->indent--;
+                cgLine(g, "} };");
             }
-            g->indent--;
-            cgLine(g, "} };");
         }
         g->ctConstOf[id] = obj;
+        g->ctSiteName[id] = ((const CtConst *)vecAt(&done, (size_t)obj))->objName;
     }
 }
 

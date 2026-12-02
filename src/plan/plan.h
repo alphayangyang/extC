@@ -2232,6 +2232,7 @@ typedef struct {
     const char *siteFile;/**< Source file of the call site. */
     const unsigned char *res; /**< Result bytes from the runner; NULL until it ran. */
     size_t resLen;            /**< How many bytes `res` holds. */
+    const char *extSym;       /**< Non-NULL when the value lives in a side file under this symbol. */
 } CtSite;
 
 /**
@@ -2303,6 +2304,26 @@ void planCtSetResult(int id, const void *bytes, size_t n);
  * @return    The stored bytes, or NULL when the site has no result.
  */
 const unsigned char *planCtResult(int id, size_t *n);
+
+/**
+ * @brief Mark a site's value as living outside the generated C.
+ *
+ * A value too large to spell as an initializer is written to a side file and reaches the
+ * product as one externally defined constant object; the C file only declares it. The symbol
+ * name is what both the declaration and the assembly use, so it is recorded per site.
+ *
+ * @param id   Site id; out of range ignores this call.
+ * @param sym  The C symbol that holds the bytes; NULL puts the value back inline.
+ */
+void planCtSetExternal(int id, const char *sym);
+
+/**
+ * @brief The side-file symbol of a site, if it has one.
+ *
+ * @param id  Site id; out of range answers NULL.
+ * @return    The symbol name, or NULL when the value is emitted inline.
+ */
+const char *planCtExternal(int id);
 
 /**
  * @brief Record which compile-time site a call expression materialises.

@@ -25,7 +25,7 @@ CI（[`.github/workflows/ci.yml`](../.github/workflows/ci.yml)）只跑 `ci` 一
 | 回收机制 | [`reclaim/`](reclaim/) [`reclaim-shapes/`](reclaim-shapes/) [`reclaim-elide/`](reclaim-elide/) [`reclaim-idle/`](reclaim-idle/) [`reclaim-perf/`](reclaim-perf/) |
 | 并发 | [`coro/`](coro/) [`par/`](par/) [`domain/`](domain/) |
 | 外部接口 | [`cabi/`](cabi/) [`extbind/`](extbind/) [`extpkg-system/`](extpkg-system/) [`python-ext/`](python-ext/) |
-| 工具链 | [`cli/`](cli/) [`lsp/`](lsp/) [`packages/`](packages/) |
+| 工具链 | [`cli/`](cli/) [`lsp/`](lsp/) [`packages/`](packages/) [`sha256/`](sha256/)（编译器内部摘要的 FIPS 向量） |
 | 产物质量 | [`cgen/`](cgen/)（`-Wall -Wextra -Werror` 编生成 C） [`frozen/`](frozen/)（AST 冻结） |
 | 安全 | [`asan/`](asan/) [`hostile/`](hostile/) [`attacks/`](attacks/) [`escape-fuzz/`](escape-fuzz/) |
 

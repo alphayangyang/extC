@@ -2,7 +2,7 @@
 
 本页由编译器自身的 `--help` 生成（`tools/gen_flags.py`），因此与实现同步：`check.sh` 在本页与 `extc --help` 不一致时会失败。
 
-开关共 31 个：`--build` · `--ccflag` · `--cflags` · `--check-c` · `--check-only` · `--diagnostics-json` · `--dump-effects` · `--dump-tokens` · `--help` · `--libs` · `--no-fuse` · `--no-line-map` · `--pkg-config` · `--run` · `--source-stdin` · `--symbols-json` · `--version` · `-I` · `-L` · `-O0` · `-O2` · `-O3` · `-V` · `-Wno-narrow-arith` · `-fsyntax-only` · `-h` · `-l` · `-m` · `-march` · `-o` · `-w`
+开关共 32 个：`--build` · `--ccflag` · `--cflags` · `--check-c` · `--check-only` · `--diagnostics-json` · `--dump-effects` · `--dump-tokens` · `--help` · `--libs` · `--no-comptime-cache` · `--no-fuse` · `--no-line-map` · `--pkg-config` · `--run` · `--source-stdin` · `--symbols-json` · `--version` · `-I` · `-L` · `-O0` · `-O2` · `-O3` · `-V` · `-Wno-narrow-arith` · `-fsyntax-only` · `-h` · `-l` · `-m` · `-march` · `-o` · `-w`
 
 ```text
 extC compiler 0.0.1-alpha
@@ -29,6 +29,8 @@ options:
                    given, otherwise build/<name> (this is what a package's build
                    step wants: link flags from <module>.link, no execution)
   --check-c        syntax-check the generated C with `$CC -fsyntax-only`
+  --no-comptime-cache  evaluate every build-time call again instead of reusing the
+                   value the last build stored
   -w               suppress warnings
   -Wno-narrow-arith  do not warn when narrow i8/i16 arithmetic is widened
   -I <dir>         add a module search directory (for `use a::b`)
@@ -75,6 +77,8 @@ debug switches -- diagnostics only, **except the marked below**:
   EXTC_COMPTIME_TIMEOUT=S  build-time evaluation budget: CPU seconds, default 10. Raising it
                        only matters for an honest `@comptime` that does real work
   EXTC_COMPTIME_MEM=M  build-time evaluation budget: address space in MiB, default 1024
+  EXTC_COMPTIME_CACHE_DIR=DIR  where build-time values are cached; default
+                       .extc-cache/comptime under the working directory
   EXTC_COMPTIME_OUT=F  internal: where the build-time evaluator writes its values. The compiler
                        sets it for the child process; do not set it yourself
   EXTC_ARENA_FILL=NN   diagnostic only: fill every **non-zeroed** arena allocation with the

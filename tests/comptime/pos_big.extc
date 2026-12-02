@@ -1,0 +1,22 @@
+// 构建期值大于 256 KiB：--build 走侧文件（.incbin），-o 模式内联并提示体积。
+@comptime fn weave(n: i64) -> [270000]u8 {
+    var a: [270000]u8
+    var i: i64 = 0
+    while i < 270000 {
+        a[i] = u8((i * 7 + n) % 251)
+        i = i + 1
+    }
+    return a
+}
+
+fn main() -> i32 {
+    let a: [270000]u8 = weave(3)
+    var s: i64 = 0
+    var i: i64 = 0
+    while i < 270000 {
+        s = s + i64(a[i])
+        i = i + 1
+    }
+    println(s)
+    return 0
+}

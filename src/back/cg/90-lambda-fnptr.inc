@@ -198,8 +198,10 @@ static const char *genExprInner(CG *g, Expr *e) {
              * it, so the substitution is skipped there. */
             int ctid = planCtSite(e);
             if (ctid >= 0 && !g->ctRunner) {
-                int obj = (g->ctConstOf && ctid < planCtCount()) ? g->ctConstOf[ctid] : ctid;
-                return arenaPrintf(g->arena, "(__extc_ct_%d.v)", obj);
+                const char *obj = (g->ctSiteName && ctid < planCtCount() && g->ctSiteName[ctid])
+                                  ? g->ctSiteName[ctid]
+                                  : arenaPrintf(g->arena, "__extc_ct_%d", ctid);
+                return arenaPrintf(g->arena, "(%s.v)", obj);
             }
             return exCall(g, e);
         }

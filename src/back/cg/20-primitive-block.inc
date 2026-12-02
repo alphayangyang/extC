@@ -596,6 +596,7 @@ typedef struct {
     bool        needCtBind;
     Vec         ctPackTypes;    /* Type* - one pack helper per distinct site type */
     int        *ctConstOf;      /* site id -> the constant object that holds its value */
+    const char **ctSiteName;    /* site id -> the C object whose .v member the site reads */
     Vec         moduleEntries;  /* ModEntry*: the entry function, plus the display name and description shown by `--help` */
     /* The runtime primitive block is a table (`PRIM_BLOCK`): one row per definition, one per
      * piece of scaffolding. `primEmit` registers each definition in `primEnts` as the block is
