@@ -63,8 +63,8 @@ check_reject() {
 }
 check_reject amb err_amb 'declared by more than one imported module' '两个模块都有 N，裸名歧义'
 check_reject neg err_neg 'array length must be positive, got -2' '负值 const 不能当长度'
-check_reject float err_float 'not a `const` with an integer literal initializer' 'f64 const 不能当长度'
-check_reject priv err_private 'not a `const` with an integer literal initializer' '@private const 不跨模块导出'
+check_reject float err_float 'not a `const` with an integer constant initializer' 'f64 const 不能当长度'
+check_reject priv err_private 'not a `const` with an integer constant initializer' '@private const 不跨模块导出'
 
 out=$("$EXTC" -w --no-line-map --run tests/features/views/main.extc 2>"$tmp/e" | tr '\n' ' ')
 want="param=7 copy=7 hold=7 ret=7 lit=5 assign=1 4 "

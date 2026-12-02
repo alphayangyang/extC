@@ -1,0 +1,21 @@
+// 判据：长度可以是常量表达式 —— 字面量、本文件 const、算术、移位、转换
+//
+// 语义与运行时表达式同一套：没有整型提升，A: u8 = 200 上的 A + 100 在 u8 上算，
+// 300 回绕成 44；所以 [A + 100]i32 的长度是 44，不是 300。
+const N: i64 = 3
+const A: u8 = 200
+
+struct board {
+    cells: [N * 2]u8,
+}
+
+fn main() {
+    var a: [1 << 4]i32
+    var b: [(N + 1) * 2]i32
+    var c: [A + 100]i32
+    var d: board
+    println(a.len)
+    println(b.len)
+    println(c.len)
+    println(d.cells.len)
+}

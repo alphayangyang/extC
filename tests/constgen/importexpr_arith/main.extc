@@ -1,0 +1,7 @@
+// 判据：导入 const 的算术不在解析期求值（值要等模块加载），诊断要说清边界
+use lens::{CELLS}
+
+fn main() {
+    var a: [CELLS * CELLS]i32
+    println(a.len)
+}

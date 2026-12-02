@@ -1,0 +1,9 @@
+// expect: 7|44
+use lens::{K, B}
+
+fn main() {
+    var a: [K]i32
+    var b: [B]i32
+    println(a.len)
+    println(b.len)
+}
