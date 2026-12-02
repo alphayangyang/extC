@@ -118,6 +118,7 @@ accept pos_f64        # 浮点按值过边界
 accept pos_enum       # 无载荷 enum 按值过边界
 accept pos_loop       # 构建期循环
 accept pos_dedup      # 同一个调用写两次
+accept pos_bump       # 构建期可变状态：站点按源码顺序求值
 accept pos_no_main    # 没有 main 的库单元也能用 @comptime
 
 # ---- ② 真跑：值真的被回填 ----------------
@@ -131,6 +132,7 @@ run pos_enum   "1"
 run pos_loop   "500500"
 run pos_multi  "50"
 run pos_dedup  "98"
+run pos_bump   "1 2 0"
 
 # 去重：同一个（类型, 字节）只落一个常量对象，两个站点读同一个对象
 if build pos_dedup; then

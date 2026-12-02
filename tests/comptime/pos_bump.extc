@@ -1,0 +1,12 @@
+// 构建期的模块级可变状态只活在求值器进程里：站点按源码顺序求值，所以两次 bump()
+// 得到 1 和 2；产物里的 V 回到初始值 0。
+@comptime var V: i64 = 0
+
+@comptime fn bump() -> i64 {
+    V = V + 1
+    return V
+}
+
+fn main() {
+    println(bump(), " ", bump(), " ", V)
+}
