@@ -518,7 +518,7 @@ void fileLayerEmitRuntime(Arena *a, Buf *out) {
         "    memcpy(p, path, (size_t)len);\n"
         "    p[len] = 0;\n"
         "    int fd = open(p, O_RDONLY);\n"
-        "    if (fd < 0) return -1;\n"
+        "    if (fd < 0) { extc_ct_noteOpen(p, 0); return -1; }\n"
         "    extc_ct_checkOpen(p, 0);\n"
         "    struct stat st;\n"
         "    if (fstat(fd, &st) != 0) { close(fd); return -1; }\n"
@@ -526,7 +526,8 @@ void fileLayerEmitRuntime(Arena *a, Buf *out) {
         "    *out_mtime = (int64_t)st.st_mtime;\n"
         "    *out_isdir = S_ISDIR(st.st_mode) ? 1 : 0;\n"
         "    return (int64_t)fd;\n"
-        "}\n\n"
+        "}\n\n");
+    bufPuts(out,
         "/* sendfile on a non-blocking socket: return how much **this call** sent (may be less than n, so the caller tops it up).\n"
         " * The offset comes from the caller, so Range and partial writes can resume. */\n"
         "int64_t extc_sendfile(int64_t out_fd, int64_t in_fd, int64_t off, int64_t n) {\n"
@@ -562,12 +563,16 @@ void fileLayerEmitRuntime(Arena *a, Buf *out) {
         "    memcpy(p, path, (size_t)len);\n"
         "    p[len] = 0;\n"
         "    extc_ct_checkOpen(p, (flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND)) != 0);\n"
-        "    return (int64_t)open(p, (int)flags, (mode_t)mode);\n"
+        "    int64_t fd = (int64_t)open(p, (int)flags, (mode_t)mode);\n"
+        "    if (fd < 0) extc_ct_noteOpen(p, (flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND)) != 0);\n"
+        "    return fd;\n"
         "}\n"
         "/* The same for a NUL-terminated path: `strlen` stays on the C side, where a pointer is\n"
         " * a pointer and no extC view has to be built just to measure a string. */\n"
         "int64_t extc_file_open_cstr(uint8_t *path, int64_t flags, int64_t mode) {\n"
         "    extc_ct_checkOpen((const char *)path, (flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND)) != 0);\n"
-        "    return (int64_t)open((const char *)path, (int)flags, (mode_t)mode);\n"
+        "    int64_t fd = (int64_t)open((const char *)path, (int)flags, (mode_t)mode);\n"
+        "    if (fd < 0) extc_ct_noteOpen((const char *)path, (flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND)) != 0);\n"
+        "    return fd;\n"
         "}\n");
 }

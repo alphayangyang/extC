@@ -1,0 +1,15 @@
+// 判据 10：--check-only 只查边界，不执行求值：构建期体读一个不存在的文件再死循环。
+use std::fs
+
+@comptime fn spin() -> i64 {
+    var f = fs::openRead("@DEP@")!
+    f.close()!
+    var i: i64 = 0
+    while i < 1000000000 { i = i + 1 }
+    return i
+}
+
+fn main() -> i32 {
+    println(spin())
+    return 0
+}

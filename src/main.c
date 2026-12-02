@@ -312,6 +312,12 @@ static int ctRunChild(char *const argv[], const char *outPath, const char *manif
         rl.rlim_max = (rlim_t)secs;
         setrlimit(RLIMIT_CPU, &rl);
         alarm((unsigned)(secs + 2));
+        /* A build-time value is built in a stack frame before it leaves the evaluator: an
+         * eight-megabyte array does not fit the default stack, so the evaluator gets room. */
+        struct rlimit stk;
+        stk.rlim_cur = (rlim_t)512 * 1024 * 1024;
+        stk.rlim_max = stk.rlim_cur;
+        setrlimit(RLIMIT_STACK, &stk);
         setenv("EXTC_COMPTIME_OUT", outPath, 1);
         setenv("EXTC_COMPTIME", "1", 1);
         setenv("EXTC_COMPTIME_BUILD_DIR", buildDir, 1);
@@ -355,6 +361,13 @@ static int ctRunChild(char *const argv[], const char *outPath, const char *manif
     }
     if (overMemory) return -3;
     if (WIFEXITED(status)) return WEXITSTATUS(status);
+    if (WIFSIGNALED(status)) {
+        int sig = WTERMSIG(status);
+        /* The budget guards and the alarm are expected ways to end a build; any other
+         * signal is a crash of the evaluator and is reported as one. */
+        if (sig == SIGKILL || sig == SIGXCPU || sig == SIGALRM) return -2;
+        return -4;
+    }
     return -2;
 }
 
@@ -583,6 +596,33 @@ static void ctDepsFree(Vec *deps) {
 }
 
 /**
+ * @brief Write the provenance record for one build.
+ *
+ * A build that writes side files already owns a build directory, so the list of files the
+ * evaluation read belongs next to them: it names each path with the digest that ties the
+ * value to the bytes it came from. A cache hit reproduces the record from the entry it hit,
+ * because the entry carries the same list.
+ *
+ * @param arena  Allocator for temporary strings.
+ * @param dir    Build directory.
+ * @param base   Base name of the generated C file.
+ * @param deps   Verified dependencies.
+ * @return       false when the record cannot be written.
+ */
+static bool ctWriteDepsFile(Arena *arena, const char *dir, const char *base, Vec *deps) {
+    if (!mkdirParents(dir)) return false;
+    Buf b;
+    bufInit(&b, arena);
+    for (size_t i = 0; i < deps->len; i++) {
+        CtDep *d = *(CtDep **)vecAt(deps, i);
+        char   hex[65];
+        sha256Hex(d->depDigest, hex);
+        bufPrintf(&b, "%s  %llu  %s\n", hex, d->depSize, d->depPath);
+    }
+    return writeFile(arenaPrintf(arena, "%s/%s.ct.deps", dir, base), bufCstr(&b), b.len);
+}
+
+/**
  * @brief Read a cache file and return its payload, if every dependency still matches.
  *
  * Format: the eight magic bytes, a payload length, a dependency count, then one record per
@@ -590,12 +630,15 @@ static void ctDepsFree(Vec *deps) {
  * is the value file's own bytes. A dependency whose size or digest moved makes the entry a
  * miss: the value was computed from bytes this file cannot vouch for any more.
  *
- * @param path  Cache file path.
- * @param vn    Out-parameter: payload byte count.
- * @return      A malloc'd payload the caller frees, or NULL when the file is absent,
- *              unreadable, carries an older header, or has a stale dependency.
+ * @param path   Cache file path.
+ * @param vn     Out-parameter: payload byte count.
+ * @param arena  Allocator for the dependency list.
+ * @param deps   Receives the verified dependencies; initialized here, freed by the caller.
+ * @return       A malloc'd payload the caller frees, or NULL when the file is absent,
+ *               unreadable, carries an older header, or has a stale dependency.
  */
-static unsigned char *ctCacheLoad(const char *path, size_t *vn) {
+static unsigned char *ctCacheLoad(const char *path, size_t *vn, Arena *arena, Vec *deps) {
+    vecInit(deps, arena, sizeof(CtDep *));
     size_t         fn = 0;
     unsigned char *f = ctReadAll(path, &fn);
     if (!f) return NULL;
@@ -608,17 +651,11 @@ static unsigned char *ctCacheLoad(const char *path, size_t *vn) {
     memcpy(&depCount, f + 12, 4);
     size_t off = 16;
     for (unsigned int i = 0; i < depCount; i++) {
-        if (off + 4 > fn) {
-            free(f);
-            return NULL;
-        }
+        if (off + 4 > fn) goto bad;
         unsigned int pl = 0;
         memcpy(&pl, f + off, 4);
         off += 4;
-        if (pl == 0 || pl >= 4096 || off + pl + 32 + 8 > fn) {
-            free(f);
-            return NULL;
-        }
+        if (pl == 0 || pl >= 4096 || off + pl + 32 + 8 > fn) goto bad;
         char depPath[4096];
         memcpy(depPath, f + off, pl);
         depPath[pl] = '\0';
@@ -630,31 +667,38 @@ static unsigned char *ctCacheLoad(const char *path, size_t *vn) {
         memcpy(&wantSize, f + off, 8);
         off += 8;
         struct stat st;
-        if (stat(depPath, &st) != 0 || (unsigned long long)st.st_size != wantSize) {
-            free(f);
-            return NULL;
-        }
+        if (stat(depPath, &st) != 0 || (unsigned long long)st.st_size != wantSize) goto bad;
         unsigned char      got[32];
         unsigned long long gotSize = 0;
         if (!ctHashFile(depPath, got, &gotSize) || gotSize != wantSize ||
-            memcmp(got, want, 32) != 0) {
-            free(f);
-            return NULL;
+            memcmp(got, want, 32) != 0)
+            goto bad;
+        CtDep *d = (CtDep *)calloc(1, sizeof *d);
+        char  *copy = (char *)malloc(pl + 1);
+        if (!d || !copy) {
+            free(d);
+            free(copy);
+            goto bad;
         }
+        memcpy(copy, depPath, pl + 1);
+        d->depPath = copy;
+        memcpy(d->depDigest, want, 32);
+        d->depSize = wantSize;
+        *(CtDep **)vecPush(deps) = d;
     }
-    if (off + payloadLen != fn) {
+    if (off + payloadLen != fn) goto bad;
+    {
+        unsigned char *vals = (unsigned char *)malloc(payloadLen ? payloadLen : 1);
+        if (!vals) goto bad;
+        memcpy(vals, f + off, payloadLen);
         free(f);
-        return NULL;
+        *vn = payloadLen;
+        return vals;
     }
-    unsigned char *vals = (unsigned char *)malloc(payloadLen ? payloadLen : 1);
-    if (!vals) {
-        free(f);
-        return NULL;
-    }
-    memcpy(vals, f + off, payloadLen);
+bad:
     free(f);
-    *vn = payloadLen;
-    return vals;
+    ctDepsFree(deps);
+    return NULL;
 }
 
 /**
@@ -1005,8 +1049,10 @@ static bool runComptimePass(Ctx *ctx, Arena *arena, TypeTable *tt, Module *m,
     unsigned char *vals = NULL;
     size_t         vn = 0;
     bool           ok = true;
+    Vec            deps;
+    vecInit(&deps, arena, sizeof(CtDep *));
     if (useCache) {
-        vals = ctCacheLoad(cachePath, &vn);
+        vals = ctCacheLoad(cachePath, &vn, arena, &deps);
         /* A cache file is a hint, not a fact: one truncated by a crash or written by an older
          * format is thrown away, and the pass evaluates again. */
         if (vals && !ctValuesValid(vals, vn, want)) {
@@ -1082,6 +1128,11 @@ static bool runComptimePass(Ctx *ctx, Arena *arena, TypeTable *tt, Module *m,
                                 "the work is honest.\n",
                         (ts && *ts) ? ts : "10");
                 ok = false;
+            } else if (st == -4) {
+                fprintf(stderr, "extc: the build-time evaluation crashed. This is an extc bug, "
+                                "not a mistake in your program; please report what the program "
+                                "was computing.\n");
+                ok = false;
             } else if (st != 0) {
                 fprintf(stderr, "extc: the build-time evaluation failed; the message above comes "
                                 "from the build-time evaluator, not from a run of your program\n");
@@ -1101,17 +1152,20 @@ static bool runComptimePass(Ctx *ctx, Arena *arena, TypeTable *tt, Module *m,
                      "The build-time evaluation did not write a usable value file.");
             ok = false;
         }
-        if (ok && useCache) {
-            Vec  deps;
+        if (ok) {
             bool wrote = false;
-            /* A written file is an effect a cache hit would not replay, and a read file
+            /* The manifest exists only on this path: a cache hit already carries the list.
+             * A written file is an effect a cache hit would not replay, and a read file
              * that cannot be hashed now cannot be checked later: neither is cacheable. */
-            if (ctDepsFromManifest(manifestPath, arena, &deps, &wrote) && !wrote)
-                ctCacheStore(cacheDir, cachePath, vals, vn, &deps);
-            else if (wrote)
+            if (!ctDepsFromManifest(manifestPath, arena, &deps, &wrote)) {
+                ctDepsFree(&deps);
+            } else if (useCache && wrote) {
                 fprintf(stderr, "extc: the build-time evaluation wrote a file, so its "
                                 "result is not cached\n");
-            ctDepsFree(&deps);
+                ctDepsFree(&deps);
+            } else if (useCache) {
+                ctCacheStore(cacheDir, cachePath, vals, vn, &deps);
+            }
         }
     }
 
@@ -1148,8 +1202,10 @@ static bool runComptimePass(Ctx *ctx, Arena *arena, TypeTable *tt, Module *m,
         }
     }
 
-    if (ok && sidecarDir)
-        ok = ctEmitSidecars(ctx, arena, sidecarDir, sidecarBase, keyHex, linkExtra);
+    if (ok && sidecarDir) {
+        ok = ctWriteDepsFile(arena, sidecarDir, sidecarBase, &deps);
+        if (ok) ok = ctEmitSidecars(ctx, arena, sidecarDir, sidecarBase, keyHex, linkExtra);
+    }
     if (ok && !sidecarDir) {
         unsigned long long inlineBytes = 0;
         for (int i = 0; i < want; i++) {
@@ -1163,6 +1219,7 @@ static bool runComptimePass(Ctx *ctx, Arena *arena, TypeTable *tt, Module *m,
                     inlineBytes / 1024, (unsigned)(EXTC_CT_SIDE_FILE_MIN / 1024));
     }
 
+    ctDepsFree(&deps);
     if (vals) free(vals);
     if (cPath) {
         unlink(cPath);

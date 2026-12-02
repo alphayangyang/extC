@@ -1806,8 +1806,16 @@ def build_items() -> list:
         "读入文件进缓存依赖、写越界 trap、stdin 是 EOF、时钟与环境默认 trap 且放行后不缓存",
         ["./tests/comptime/run.sh"], timeout=120,
         ok_msg=ok_count_ok(" 项（10 正例 · 11 项真跑与去重 · 8 条边界反例 · trap/超时/只检查不执行 ·"
-                           " 4 项缓存 · 6 项侧文件 · 16 项构建期 I/O 与预算）"),
+                           " 4 项缓存 · 6 项侧文件 · 16 项构建期 I/O 与预算 · 8 项设计判据）"),
         bad_msg="tests/comptime/run.sh", bad_dump=dump_fail(8)))
+
+    # ---- 值级 comptime 的判据接缝：夹具与套件互相点名 ----
+    items.append(cmd(
+        "check-comptime", "gate",
+        "值级 comptime 的判据接缝：每个夹具都在套件里跑、名字有角色前缀、反例经 reject、"
+        "构建期失败用例经 build_fail（新增夹具忘了挂进去就红）",
+        sh('python3 tools/check_comptime.py --gate'),
+        ok_msg=tail1, bad_msg="tools/check_comptime.py", bad_dump=dump_all))
 
     # ---- 编译器内部的 SHA-256：缓存键与读文件摘要的地基 ----
     items.append(cmd(

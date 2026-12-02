@@ -1,0 +1,15 @@
+// 判据 9：8 MiB 的构建期值走侧文件，生成的 C 很小，运行期读到的字节与构建期一致。
+@comptime fn blob(n: i64) -> [8388608]u8 {
+    var a: [8388608]u8
+    var i: i64 = 0
+    while i < 8388608 {
+        a[i] = u8((i * 7 + n) % 251)
+        i = i + 1
+    }
+    return a
+}
+
+fn main() -> i32 {
+    println(i64(blob(9)[0]), " ", i64(blob(9)[1234567]), " ", i64(blob(9)[8388607]))
+    return 0
+}

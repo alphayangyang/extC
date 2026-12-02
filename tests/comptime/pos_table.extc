@@ -1,0 +1,35 @@
+// 判据 1：一张构建期表落成一份常量对象，两个站点读同一份，值与运行期算出来的逐位相同。
+@comptime fn table() -> [256]u32 {
+    var t: [256]u32
+    var i: i64 = 0
+    while i < 256 {
+        t[i] = u32(i) * u32(i)
+        i = i + 1
+    }
+    return t
+}
+
+fn runtimeTable() -> [256]u32 {
+    var t: [256]u32
+    var i: i64 = 0
+    while i < 256 {
+        t[i] = u32(i) * u32(i)
+        i = i + 1
+    }
+    return t
+}
+
+fn main() -> i32 {
+    let a: [256]u32 = table()
+    let b: [256]u32 = table()
+    let c: [256]u32 = runtimeTable()
+    var d: i64 = 0
+    var i: i64 = 0
+    while i < 256 {
+        if a[i] != b[i] { d = d + 1 }
+        if a[i] != c[i] { d = d + 1 }
+        i = i + 1
+    }
+    println(d, " ", a[255])
+    return 0
+}

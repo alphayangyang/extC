@@ -16,6 +16,9 @@
 #   ⑧ 构建期 I/O：读入的文件进缓存依赖（内容一变就失效），写构建目录之外 trap、
 #      stdin 读即 EOF、时钟与环境变量默认 trap 且 --comptime-allow 放行后不缓存、
 #      入口文件的 extern! 调用允许但不进缓存。
+#   ⑨ 设计判据：一张表的两个站点共用一份常量对象且与运行期逐位相同、读入文件改/删
+#      分别让产物变化和构建失败（并指出路径）、构建目录里的溯源清单列出摘要、
+#      --check-only 不执行求值、8 MiB 结果走侧文件且生成的 C 仍很小。
 set -u
 cd "$(dirname "$0")/../.."
 EXTC=${EXTC:-./build/extc}
@@ -358,7 +361,7 @@ io_checks() {
     fi
 
     # 时钟与环境变量默认 trap；显式放行后可以求值，但结果不进缓存
-    if "$EXTC" -o "$dir/t.c" tests/comptime/neg_time.extc 2>"$dir/t.err"; then
+    if "$EXTC" -o "$dir/t.c" tests/comptime/fail_time.extc 2>"$dir/t.err"; then
         bad "time -> 构建期读时钟没被拦"
     elif grep -q "build-time code cannot read the clock" "$dir/t.err"; then
         ok "time -> 默认 trap"
@@ -366,14 +369,14 @@ io_checks() {
         bad "time -> 文案不符：$(head -1 "$dir/t.err")"
     fi
     rm -rf "$dir/allowtime"
-    if ! EXTC_COMPTIME_CACHE_DIR="$dir/allowtime" "$EXTC" --comptime-allow=time -o "$dir/t2.c" tests/comptime/neg_time.extc 2>"$dir/t2.err"; then
+    if ! EXTC_COMPTIME_CACHE_DIR="$dir/allowtime" "$EXTC" --comptime-allow=time -o "$dir/t2.c" tests/comptime/fail_time.extc 2>"$dir/t2.err"; then
         bad "time -> --comptime-allow=time 没放行：$(head -1 "$dir/t2.err")"
     elif [ -n "$(find "$dir/allowtime" -name "*.bin" 2>/dev/null)" ]; then
         bad "time -> 放行不确定调用之后仍然写了缓存"
     else
         ok "time -> --comptime-allow=time 放行且不缓存"
     fi
-    if "$EXTC" -o "$dir/ev.c" tests/comptime/neg_env.extc 2>"$dir/ev.err"; then
+    if "$EXTC" -o "$dir/ev.c" tests/comptime/fail_env.extc 2>"$dir/ev.err"; then
         bad "env -> 构建期读环境变量没被拦"
     elif grep -q "build-time code cannot read the environment" "$dir/ev.err"; then
         ok "env -> 默认 trap"
@@ -381,7 +384,7 @@ io_checks() {
         bad "env -> 文案不符：$(head -1 "$dir/ev.err")"
     fi
     rm -rf "$dir/allowenv"
-    if ! EXTC_COMPTIME_CACHE_DIR="$dir/allowenv" "$EXTC" --comptime-allow=env -o "$dir/ev2.c" tests/comptime/neg_env.extc 2>"$dir/ev2.err"; then
+    if ! EXTC_COMPTIME_CACHE_DIR="$dir/allowenv" "$EXTC" --comptime-allow=env -o "$dir/ev2.c" tests/comptime/fail_env.extc 2>"$dir/ev2.err"; then
         bad "env -> --comptime-allow=env 没放行：$(head -1 "$dir/ev2.err")"
     elif [ -n "$(find "$dir/allowenv" -name "*.bin" 2>/dev/null)" ]; then
         bad "env -> 放行不确定调用之后仍然写了缓存"
@@ -410,6 +413,102 @@ io_checks() {
 }
 io_checks
 big_checks
+
+# ---- ⑨ 设计判据：表身份、溯源清单、读依赖的增删改、--check-only、8 MiB 侧文件 ----
+criteria_checks() {
+    local dir="$tmp/crit"
+    mkdir -p "$dir" || return
+
+    # 判据 1：一份常量对象、两个站点，值与运行期算出来的逐位相同
+    if ! "$EXTC" -w --no-line-map -o "$dir/table.c" tests/comptime/pos_table.extc 2>"$dir/table.err"; then
+        bad "table -> 编译失败：$(head -1 "$dir/table.err")"
+    elif ! "$CC" -std=c11 -fwrapv -O2 -pthread -o "$dir/table" "$dir/table.c" 2>"$dir/table.cerr"; then
+        bad "table -> 产物编不过：$(head -1 "$dir/table.cerr")"
+    else
+        local n uses got
+        n=$(grep -c 'static EXTC_UNUSED const union' "$dir/table.c")
+        uses=$(grep -o '__extc_ct_0.v' "$dir/table.c" | wc -l)
+        got=$(timeout 20 "$dir/table")
+        if [ "$n" = 1 ] && [ "$uses" -ge 2 ] && [ "$got" = "0 65025" ]; then
+            ok "table -> 1 份常量对象、$uses 处读取，与运行期逐位相同"
+        else
+            bad "table -> 对象 $n 个、读取 $uses 处、输出 [$got]"
+        fi
+    fi
+
+    # 判据 4/5：读入文件构建 -> 溯源清单记摘要；改一字节产物变化；删文件报出路径
+    local data="$dir/weights.bin" cache="$dir/cache" sum
+    printf 'ABCD' >"$data"
+    sed "s|@DEP@|$data|" tests/comptime/tmpl_read.extc >"$dir/read.extc"
+    if ! EXTC_RUN_DIR="$dir/build" EXTC_COMPTIME_CACHE_DIR="$cache" "$EXTC" -w --build -o "$dir/w1.bin" "$dir/read.extc" 2>"$dir/w1.err"; then
+        bad "weights -> --build 失败：$(head -1 "$dir/w1.err")"
+        return
+    fi
+    sum=$(sha256sum "$data" | cut -d' ' -f1)
+    if [ -s "$dir/build/read.ct.deps" ] && grep -qF "$sum" "$dir/build/read.ct.deps" && grep -qF "$data" "$dir/build/read.ct.deps"; then
+        ok "weights -> 溯源清单记录路径与摘要"
+    else
+        bad "weights -> 溯源清单缺摘要或路径"
+    fi
+    cp "$dir/build/read.c" "$dir/read_before.c"
+    printf 'ZZZZ' >"$data"
+    if ! EXTC_RUN_DIR="$dir/build" EXTC_COMPTIME_CACHE_DIR="$cache" "$EXTC" -w --build -o "$dir/w2.bin" "$dir/read.extc" 2>"$dir/w2.err"; then
+        bad "weights -> 改一字节后构建失败：$(head -1 "$dir/w2.err")"
+        return
+    fi
+    if cmp -s "$dir/read_before.c" "$dir/build/read.c"; then
+        bad "weights -> 改一字节后产物没变"
+    else
+        ok "weights -> 改一字节后重建的产物不同"
+    fi
+    if [ "$(timeout 20 "$dir/w2.bin")" = 90 ]; then
+        ok "weights -> 新值进产物（90）"
+    else
+        bad "weights -> 新值没进产物"
+    fi
+    rm -f "$data"
+    if EXTC_RUN_DIR="$dir/build" EXTC_COMPTIME_CACHE_DIR="$cache" "$EXTC" -w --build -o "$dir/w3.bin" "$dir/read.extc" >"$dir/w3.out" 2>"$dir/w3.err"; then
+        bad "weights -> 删掉读入文件竟然构建成功"
+    elif grep -qF "$data" "$dir/w3.err"; then
+        ok "weights -> 删掉读入文件时构建失败并指出路径"
+    else
+        bad "weights -> 失败消息没指出路径：$(head -1 "$dir/w3.err")"
+    fi
+    printf 'ABCD' >"$data"
+
+    # 判据 10：--check-only 不执行（死循环 + 读不存在的文件）
+    sed "s|@DEP@|$dir/absent.bin|" tests/comptime/pos_check_only.extc >"$dir/co.extc"
+    rm -rf "$dir/co_cache"
+    if timeout 10 env EXTC_COMPTIME_CACHE_DIR="$dir/co_cache" "$EXTC" --check-only "$dir/co.extc" 2>"$dir/co.err"; then
+        if [ -z "$(find "$dir/co_cache" -name '*.bin' 2>/dev/null)" ]; then
+            ok "check-only -> 不执行求值、无副作用"
+        else
+            bad "check-only -> 没执行却写了缓存"
+        fi
+    else
+        bad "check-only -> 执行了求值：$(head -1 "$dir/co.err")"
+    fi
+
+    # 判据 9：8 MiB 值走侧文件，生成的 C 仍然很小
+    local b8="$dir/big8" csize
+    mkdir -p "$b8"
+    if ! EXTC_RUN_DIR="$b8/build" EXTC_COMPTIME_CACHE_DIR="$b8/cache" "$EXTC" -w --build -o "$b8/big8.bin" tests/comptime/pos_big8.extc 2>"$b8/err"; then
+        bad "big8 -> --build 失败：$(head -1 "$b8/err")"
+        return
+    fi
+    csize=$(wc -c <"$b8/build/pos_big8.c")
+    if [ "$csize" -lt 1048576 ] && [ "$(wc -c <"$b8/build/pos_big8.ct0.bin" 2>/dev/null || echo 0)" -eq 8388608 ]; then
+        ok "big8 -> 8 MiB 值在侧文件里，生成的 C 只有 $csize 字节"
+    else
+        bad "big8 -> 生成 C $csize 字节或侧文件大小不对"
+    fi
+    if [ "$(timeout 20 "$b8/big8.bin")" = "9 48 63" ]; then
+        ok "big8 -> 运行期读到的字节与构建期一致"
+    else
+        bad "big8 -> 运行输出 [$(timeout 20 "$b8/big8.bin")]"
+    fi
+}
+criteria_checks
 
 echo
 echo "$pass 通过 / $fail 失败"

@@ -15,6 +15,9 @@
   能跑的还会 `--run` 一次（用 `--run` 的退出码当判据时，页面里要写明期望输出）。
 * 围栏 ```` ```extc ```` 且**不含 `fn main`** ⇒ 是片段：**必须**在围栏上一行写
   `<!-- fragment -->`，否则算"未标注片段"——因为片段无法被自动检查，必须显式承认。
+* 围栏 ```` ```extc ```` 上一行写 `<!-- must-fail -->`（旧标记 `<!-- expect-error -->` 兼容）⇒ 负例：
+  `--check-c` 必须失败；若它是完整程序且编过了，再要求 `--run` 非零（运行期 trap 也算负例）。
+  文档项目统一用 `must-fail`。
 * ```sh / ``` 其它语言的块不检查。
 
 临时文件写在 `/tmp/extc-docex/`。
@@ -49,7 +52,7 @@ def project_pages():
 
 
 def extc_blocks(text):
-    """产出 (起始行号, 片段文本, 标注)。标注取 fragment / expect-error / ""。"""
+    """产出 (起始行号, 片段文本, 标注)。标注取 fragment / must-fail / ""。"""
     lines = text.split("\n")
     out, i = [], 0
     while i < len(lines):
@@ -63,8 +66,8 @@ def extc_blocks(text):
             mark = lines[start - 1] if start > 0 else ""
             if "<!-- fragment -->" in mark:
                 tag = "fragment"
-            elif "<!-- expect-error -->" in mark:
-                tag = "expect-error"
+            elif "<!-- must-fail" in mark or "<!-- expect-error" in mark:
+                tag = "must-fail"
             else:
                 tag = ""
             out.append((start + 1, body, tag))
@@ -94,14 +97,22 @@ def main():
             src.write_text(body if body.endswith("\n") else body + "\n", encoding="utf-8")
             r = subprocess.run([str(EXTC if EXTC.exists() else "build/extc"), "--check-c", str(src)],
                                capture_output=True, text=True)
-            if tag == "expect-error":
+            if tag == "must-fail":
                 negative += 1
-                if r.returncode == 0:
-                    bad.append(f"{rel}:{n}: 标了 `<!-- expect-error -->`，但它编过了 ⇒ 要么改标注，要么改例子")
+                if r.returncode != 0:
+                    continue
+                if "fn main" not in body:
+                    bad.append(f"{rel}:{n}: 标了 `<!-- must-fail -->`，但片段既没编失败、也没有 `fn main`")
+                    continue
+                rr = subprocess.run([str(EXTC if EXTC.exists() else "build/extc"), "--run", str(src)],
+                                    capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=30)
+                if rr.returncode == 0:
+                    bad.append(f"{rel}:{n}: 标了 `<!-- must-fail -->`，但示例编过且运行成功"
+                               f"（退出码 0）—— 要么改标注，要么改例子")
                 continue
             if "fn main" not in body:
                 bad.append(f"{rel}:{n}: extC 片段没有 `fn main`，也没有 `<!-- fragment -->` / "
-                           f"`<!-- expect-error -->` 标注 —— 无法自动检查的片段必须显式承认")
+                           f"`<!-- must-fail -->` 标注 —— 无法自动检查的片段必须显式承认")
                 continue
             checked += 1
             if r.returncode != 0:
