@@ -85,6 +85,7 @@
 #define PLAN_CELL_PROTO         101   /* a synthesized `shared<T>` method: see planSetCellProto */
 #define PLAN_SNAP_PROTO         102   /* a synthesized `snapshot<T>` method: see planSetSnapProto */
 #define PLAN_CT_SITE            103   /* the call site a `comptime` value materialises: see planSetCtSite */
+#define PLAN_STDLIB             104   /* declared by the standard library: see planSetStdlib */
 #define PLAN_IS_EXT_TARGET       57
 #define PLAN_IS_PAR_WORKER       58
 #define AN_ADDR_MASK             59
@@ -1790,6 +1791,32 @@ void planSetUsed(FuncDef *f, bool v) {
     }
 }
 
+/**
+ * @brief Record that a function was declared by the standard library.
+ *
+ * The standard library's `extern!` declarations are the runtime boundary: the file and time
+ * runtime registers what they read, so a build-time evaluation that goes through them can be
+ * cached. An `extern!` written outside the standard library is a black box the driver cannot
+ * account for, so its calls disable the cache (see ctExternCallee in the driver).
+ *
+ * @param f  The function definition; NULL ignores this write.
+ */
+void planSetStdlib(FuncDef *f) {
+    if (!f) return;
+    NodeResults *r = resultsAs(f, true, RKIND_FUNC, __LINE__);
+    if (r) { r->stdlib = true; resultsSetBit(r, PLAN_STDLIB); }
+}
+
+/**
+ * @brief Tell whether a function was declared by the standard library.
+ *
+ * @param f  The function definition.
+ * @return   true when the loader saw it under the standard library tree.
+ */
+bool planIsStdlib(const FuncDef *f) {
+    NodeResults *r = resultsOf(f, false);
+    return r && resultsBit(r, PLAN_STDLIB) ? r->stdlib : false;
+}
 /* One entry per (method template, receiver type instance) that was really used. A linear
  * table on purpose: the counts are tiny (a handful of methods times the instances a program
  * actually mentions), and the lookup happens in the replay loops, not in a hot path. Keys are

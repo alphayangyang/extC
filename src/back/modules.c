@@ -1835,6 +1835,15 @@ static void rwUnitMethod(Loader *L, ModUnit *u, FuncDef *m) {
 }
 
 /**
+ * @brief Report whether a path names a file under the standard library tree.
+ *
+ * @param L  the loader (it knows where the standard library lives).
+ * @param file  the path to test.
+ * @return   true when the file belongs to the standard library.
+ */
+static bool isStdlibFile(Loader *L, const char *file);
+
+/**
  * @brief Merge one unit's declarations into the program module.
  *
  * Declarations are renamed first, then every type annotation, expression, and statement in
@@ -1850,6 +1859,7 @@ static void rwUnitMethod(Loader *L, ModUnit *u, FuncDef *m) {
  * @param u  the unit to merge.
  */
 static void mergeUnit(Loader *L, ModUnit *u) {
+    const bool fromStdlib = isStdlibFile(L, u->file);
     Module *src = &u->mod;
     mangleUnitDecls(L, u);
     rwLocalsBegin(L);
@@ -1914,6 +1924,7 @@ static void mergeUnit(Loader *L, ModUnit *u) {
         FuncDef *f = *(FuncDef **)vecAt(&src->funcs, i);
         f->modName = u->modName;
         f->ctx     = u->ctx;
+        if (fromStdlib) planSetStdlib(f);
         if (f->ret) rwType(L, u, f->ret);
         size_t mark = rwLocalsMark();
         for (size_t j = 0; j < f->params.len; j++) {

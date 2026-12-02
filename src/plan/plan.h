@@ -62,6 +62,21 @@ bool planUsed(const FuncDef *f);
 void planSetUsed(FuncDef *f, bool v);
 
 /**
+ * @brief Record that a function was declared by the standard library.
+ *
+ * @param f  The function definition; NULL ignores this write.
+ */
+void planSetStdlib(FuncDef *f);
+
+/**
+ * @brief Tell whether a function was declared by the standard library.
+ *
+ * @param f  The function definition.
+ * @return   true when it came from the standard library tree.
+ */
+bool planIsStdlib(const FuncDef *f);
+
+/**
  * @brief Record that method `m` was used on this receiver **type instance**.
  *
  * The method bodies of a generic struct are shared by all instances, so the template-level

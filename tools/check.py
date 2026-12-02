@@ -1807,7 +1807,7 @@ def build_items() -> list:
         ["./tests/comptime/run.sh"], timeout=120,
         ok_msg=ok_count_ok(" 项（10 正例 · 11 项真跑与去重 · 8 条边界反例 · trap/超时/只检查不执行 ·"
                            " 4 项缓存 · 6 项侧文件 · 16 项构建期 I/O 与预算 · 8 项设计判据 ·"
-                           " 5 项缓存键与完整性）"),
+                           " 5 项缓存键与完整性 · 3 项库模块 extern）"),
         bad_msg="tests/comptime/run.sh", bad_dump=dump_fail(8)))
 
     # ---- 值级 comptime 的判据接缝：夹具与套件互相点名 ----

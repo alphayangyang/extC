@@ -972,7 +972,7 @@ static const char *ctExternCallee(Module *m, Arena *arena) {
             /* The library's own extern calls are the instrumented boundary: the runtime layer
              * records every file it opens, so those stay cacheable. An extern call written in
              * the file being compiled is a C function the compiler never sees, and it counts. */
-            if (g->isExtern && (!g->modName || !*g->modName)) hit = g->name;
+            if (g->isExtern && !planIsStdlib(g)) hit = g->name;
             else *(FuncDef **)vecPush(&stack) = g;
         }
     }

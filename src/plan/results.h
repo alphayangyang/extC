@@ -91,6 +91,7 @@ typedef struct {
     FuncDef    *tmpl;          /* instance -> template */
     FuncDef    *func;          /* the callee a call site / function value resolves to */
     bool        used;          /* was this function called? the emission gate reads it */
+    bool        stdlib;        /* declared by the standard library: its extern! calls are the traced boundary */
     /* "This frame never settles the account": this function and all of its callees write no
      * reference slot, have no unresolved callees, no extern, and no concurrency => **no `dec`
      * executes** anywhere in this function's dynamic execution range. Therefore its local

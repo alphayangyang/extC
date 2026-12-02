@@ -43,6 +43,35 @@ static bool ctPackLeaf(Type *t) {
 }
 
 /**
+ * @brief Whether a leaf is a floating type.
+ *
+ * @param t The leaf type; a NULL type is not a float.
+ * @return  True for `f32` and `f64`.
+ */
+static bool ctPackFloat(Type *t) {
+    return t && (ttIs(t, "f32") || ttIs(t, "f64"));
+}
+
+/**
+ * @brief Refuse to write a non-finite float into the value stream.
+ *
+ * The boundary promises finite floats: the bit pattern of nan and inf is not part
+ * of the language value set, so the evaluator refuses the value instead of carrying
+ * bytes the product could only reinterpret.
+ *
+ * @param g    Generator state.
+ * @param expr C expression holding the float value.
+ */
+static void ctEmitFloatCheck(CG *g, const char *expr) {
+    cgLine(g, "if (!__builtin_isfinite(%s)) {", expr);
+    g->indent++;
+    cgLine(g, "fputs(\"comptime result contains a non-finite float\", stderr);");
+    cgLine(g, "fputc(10, stderr);");
+    cgLine(g, "exit(1);");
+    g->indent--;
+    cgLine(g, "}");
+}
+/**
  * @brief Resolve one field's type in an instance of a generic struct.
  *
  * @param g    Generator state, for the type table.
@@ -115,6 +144,12 @@ static void ctEmitPackBody(CG *g, Type *t, int idx) {
     cgLine(g, "memset(b, 0, sizeof *v);");
     if (t->kind == TY_ARRAY) {
         if (ctPackLeaf(t->inner)) {
+            if (ctPackFloat(t->inner)) {
+                cgLine(g, "for (int64_t i = 0; i < %lld; i++)", (long long)t->asize);
+                g->indent++;
+                ctEmitFloatCheck(g, "v->data[i]");
+                g->indent--;
+            }
             cgLine(g, "memcpy(b, v->data, sizeof v->data);");
         } else {
             int ei = ctPackIndexOf(g, t->inner);
@@ -127,6 +162,7 @@ static void ctEmitPackBody(CG *g, Type *t, int idx) {
             FieldDef *fd = *(FieldDef **)vecAt(&sd->fields, i);
             Type *ft = ctPackFieldType(g, t, sd, fd);
             if (ctPackLeaf(ft)) {
+                if (ctPackFloat(ft)) ctEmitFloatCheck(g, arenaPrintf(g->arena, "v->%s", fd->name));
                 cgLine(g, "memcpy(b + offsetof(%s, %s), &v->%s, sizeof v->%s);", ct, fd->name, fd->name, fd->name);
             } else {
                 int fi = ctPackIndexOf(g, ft);
@@ -134,6 +170,7 @@ static void ctEmitPackBody(CG *g, Type *t, int idx) {
             }
         }
     } else {
+        if (ctPackFloat(t)) ctEmitFloatCheck(g, "*v");
         cgLine(g, "memcpy(b, v, sizeof *v);");
     }
     g->indent--;

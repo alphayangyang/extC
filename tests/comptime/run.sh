@@ -20,7 +20,8 @@
 #      分别让产物变化和构建失败（并指出路径）、构建目录里的溯源清单列出摘要、
 #      --check-only 不执行求值、8 MiB 结果走侧文件且生成的 C 仍很小。
 #   ⑩ 缓存的键与完整性：相对路径读到哪个文件由工作目录决定，所以工作目录进键；
-#      缓存负载带摘要，翻一个字节就不再命中。
+#      缓存负载带摘要，翻一个字节就不再命中；
+#   ⑪ 库模块里的 extern!：标准库之外的 extern 是黑盒，每次构建都警告并不进缓存。
 set -u
 cd "$(dirname "$0")/../.."
 EXTC=${EXTC:-./build/extc}
@@ -180,6 +181,7 @@ reject neg_twice         'appears twice'
 # ---- ④ 构建期失败：trap 与预算 ----------------
 build_fail run_trap    'trap: division by zero' 'build-time evaluation failed'
 EXTC_COMPTIME_TIMEOUT=1 build_fail run_timeout 'build-time evaluation was killed'
+build_fail run_nonfinite 'comptime result contains a non-finite float' 'build-time evaluation failed'
 
 # ---- ⑤ --check-only 不执行 ----------------
 if "$EXTC" --check-only tests/comptime/run_trap.extc >"$tmp/co.out" 2>&1; then
@@ -577,8 +579,58 @@ EOF
     fi
 }
 
+# ---- ⑪ 库模块里的 extern! 是黑盒：结果不缓存（入口文件的 extern! 见 ⑧）
+extern_checks() {
+    local dir="$tmp/extern"
+    mkdir -p "$dir"
+    cat > "$dir/lib.extc" <<'EOF'
+extern!("libc") fn getpid() -> i32 effects Thread=0 Addr=0 Cont=0 Ret=0
+
+@comptime fn pid() -> i64 { return i64(getpid()) }
+EOF
+    cat > "$dir/main.extc" <<'EOF'
+use lib
+
+fn main() {
+    println(lib::pid())
+}
+EOF
+    local xabs=$EXTC
+    case $xabs in /*) ;; *) xabs=$(pwd)/${xabs#./} ;; esac
+    local i outp="" warn=0 differ=0
+    for i in 1 2; do
+        if ( cd "$dir" && EXTC_COMPTIME_CACHE_DIR="$dir/cache" "$xabs" --build -o "$dir/p$i.bin" main.extc >"$dir/p$i.log" 2>&1 ); then
+            if grep -q 'comptime code calls getpid; result is not cached' "$dir/p$i.log"; then warn=$((warn+1)); fi
+            local v
+            v=$("$dir/p$i.bin")
+            if [ -n "$outp" ] && [ "$v" != "$outp" ]; then differ=1; fi
+            outp=$v
+        else
+            bad "library-extern -> 第 $i 次构建失败：$(head -1 "$dir/p$i.log")"
+            return
+        fi
+    done
+    if [ "$warn" = 2 ]; then
+        ok "library-extern -> 库模块的 extern! 让两次构建都警告且不缓存"
+    else
+        bad "library-extern -> 没有每次都警告（$warn/2）"
+    fi
+    local n
+    n=$(ls "$dir/cache"/*.bin 2>/dev/null | wc -l)
+    if [ "$n" = 0 ]; then
+        ok "library-extern -> 缓存目录是空的"
+    else
+        bad "library-extern -> 缓存目录有 $n 个文件"
+    fi
+    if [ "$differ" = 1 ]; then
+        ok "library-extern -> 两次求值各自真跑（pid 不同）"
+    else
+        bad "library-extern -> 两次结果是同一个值"
+    fi
+}
 criteria_checks
 cache_integrity_checks
+extern_checks
 
 echo
 echo "$pass 通过 / $fail 失败"

@@ -1,0 +1,8 @@
+// A build-time float value must be finite: nan and inf have no place in the value set.
+@comptime fn inf() -> f64 {
+    return 1.0e308 * 10.0
+}
+
+fn main() {
+    println(inf())
+}
