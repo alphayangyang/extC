@@ -5852,6 +5852,11 @@ void checkStmt(Checker *c, Stmt *s) {
              * it, while `match` reports the missing arms. */
             TypeDef *td = checkMatchHead(c, s->u.match.scrutinee, &s->u.match.arms, s->line);
             if (!td) return;
+            /* The arms compare the subject once per variant, so a scrutinee that is not cheap
+             * to repeat must be evaluated into a temporary (same rule as the value-position
+             * match, EX_MATCH). */
+            if (!repeatablePure(s->u.match.scrutinee))
+                planSetNeedTemp(s->u.match.scrutinee, true);
             Type *sb = ttBase(s->u.match.scrutinee->type);
 
             /* Each arm's body opens its own scope, where the arm's payload bindings

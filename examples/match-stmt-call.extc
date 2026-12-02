@@ -1,0 +1,43 @@
+// 回归：**语句位置**的 `match` 对调用型 scrutinee 只求值一次。
+//
+// 判据：
+//   ① 无载荷枚举 + 调用型 scrutinee：生成的 C 先把结果落进临时量，再逐臂比较。
+//      修前 `stMatch` 只在「枚举带载荷」时才落临时量；无载荷时把调用原样抄进每个臂
+//      （`if (nextStep() == step_x1) … else if (nextStep() == step_x2) …`）⇒ 两个臂就调两次，
+//      17 个臂的按键分发一帧会吃掉 17 个键。
+//   ② 三轮循环恰好三次调用（修前 calls=6）。
+//   ③ 带载荷的枚举本来就正确（`match nextSome()` 先落临时量），这里一并钉住。
+// expect: calls=3 seen=2,2,1 payload=42
+use std::io
+
+type step = | x1 | x2
+
+var calls: i64 = 0
+
+fn nextStep() -> step {
+    let n: i64 = calls
+    calls = calls + 1
+    if n % 3 == 2 { return step.x1 }
+    return step.x2
+}
+
+var someCalls: i64 = 0
+fn nextSome() -> ?i64 {
+    someCalls = someCalls + 1
+    return some(42)
+}
+
+fn main() -> i32 {
+    var seen: [3]i64
+    var i: i64 = 0
+    while i < 3 {
+        match nextStep() {
+            x1 => { seen[i] = 1 }
+            x2 => { seen[i] = 2 }
+        }
+        i = i + 1
+    }
+    let payload: i64 = match nextSome() { some(v) => v, none => -1 }
+    io::cout << "calls=" << calls << " seen=" << seen[0] << "," << seen[1] << "," << seen[2] << " payload=" << payload << "\n"
+    return 0
+}
