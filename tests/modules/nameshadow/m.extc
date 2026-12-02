@@ -1,0 +1,20 @@
+/* 模块里有两个顶层函数，名字恰好是方法体里最常用的那两个 —— `self`（接收者）与
+ * `wait`（一个普通的局部变量名）。这正是缺陷的形状：载入期重写器没有作用域概念，
+ * 把**局部名**也按模块声明重写成 `m$wait`，检查器于是扫不到局部变量、回退到模块函数，
+ * 把 `i32` 的位置填成 `fn(i32) -> i32`。修法见 src/back/modules.c 的 rwLocals* 局部名栈。 */
+fn self() -> i32 { return 7 }
+
+fn wait(pid: i32) -> i32 { return pid + 100 }
+
+@noCopy
+struct box {
+    @private v: i32
+
+    fn make(v: i32) -> box { return { v: v } }
+
+    /* 局部变量 `wait` 与模块函数 `wait` 同名：这里 `wait` 必须是局部那个（= timeoutMs）。 */
+    fn go(self: mut ref box, timeoutMs: i32) -> i32 {
+        var wait: i32 = timeoutMs
+        return wait + self.v
+    }
+}

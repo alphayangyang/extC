@@ -1,0 +1,11 @@
+// 导入模块里局部名与模块级函数同名：局部是局部、模块函数仍可限定调用。
+// expect: self = 7|wait = 103|go = 7
+use m
+
+fn main() -> i32 {
+    println("self = ", m::self())
+    println("wait = ", m::wait(i32(3)))
+    var b = m::box::make(i32(5))
+    println("go = ", b.go(i32(2)))
+    return 0
+}

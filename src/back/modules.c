@@ -704,6 +704,11 @@ static ModUnit *importedAs(Loader *L, ModUnit *self, const char *shortName) {
 static void rwStmt(Loader *L, ModUnit *self, Stmt *s);
 static void rwExpr(Loader *L, ModUnit *self, Expr *e);
 static void rwExprName(ModUnit *self, Expr *e);
+/* Local-name stack: declared here because the two walkers below use it before the
+ * definitions. */
+static size_t rwLocalsMark(void);
+static void   rwLocalsRestore(size_t mark);
+static void   rwLocalsBind(const char *name);
 
 /**
  * @brief Rewrite one type **name** (a plain string, not a Type node) into the flat module's naming.
@@ -1290,14 +1295,24 @@ static void rwExpr(Loader *L, ModUnit *self, Expr *e) {
      * makes the `call` method an empty body that silently returns 0 (a module file then reports
      * `make=0` with no diagnostic). The field initializers are walked as well: they are the
      * reads that happen where the lambda is written. */
-    case EX_LAMBDA:
-        for (size_t i = 0; i < e->u.lambda.params.len; i++)
-            rwType(L, self, (*(Param **)vecAt(&e->u.lambda.params, i))->type);
+    case EX_LAMBDA: {
+        /* A lambda has its own parameter scope: a parameter named like a module-level
+         * declaration is still the parameter. */
+        size_t mark = rwLocalsMark();
+        for (size_t i = 0; i < e->u.lambda.params.len; i++) {
+            Param *p = *(Param **)vecAt(&e->u.lambda.params, i);
+            rwType(L, self, p->type);
+            rwLocalsBind(p->name);
+        }
         if (e->u.lambda.ret) rwType(L, self, e->u.lambda.ret);
         rwStmt(L, self, e->u.lambda.body);
+        /* The field initializers are evaluated where the lambda is written, not inside
+         * its body, so they are walked **after** the parameters go out of scope. */
+        rwLocalsRestore(mark);
         for (size_t i = 0; i < e->u.lambda.inits.len; i++)
             rwExpr(L, self, (*(FieldInit **)vecAt(&e->u.lambda.inits, i))->value);
         break;
+    }
     case EX_ARRAYLIT:
         for (size_t i = 0; i < e->u.arraylit.elems.len; i++)
             rwExpr(L, self, *(Expr **)vecAt(&e->u.arraylit.elems, i));
@@ -1319,6 +1334,9 @@ static void rwStmt(Loader *L, ModUnit *self, Stmt *s) {
     switch (s->kind) {
     case ST_YIELD:
         rwExpr(L, self, s->u.yield_.value);
+        /* `var got = yield e`: the yield **is** the declaration, so `got` is in scope for
+         * every statement the enclosing block still has to walk. */
+        rwLocalsBind(s->u.yield_.bind);
         break;
     case ST_TRAP:     /* `trap(msg)`: the message is an expression too, possibly qualified. */
         rwExpr(L, self, s->u.trap_.msg);
@@ -1326,31 +1344,62 @@ static void rwStmt(Loader *L, ModUnit *self, Stmt *s) {
     case ST_DROP:     /* `drop x`: the target is a bare name, but rewriting keeps it uniform. */
         rwExpr(L, self, s->u.drop_.target);
         break;
-    case ST_DOMAIN:   /* `d.run { ... }`: domain block -- receiver and body are rewritten (like ST_IF). */
+    case ST_DOMAIN: {  /* `d.run { ... }`: domain block -- receiver and body are rewritten (like ST_IF). */
+        size_t mark = rwLocalsMark();
         rwExpr(L, self, s->u.domain_.callee);
         rwStmt(L, self, s->u.domain_.body);
+        rwLocalsRestore(mark);
         break;
-    case ST_NURSERY:  /* `nursery { ... }`: a block with its own join point -- body only. */
+    }
+    case ST_NURSERY: {  /* `nursery { ... }`: a block with its own join point -- body only. */
+        size_t mark = rwLocalsMark();
         rwStmt(L, self, s->u.nursery_.body);
+        rwLocalsRestore(mark);
         break;
+    }
     case ST_VAR:
         if (s->u.var.ann) rwType(L, self, s->u.var.ann);
+        /* The initializer is written **outside** the new binding: `var wait = wait(3)`
+         * reads the module-level function, not the variable being declared. */
         rwExpr(L, self, s->u.var.init);
+        rwLocalsBind(s->u.var.name);
         break;
     case ST_ASSIGN: rwExpr(L, self, s->u.assign.target); rwExpr(L, self, s->u.assign.value); break;
-    case ST_IF:  rwExpr(L, self, s->u.ifs.cond);
-                 rwStmt(L, self, s->u.ifs.thenBody); rwStmt(L, self, s->u.ifs.elseBody); break;
-    case ST_WHILE: rwExpr(L, self, s->u.whiles.cond); rwStmt(L, self, s->u.whiles.body); break;
+    case ST_IF: {
+        size_t mark = rwLocalsMark();
+        rwExpr(L, self, s->u.ifs.cond);
+        rwStmt(L, self, s->u.ifs.thenBody);
+        rwStmt(L, self, s->u.ifs.elseBody);
+        rwLocalsRestore(mark);
+        break;
+    }
+    case ST_WHILE: {
+        size_t mark = rwLocalsMark();
+        rwExpr(L, self, s->u.whiles.cond);
+        rwStmt(L, self, s->u.whiles.body);
+        rwLocalsRestore(mark);
+        break;
+    }
     case ST_RETURN: rwExpr(L, self, s->u.ret.value); break;
     case ST_EXPR:  rwExpr(L, self, s->u.expr.expr); break;
-    case ST_BLOCK:
+    case ST_BLOCK: {
+        size_t mark = rwLocalsMark();
         for (size_t i = 0; i < s->u.block.stmts.len; i++)
             rwStmt(L, self, *(Stmt **)vecAt(&s->u.block.stmts, i));
+        rwLocalsRestore(mark);
         break;
+    }
     case ST_MATCH:
         rwExpr(L, self, s->u.match.scrutinee);
-        for (size_t i = 0; i < s->u.match.arms.len; i++)
-            rwStmt(L, self, (*(MatchArm **)vecAt(&s->u.match.arms, i))->body);
+        for (size_t i = 0; i < s->u.match.arms.len; i++) {
+            MatchArm *arm = *(MatchArm **)vecAt(&s->u.match.arms, i);
+            /* `some(v) => ...`: the payload names are bound for this arm only. */
+            size_t mark = rwLocalsMark();
+            for (size_t j = 0; j < arm->binds.len; j++)
+                rwLocalsBind(*(const char **)vecAt(&arm->binds, j));
+            rwStmt(L, self, arm->body);
+            rwLocalsRestore(mark);
+        }
         break;
     case ST_BREAK: case ST_CONTINUE: break;
     }
@@ -1627,6 +1676,77 @@ static const char *openLookup(ModUnit *self, const char *name, int line) {
     return found;
 }
 
+/* ------------------------------------------------- names the rewriter must not touch */
+
+/**
+ * @brief Locally bound names, innermost last.
+ *
+ * The rewriter runs before the checker and has no symbol table, so it learns the names a
+ * block binds as it walks: parameters, `var`/`let` declarations, match-arm payloads, and
+ * `for` loop variables (which the parser desugars into an ordinary `var`). Every
+ * rewrite entry point saves `len`, walks, and restores it, so the stack is exactly the
+ * bindings in scope.
+ *
+ * Without it, a local that shares a spelling with a module-level declaration is rewritten
+ * to the declaration's mangled name. The checker then looks up `proc$wait` while the
+ * scope holds `wait`, finds no local, falls back to the function table, and reports
+ * "argument expects `i32`, found `fn(i32) -> i32`" for perfectly good code -- or, worse,
+ * binds a `self` parameter to a module-level `fn self()`.
+ */
+static Vec  g_rwLocals;
+static bool g_rwLocalsReady;
+
+/**
+ * @brief (Re)start the local-name stack for one unit.
+ *
+ * @param L  loader whose arena owns the stack.
+ */
+static void rwLocalsBegin(Loader *L) {
+    if (!g_rwLocalsReady) {
+        vecInit(&g_rwLocals, L->a, sizeof(const char *));
+        g_rwLocalsReady = true;
+    }
+    g_rwLocals.len = 0;
+}
+
+/**
+ * @brief Remember the current depth of the local-name stack.
+ *
+ * @return  A mark for `rwLocalsRestore`.
+ */
+static size_t rwLocalsMark(void) { return g_rwLocals.len; }
+
+/**
+ * @brief Drop every binding pushed since `mark`, leaving the outer ones in scope.
+ *
+ * @param mark  A value returned by `rwLocalsMark`.
+ */
+static void rwLocalsRestore(size_t mark) { g_rwLocals.len = mark; }
+
+/**
+ * @brief Put one locally bound name in scope.
+ *
+ * @param name  The binding's source name; NULL is ignored.
+ */
+static void rwLocalsBind(const char *name) {
+    if (!name) return;
+    *(const char **)vecPush(&g_rwLocals) = name;
+}
+
+/**
+ * @brief Report whether a name is bound by an enclosing block or parameter list.
+ *
+ * @param name  The name as the source wrote it; NULL is not bound.
+ * @return      true when the name has a local binding in scope.
+ */
+static bool rwLocalsBound(const char *name) {
+    if (!name) return false;
+    for (size_t i = g_rwLocals.len; i > 0; i--) {
+        if (strcmp(*(const char **)vecAt(&g_rwLocals, i - 1), name) == 0) return true;
+    }
+    return false;
+}
+
 /**
  * @brief Rewrite a bare name written inside a module to the name that module declares.
  *
@@ -1659,6 +1779,12 @@ static void rwExprName(ModUnit *self, Expr *e) {
      * renaming it by **this** module's table would bind it to a local declaration of the
      * same spelling, which compiles and means something else. */
     if (anQualified(e)) return;
+    /* A local binding shadows every module-level declaration of the same spelling: a
+     * `var wait` in a function that also declares `fn wait` must keep the name it was
+     * written with, or the checker looks the mangled name up, finds no local, and binds
+     * the reference to the function. Parameters and declarations are pushed by `rwStmt`
+     * and `rwUnitMethod`; see `g_rwLocals`. */
+    if (rwLocalsBound(nm)) return;
     /* Does this unit declare the name itself? A unit's own declaration wins over
      * anything an opened module offers, so this is asked first.
      *
@@ -1694,9 +1820,18 @@ static void rwUnitMethod(Loader *L, ModUnit *u, FuncDef *m) {
     m->modName = u->modName;
     m->ctx     = u->ctx;
     if (m->ret) rwType(L, u, m->ret);
-    for (size_t k = 0; k < m->params.len; k++)
-        rwType(L, u, (*(Param **)vecAt(&m->params, k))->type);
+    size_t mark = rwLocalsMark();
+    for (size_t k = 0; k < m->params.len; k++) {
+        Param *p = *(Param **)vecAt(&m->params, k);
+        rwType(L, u, p->type);
+        rwLocalsBind(p->name);
+    }
+    /* Every method has a receiver; the checker synthesizes the parameter when the source
+     * left it out, but the rewrite runs first. Binding the name unconditionally keeps a
+     * module-level `fn self()` from capturing the body's own `self`. */
+    rwLocalsBind("self");
     rwStmt(L, u, m->body);
+    rwLocalsRestore(mark);
 }
 
 /**
@@ -1717,6 +1852,7 @@ static void rwUnitMethod(Loader *L, ModUnit *u, FuncDef *m) {
 static void mergeUnit(Loader *L, ModUnit *u) {
     Module *src = &u->mod;
     mangleUnitDecls(L, u);
+    rwLocalsBegin(L);
     double t_pre_fn = ldNow();
     for (size_t i = 0; i < src->structs.len; i++) {
         StructDef *s = *(StructDef **)vecAt(&src->structs, i);
@@ -1779,9 +1915,14 @@ static void mergeUnit(Loader *L, ModUnit *u) {
         f->modName = u->modName;
         f->ctx     = u->ctx;
         if (f->ret) rwType(L, u, f->ret);
-        for (size_t j = 0; j < f->params.len; j++)
-            rwType(L, u, (*(Param **)vecAt(&f->params, j))->type);
+        size_t mark = rwLocalsMark();
+        for (size_t j = 0; j < f->params.len; j++) {
+            Param *p = *(Param **)vecAt(&f->params, j);
+            rwType(L, u, p->type);
+            rwLocalsBind(p->name);
+        }
         {double t_rs = ldNow(); rwStmt(L, u, f->body); ldAcc("mg-rwstmt", ldNow()-t_rs);}
+        rwLocalsRestore(mark);
         *(FuncDef **)vecPush(&L->out->funcs) = f;
     }
     ldPhase("mg-funcs", t_fn);

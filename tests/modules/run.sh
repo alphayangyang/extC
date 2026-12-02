@@ -16,6 +16,9 @@
 #      `fancy$core`），路径只负责找文件；两条反例：同名声明、入口文件声明 ✓
 #   ⑥ 正例 `facade`：门面模块 `pub use impl::{…}` 再导出后，`api::twice` / `api::pair2`
 #      与 `api::pair2 { … }` 构造照常工作；没被再导出的名字仍不可达（`facade-unlisted` 反例）✓
+#   ⑧ 正例 `nameshadow`：**导入模块里**局部名/形参与模块级函数同名（`wait`、`self`）时，
+#      局部仍是局部、模块函数仍可限定调用 —— 缺陷：重写器无作用域，局部被 mangle 成
+#      `m$wait` 后检查器扫不到，把局部读成函数值（`found `fn(i32) -> i32``）✗
 #   ④ 正例 `qn-local`：本模块声明了同名函数时，`a::who()` 仍必须调到 **a 的**那个
 #      —— PLAN #56（修复前它会变成调自己 ⇒ 静默无限递归 ✗）✓
 set -u
@@ -25,7 +28,7 @@ EXTC=./build/extc
 fail=0
 
 echo "== 正例（多文件程序：一个模块 = 一个文件）=="
-for d in tests/modules/manydecls tests/modules/impl-stdlib tests/modules/hello tests/modules/chain tests/modules/samenames tests/modules/crossmod tests/modules/namedlit tests/modules/qn-local tests/modules/open tests/modules/selective tests/modules/qn-array tests/modules/export-cross tests/modules/facade tests/modules/moddecl tests/modules/io-split tests/modules/ext-impl; do
+for d in tests/modules/manydecls tests/modules/impl-stdlib tests/modules/hello tests/modules/chain tests/modules/samenames tests/modules/crossmod tests/modules/namedlit tests/modules/qn-local tests/modules/open tests/modules/selective tests/modules/qn-array tests/modules/export-cross tests/modules/facade tests/modules/moddecl tests/modules/io-split tests/modules/ext-impl tests/modules/nameshadow; do
     name=$(basename "$d")
     if ! out=$("$EXTC" --run "$d/main.extc" 2>&1); then
         echo "  FAIL $name  ->  编译/运行失败"; echo "$out" | sed 's/^/        /' | head -6; fail=1; continue
