@@ -58,7 +58,7 @@ struct dims {
  * Linux/x86_64 的小端（项目只支持 Linux，见 README 的支持面）。 */
 fn termSize(fd: i32) -> dims {
     var b: [8]u8
-    if term::ioctl(fd, term::TIOCGWINSZ, b[0..8].data) < i32(0) {
+    if term::extc_os_ioctl(fd, term::TIOCGWINSZ, b[0..8].data) < i32(0) {
         return { cols: i64(80), rows: i64(24) }
     }
     let rows: i64 = i64(b[1]) * i64(256) + i64(b[0])
@@ -148,7 +148,7 @@ fn readByte(fd: i32) -> i64 {
 fn setNonblock(fd: i32, on: bool) {
     var nb: [4]u8
     if on { nb[0] = u8(1) }
-    let r = term::ioctl(fd, term::FIONBIO, nb[0..4].data)
+    let r = term::extc_os_ioctl(fd, term::FIONBIO, nb[0..4].data)
     if r < i32(0) { return }
 }
 

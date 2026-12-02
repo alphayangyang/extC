@@ -25,11 +25,13 @@ extern!("libc") fn cfmakeraw(buf: ref u8) -> void
  *     key starts with the same byte as `ESC`; the bytes of one key arrive together, a lone
  *     `ESC` has no follow-up byte, so `std::tui` reads what has arrived and stops.
  *
- * ⚠️ Not `fcntl`: glibc declares `fcntl` variadic, and the generated C may include
- * `<fcntl.h>` for the network/file runtime -- a fixed-arity prototype here would be a
- * conflicting type in exactly the programs that use both. `ioctl` is declared by glibc in
- * `<sys/ioctl.h>`, which the runtime never includes. */
-extern!("libc") fn ioctl(fd: i32, req: u64, arg: ref u8) -> i32
+ * ⚠️ The call itself is in the runtime's os.c shim (like `getenv` and `signal` there), and
+ * the request numbers are the part that stays here: they are platform constants extC owns,
+ * the calling convention is not. glibc declares `ioctl` variadic in `<sys/ioctl.h>`, and
+ * the event loop's runtime text includes `<sys/epoll.h>`, which pulls that header in -- a
+ * fixed-arity declaration here would be a conflicting type in exactly the programs that use
+ * both `std::tui` and `std::loop`. os.c includes the header once and makes the call. */
+extern!("extc-runtime") fn extc_os_ioctl(fd: i32, req: u64, arg: ref u8) -> i32
     effects Addr=0 Cont=0
 
 /* `ioctl` requests and the one flag this family sets. */

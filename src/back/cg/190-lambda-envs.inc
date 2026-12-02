@@ -747,6 +747,7 @@ static void scanUnitNeeds(CG *g, Module *m) {
         if (f->name && strcmp(f->name, "extc_os_envGet") == 0)       g->needOsEnv = true;
         if (f->name && strcmp(f->name, "extc_os_waitReadable") == 0) g->needOsWait = true;
         if (f->name && strcmp(f->name, "extc_os_sigpipe") == 0)      g->needOsSigpipe = true;
+        if (f->name && strcmp(f->name, "extc_os_ioctl") == 0)        g->needOsIoctl = true;
     }
     /* The JSON half of the `any` runtime is the one place the generated C calls **extC** code: the
      * descriptor walk hands each integer to `json$fmtI64`/`json$fmtU64`, which are ordinary digit

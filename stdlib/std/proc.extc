@@ -67,8 +67,9 @@ fn pin(cpu: i64) -> i32 {
  *
  * 1. **没有 PATH 查找**：`execv` 收的是路径。要按名字找程序，先在 `std::env::getenv("PATH")`
  *    上自己找 —— 少一个答案（决定 5）。
- * 2. **`cmd` 和每个 `args` 条目必须以 NUL 结尾**。字面量和 `main(args)` 拿到的都满足；
- *    运行时拼出来的 `slice` 不保证。
+ * 2. **`cmd` 和每个 `args` 条目就是普通 slice**。`execv` 要 NUL 结尾，spawn 把整条
+ *    命令行拷进一个自己的缓冲区、每段后面补 0，所以字面量、`main(args)`、运行时拼的
+ *    `string`、切片都能直接传。代价是每次 spawn 一次小分配（总长就是命令行的长度）。
  * 3. **SIGPIPE 是进程级策略**：父进程在这一层忽略它（写死掉的子进程得到 -1，而不是自己死），
  *    子进程在 `execv` 之前恢复默认（不能把父进程的选择带进别人的程序）。这会影响整个进程，
  *    文档说在这里，是因为它是这个 API 的一部分。
@@ -113,11 +114,36 @@ struct child {
             sysio::close(inPipe[1])
             return failure(procError.pipeFailed)
         }
-        var argv: mut slice<?ref u8> = new ?ref u8[args.len + 2]
-        argv[0] = cmd.data
+        /* execv 收的是 NUL 结尾的 C 字符串，而 slice 不带终止符：把整条命令行拷进
+         * 这个函数拥有的一块缓冲，每段后面留一个 0 字节，argv 指向块内。 */
+        var total: i64 = cmd.len + 1
         var i: i64 = 0
         while i < args.len {
-            argv[i + 1] = args[i].data
+            total = total + args[i].len + 1
+            i = i + 1
+        }
+        var z: mut slice<u8> = new u8[total]
+        var argv: mut slice<?ref u8> = new ?ref u8[args.len + 2]
+        var off: i64 = 0
+        var j: i64 = 0
+        while j < cmd.len {
+            z[j] = cmd[j]
+            j = j + 1
+        }
+        z[cmd.len] = u8(0)
+        argv[0] = z[0..cmd.len + 1].data
+        off = cmd.len + 1
+        i = 0
+        while i < args.len {
+            let a = args[i]
+            j = 0
+            while j < a.len {
+                z[off + j] = a[j]
+                j = j + 1
+            }
+            z[off + a.len] = u8(0)
+            argv[i + 1] = z[off..off + a.len + 1].data
+            off = off + a.len + 1
             i = i + 1
         }
         let pid: i32 = sysproc::fork()
@@ -136,7 +162,7 @@ struct child {
             sysio::close(outPipe[0])
             sysio::close(outPipe[1])
             sysproc::extc_os_sigpipe(sysproc::SIGPIPE, i32(0))
-            sysproc::execv(cmd.data, argv.data)
+            sysproc::execv(z[0..cmd.len + 1].data, argv.data)
             sysproc::exit(i32(127))
             return failure(procError.spawnFailed)
         }

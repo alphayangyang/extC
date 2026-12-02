@@ -1,7 +1,7 @@
 /**
  * @file os.c
- * @brief The platform shims of the standard library: environment lookup, readiness wait, and
- *        SIGPIPE policy.
+ * @brief The platform shims of the standard library: environment lookup, readiness wait, SIGPIPE
+ *        policy, and the one terminal request C declares variadic.
  *
  * The three blocks are small on purpose. What they share is the reason they are here instead of in
  * a library module: each one sits on a C declaration or a C struct that must not cross into extC.
@@ -106,3 +106,29 @@ void osSigpipeEmitRuntime(Buf *out) {
         "    signal((int)sig, ignore ? (extc_sighandler_t)1 : (extc_sighandler_t)0);\n"
         "}\n");
 }
+
+/**
+ * @brief Emit the terminal-request shim.
+ *
+ * <tt>&lt;sys/ioctl.h&gt;</tt> declares <tt>ioctl</tt> variadic, and <tt>&lt;sys/epoll.h&gt;</tt>
+ * (which the event loop's runtime text includes) pulls that header in. The sys layer's fixed-arity
+ * "scalars and one pointer" declaration therefore cannot coexist with it in the single generated C
+ * file; the call moves here, where the header is included exactly once. The header does **not**
+ * pull <tt>&lt;unistd.h&gt;</tt>, so this block adds no conflict of its own (the check c signal
+ * needed a different treatment for).
+ *
+ * @param out  Output buffer the generated code is appended to.
+ */
+void osIoctlEmitRuntime(Buf *out) {
+    bufPuts(out,
+        "\n/* ---- terminal request (std::sys::term, std::tui) ----\n"
+        " * glibc declares ioctl variadic here; <sys/epoll.h> includes this header, and a\n"
+        " * fixed-arity prototype in the unit would be a conflicting type. TIOCGWINSZ and\n"
+        " * FIONBIO stay in the sys layer: the request numbers are platform constants extC owns,\n"
+        " * the calling convention is not. */\n"
+        "#include <sys/ioctl.h>\n"
+        "int32_t extc_os_ioctl(int32_t fd, uint64_t req, uint8_t *arg) {\n"
+        "    return (int32_t)ioctl((int)fd, (unsigned long)req, arg);\n"
+        "}\n");
+}
+

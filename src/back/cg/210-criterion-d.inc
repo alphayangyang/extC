@@ -1758,6 +1758,7 @@ static void emitLateRuntime(CG *g, Buf *out, Module *m, Arena *arena) {
     if (g->needOsEnv) osEnvEmitRuntime(out);
     if (g->needOsWait) osWaitEmitRuntime(out);
     if (g->needOsSigpipe) osSigpipeEmitRuntime(out);
+    if (g->needOsIoctl) osIoctlEmitRuntime(out);
     /* The byte-search runtime, for a program that declares `extern!("extc-mem")`. Its trigger
      * also decided the `_GNU_SOURCE` preamble above; here only the bodies are appended. */
     if (g->needMemFind) memfindEmitRuntime(arena, out);
