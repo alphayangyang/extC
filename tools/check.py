@@ -1802,9 +1802,11 @@ def build_items() -> list:
     items.append(cmd(
         "comptime", "tests",
         "值级 comptime：边界（int/struct/数组/f64/enum/模块级绑定）逐条接受或拒绝，站点在构建期求值并回填"
-        "成去重的常量对象，产物单独可编；构建期 trap 与预算超时让构建失败，--check-only 不执行求值",
+        "成去重的常量对象，产物单独可编；构建期 trap 与预算超时让构建失败，--check-only 不执行求值；"
+        "读入文件进缓存依赖、写越界 trap、stdin 是 EOF、时钟与环境默认 trap 且放行后不缓存",
         ["./tests/comptime/run.sh"], timeout=120,
-        ok_msg=ok_count_ok(" 项（10 正例 · 11 项真跑与去重 · 8 条边界反例 · trap/超时/只检查不执行 · 4 项缓存 · 6 项侧文件）"),
+        ok_msg=ok_count_ok(" 项（10 正例 · 11 项真跑与去重 · 8 条边界反例 · trap/超时/只检查不执行 ·"
+                           " 4 项缓存 · 6 项侧文件 · 16 项构建期 I/O 与预算）"),
         bad_msg="tests/comptime/run.sh", bad_dump=dump_fail(8)))
 
     # ---- 编译器内部的 SHA-256：缓存键与读文件摘要的地基 ----

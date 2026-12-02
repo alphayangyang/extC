@@ -27,6 +27,7 @@ static int       g_rootsCap;
  * @brief Empty the site table, so a new build starts from id zero.
  */
 void planCtReset(void) {
+    for (int i = 0; i < g_count; i++) free((void *)g_sites[i].res);
     g_count = 0;
     g_rootsCount = 0;
 }
@@ -56,6 +57,8 @@ int planCtAddCall(FuncDef *fn, Expr *call, Type *type, int line, const char *pat
     s->line = line;
     s->siteFile = path;
     s->extSym = NULL;
+    s->res = NULL;      /* a grown slot carries whatever the heap held */
+    s->resLen = 0;
     return g_count++;
 }
 

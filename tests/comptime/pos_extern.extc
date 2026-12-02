@@ -1,0 +1,10 @@
+// 入口文件直接声明的 extern! 调用：允许，但编译器看不见它做了什么，
+// 所以这个程序的结果不进缓存，并警告一次。
+extern!("libc") fn getpid() -> i32 effects Thread=0 Addr=0 Cont=0 Ret=0
+
+@comptime fn pid() -> i64 { return i64(getpid()) }
+
+fn main() -> i32 {
+    println(pid())
+    return 0
+}

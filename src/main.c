@@ -41,6 +41,8 @@
 #include <sys/wait.h>
 #include <sys/resource.h>
 #include <unistd.h>
+#include <fcntl.h>
+#include <signal.h>
 
 /* Each header is listed once, through the layer that actually needs it: `check.h`,
  * `codegen.h`, `modules.h` and `parser.h` all pull in the lower layers themselves. Asking
@@ -238,21 +240,61 @@ static unsigned char *ctReadAll(const char *path, size_t *len) {
 }
 
 /**
+ * @brief Peak resident memory of a running process, in KiB.
+ *
+ * The memory budget cannot be an address-space limit: the language's own buffer substrate
+ * reserves 64 GiB of address space per arena up front and touches pages only as it writes
+ * bytes, so a limit on address space would stop the first string allocation instead of a
+ * runaway allocation. What a build should be bounded by is memory actually touched.
+ *
+ * @param pid Process to read; it must be a child of this process.
+ * @return Peak resident set size in KiB, or -1 when it could not be read (the child is gone).
+ */
+static long ctRssKb(pid_t pid) {
+    char path[64];
+    snprintf(path, sizeof path, "/proc/%d/status", (int)pid);
+    FILE *f = fopen(path, "r");
+    if (!f) return -1;
+    char line[256];
+    long kb = -1;
+    while (fgets(line, sizeof line, f)) {
+        if (strncmp(line, "VmHWM:", 6) == 0 || strncmp(line, "VmRSS:", 6) == 0) {
+            long v = 0;
+            if (sscanf(line + 6, "%ld", &v) == 1 && v > kb) kb = v;
+        }
+    }
+    fclose(f);
+    return kb;
+}
+
+/**
  * @brief Run the build-time evaluation program under a CPU and memory budget.
  *
  * A `comptime` loop that does not terminate would otherwise take the build with it, so the
- * child gets `RLIMIT_CPU` from `EXTC_COMPTIME_TIMEOUT` (10 seconds by default), an `alarm`
- * two seconds past it so a child blocked in a system call still dies, and `RLIMIT_AS` from
- * `EXTC_COMPTIME_MEM` (1024 MiB by default). The value file is named through
- * `EXTC_COMPTIME_OUT`, which the runner reads.
+ * child gets `RLIMIT_CPU` from `EXTC_COMPTIME_TIMEOUT` (10 seconds by default) and an
+ * `alarm` two seconds past it so a child blocked in a system call still dies; while it runs,
+ * this process watches the resident set it touches and kills it past `EXTC_COMPTIME_MEM`
+ * (1024 MiB by default). The value file is named through `EXTC_COMPTIME_OUT`, which the
+ * runner reads.
  *
- * @param argv    NULL-terminated argument vector; argv[0] is the program to run.
- * @param outPath Path the child writes its value file to.
+ * Inside the child stdin is `/dev/null` (a build-time program that reads standard
+ * input would block on a terminal or steal bytes from a pipe the compiler does not own),
+ * and `EXTC_COMPTIME` plus the manifest and build directory are exported so the
+ * runtime guards can answer "is this a build-time run" once and record what the run
+ * touched.
+ *
+ * @param argv          NULL-terminated argument vector; argv[0] is the program to run.
+ * @param outPath       Path the child writes its value file to.
+ * @param manifestPath  Path the child appends its reads and writes to.
+ * @param buildDir      Directory a build-time program may write under.
+ * @param allow         comma-separated --comptime-allow list, or NULL.
  * @return        0 when the child exits with status 0; the child's exit status when it exits
  *                non-zero; -1 when the child could not be started or waited for; -2 when the
- *                child was killed by a signal, which is what the CPU and memory budgets do.
+ *                child was killed by a signal (the CPU budget does this); -3 when this process
+ *                killed it for exceeding the memory budget.
  */
-static int ctRunChild(char *const argv[], const char *outPath) {
+static int ctRunChild(char *const argv[], const char *outPath, const char *manifestPath,
+                     const char *buildDir, const char *allow) {
     pid_t pid = fork();
     if (pid < 0) {
         fprintf(stderr, "extc: fork failed: %s\n", strerror(errno));
@@ -270,25 +312,52 @@ static int ctRunChild(char *const argv[], const char *outPath) {
         rl.rlim_max = (rlim_t)secs;
         setrlimit(RLIMIT_CPU, &rl);
         alarm((unsigned)(secs + 2));
-        long mb = 1024;
-        const char *ms = getenv("EXTC_COMPTIME_MEM");
-        if (ms && *ms) {
-            long v = strtol(ms, NULL, 10);
-            if (v > 0) mb = v;
-        }
-        rl.rlim_cur = (rlim_t)mb * 1024 * 1024;
-        rl.rlim_max = rl.rlim_cur;
-        setrlimit(RLIMIT_AS, &rl);
         setenv("EXTC_COMPTIME_OUT", outPath, 1);
+        setenv("EXTC_COMPTIME", "1", 1);
+        setenv("EXTC_COMPTIME_BUILD_DIR", buildDir, 1);
+        setenv("EXTC_COMPTIME_MANIFEST", manifestPath, 1);
+        if (allow && *allow) setenv("EXTC_COMPTIME_ALLOW", allow, 1);
+        else unsetenv("EXTC_COMPTIME_ALLOW");
+        int nullfd = open("/dev/null", O_RDONLY);
+        if (nullfd >= 0) {
+            dup2(nullfd, 0);
+            if (nullfd != 0) close(nullfd);
+        }
         execvp(argv[0], argv);
         fprintf(stderr, "extc: cannot exec `%s`: %s\n", argv[0], strerror(errno));
         _exit(127);
     }
+    long mb = 1024;
+    const char *ms = getenv("EXTC_COMPTIME_MEM");
+    if (ms && *ms) {
+        long v = strtol(ms, NULL, 10);
+        if (v > 0) mb = v;
+    }
+    long memKb = mb * 1024;
     int status = 0;
-    if (waitpid(pid, &status, 0) < 0) return -1;
+    bool overMemory = false;
+    const struct timespec tick = {0, 10 * 1000 * 1000};
+    for (;;) {
+        pid_t w = waitpid(pid, &status, WNOHANG);
+        if (w == pid) break;
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (!overMemory) {
+            long kb = ctRssKb(pid);
+            if (kb > memKb) {
+                overMemory = true;
+                kill(pid, SIGKILL);
+            }
+        }
+        nanosleep(&tick, NULL);
+    }
+    if (overMemory) return -3;
     if (WIFEXITED(status)) return WEXITSTATUS(status);
     return -2;
 }
+
 
 /* A build-time value larger than this goes to a side file and is linked in, instead of being
  * written as a C initializer: a big initializer costs the C compiler real time and makes the
@@ -373,36 +442,218 @@ static const char *ctCacheDir(void) {
     return (d && *d) ? d : ".extc-cache/comptime";
 }
 
+/** One file a build-time evaluation read, with the digest that proves a cache entry still matches it. */
+typedef struct {
+    char          *depPath;   /* the path the manifest recorded, made absolute */
+    unsigned char  depDigest[32];
+    unsigned long long depSize;
+} CtDep;
+
 /**
- * @brief Read a cache file and return its payload.
+ * @brief Hash one file in fixed-size chunks.
+ *
+ * @param depPath  The file to hash.
+ * @param out      Receives the SHA-256 digest.
+ * @param outSize  Receives the byte count.
+ * @return         false when the file cannot be opened or read.
+ */
+static bool ctHashFile(const char *depPath, unsigned char out[32], unsigned long long *outSize) {
+    FILE *f = fopen(depPath, "rb");
+    if (!f) return false;
+    Sha256            sh;
+    unsigned char     buf[65536];
+    unsigned long long total = 0;
+    sha256Init(&sh);
+    for (;;) {
+        size_t n = fread(buf, 1, sizeof buf, f);
+        if (n > 0) {
+            sha256Update(&sh, buf, n);
+            total += n;
+        }
+        if (n < sizeof buf) {
+            if (ferror(f)) {
+                fclose(f);
+                return false;
+            }
+            break;
+        }
+    }
+    fclose(f);
+    sha256Final(&sh, out);
+    *outSize = total;
+    return true;
+}
+
+/**
+ * @brief Join a maybe-relative path onto the working directory.
+ *
+ * A cache file outlives the build that wrote it, so the dependency paths inside it have to
+ * name the same file from any directory: the manifest records what the evaluation opened,
+ * and the cache stores the absolute path.
+ *
+ * @param depPath  Path from the manifest.
+ * @return         A string the caller frees, or NULL when memory or the working directory
+ *                 is unavailable.
+ */
+static char *ctAbsolutePath(const char *depPath) {
+    if (depPath[0] == '/') {
+        size_t n = strlen(depPath) + 1;
+        char  *copy = (char *)malloc(n);
+        if (copy) memcpy(copy, depPath, n);
+        return copy;
+    }
+    char cwd[4096];
+    if (!getcwd(cwd, sizeof cwd)) return NULL;
+    size_t n = strlen(cwd), m = strlen(depPath);
+    char  *out = (char *)malloc(n + 1 + m + 1);
+    if (!out) return NULL;
+    memcpy(out, cwd, n);
+    out[n] = '/';
+    memcpy(out + n + 1, depPath, m + 1);
+    return out;
+}
+
+/**
+ * @brief Turn the manifest a build-time evaluation wrote into a cache entry's dependency list.
+ *
+ * A read file becomes a dependency, hashed now so that a later build can prove the entry still
+ * matches it. A written file is a side effect a cache hit cannot replay, so the caller must
+ * not cache at all when one was recorded.
+ *
+ * @param manifestPath  Manifest file, or NULL when the evaluation never wrote one.
+ * @param arena         Allocator for the list itself.
+ * @param out           Receives the dependencies; initialized here.
+ * @param wrote         Set to true when the evaluation wrote a file.
+ * @return              false when a read dependency could not be hashed, so the value must not
+ *                      be cached.
+ */
+static bool ctDepsFromManifest(const char *manifestPath, Arena *arena, Vec *out, bool *wrote) {
+    vecInit(out, arena, sizeof(CtDep *));
+    *wrote = false;
+    if (!manifestPath) return true;
+    FILE *f = fopen(manifestPath, "r");
+    if (!f) return true;
+    char line[8192];
+    bool ok = true;
+    while (fgets(line, sizeof line, f)) {
+        size_t n = strlen(line);
+        while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = '\0';
+        if (n < 3 || line[1] != '\t') continue;
+        if (line[0] == 'W') {
+            *wrote = true;
+            continue;
+        }
+        if (line[0] != 'R') continue;
+        char *abs = ctAbsolutePath(line + 2);
+        if (!abs) {
+            ok = false;
+            break;
+        }
+        CtDep *d = (CtDep *)calloc(1, sizeof *d);
+        if (!d) {
+            free(abs);
+            ok = false;
+            break;
+        }
+        d->depPath = abs;
+        if (!ctHashFile(abs, d->depDigest, &d->depSize)) {
+            free(abs);
+            free(d);
+            ok = false;
+            break;
+        }
+        *(CtDep **)vecPush(out) = d;
+    }
+    fclose(f);
+    return ok;
+}
+
+/**
+ * @brief Free a dependency list built by `ctDepsFromManifest`.
+ *
+ * @param deps  The list; entries are freed here and the vector is left empty.
+ */
+static void ctDepsFree(Vec *deps) {
+    for (size_t i = 0; i < deps->len; i++) {
+        CtDep *d = *(CtDep **)vecAt(deps, i);
+        free(d->depPath);
+        free(d);
+    }
+    deps->len = 0;
+}
+
+/**
+ * @brief Read a cache file and return its payload, if every dependency still matches.
+ *
+ * Format: the eight magic bytes, a payload length, a dependency count, then one record per
+ * dependency (path length, path bytes, 32 digest bytes, size) and finally the payload, which
+ * is the value file's own bytes. A dependency whose size or digest moved makes the entry a
+ * miss: the value was computed from bytes this file cannot vouch for any more.
  *
  * @param path  Cache file path.
  * @param vn    Out-parameter: payload byte count.
  * @return      A malloc'd payload the caller frees, or NULL when the file is absent,
- *              unreadable, or does not carry the cache header.
+ *              unreadable, carries an older header, or has a stale dependency.
  */
 static unsigned char *ctCacheLoad(const char *path, size_t *vn) {
     size_t         fn = 0;
     unsigned char *f = ctReadAll(path, &fn);
     if (!f) return NULL;
-    if (fn < 12 || memcmp(f, "EXTCCAC1", 8) != 0) {
+    if (fn < 16 || memcmp(f, "EXTCCAC2", 8) != 0) {
         free(f);
         return NULL;
     }
-    unsigned int n = 0;
-    memcpy(&n, f + 8, 4);
-    if ((size_t)n + 12 != fn) {
+    unsigned int payloadLen = 0, depCount = 0;
+    memcpy(&payloadLen, f + 8, 4);
+    memcpy(&depCount, f + 12, 4);
+    size_t off = 16;
+    for (unsigned int i = 0; i < depCount; i++) {
+        if (off + 4 > fn) {
+            free(f);
+            return NULL;
+        }
+        unsigned int pl = 0;
+        memcpy(&pl, f + off, 4);
+        off += 4;
+        if (pl == 0 || pl >= 4096 || off + pl + 32 + 8 > fn) {
+            free(f);
+            return NULL;
+        }
+        char depPath[4096];
+        memcpy(depPath, f + off, pl);
+        depPath[pl] = '\0';
+        off += pl;
+        unsigned char want[32];
+        memcpy(want, f + off, 32);
+        off += 32;
+        unsigned long long wantSize = 0;
+        memcpy(&wantSize, f + off, 8);
+        off += 8;
+        struct stat st;
+        if (stat(depPath, &st) != 0 || (unsigned long long)st.st_size != wantSize) {
+            free(f);
+            return NULL;
+        }
+        unsigned char      got[32];
+        unsigned long long gotSize = 0;
+        if (!ctHashFile(depPath, got, &gotSize) || gotSize != wantSize ||
+            memcmp(got, want, 32) != 0) {
+            free(f);
+            return NULL;
+        }
+    }
+    if (off + payloadLen != fn) {
         free(f);
         return NULL;
     }
-    unsigned char *vals = (unsigned char *)malloc(n ? n : 1);
+    unsigned char *vals = (unsigned char *)malloc(payloadLen ? payloadLen : 1);
     if (!vals) {
         free(f);
         return NULL;
     }
-    memcpy(vals, f + 12, n);
+    memcpy(vals, f + off, payloadLen);
     free(f);
-    *vn = n;
+    *vn = payloadLen;
     return vals;
 }
 
@@ -416,41 +667,64 @@ static unsigned char *ctCacheLoad(const char *path, size_t *vn) {
  * @param path  Cache file path.
  * @param vals  Value file bytes (the value file's own header included).
  * @param vn    Byte count.
+ * @param deps  Files the value was computed from, already hashed.
  */
 static void ctCacheStore(const char *dir, const char *path, const unsigned char *vals,
-                         size_t vn) {
+                         size_t vn, Vec *deps) {
     if (!mkdirParents(dir)) return;
+    size_t depBytes = 0;
+    for (size_t i = 0; i < deps->len; i++) {
+        CtDep *d = *(CtDep **)vecAt(deps, i);
+        depBytes += 4 + strlen(d->depPath) + 32 + 8;
+    }
+    size_t         total = 16 + depBytes + vn;
+    unsigned char *buf = (unsigned char *)malloc(total);
+    if (!buf) return;
+    memcpy(buf, "EXTCCAC2", 8);
+    unsigned int payloadLen = (unsigned int)vn;
+    unsigned int depCount = (unsigned int)deps->len;
+    memcpy(buf + 8, &payloadLen, 4);
+    memcpy(buf + 12, &depCount, 4);
+    size_t off = 16;
+    for (size_t i = 0; i < deps->len; i++) {
+        CtDep       *d = *(CtDep **)vecAt(deps, i);
+        size_t       pl = strlen(d->depPath);
+        unsigned int pl32 = (unsigned int)pl;
+        memcpy(buf + off, &pl32, 4);
+        off += 4;
+        memcpy(buf + off, d->depPath, pl);
+        off += pl;
+        memcpy(buf + off, d->depDigest, 32);
+        off += 32;
+        memcpy(buf + off, &d->depSize, 8);
+        off += 8;
+    }
+    memcpy(buf + off, vals, vn);
     size_t tlen = strlen(path) + 16;
     char  *tmp = (char *)malloc(tlen);
-    if (!tmp) return;
+    if (!tmp) {
+        free(buf);
+        return;
+    }
     snprintf(tmp, tlen, "%s.tmp.XXXXXX", path);
     int fd = mkstemp(tmp);
     if (fd < 0) {
+        free(buf);
         free(tmp);
         return;
     }
-    unsigned char hdr[12];
-    memcpy(hdr, "EXTCCAC1", 8);
-    unsigned int n = (unsigned int)vn;
-    memcpy(hdr + 8, &n, 4);
-    size_t         total = 12 + vn;
-    unsigned char *buf = (unsigned char *)malloc(total);
-    bool           ok = buf != NULL;
-    if (ok) {
-        memcpy(buf, hdr, 12);
-        memcpy(buf + 12, vals, vn);
-        const unsigned char *p = buf;
-        size_t               left = total;
-        while (left > 0) {
-            ssize_t w = write(fd, p, left);
-            if (w < 0) {
-                if (errno == EINTR) continue;
-                ok = false;
-                break;
-            }
-            p += (size_t)w;
-            left -= (size_t)w;
+    bool                 ok = true;
+    const unsigned char *p = buf;
+    size_t               left = total;
+    while (left > 0) {
+        ssize_t w = write(fd, p, left);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            ok = false;
+            break;
         }
+        p += (size_t)w;
+        left -= (size_t)w;
     }
     if (close(fd) != 0) ok = false;
     if (ok && rename(tmp, path) != 0) ok = false;
@@ -597,6 +871,49 @@ static bool ctEmitSidecars(Ctx *ctx, Arena *arena, const char *dir, const char *
 }
 
 /**
+ * @brief Find an `extern!` function the build-time code can reach.
+ *
+ * An external function can touch anything -- a file, the clock, another process -- and the
+ * compiler cannot record what it touched, so a value computed through one is never cached.
+ *
+ * @param m      The module whose `@comptime` functions are searched.
+ * @param arena  Allocator for the search stacks.
+ * @return       The name of the first external function found, or NULL when the build-time
+ *               code stays inside extC.
+ */
+static const char *ctExternCallee(Module *m, Arena *arena) {
+    Vec seen, stack;
+    vecInit(&seen, arena, sizeof(FuncDef *));
+    vecInit(&stack, arena, sizeof(FuncDef *));
+    for (size_t i = 0; i < m->funcs.len; i++) {
+        FuncDef *f = *(FuncDef **)vecAt(&m->funcs, i);
+        if (f->isComptime) *(FuncDef **)vecPush(&stack) = f;
+    }
+    const char *hit = NULL;
+    while (stack.len > 0 && !hit) {
+        FuncDef *f = *(FuncDef **)vecAt(&stack, stack.len - 1);
+        stack.len--;
+        bool dup = false;
+        for (size_t i = 0; i < seen.len; i++)
+            if (*(FuncDef **)vecAt(&seen, i) == f) {
+                dup = true;
+                break;
+            }
+        if (dup) continue;
+        *(FuncDef **)vecPush(&seen) = f;
+        for (size_t i = 0; i < f->callees.len && !hit; i++) {
+            FuncDef *g = *(FuncDef **)vecAt(&f->callees, i);
+            /* The library's own extern calls are the instrumented boundary: the runtime layer
+             * records every file it opens, so those stay cacheable. An extern call written in
+             * the file being compiled is a C function the compiler never sees, and it counts. */
+            if (g->isExtern && (!g->modName || !*g->modName)) hit = g->name;
+            else *(FuncDef **)vecPush(&stack) = g;
+        }
+    }
+    return hit;
+}
+
+/**
  * @brief Produce the value of every recorded comptime site.
  *
  * The plan holds the sites the checker recorded. This pass emits the same program again with
@@ -620,17 +937,29 @@ static bool ctEmitSidecars(Ctx *ctx, Arena *arena, const char *dir, const char *
  * @param ccExtra      Link and include flags from the command line.
  * @param modExtra     Link and include flags the loaded modules asked for.
  * @param useCache     false for --no-comptime-cache: neither read nor write the cache.
+ * @param allow        comma-separated --comptime-allow list; non-empty disables the cache.
  * @param sidecarDir   Directory for side files, or NULL to keep every value inline.
  * @param sidecarBase  Base name for side files, taken from the source path.
  * @param linkExtra    Receives the path of an assembly file the product must link.
  * @return             true when every site has a value; false after reporting why not.
  */
 static bool runComptimePass(Ctx *ctx, Arena *arena, TypeTable *tt, Module *m,
-                            Vec *ccExtra, Vec *modExtra, bool useCache,
+                            Vec *ccExtra, Vec *modExtra, bool useCache, const char *allow,
                             const char *sidecarDir, const char *sidecarBase,
                             Vec *linkExtra) {
     int want = planCtCount();
     if (want == 0) return true;
+    /* A permitted nondeterministic call (the clock, the environment) makes the result
+     * depend on something the key cannot name, so a cached value would be handed back
+     * under a matching key for a different answer. Permitting the call turns caching off. */
+    if (allow && *allow) useCache = false;
+    /* An `extern!` call is the other thing the key cannot name: the external function may read
+     * a file or a clock through code the compiler never sees. It is allowed, but never cached. */
+    const char *impure = ctExternCallee(m, arena);
+    if (impure) {
+        useCache = false;
+        fprintf(stderr, "extc: comptime code calls %s; result is not cached\n", impure);
+    }
 
     Buf runner;
     bufInit(&runner, arena);
@@ -691,6 +1020,7 @@ static bool runComptimePass(Ctx *ctx, Arena *arena, TypeTable *tt, Module *m,
     const char *cPath = NULL;
     const char *exePath = NULL;
     const char *valPath = NULL;
+    const char *manifestPath = NULL;
 
     if (!fromCache) {
         snprintf(tmpl, sizeof tmpl, "/tmp/extc-comptime-XXXXXX");
@@ -701,6 +1031,7 @@ static bool runComptimePass(Ctx *ctx, Arena *arena, TypeTable *tt, Module *m,
         cPath   = arenaPrintf(arena, "%s/ct.c", tmpl);
         exePath = arenaPrintf(arena, "%s/ct", tmpl);
         valPath = arenaPrintf(arena, "%s/values.bin", tmpl);
+        manifestPath = arenaPrintf(arena, "%s/manifest.txt", tmpl);
 
         ok = writeFile(cPath, runner.data, runner.len);
         if (!ok)
@@ -736,14 +1067,20 @@ static bool runComptimePass(Ctx *ctx, Arena *arena, TypeTable *tt, Module *m,
             char *rav[2];
             rav[0] = (char *)exePath;
             rav[1] = NULL;
-            int st = ctRunChild((char *const *)rav, valPath);
-            if (st == -2) {
-                const char *ts = getenv("EXTC_COMPTIME_TIMEOUT");
+            int st = ctRunChild((char *const *)rav, valPath, manifestPath, tmpl, allow);
+            if (st == -3) {
                 const char *ms = getenv("EXTC_COMPTIME_MEM");
-                fprintf(stderr, "extc: the build-time evaluation was killed. The evaluator allows "
-                                "%s seconds of CPU and %s MiB of memory by default; raise "
-                                "EXTC_COMPTIME_TIMEOUT or EXTC_COMPTIME_MEM if the work is honest.\n",
-                        (ts && *ts) ? ts : "10", (ms && *ms) ? ms : "1024");
+                fprintf(stderr, "extc: the build-time evaluation was killed: it used more than %s "
+                                "MiB of resident memory (EXTC_COMPTIME_MEM). Raise that if the "
+                                "data is honest.\n",
+                        (ms && *ms) ? ms : "1024");
+                ok = false;
+            } else if (st == -2) {
+                const char *ts = getenv("EXTC_COMPTIME_TIMEOUT");
+                fprintf(stderr, "extc: the build-time evaluation was killed. It is allowed %s "
+                                "seconds of CPU by default (EXTC_COMPTIME_TIMEOUT); raise that if "
+                                "the work is honest.\n",
+                        (ts && *ts) ? ts : "10");
                 ok = false;
             } else if (st != 0) {
                 fprintf(stderr, "extc: the build-time evaluation failed; the message above comes "
@@ -764,7 +1101,18 @@ static bool runComptimePass(Ctx *ctx, Arena *arena, TypeTable *tt, Module *m,
                      "The build-time evaluation did not write a usable value file.");
             ok = false;
         }
-        if (ok && useCache) ctCacheStore(cacheDir, cachePath, vals, vn);
+        if (ok && useCache) {
+            Vec  deps;
+            bool wrote = false;
+            /* A written file is an effect a cache hit would not replay, and a read file
+             * that cannot be hashed now cannot be checked later: neither is cacheable. */
+            if (ctDepsFromManifest(manifestPath, arena, &deps, &wrote) && !wrote)
+                ctCacheStore(cacheDir, cachePath, vals, vn, &deps);
+            else if (wrote)
+                fprintf(stderr, "extc: the build-time evaluation wrote a file, so its "
+                                "result is not cached\n");
+            ctDepsFree(&deps);
+        }
     }
 
     if (ok) {
@@ -820,6 +1168,7 @@ static bool runComptimePass(Ctx *ctx, Arena *arena, TypeTable *tt, Module *m,
         unlink(cPath);
         unlink(exePath);
         unlink(valPath);
+        if (manifestPath) unlink(manifestPath);
         rmdir(tmpl);
     }
     return ok;
@@ -1046,6 +1395,9 @@ static void usage(const char *argv0) {
         "  --check-c        syntax-check the generated C with `$CC -fsyntax-only`\n"
         "  --no-comptime-cache  evaluate every build-time call again instead of reusing the\n"
         "                   value the last build stored\n"
+        "  --comptime-allow=WHAT\n"
+        "                   let build-time code read WHAT (`time`, `env`); the result is\n"
+        "                   then not cached, because the cache key cannot name it\n"
         "  -w               suppress warnings\n"
         "  -Wno-narrow-arith  do not warn when narrow i8/i16 arithmetic is widened\n"
         "  -I <dir>         add a module search directory (for `use a::b`)\n"
@@ -1103,11 +1455,20 @@ static void usage(const char *argv0) {
         "                       logical region into N runtime regions that sweep one at a time\n"
         "  EXTC_COMPTIME_TIMEOUT=S  build-time evaluation budget: CPU seconds, default 10. Raising it\n"
         "                       only matters for an honest `@comptime` that does real work\n"
-        "  EXTC_COMPTIME_MEM=M  build-time evaluation budget: address space in MiB, default 1024\n"
+        "  EXTC_COMPTIME_MEM=M  build-time evaluation budget: resident memory in MiB, default 1024.\n"
+        "                       The runtime reserves address space up front and touches it page by page,\n"
+        "                       so the limit is on memory it actually touches\n"
         "  EXTC_COMPTIME_CACHE_DIR=DIR  where build-time values are cached; default\n"
         "                       .extc-cache/comptime under the working directory\n"
         "  EXTC_COMPTIME_OUT=F  internal: where the build-time evaluator writes its values. The compiler\n"
-        "                       sets it for the child process; do not set it yourself\n"        "  EXTC_ARENA_FILL=NN   diagnostic only: fill every **non-zeroed** arena allocation with the\n"
+        "                       sets it for the child process; do not set it yourself\n"
+        "  EXTC_COMPTIME_ALLOW=W  internal: the --comptime-allow list, exported to the evaluator so\n"
+        "                       the runtime guards answer without the compiler parsing options again\n"
+        "  EXTC_COMPTIME_BUILD_DIR=D  internal: the one directory a build-time evaluation may write\n"
+        "                       under; the runtime guards enforce it\n"
+        "  EXTC_COMPTIME_MANIFEST=F   internal: where a build-time evaluation records the files it\n"
+        "                       read, so the result can be tied to them\n"
+        "  EXTC_ARENA_FILL=NN   diagnostic only: fill every **non-zeroed** arena allocation with the\n"
         "                       byte NN (0-255), so \"read of never-written arena memory\" becomes\n"
         "                       deterministic instead of load-dependent -- the arena's own\n"
         "                       `MALLOC_PERTURB_`. Unset (default) writes nothing: byte-identical output\n"
@@ -1439,6 +1800,9 @@ int main(int argc, char **argv) {
      * value the last build stored. The cache is best effort; this switch is how a
      * build that suspects the cache asks for the honest answer. */
     bool noComptimeCache = false;
+    /* --comptime-allow=time,env: a build-time program may read the clock or the
+     * environment, which makes the result uncacheable rather than wrong. */
+    const char *comptimeAllow = NULL;
     /* Editor integration (`tools/extc-lsp.py`). `--diagnostics-json` makes every diagnostic
      * a JSON object on stdout (see `ctxSetDiagJson`); `--symbols-json` prints the declaration
      * table of the named file instead of generating C; `--check-only` stops after the
@@ -1521,6 +1885,8 @@ int main(int argc, char **argv) {
             doBuild = true;
         } else if (strcmp(argv[i], "--no-comptime-cache") == 0) {
             noComptimeCache = true;
+        } else if (strncmp(argv[i], "--comptime-allow=", 17) == 0) {
+            comptimeAllow = argv[i] + 17;
         } else if (strcmp(argv[i], "--no-fuse") == 0) {
             /* Fusion (the level-2 S1 element chain) is on by default; this switch is for
              * differential testing and debugging: with it off, the same source takes the
@@ -1844,7 +2210,8 @@ int main(int argc, char **argv) {
     vecInit(&ctLink, &arena, sizeof(char *));
     if (!ctx.hasError && !bodyDiag && planCtCount() > 0) {
         if (!runComptimePass(&ctx, &arena, tt, &m, &ccExtra, &modExtra, !noComptimeCache,
-                             (doRun || doBuild) ? ctRunDir : NULL, ctBase, &ctLink)) {
+                             comptimeAllow, (doRun || doBuild) ? ctRunDir : NULL, ctBase,
+                             &ctLink)) {
             Buf rd;
             bufInit(&rd, &arena);
             ctxRenderDiag(&ctx, &rd);

@@ -1,0 +1,12 @@
+// 构建期读 stdin：拿到的必须是 EOF（-1），不能挂住。
+use std::io
+
+@comptime fn firstByte() -> i64 {
+    let b = io::stdin.nextByte()!
+    return b
+}
+
+fn main() -> i32 {
+    println(firstByte())
+    return 0
+}

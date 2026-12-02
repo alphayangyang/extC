@@ -1,0 +1,16 @@
+// 构建期读一个文件；@DEP@ 由测试换成临时文件的绝对路径。
+// 读过的文件成为缓存项的依赖：文件内容一变，缓存就不命中。
+use std::fs
+
+@comptime fn firstByte() -> i64 {
+    var f = fs::openRead("@DEP@")!
+    var buf: [4]u8
+    let n = f.readAll(buf[..])!
+    f.close()!
+    return i64(buf[0])
+}
+
+fn main() -> i32 {
+    println(firstByte())
+    return 0
+}

@@ -1,0 +1,11 @@
+// 构建期读时钟：默认 trap，--comptime-allow=time 才放行（放行即不缓存）。
+use std::sys::time
+
+@comptime fn tick() -> i64 {
+    return time::extc_time_mono_ns()
+}
+
+fn main() -> i32 {
+    println(tick())
+    return 0
+}

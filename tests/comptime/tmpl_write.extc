@@ -1,0 +1,15 @@
+// 构建期写文件：@OUT@ 由测试换成构建目录之外的绝对路径。
+// 构建期求值只许写自己的构建目录，往源码树或 /tmp 别处写必须 trap。
+use std::fs
+
+@comptime fn scribble() -> i64 {
+    var w = fs::openWrite("@OUT@")!
+    w.put("x")!
+    w.close()!
+    return 1
+}
+
+fn main() -> i32 {
+    println(scribble())
+    return 0
+}

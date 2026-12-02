@@ -1,0 +1,12 @@
+// 构建期读环境变量：默认 trap，--comptime-allow=env 才放行。
+use std::env
+
+@comptime fn count() -> i64 {
+    let v: option<string> = env::getenv("PATH")
+    return 1
+}
+
+fn main() -> i32 {
+    println(count())
+    return 0
+}

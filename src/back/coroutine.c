@@ -519,6 +519,7 @@ void fileLayerEmitRuntime(Arena *a, Buf *out) {
         "    p[len] = 0;\n"
         "    int fd = open(p, O_RDONLY);\n"
         "    if (fd < 0) return -1;\n"
+        "    extc_ct_checkOpen(p, 0);\n"
         "    struct stat st;\n"
         "    if (fstat(fd, &st) != 0) { close(fd); return -1; }\n"
         "    *out_size  = (int64_t)st.st_size;\n"
@@ -560,11 +561,13 @@ void fileLayerEmitRuntime(Arena *a, Buf *out) {
         "    if (len <= 0 || len >= (int64_t)sizeof p) return -1;\n"
         "    memcpy(p, path, (size_t)len);\n"
         "    p[len] = 0;\n"
+        "    extc_ct_checkOpen(p, (flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND)) != 0);\n"
         "    return (int64_t)open(p, (int)flags, (mode_t)mode);\n"
         "}\n"
         "/* The same for a NUL-terminated path: `strlen` stays on the C side, where a pointer is\n"
         " * a pointer and no extC view has to be built just to measure a string. */\n"
         "int64_t extc_file_open_cstr(uint8_t *path, int64_t flags, int64_t mode) {\n"
+        "    extc_ct_checkOpen((const char *)path, (flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND)) != 0);\n"
         "    return (int64_t)open((const char *)path, (int)flags, (mode_t)mode);\n"
         "}\n");
 }

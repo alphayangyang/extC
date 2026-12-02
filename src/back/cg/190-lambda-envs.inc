@@ -434,7 +434,7 @@ static void emitProtos(CG *g, Module *m, Arena *arena) {
              * emitting too much is the safe direction. */
             if (planCoroProto(md)) continue;   /* emitted inline at the call site */
             if (planTaskProto(md) || planChanProto(md) || planCellProto(md) || planSnapProto(md)) continue;   /* ditto: no body */
-            if (!planUsed(md)) continue;
+            if (!planUsed(md) && !(g->ctRunner && planCtIsRunnerFn(md))) continue;   /* a build-time call is not a product use */
             if (md->owner && md->owner->typeParams.len > 0 &&
                 !planInstUsed(md, inst->name) && !planDynTable(md))
                 continue;   /* no other instance has used it: its element type may not have the operator this method needs */

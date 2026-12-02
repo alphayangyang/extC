@@ -576,7 +576,8 @@ static void collectEmitted(CG *g, Module *m) {
             /* Reachability pruning: a method nobody calls is not emitted. The
              * checker already marks every call site with `planUsed`, so a small
              * program does not drag in the whole prelude and library. */
-            if ((!planUsed(md)) && !inTraitTable(m, md)) continue;
+            if ((!planUsed(md)) && !inTraitTable(m, md) &&
+                !(g->ctRunner && planCtIsRunnerFn(md))) continue;   /* a build-time method has no other caller */
             *(FuncDef **)vecPush(&g->funcs) = md;
         }
     }
@@ -640,7 +641,7 @@ static void emitInstanceBodies(CG *g) {
             FuncDef *md = *(FuncDef **)vecAt(&inst->sdef->methods, j);
             if (planCoroProto(md)) continue;   /* emitted inline at the call site */
             if (planTaskProto(md) || planChanProto(md) || planCellProto(md) || planSnapProto(md)) continue;   /* inline in the thread runtime */
-            if (!planUsed(md)) continue;      /* called methods only */
+            if (!planUsed(md) && !(g->ctRunner && planCtIsRunnerFn(md))) continue;   /* called methods only */
             if (md->owner && md->owner->typeParams.len > 0 &&
                 !planInstUsed(md, inst->name) && !planDynTable(md))
                 continue;   /* no other instance has used it: its element type may not have the operator this method needs */

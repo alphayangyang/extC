@@ -13,6 +13,9 @@
 #      实参变了就不命中，--no-comptime-cache 强制重新求值；
 #   ⑦ 大块数据：>256 KiB 的值在 --build 下走侧文件（incbin + extern 声明），
 #      -o 模式仍然自包含（内联 + 体积提示），两种模式运行结果相同。
+#   ⑧ 构建期 I/O：读入的文件进缓存依赖（内容一变就失效），写构建目录之外 trap、
+#      stdin 读即 EOF、时钟与环境变量默认 trap 且 --comptime-allow 放行后不缓存、
+#      入口文件的 extern! 调用允许但不进缓存。
 set -u
 cd "$(dirname "$0")/../.."
 EXTC=${EXTC:-./build/extc}
@@ -281,6 +284,131 @@ big_checks() {
         bad "pos_big -> 内联运行输出 [$got]"
     fi
 }
+# ---- ⑧ 构建期 I/O：读记账、写限制、stdin、时间与环境守卫 ----------------
+io_checks() {
+    local dir="$tmp/io"
+    mkdir -p "$dir" || return
+    local data="$dir/dep.txt" cache="$dir/cache" got
+    printf 'ABCD' >"$data"
+    sed "s|@DEP@|$data|" tests/comptime/tmpl_read.extc >"$dir/read.extc"
+
+    # 读入的文件是缓存依赖：第一次构建写下缓存，命中时连 C 编译器都不起
+    if ! EXTC_COMPTIME_CACHE_DIR="$cache" "$EXTC" -w --no-line-map -o "$dir/r1.c" "$dir/read.extc" 2>"$dir/r1.err"; then
+        bad "read -> 构建期读文件失败：$(head -1 "$dir/r1.err")"
+        return
+    fi
+    if ! "$CC" -std=c11 -fwrapv -O2 -pthread -o "$dir/r1" "$dir/r1.c" 2>"$dir/r1.cerr"; then
+        bad "read -> 产物编不过：$(head -1 "$dir/r1.cerr")"
+        return
+    fi
+    got=$(timeout 20 "$dir/r1")
+    if [ "$got" = 65 ]; then
+        ok "read -> 构建期读到文件内容（$got）"
+    else
+        bad "read -> 运行输出 [$got]"
+    fi
+    if ! CC=/bin/false EXTC_COMPTIME_CACHE_DIR="$cache" "$EXTC" -w --no-line-map -o "$dir/r2.c" "$dir/read.extc" 2>"$dir/r2.err"; then
+        bad "read -> 读文件的结果没进缓存：$(head -1 "$dir/r2.err")"
+        return
+    fi
+    if cmp -s "$dir/r1.c" "$dir/r2.c"; then
+        ok "read -> 命中缓存，CC=/bin/false 仍构建且产物相同"
+    else
+        bad "read -> 命中与未命中的产物不同"
+    fi
+    printf 'ZZZZ' >"$data"
+    if CC=/bin/false EXTC_COMPTIME_CACHE_DIR="$cache" "$EXTC" -w --no-line-map -o "$dir/r3.c" "$dir/read.extc" 2>"$dir/r3.err"; then
+        bad "read -> 依赖文件变了还命中旧值"
+    else
+        ok "read -> 依赖文件的摘要变了，缓存失效"
+    fi
+    printf 'ABCD' >"$data"
+    if CC=/bin/false EXTC_COMPTIME_CACHE_DIR="$cache" "$EXTC" -w --no-line-map -o "$dir/r4.c" "$dir/read.extc" 2>"$dir/r4.err" && cmp -s "$dir/r1.c" "$dir/r4.c"; then
+        ok "read -> 文件恢复后重新命中"
+    else
+        bad "read -> 文件恢复后没有命中"
+    fi
+
+    # 写构建目录之外必须 trap，而且不能先把文件建出来（O_CREAT 之前就要拦）
+    sed "s|@OUT@|$dir/outside.txt|" tests/comptime/tmpl_write.extc >"$dir/write.extc"
+    if timeout 30 "$EXTC" -o "$dir/w.c" "$dir/write.extc" >"$dir/w.out" 2>"$dir/w.err"; then
+        bad "write -> 构建期往构建目录之外写文件竟然成功"
+    elif grep -q "build-time code cannot write" "$dir/w.err"; then
+        if [ -e "$dir/outside.txt" ]; then
+            bad "write -> trap 之前文件已经被建出来了"
+        else
+            ok "write -> 写构造目录之外被 trap，文件没建出来"
+        fi
+    else
+        bad "write -> 文案不符：$(head -1 "$dir/w.err")"
+    fi
+
+    # stdin 必须是 EOF，不能挂住构建
+    if ! "$EXTC" -w --no-line-map -o "$dir/stdin.c" tests/comptime/pos_stdin.extc 2>"$dir/stdin.err"; then
+        bad "stdin -> 构建失败：$(head -1 "$dir/stdin.err")"
+    elif ! "$CC" -std=c11 -fwrapv -O2 -pthread -o "$dir/stdin" "$dir/stdin.c" 2>"$dir/stdin.cerr"; then
+        bad "stdin -> 产物编不过：$(head -1 "$dir/stdin.cerr")"
+    else
+        got=$(timeout 20 "$dir/stdin")
+        if [ "$got" = -1 ]; then
+            ok "stdin -> 构建期读 stdin 得到 EOF"
+        else
+            bad "stdin -> 读到 [$got]"
+        fi
+    fi
+
+    # 时钟与环境变量默认 trap；显式放行后可以求值，但结果不进缓存
+    if "$EXTC" -o "$dir/t.c" tests/comptime/neg_time.extc 2>"$dir/t.err"; then
+        bad "time -> 构建期读时钟没被拦"
+    elif grep -q "build-time code cannot read the clock" "$dir/t.err"; then
+        ok "time -> 默认 trap"
+    else
+        bad "time -> 文案不符：$(head -1 "$dir/t.err")"
+    fi
+    rm -rf "$dir/allowtime"
+    if ! EXTC_COMPTIME_CACHE_DIR="$dir/allowtime" "$EXTC" --comptime-allow=time -o "$dir/t2.c" tests/comptime/neg_time.extc 2>"$dir/t2.err"; then
+        bad "time -> --comptime-allow=time 没放行：$(head -1 "$dir/t2.err")"
+    elif [ -n "$(find "$dir/allowtime" -name "*.bin" 2>/dev/null)" ]; then
+        bad "time -> 放行不确定调用之后仍然写了缓存"
+    else
+        ok "time -> --comptime-allow=time 放行且不缓存"
+    fi
+    if "$EXTC" -o "$dir/ev.c" tests/comptime/neg_env.extc 2>"$dir/ev.err"; then
+        bad "env -> 构建期读环境变量没被拦"
+    elif grep -q "build-time code cannot read the environment" "$dir/ev.err"; then
+        ok "env -> 默认 trap"
+    else
+        bad "env -> 文案不符：$(head -1 "$dir/ev.err")"
+    fi
+    rm -rf "$dir/allowenv"
+    if ! EXTC_COMPTIME_CACHE_DIR="$dir/allowenv" "$EXTC" --comptime-allow=env -o "$dir/ev2.c" tests/comptime/neg_env.extc 2>"$dir/ev2.err"; then
+        bad "env -> --comptime-allow=env 没放行：$(head -1 "$dir/ev2.err")"
+    elif [ -n "$(find "$dir/allowenv" -name "*.bin" 2>/dev/null)" ]; then
+        bad "env -> 放行不确定调用之后仍然写了缓存"
+    else
+        ok "env -> --comptime-allow=env 放行且不缓存"
+    fi
+
+    # 入口文件直接声明的 extern! 允许调用，但结果不可记账，所以不缓存
+    rm -rf "$dir/extcache"
+    if ! EXTC_COMPTIME_CACHE_DIR="$dir/extcache" "$EXTC" -o "$dir/e.c" tests/comptime/pos_extern.extc 2>"$dir/e.err"; then
+        bad "extern -> 构建失败：$(head -1 "$dir/e.err")"
+    elif grep -q "comptime code calls getpid; result is not cached" "$dir/e.err" && [ -z "$(find "$dir/extcache" -name "*.bin" 2>/dev/null)" ]; then
+        ok "extern -> 警告并未缓存"
+    else
+        bad "extern -> 缺警告或仍写了缓存：$(head -1 "$dir/e.err")"
+    fi
+
+    # 内存预算量的是常驻内存：运行时预留大块地址空间（基质），不能算进预算
+    if EXTC_COMPTIME_MEM=1 "$EXTC" --no-comptime-cache -o "$dir/mem.c" tests/comptime/pos_basic.extc 2>"$dir/mem.err"; then
+        bad "mem -> 1 MiB 预算下竟然求值成功"
+    elif grep -q "resident memory (EXTC_COMPTIME_MEM)" "$dir/mem.err"; then
+        ok "mem -> 超预算被杀，文案说明是常驻内存"
+    else
+        bad "mem -> 文案不符：$(head -1 "$dir/mem.err")"
+    fi
+}
+io_checks
 big_checks
 
 echo

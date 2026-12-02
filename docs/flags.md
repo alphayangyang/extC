@@ -2,7 +2,7 @@
 
 本页由编译器自身的 `--help` 生成（`tools/gen_flags.py`），因此与实现同步：`check.sh` 在本页与 `extc --help` 不一致时会失败。
 
-开关共 32 个：`--build` · `--ccflag` · `--cflags` · `--check-c` · `--check-only` · `--diagnostics-json` · `--dump-effects` · `--dump-tokens` · `--help` · `--libs` · `--no-comptime-cache` · `--no-fuse` · `--no-line-map` · `--pkg-config` · `--run` · `--source-stdin` · `--symbols-json` · `--version` · `-I` · `-L` · `-O0` · `-O2` · `-O3` · `-V` · `-Wno-narrow-arith` · `-fsyntax-only` · `-h` · `-l` · `-m` · `-march` · `-o` · `-w`
+开关共 33 个：`--build` · `--ccflag` · `--cflags` · `--check-c` · `--check-only` · `--comptime-allow` · `--diagnostics-json` · `--dump-effects` · `--dump-tokens` · `--help` · `--libs` · `--no-comptime-cache` · `--no-fuse` · `--no-line-map` · `--pkg-config` · `--run` · `--source-stdin` · `--symbols-json` · `--version` · `-I` · `-L` · `-O0` · `-O2` · `-O3` · `-V` · `-Wno-narrow-arith` · `-fsyntax-only` · `-h` · `-l` · `-m` · `-march` · `-o` · `-w`
 
 ```text
 extC compiler 0.0.1-alpha
@@ -31,6 +31,9 @@ options:
   --check-c        syntax-check the generated C with `$CC -fsyntax-only`
   --no-comptime-cache  evaluate every build-time call again instead of reusing the
                    value the last build stored
+  --comptime-allow=WHAT
+                   let build-time code read WHAT (`time`, `env`); the result is
+                   then not cached, because the cache key cannot name it
   -w               suppress warnings
   -Wno-narrow-arith  do not warn when narrow i8/i16 arithmetic is widened
   -I <dir>         add a module search directory (for `use a::b`)
@@ -76,11 +79,19 @@ debug switches -- diagnostics only, **except the marked below**:
                        logical region into N runtime regions that sweep one at a time
   EXTC_COMPTIME_TIMEOUT=S  build-time evaluation budget: CPU seconds, default 10. Raising it
                        only matters for an honest `@comptime` that does real work
-  EXTC_COMPTIME_MEM=M  build-time evaluation budget: address space in MiB, default 1024
+  EXTC_COMPTIME_MEM=M  build-time evaluation budget: resident memory in MiB, default 1024.
+                       The runtime reserves address space up front and touches it page by page,
+                       so the limit is on memory it actually touches
   EXTC_COMPTIME_CACHE_DIR=DIR  where build-time values are cached; default
                        .extc-cache/comptime under the working directory
   EXTC_COMPTIME_OUT=F  internal: where the build-time evaluator writes its values. The compiler
                        sets it for the child process; do not set it yourself
+  EXTC_COMPTIME_ALLOW=W  internal: the --comptime-allow list, exported to the evaluator so
+                       the runtime guards answer without the compiler parsing options again
+  EXTC_COMPTIME_BUILD_DIR=D  internal: the one directory a build-time evaluation may write
+                       under; the runtime guards enforce it
+  EXTC_COMPTIME_MANIFEST=F   internal: where a build-time evaluation records the files it
+                       read, so the result can be tied to them
   EXTC_ARENA_FILL=NN   diagnostic only: fill every **non-zeroed** arena allocation with the
                        byte NN (0-255), so "read of never-written arena memory" becomes
                        deterministic instead of load-dependent -- the arena's own

@@ -32,6 +32,7 @@ void osEnvEmitRuntime(Buf *out) {
         " * here: the caller walks the value in chunks and builds an extC string from them. */\n"
         "int64_t extc_os_envGet(uint8_t *name, int64_t len, int64_t off, uint8_t *out, int64_t cap) {\n"
         "    if (!name || len <= 0 || off < 0 || cap < 0) return -1;\n"
+        "    if (extc_ct_mode() && !extc_ct_allowed(\"env\")) extc_ct_forbid(\"read the environment\", \"env\");\n"
         "    char *n = (char *)malloc((size_t)len + 1);\n"
         "    if (!n) return -1;\n"
         "    memcpy(n, name, (size_t)len);\n"

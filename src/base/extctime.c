@@ -34,9 +34,15 @@ void timeEmitRuntime(Arena *a, Buf *out) {
         "    return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;\n"
         "}\n"
         "/* Elapsed-time clock: never jumps backwards. */\n"
-        "int64_t extc_time_mono_ns(void) { return extc_time_from(CLOCK_MONOTONIC); }\n"
+        "int64_t extc_time_mono_ns(void) {\n"
+        "    if (extc_ct_mode() && !extc_ct_allowed(\"time\")) extc_ct_forbid(\"read the clock\", \"time\");\n"
+        "    return extc_time_from(CLOCK_MONOTONIC);\n"
+        "}\n"
         "/* Wall clock: \"what time is it\", can jump. */\n"
-        "int64_t extc_time_real_ns(void) { return extc_time_from(CLOCK_REALTIME); }\n");
+        "int64_t extc_time_real_ns(void) {\n"
+        "    if (extc_ct_mode() && !extc_ct_allowed(\"time\")) extc_ct_forbid(\"read the clock\", \"time\");\n"
+        "    return extc_time_from(CLOCK_REALTIME);\n"
+        "}\n");
     bufPuts(out,
         "/* Sleep at least `ns` nanoseconds. A signal may cut a sleep short, and `nanosleep` reports\n"
         " * what is left in the same struct -- keep going until nothing is left. No `errno` needed:\n"
