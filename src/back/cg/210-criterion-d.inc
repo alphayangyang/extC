@@ -594,7 +594,8 @@ static void collectEmitted(CG *g, Module *m) {
         if (planTemplate(f) && funcSignatureMentionsParam(f)) continue;
         /* Free functions are pruned the same way; `main` is always kept, and
          * `@export` is a root too because nothing on the extC side names it. */
-        if (!planUsed(f) && !cgIsMain(f) && !f->isModuleEntry && !f->isExport && !inTraitTable(m, f)) continue;
+        if (!planUsed(f) && !cgIsMain(f) && !f->isModuleEntry && !f->isExport && !inTraitTable(m, f)
+            && !(g->ctRunner && planCtIsRunnerFn(f))) continue;
         /* A synthesized `par` worker is referenced from one place only: the call site inserted into
          * the body that holds the loop. So it is emitted exactly when that body is. The owner is
          * pruned by the rule just above; asking the same question again here keeps a `par` loop
@@ -870,6 +871,7 @@ static void emitFuncBodies(CG *g) {
     /* the dispatcher is written at the end of g->body: finishUnit concatenates the body first and prunes
      * afterwards, so the table's references to the entries still count */
     if (g->needModuleTramp) emitModuleTramp(g);
+    if (g->ctRunner) emitCtRunnerMain(g);
 }
 
 /**
@@ -2055,10 +2057,14 @@ bool generateC(Ctx *ctx, Arena *arena, TypeTable *tt, Module *m, bool lineMap, B
     }
 
     initCGState(&g, m, tt, arena);
+    vecInit(&g.ctPackTypes, g.arena, sizeof(Type *));
+    g.ctRunner = ctx->ctRunner;
     /* the entry table must be in place before emitProtos: cgParamList decides an entry's C parameters
      * from needModuleTramp */
     scanModuleEntries(&g, m);
     scanUnitNeeds(&g, m);
+    /* The runner supplies C's `main` itself, so the entry table must not rename the user's. */
+    if (g.ctRunner) g.needModuleTramp = false;
     initRuntimeText(&g, arena);
     collectEmitted(&g, m);
     /* Lambda environments whose layout depends on a type parameter get one layout per instance of
@@ -2088,6 +2094,14 @@ bool generateC(Ctx *ctx, Arena *arena, TypeTable *tt, Module *m, bool lineMap, B
     emitRuntimePrologue(&g, out, m);
     buildRuntimeText(&g);
     emitTypes(&g, m, tt, arena);
+    /* The build-time plumbing goes right after the types: the constants read by the product
+     * and the pack helpers and writer used by the runner both need the C type names. */
+    if (g.ctRunner) {
+        ctEmitPackTypes(&g);
+        ctEmitWriter(&g);
+    } else {
+        ctEmitConstants(&g);
+    }
     /* ------------------------------------------------------------------
      * The descriptor table is not emitted here. It goes between the prototypes
      * and the function bodies, because which descriptors are needed is known
@@ -2096,6 +2110,7 @@ bool generateC(Ctx *ctx, Arena *arena, TypeTable *tt, Module *m, bool lineMap, B
 
     emitGlobals(&g, m);
     emitProtos(&g, m, arena);
+    ctEmitBinds(&g, m);
     /* ================= the body pool: definitions from here on ========== */
 
     /* Bodies are written into a temporary buffer first, because a slice helper is

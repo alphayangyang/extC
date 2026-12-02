@@ -1,0 +1,6 @@
+@comptime fn sq(n: i64) -> i64 { return n * n }
+
+fn main() -> i32 {
+    println(sq(7) + sq(7))
+    return 0
+}

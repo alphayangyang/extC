@@ -77,6 +77,10 @@ typedef struct {
      * `len` / `at` / `release` on a snapshot are 1..3. */
     int  cellProto;
     int  snapProto;
+    /* The compile-time site this call expression materialises (see `planCtSite`): the checker
+     * records it when run-time code calls a `comptime` function, and code generation reads it
+     * to emit the constant instead of a call. -1 means "an ordinary run-time call". */
+    int  ctSite;
     /* A `spawn { ... }` block is parsed into a private function and the checker fills its
      * parameters with the block's captures. "The captures have been filled" is a **result**
      * (it depends on a site in another body), so it is recorded here rather than on the AST;

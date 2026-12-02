@@ -1,0 +1,12 @@
+type color = | red | green | blue
+
+@comptime fn pick(n: i64) -> color {
+    if n > 0 { return color.green }
+    return color.red
+}
+
+fn main() -> i32 {
+    let c: color = pick(1)
+    match c { red => { println(0) } green => { println(1) } blue => { println(2) } }
+    return 0
+}

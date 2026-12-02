@@ -1,0 +1,6 @@
+@comptime fn first(s: slice<u8>) -> u8 { return s[0] }
+
+fn main() -> i32 {
+    println(first("abc"))
+    return 0
+}

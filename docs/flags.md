@@ -72,6 +72,11 @@ debug switches -- diagnostics only, **except the marked below**:
   EXTC_RC_SHARDS=N     reclamation's shard count, the pause knob -- **CHANGES THE OUTPUT**.
                        Default 1 = one runtime region per logical one; N > 1 splits each
                        logical region into N runtime regions that sweep one at a time
+  EXTC_COMPTIME_TIMEOUT=S  build-time evaluation budget: CPU seconds, default 10. Raising it
+                       only matters for an honest `@comptime` that does real work
+  EXTC_COMPTIME_MEM=M  build-time evaluation budget: address space in MiB, default 1024
+  EXTC_COMPTIME_OUT=F  internal: where the build-time evaluator writes its values. The compiler
+                       sets it for the child process; do not set it yourself
   EXTC_ARENA_FILL=NN   diagnostic only: fill every **non-zeroed** arena allocation with the
                        byte NN (0-255), so "read of never-written arena memory" becomes
                        deterministic instead of load-dependent -- the arena's own

@@ -112,6 +112,7 @@ typedef struct Sym {
     Type       *type;    /* declared type, or the inferred one for an unannotated `let` */
     bool        mut;     /* true for `var`; false for `let` and for payload bindings */
     bool        declConst; /* a module-level `const` (immutable *and* promised at parse time) */
+    bool        comptimeBind;   /* a module-level `@comptime` binding: the value is known at build time */
     /* Line that moved this binding's value out, or 0 while the name still holds one. Only
      * `@noCopy` values move (a copyable one is copied instead). Using a moved name is an error:
      * the value lives in the destination and the source name owns nothing. */
@@ -446,6 +447,10 @@ typedef struct Checker {
     Module    *m;           /* the module being checked */
     Vec        scopes;      /* Scope*, innermost last */
     FuncDef   *curFunc;     /* body being checked, or NULL outside a function body */
+    /* True while the body of a `@comptime` function is being checked. That body is build-time
+     * code: references, heap allocation, loops and calls with run-time arguments are all ordinary
+     * there. The boundary rules apply to the value the body hands back, not to how it gets there. */
+    bool        inComptime;
     Vec       *curParams;   /* names of the type parameters in scope, NULL outside a
                              * generic context */
     Vec        opChecks;    /* OpCheck*: overloadable operators deferred to instantiation */
@@ -3267,5 +3272,55 @@ void ckLendArg(Checker *c, Expr *arg, Type *ptype, int line);
  * @param mark  Value returned by `ckLendMark` before the body was checked.
  */
 void ckLendUnwind(Checker *c, size_t mark);
+
+/**
+ * @brief Ask whether a type may cross the build-time boundary as a value.
+ *
+ * `@comptime` is the same language at another time; the one special rule is the boundary. A value may
+ * cross it, a reference may not: there is nothing in the product for it to point at.
+ *
+ * @param c     The checker, for the diagnostic.
+ * @param t     Type to walk; NULL counts as a value.
+ * @param line  Source line the diagnostic points at.
+ * @param what  What is crossing, for the message (`a comptime result`, `a comptime argument`).
+ * @return      True when the type may cross.
+ */
+bool ckCtValueType(Checker *c, Type *t, int line, const char *what);
+
+/**
+ * @brief Check the declaration half of a `@comptime` function: it has to hand a value back.
+ *
+ * @param c  The checker.
+ * @param f  The function declaration being checked.
+ */
+void ckCtFuncDecl(Checker *c, FuncDef *f);
+
+/**
+ * @brief Check one `@comptime` call made from run-time code, and record its site.
+ *
+ * The result has to be a value, every argument has to be a value and a constant expression, and the
+ * site is recorded so emission can run the closure once and put the answer into the product.
+ *
+ * @param c  The checker.
+ * @param e  The call expression, already type checked.
+ * @param f  The `@comptime` function being called.
+ */
+void ckCtCall(Checker *c, Expr *e, FuncDef *f);
+
+/**
+ * @brief Tell whether a module-level initializer can be evaluated at build time.
+ *
+ * @param e  The initializer expression.
+ * @return   True when every leaf is a constant or a materialised `@comptime` call.
+ */
+bool ckCtConstInit(Expr *e);
+
+/**
+ * @brief Check the declared type of one `@comptime` module-level binding.
+ *
+ * @param c  The checker.
+ * @param g  The binding, with its annotation already resolved.
+ */
+void ckCtGlobal(Checker *c, GlobalDef *g);
 
 #endif /* EXTC_CHECK_INTERNAL_H */

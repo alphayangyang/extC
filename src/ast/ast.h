@@ -1303,6 +1303,15 @@ struct FuncDef {
      * a compiler attribute, behind a `__GNUC__` guard. The attribute reports an error when
      * it cannot be honoured, which is the behaviour wanted here: a request that cannot be
      * met must not quietly do nothing. */
+    /* `comptime fn f(...)`: this function runs while the program is being **built**, not when
+     * it runs. Its value is produced by the driver (a separate program compiled by the same
+     * generator), and every run-time call site becomes one `static const` object. The function
+     * body itself is not emitted into the product.
+     *
+     * A `comptime` function may use anything the language has -- references, mutable state, the
+     * heap, loops, recursion -- because it runs as an ordinary program. What it may not do is hand
+     * a reference back: the boundary between the two run times carries values only. */
+    bool        isComptime;
     bool        isInline;
     /* `@unchecked fn f(...)`: **the bounds checks on the index expressions inside this body
      * are not emitted.**
@@ -1503,6 +1512,11 @@ typedef struct {
                               * integer literal of an integer type -- usable as a fixed array's
                               * length. The parser has already used that promise; this flag only
                               * improves diagnostics. */
+    /* `comptime let` / `comptime var` / `comptime const`: the initializer is evaluated while
+     * the program is being built, and the binding becomes a `static const` (or a writable copy
+     * for `var`) holding the result. The initializer must be a constant expression, or a call to
+     * a `comptime` function with constant arguments. */
+    bool        isComptime;
     bool        reserved;
     /* Which file does this declaration come from, and which module?
      *   ctx       - the Ctx of that file; a diagnostic has to go through it so that it
@@ -1707,6 +1721,21 @@ typedef struct {
      * happened to use the same name. */
     Vec opens;                   /* Open* */
 } Module;
+
+/**
+ * @brief Give a module the `main` a build-time evaluation program needs, when it has none.
+ *
+ * A library unit may use `@comptime` and still have no entry point, yet the evaluator is a
+ * program that has to run. The node appended here is private and bodiless; the code
+ * generator supplies the body, because only it knows how a frame is opened. The caller
+ * removes the node from `m->funcs` again once generation is done, so nothing outside the
+ * build-time run ever sees it.
+ *
+ * @param m  Module to inspect and, when needed, extend.
+ * @param a  Arena that owns the node and its vectors.
+ * @return   The appended node, or NULL when the module already has a `main`.
+ */
+FuncDef *astModuleAddRunnerMain(Module *m, Arena *a);
 
 /**
  * @brief Prepare an empty module.

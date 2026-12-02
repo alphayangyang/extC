@@ -84,6 +84,7 @@
 #define PLAN_TASK_BLOCK_LOWERED 100   /* a `spawn { ... }` block's captures are filled in as its parameters */
 #define PLAN_CELL_PROTO         101   /* a synthesized `shared<T>` method: see planSetCellProto */
 #define PLAN_SNAP_PROTO         102   /* a synthesized `snapshot<T>` method: see planSetSnapProto */
+#define PLAN_CT_SITE            103   /* the call site a `comptime` value materialises: see planSetCtSite */
 #define PLAN_IS_EXT_TARGET       57
 #define PLAN_IS_PAR_WORKER       58
 #define AN_ADDR_MASK             59
@@ -2480,4 +2481,29 @@ bool planTaskBlockLowered(const FuncDef *f) {
 bool planCoroBoxed(const FuncDef *f) {
     NodeResults *s = resultsAs(f, false, RKIND_FUNC, __LINE__);
     return s && resultsBit(s, PLAN_CORO_BOXED) ? s->coroBoxed : false;
+}
+
+/**
+ * @brief Record which compile-time site a call expression materialises.
+ *
+ * @param e  The call expression; NULL ignores this write.
+ * @param v  The site id, or -1 for "this call has no site".
+ */
+void planSetCtSite(Expr *e, int v) {
+    if (!e) return;
+    NodeResults *s = resultsAs(e, true, RKIND_EXPR, __LINE__);
+    if (s->ctSite != v) resultsNoteMutation();
+    s->ctSite = v;
+    resultsSetBit(s, PLAN_CT_SITE);
+}
+
+/**
+ * @brief Get the compile-time site a call expression materialises.
+ *
+ * @param e  The call expression.
+ * @return   The site id, or -1 when it is an ordinary run-time call.
+ */
+int planCtSite(const Expr *e) {
+    NodeResults *s = resultsAs(e, false, RKIND_EXPR, __LINE__);
+    return s && resultsBit(s, PLAN_CT_SITE) ? s->ctSite : -1;
 }

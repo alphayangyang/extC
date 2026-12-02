@@ -192,7 +192,17 @@ static const char *genExprInner(CG *g, Expr *e) {
             return arenaPrintf(g->arena, "%s%s%s", base, arrow, e->u.field.name);
         }
 
-        case EX_CALL: return exCall(g, e);
+        case EX_CALL: {
+            /* A call to a `@comptime` function made from run-time code was replaced by a
+             * constant when the checker saw it. The runner is the emission that really calls
+             * it, so the substitution is skipped there. */
+            int ctid = planCtSite(e);
+            if (ctid >= 0 && !g->ctRunner) {
+                int obj = (g->ctConstOf && ctid < planCtCount()) ? g->ctConstOf[ctid] : ctid;
+                return arenaPrintf(g->arena, "(__extc_ct_%d.v)", obj);
+            }
+            return exCall(g, e);
+        }
 
         case EX_INDEX: return exIndex(g, e);
 

@@ -1,0 +1,6 @@
+@comptime fn sink() -> i64 { var s: i64 = 0; while true { s = s + 1 } return s }
+
+fn main() -> i32 {
+    println(sink())
+    return 0
+}

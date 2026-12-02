@@ -1,0 +1,6 @@
+@comptime @comptime fn one() -> i64 { return 1 }
+
+fn main() -> i32 {
+    println(one())
+    return 0
+}

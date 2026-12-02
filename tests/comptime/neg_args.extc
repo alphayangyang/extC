@@ -1,0 +1,7 @@
+@comptime fn sq(n: i64) -> i64 { return n * n }
+
+fn main() -> i32 {
+    var n: i64 = 3
+    println(sq(n))
+    return 0
+}

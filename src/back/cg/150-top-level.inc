@@ -627,11 +627,18 @@ static void genFuncInner(CG *g, FuncDef *f) {
      * parameter (C fixes the entry signature), so `argc`/`argv` come in and the
      * view is built in the prologue. */
     bool mainArgs = isEntry && f->params.len > 0;
+    /* The runner emission: the user's entry keeps its C signature, but its body writes the
+     * build-time values instead of running the program. It is a `main` in every other way --
+     * arena, console buffering, home arena -- so only the name and the body differ. */
+    bool ctRunnerMain = g->ctRunner && isMain;
     if (isEntry) {
         /* C fixes the signature of `main`, so it takes no hidden parameter; its
          * home arena is one of its own block arenas. */
-        cgLine(g, "%sint %s(%s) {", g->needModuleTramp ? "static " : "",
-               cgEntryCName(g, f), cgParamList(g, f));
+        if (ctRunnerMain)
+            cgLine(g, "static int __extc_ct_program_main(%s) {", cgParamList(g, f));
+        else
+            cgLine(g, "%sint %s(%s) {", g->needModuleTramp ? "static " : "",
+                   cgEntryCName(g, f), cgParamList(g, f));
         if (g->needModuleTramp && !mainArgs) {
             cgLine(g, "    (void)argc;");   /* the dispatcher always passes two C parameters; whether they are used is this function's business */
             cgLine(g, "    (void)argv;");
@@ -733,6 +740,8 @@ static void genFuncInner(CG *g, FuncDef *f) {
      * array is needed even when the body allocates nothing. A program that only
      * prints its arguments is exactly that case. */
     if (mainArgs) g->noArena = false;
+    /* The runner calls the sites, and a site may `new` its result. */
+    if (ctRunnerMain) g->noArena = false;
     /* `main`'s home arena **is** `&__extc_a[1]` (emitted below): it has no caller to hand
      * one in. When `main` only passes that arena down, its body holds no `new` of its own and
      * `mayUseArena` is false while the prologue still points at the array -- so force it here.
@@ -852,6 +861,9 @@ static void genFuncInner(CG *g, FuncDef *f) {
      * exit code, so it has to survive the release sequence like any other return. The slot is
      * skipped only for `noArena`, where `cgReturn` returns the value directly and the
      * declaration would be unused. */
+    /* The runner has no `return` of its own and its value is only checked for zero, so it
+     * takes the epilogue's `return 0;` and needs no slot. */
+    if (ctRunnerMain) retVoid = true;
     bool retSlot = !g->noArena && !retVoid;
     if (retSlot)
         cgLine(g, "%s __extc_ret_v;", cType(g, g->retType));
@@ -867,7 +879,7 @@ static void genFuncInner(CG *g, FuncDef *f) {
     g->rcFreshN = 0;
     bool savedParTls = g->parTls;
     g->parTls = planParTlsArena(f);
-    if (isEntry && planUsesHome(f)) {
+    if ((isEntry && planUsesHome(f)) || ctRunnerMain) {
         size_t hb = g->out->len;
         cgLine(g, "extc_arena *__extc_home = &__extc_a[1];   /* the entry function's home arena is its own body */");
         g->rcArenaUsed |= 1u;   /* main's home arena is level 1: it can carry rc objects */
@@ -889,6 +901,12 @@ static void genFuncInner(CG *g, FuncDef *f) {
      * with no recursion has no probe and emits nothing (and the whole primitive stays out of the
      * product). */
     if (isMain && g->needRecProbe && !g->needModuleTramp) cgLine(g, "extc_stack_floor_rlimit();");
+    /* A build-time binding is filled once, before any site reads it. */
+    /* A build-time binding is filled by one idempotent helper, and the first code that
+     * can run is the outermost one: an entry point, or an export the C side calls
+     * without going through an entry. */
+    if ((ctRunnerMain || isEntry || f->isExport) && g->needCtBind)
+        cgLine(g, "__extc_ct_bind();");
     /* Only a self-recursive function needs the probe; see funcCallsItself. A depth counter would
      * have to pick a frame count, which is wrong for a fat frame and for a small stack; the probe
      * compares this frame with the thread's real floor instead, so it traps at the overflow itself.
@@ -937,11 +955,17 @@ static void genFuncInner(CG *g, FuncDef *f) {
         }
     }
     size_t mb = g->out->len;
+    if (ctRunnerMain) {
+        /* The runner's body comes from the sites, not from the user's statements. Scanning the
+         * user's body for locals would make the epilogue release names the runner never declares. */
+        genCtRunnerBody(g);
+    } else {
     rcScanAssigned(g, f->body);   /* which locals were assigned to (the opposite side of the "never reassigned" judgment) */
     rcScanLinked(g, f->body);     /* which locals were linked into a heap object (the evidence set for criterion 4 of point-fix
      * release) */
     rcPredeclare(g, f->body);   /* region pointer locals: declared at the top of the function, filled at the use point */
     genBlockBody(g, f->body);
+    }
     if (g->coroFunc) {
         /* The step's ending, **after** the body: falling off it finishes the coroutine. The pc gets a
          * value no `case` matches, so a further resume falls through to the closing `return false;`.
@@ -978,7 +1002,8 @@ static void genFuncInner(CG *g, FuncDef *f) {
     g->curFunc = savedFuncDef;
     /* Falling off the end of the body is an exit too. A function that recurses needs nothing
      * extra here: the probe runs at the entrance, so the epilogue has no bookkeeping to undo. */
-    bool fallsOff = !(f->body && f->body->kind == ST_BLOCK && f->body->u.block.stmts.len > 0
+    bool fallsOff = ctRunnerMain ? true
+                                 : !(f->body && f->body->kind == ST_BLOCK && f->body->u.block.stmts.len > 0
                       && stmtIsDefiniteReturn(*(Stmt **)vecAt(&f->body->u.block.stmts,
                                                               f->body->u.block.stmts.len - 1)));
     /* An arena-less function has no epilogue to jump to, so falling off the end of the body hands

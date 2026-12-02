@@ -1,0 +1,12 @@
+struct box { v: i64 }
+
+impl box {
+    @comptime fn one(self: ref box) -> i64 { return 1 }
+}
+
+fn main() -> i32 {
+    var b: box
+    b.v = 0
+    println(b.one())
+    return 0
+}

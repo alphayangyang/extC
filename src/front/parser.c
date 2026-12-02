@@ -1050,6 +1050,7 @@ bool parseModule(Ctx *ctx, Arena *arena, Vec *toks, Module *out) {
         bool exported   = false;   /* @export: this function's C symbol is for outside use (the other side of extern!) */
         bool moduleEntry = false;  /* @module: this free function is this module's entry point (dispatcher calls it by name) */
         bool implExt    = false;  /* @ext: this impl block extends a type declared by another module */
+        bool ctDecl    = false;  /* @comptime: this function or binding is evaluated while the program is built */
         const char *moduleName = NULL;  /* display name from `@module("name")`; the module name when not written */
         const char *moduleDesc = NULL;  /* second string of `@module("name", "what it does")` */
         /* `@private` hides a declaration, `@inline` requests inlining: both may appear
@@ -1229,6 +1230,19 @@ bool parseModule(Ctx *ctx, Arena *arena, Vec *toks, Module *out) {
                 skipJunk(&p);
                 continue;
             }
+            /* `comptime`: this function runs while the program is being **built**, and this
+             * binding holds a value computed then. It is read together with every other top-level
+             * annotation because the declaration that follows decides what it describes; the wrong
+             * declaration is rejected right below the loop. */
+            if (strcmp(nm->text, "comptime") == 0) {
+                if (ctDecl) {
+                    ctxError(ctx, a->line, a->col, NULL, "`comptime` appears twice");
+                    return false;
+                }
+                ctDecl = true;
+                skipJunk(&p);
+                continue;
+            }
             if (strcmp(nm->text, "recursive") == 0 || strcmp(nm->text, "main") == 0) {
                 ctxError(ctx, a->line, a->col,
                          "The annotation is designed but not implemented yet, and accepting"
@@ -1249,8 +1263,24 @@ bool parseModule(Ctx *ctx, Arena *arena, Vec *toks, Module *out) {
                      " boundary by value), `@export` (on a function: it becomes a C symbol that"
                      " C can call), `@module` (on a free function: it becomes this module's"
                      " entry point, run by `./a -m <name>`), and `@ext` (on an `impl` block"
-                     " that extends a type of another module). `@overwrite` is for locals.",
+                     " that extends a type of another module), and `comptime` (on a free function:"
+                     " it runs while the program is built; on a module-level binding: the value is"
+                     " computed then). `overwrite` is for locals.",
                      "unknown top-level annotation `@%s`", nm->text);
+            return false;
+        }
+        /* A `comptime` declaration has to have something to evaluate. Everything else
+         * (a struct, a trait, an `impl` block, an `extern!` declaration) is either a type or a
+         * name that lives elsewhere, so the annotation is refused here, before the branch that
+         * would silently drop it. */
+        if (ctDecl && !at(&p, "fn") && !at(&p, "@") && !at(&p, "global") && !at(&p, "let") &&
+            !at(&p, "var") && !at(&p, "const")) {
+            Token *t = cur(&p);
+            ctxError(ctx, t->line, t->col,
+                     "A `comptime` value is computed at build time, so it needs code to run, or a"
+                     " binding that holds the result. A type, a trait, an `impl` block and an"
+                     " `extern!` declaration have neither.",
+                     "`comptime` goes on a free function with a body, or on a module-level binding");
             return false;
         }
         /* `@ext` only describes an `impl` block: on any other declaration it asserts
@@ -1473,12 +1503,14 @@ bool parseModule(Ctx *ctx, Arena *arena, Vec *toks, Module *out) {
             GlobalDef *g = parseGlobalDecl(&p, declConst);
             if (!g) return false;
             g->isPrivate = isPrivate;
+            g->isComptime = ctDecl;
             *(GlobalDef **)vecPush(&out->globals) = g;
         /* One declaration named several names: the remaining globals come from the same
          * declaration and share its visibility. */
             for (size_t i = 0; i < p.pendingGlobals.len; i++) {
                 GlobalDef *extra = *(GlobalDef **)vecAt(&p.pendingGlobals, i);
                 extra->isPrivate = isPrivate;
+                extra->isComptime = ctDecl;
                 *(GlobalDef **)vecPush(&out->globals) = extra;
             }
             p.pendingGlobals.len = 0;
@@ -1573,6 +1605,50 @@ bool parseModule(Ctx *ctx, Arena *arena, Vec *toks, Module *out) {
             f->isUnchecked = unchk;
             f->isPrivate = isPrivate;
             f->isBuiltin = builtin;
+            f->isComptime = ctDecl;
+            /* Three shapes have no single value to compute. A generic has one body per
+             * instantiation; a coroutine's value is a frame handle; `export` and `module` hand a
+             * C symbol or a command-line entry out, and neither can point at code that is not
+             * emitted. Each is refused with its own reason instead of producing output that does
+             * not link. */
+            if (ctDecl) {
+                if (f->typeParams.len > 0) {
+                    ctxError(ctx, f->line, 1,
+                             "A `comptime` call is one value computed once; a generic function would"
+                             " give one value per instantiation, so write the type out or compute the"
+                             " table from a non-generic function.",
+                             "`comptime` on a generic function");
+                    return false;
+                }
+                if (f->ret && f->ret->name && strcmp(f->ret->name, "coroutine") == 0) {
+                    ctxError(ctx, f->line, 1,
+                             "A coroutine's value is a frame handle driven by a task, and a frame is"
+                             " not a value that can cross to the other run time.",
+                             "`comptime` on a coroutine");
+                    return false;
+                }
+                if (exported) {
+                    ctxError(ctx, f->line, 1,
+                             "`export` hands a C symbol to the product, and a `comptime` function is"
+                             " not emitted into the product: it runs while the product is built.",
+                             "`export` on a `comptime` function");
+                    return false;
+                }
+                if (moduleEntry) {
+                    ctxError(ctx, f->line, 1,
+                             "`module` makes a function an entry point the command line can run, and"
+                             " a `comptime` function runs while the program is built.",
+                             "`module` on a `comptime` function");
+                    return false;
+                }
+                if (builtin) {
+                    ctxError(ctx, f->line, 1,
+                             "`builtin` says the compiler supplies the body. A `comptime` function"
+                             " runs its own body at build time, so there is nothing to supply.",
+                             "`builtin` on a `comptime` function");
+                    return false;
+                }
+            }
             /* `@module`: the dispatcher looks the function up by name and calls it. Three
              * "no such entry point" shapes are rejected on the spot: generic (every instance
              * is a function), coroutine (the value is a frame handle), `@export` (that symbol
@@ -2426,6 +2502,16 @@ static bool parseFuncAnnotations(Parser *p, bool *outInline, bool *outPrivate,
         /* `@module` on a **member** or an `extern!`: the dispatcher calls the entry with
          * `(argc, argv)` and no receiver. Saying which function to write beats "unknown
          * annotation", which reads like a typo. */
+        /* `comptime` on a **member**: a method runs with a receiver, and a `comptime`
+         * function runs at build time with no object at all. Saying which declaration takes it
+         * beats "unknown annotation". */
+        if (strcmp(nm->text, "comptime") == 0) {
+            ctxError(p->ctx, a->line, a->col,
+                     "A `comptime` value is computed before the program runs: there is no object"
+                     " and no receiver, so the function is a free one.",
+                     "`comptime` goes on a free function, not on a method");
+            return false;
+        }
         if (strcmp(nm->text, "module") == 0) {
             ctxError(p->ctx, a->line, a->col,
                      "The dispatcher calls the entry with `(argc, argv)` and no receiver."

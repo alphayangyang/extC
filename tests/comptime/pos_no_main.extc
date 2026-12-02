@@ -1,0 +1,9 @@
+// 没有 main 的模块（库单元形态）也能用 @comptime：
+// 构建期求值器自己需要一个入口，编译器只在那一次生成里合成一个。
+@comptime fn sq(n: i64) -> i64 { return n * n }
+
+@comptime let LIMIT: i64 = sq(7)
+
+fn answer() -> i64 {
+    return LIMIT + 3
+}

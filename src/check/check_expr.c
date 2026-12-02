@@ -2917,6 +2917,14 @@ static Type *checkExprInner(Checker *c, Expr *e) {
                  * reason rather than being allowed to produce C that does not compile; see
                  * `fnValueOf`. */
                 FuncDef *fv = findFunc(c, e->u.ident.name);
+                if (fv && fv->isComptime) {
+                    ckError(c, e->line,
+                            "It runs while the program is built, so it has no address in the "
+                            "product. Call it with constant arguments and the call becomes the "
+                            "constant it produced.",
+                            "comptime function called at run time");
+                    return ttError(c->tt);
+                }
                 if (fv) return fnValueOf(c, e, fv);
                 /* A bare variant name, with no payload. After `type st = | ok | bad`,
                  * writing `let s: st = ok` would otherwise report `undefined name `ok``,
@@ -3927,7 +3935,12 @@ static Type *checkExprInner(Checker *c, Expr *e) {
                 e->type = c->tI32;
                 return c->tI32;
             }
-            planSetCallee(e, f);  planSetUsed(f, true);
+            planSetCallee(e, f);
+            /* A `@comptime` callee, and any call made inside build-time code, does not put the
+             * callee into the product: only the runner pass, which runs the build-time code,
+             * needs its body. */
+            if (c->inComptime) planCtAddCallee(f);
+            else if (!f->isComptime) planSetUsed(f, true);
             /* Methods and associated functions are recorded per instance: a generic struct's method bodies
              * are shared by all instances, but they should be re-checked and emitted only for the instances
              * that really use them (`slice<u8> ==` must not force `slice<map::bnode<...>>` to define `!=`). */
@@ -5096,7 +5109,12 @@ static Type *checkExprInner(Checker *c, Expr *e) {
                 e->type = c->tI32;
                 return c->tI32;
             }
-            planSetCallee(e, f);  planSetUsed(f, true);
+            planSetCallee(e, f);
+            /* A `@comptime` callee, and any call made inside build-time code, does not put the
+             * callee into the product: only the runner pass, which runs the build-time code,
+             * needs its body. */
+            if (c->inComptime) planCtAddCallee(f);
+            else if (!f->isComptime) planSetUsed(f, true);
             /* Method callers are recorded per instance too (free functions have no owner, and the helper skips
              * them itself). */
             if (e->kind == EX_METHOD)
@@ -5330,6 +5348,10 @@ static Type *checkExprInner(Checker *c, Expr *e) {
              * The position matters as well: after the arguments are checked, because
              * `targetDepth` reads their types. */
             checkCallRefArgs(c, f, &e->u.call.args, &f->params, anHomeDepth(e), e->line, name);
+            /* A call to a `@comptime` function becomes a constant in the product; emission finds
+             * the site through the plan table and substitutes what the closure produced at build
+             * time; the design page lives in the docs repository. */
+            if (f->isComptime && !c->inComptime) ckCtCall(c, e, f);
             return f->ret ? f->ret : ttVoid(tt);
         }
 
@@ -5797,7 +5819,12 @@ static Type *checkExprInner(Checker *c, Expr *e) {
                 e->type = c->tI32;
                 return c->tI32;
             }
-            planSetCallee(e, f);  planSetUsed(f, true);
+            planSetCallee(e, f);
+            /* A `@comptime` callee, and any call made inside build-time code, does not put the
+             * callee into the product: only the runner pass, which runs the build-time code,
+             * needs its body. */
+            if (c->inComptime) planCtAddCallee(f);
+            else if (!f->isComptime) planSetUsed(f, true);
             /* Method callers are recorded per instance too (free functions have no owner, and the helper skips
              * them itself). */
             if (e->kind == EX_METHOD)

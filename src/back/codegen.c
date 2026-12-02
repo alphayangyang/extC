@@ -71,6 +71,7 @@
 #include "cg/120-question-expansion.inc"
 #include "cg/130-local-host-region.inc"
 #include "cg/140-view-subscript.inc"
+#include "cg/205-comptime.inc"
 #include "cg/150-top-level.inc"
 #include "cg/160-generic-instances.inc"
 #include "cg/170-struct-order.inc"

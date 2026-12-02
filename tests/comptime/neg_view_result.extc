@@ -1,0 +1,6 @@
+@comptime fn pick(n: i64) -> slice<u8> { return "abc" }
+
+fn main() -> i32 {
+    println(pick(1))
+    return 0
+}

@@ -350,6 +350,37 @@ void funcDefSetModName(FuncDef *f, const char *modName) {
 }
 
 /**
+ * @brief Give a module the `main` a build-time evaluation program needs, when it has none.
+ *
+ * The node is private and bodiless: the code generator recognizes the entry and emits the
+ * build-time body in place of one, so the ordinary frame prologue (arena, home arena,
+ * flushing) is not copied by hand.
+ *
+ * @param m  Module to inspect and, when needed, extend.
+ * @param a  Arena that owns the node and its vectors.
+ * @return   The appended node, or NULL when the module already has a `main`.
+ */
+FuncDef *astModuleAddRunnerMain(Module *m, Arena *a) {
+    for (size_t i = 0; i < m->funcs.len; i++) {
+        FuncDef *f = *(FuncDef **)vecAt(&m->funcs, i);
+        if (f && !f->owner && f->name && strcmp(f->name, "main") == 0) return NULL;
+    }
+    FuncDef *f = (FuncDef *)arenaAllocZero(a, sizeof(FuncDef));
+    f->name = "main";
+    f->ret = NULL;
+    f->body = NULL;
+    f->isPrivate = true;
+    vecInit(&f->params, a, sizeof(void *));
+    vecInit(&f->typeParams, a, sizeof(void *));
+    vecInit(&f->constParams, a, sizeof(void *));
+    vecInit(&f->targs, a, sizeof(void *));
+    vecInit(&f->coroFrame, a, sizeof(void *));
+    vecInit(&f->callees, a, sizeof(void *));
+    *(FuncDef **)vecPush(&m->funcs) = f;
+    return f;
+}
+
+/**
  * @brief Mark or clear a statement's "parallel loop block" flag.
  *
  * Only the parser sets the flag; the checker clears it after lowering. The price of not

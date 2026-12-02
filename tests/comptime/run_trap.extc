@@ -1,0 +1,6 @@
+@comptime fn bad(n: i64) -> i64 { return 100 / n }
+
+fn main() -> i32 {
+    println(bad(0))
+    return 0
+}

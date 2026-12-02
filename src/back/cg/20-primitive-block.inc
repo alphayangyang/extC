@@ -588,6 +588,14 @@ typedef struct {
      * had the feature (an ordinary program pays nothing for it). */
     bool        needModuleTramp;
     bool        hasMainEntry;
+    /* Value-level comptime (`@comptime`): `ctRunner` is set on the second emission, whose
+     * entry body evaluates every recorded site and writes the bytes out; `ctPackTypes` is the
+     * worklist of pack helpers (one per distinct site type); `needCtBind` is set when a
+     * module-level build-time binding needs its one-shot assignment helper. */
+    bool        ctRunner;
+    bool        needCtBind;
+    Vec         ctPackTypes;    /* Type* - one pack helper per distinct site type */
+    int        *ctConstOf;      /* site id -> the constant object that holds its value */
     Vec         moduleEntries;  /* ModEntry*: the entry function, plus the display name and description shown by `--help` */
     /* The runtime primitive block is a table (`PRIM_BLOCK`): one row per definition, one per
      * piece of scaffolding. `primEmit` registers each definition in `primEnts` as the block is

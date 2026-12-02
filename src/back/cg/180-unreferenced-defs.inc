@@ -2757,7 +2757,9 @@ static void emitGlobals(CG *g, Module *m) {
             astWalkExprChildren(gd->init, &v);
         }
         size_t before = g->out->len;                 /* recorded for dropUnreferenced */
-        if (gd->init) {
+        /* A `@comptime` binding holds a build-time value, which is a const object rather than
+         * a C constant expression; `__extc_ct_bind` assigns it before any entry runs. */
+        if (gd->init && !gd->isComptime) {
             cgLine(g, "static %s %s = %s;", ct, gd->name, genGlobalInit(g, gd->init));
         } else {
             cgLine(g, "static %s %s;", ct, gd->name);

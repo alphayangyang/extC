@@ -2216,4 +2216,111 @@ void planLeaveInst(void);
  */
 void planSetTemplate(FuncDef *f, FuncDef *tmpl);
 
+/* ---- compile-time evaluation (comptime) --------------------------------------------
+ *
+ * A `comptime` function runs at build time. The checker records every place run-time code asks
+ * for such a value; the driver runs those calls in a separate program built by the same code
+ * generator; code generation then emits each result as one `static const` object that the site
+ * reads. One entry per site, in checker order, so the id is the index. */
+
+/** @brief One place where run-time code asks a `comptime` function for its value. */
+typedef struct {
+    FuncDef *siteCallee; /**< The `comptime` function that is called. */
+    Expr *siteCall;      /**< The call expression; its arguments are constant expressions. */
+    Type *siteType;      /**< The result type, already checked against the value boundary. */
+    int line;            /**< Source line of the call site, for diagnostics and the emitted comment. */
+    const char *siteFile;/**< Source file of the call site. */
+    const unsigned char *res; /**< Result bytes from the runner; NULL until it ran. */
+    size_t resLen;            /**< How many bytes `res` holds. */
+} CtSite;
+
+/**
+ * @brief Empty the site table, so a new build starts from id zero.
+ */
+void planCtReset(void);
+
+/**
+ * @brief Record one call site that asks a `comptime` function for its value.
+ *
+ * @param fn    The `comptime` function being called.
+ * @param call  The call expression; its arguments were checked as constant expressions.
+ * @param type  The result type, already checked against the value boundary.
+ * @param line  Source line of the call, for diagnostics and the emitted comment.
+ * @param path  Source file of the call.
+ * @return      The new site's id, or -1 when the table could not grow.
+ */
+int planCtAddCall(FuncDef *fn, Expr *call, Type *type, int line, const char *path);
+
+/**
+ * @brief How many call sites the checker recorded.
+ *
+ * @return The number of entries in the site table.
+ */
+int planCtCount(void);
+
+/**
+ * @brief Read one site by id.
+ *
+ * @param id  Site id, from zero to `planCtCount()` minus one.
+ * @return    The site, or NULL when the id is out of range.
+ */
+const CtSite *planCtAt(int id);
+
+/**
+ * @brief Record a function whose body only build-time code reaches, and so is emitted just for the
+ *        runner pass.
+ *
+ * A call made *inside* a `@comptime` function is not a site of its own: it runs as an ordinary call
+ * while the runner evaluates the enclosing site. Its callee still has to exist in the runner's C
+ * unit, while the product must not carry the body, so the two lists are kept apart.
+ *
+ * @param f  The callee; NULL ignores this call.
+ */
+void planCtAddCallee(FuncDef *f);
+
+/**
+ * @brief Tell whether a function is needed by the runner pass only.
+ *
+ * @param f  The function to ask about; NULL answers `false`.
+ * @return   `true` when a site calls it, or a call inside build-time code names it.
+ */
+bool planCtIsRunnerFn(const FuncDef *f);
+
+/**
+ * @brief Store the bytes the runner produced for one site.
+ *
+ * @param id     Site id.
+ * @param bytes  The value's bytes; copied, so the caller may free its buffer.
+ * @param n      Byte count; zero frees whatever the site held.
+ */
+void planCtSetResult(int id, const void *bytes, size_t n);
+
+/**
+ * @brief Read back the bytes the runner produced for one site.
+ *
+ * @param id  Site id.
+ * @param n   Out-parameter: byte count; `NULL` ignores it.
+ * @return    The stored bytes, or NULL when the site has no result.
+ */
+const unsigned char *planCtResult(int id, size_t *n);
+
+/**
+ * @brief Record which compile-time site a call expression materialises.
+ *
+ * The id lives in the plan's side table, not on the AST node: the checker computes it while the
+ * scopes are live, and code generation only reads it.
+ *
+ * @param e  The call expression; NULL ignores this write.
+ * @param v  The site id, or -1 for "this call has no site".
+ */
+void planSetCtSite(Expr *e, int v);
+
+/**
+ * @brief Get the compile-time site a call expression materialises.
+ *
+ * @param e  The call expression.
+ * @return   The site id, or -1 when it is an ordinary run-time call.
+ */
+int planCtSite(const Expr *e);
+
 #endif /* EXTC_PLAN_H */

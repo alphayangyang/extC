@@ -5301,6 +5301,9 @@ static void checkFunc(Checker *c, FuncDef *f) {
      * marker, is what the type stands for, so no check rejects such a parameter here. */
 
     c->curFunc = f;
+    bool savedCt = c->inComptime;
+    c->inComptime = f->isComptime;
+    if (f->isComptime) ckCtFuncDecl(c, f);
     /* Instances share their template's body, so the scope of a body's results is the
      * template, not the instance: `wrap<i32>` and `wrap<i64>` write the same nodes. */
     resultsEnterOwner(planTemplate(f) ? planTemplate(f) : f);
@@ -5485,6 +5488,7 @@ static void checkFunc(Checker *c, FuncDef *f) {
     }
     popScope(c);
     c->curFunc = savedFunc;
+    c->inComptime = savedCt;
     resultsEnterOwner(savedFunc);
     c->curParams = savedParams;
     c->ctx = savedCtx;
@@ -5599,6 +5603,11 @@ static void checkGlobals(Checker *c) {
                         "borrow from without an initializer.",
                         "cannot zero-initialize the global `%s`: it contains a reference",
                         g->name);
+            if (g->isComptime)
+                ckError(c, g->line,
+                        "A `@comptime` binding is computed while the program is built, so with no "
+                        "initializer there is nothing to compute.",
+                        "a `@comptime` binding needs an initializer");
             if (!g->ann) g->ann = ttError(c->tt);
         } else {
             /* `noHoist` is deliberately not set for a global: its initializer is already
@@ -5618,7 +5627,17 @@ static void checkGlobals(Checker *c) {
             /* Must run after the type check: `color.empty` is only rewritten into an enum
              * constant node (EX_ENUMVAL) by then, and before that it is still an
              * EX_FIELD. */
-            if (!isConstInit(g->init)) {
+            if (g->isComptime && !isConstInit(g->init) && !ckCtConstInit(g->init)) {
+                ckError(c, g->line,
+                        "The initializer of a `@comptime` binding becomes a static object in the "
+                        "generated C, so it has to be a constant in C's sense -- except that a call "
+                        "to a `@comptime` function counts, because that call is replaced by the "
+                        "constant it produced.",
+                        "a `@comptime` binding must be a constant expression, or a call to a "
+                        "`@comptime` function with constant arguments");
+                continue;
+            }
+            if (!g->isComptime && !isConstInit(g->init)) {
                 ckError(c, g->line,
                         "A global exists before any function runs, so its initializer has to be "
                         "a constant (a literal, an enum constant, a struct or array literal of "
@@ -5638,6 +5657,7 @@ static void checkGlobals(Checker *c) {
         /* A global of a type with an `@drop` hook gets that hook run at process exit
          * (`atexit`, emitted by codegen). Mark it reachable here: the only other place that does
          * so is a `var` declaration, and a global is not checked through `ST_VAR` in a body. */
+        if (g->isComptime) ckCtGlobal(c, g);
         if (!ttIsError(g->ann) && g->ann) {
             StructDef *sd = structOf(ttBase(ttIsError(g->ann) ? NULL : tsub(c, g->ann)));
             if (sd && sd->dropHook) planSetUsed(sd->dropHook, true);
@@ -5648,6 +5668,7 @@ static void checkGlobals(Checker *c) {
         s->type  = g->ann;
         s->mut   = g->mut;
         s->declConst = g->isConst;
+        s->comptimeBind = g->isComptime;
         s->depth = 0;                     /* a global is depth 0 */
         s->line  = g->line;
         s->modName = g->modName;          /* the module that declared it, for qualified names */

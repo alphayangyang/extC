@@ -39,6 +39,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <sys/resource.h>
 #include <unistd.h>
 
 /* Each header is listed once, through the layer that actually needs it: `check.h`,
@@ -204,6 +205,225 @@ static int runCapture(char *const argv[], Buf *out) {
     if (waitpid(pid, &status, 0) < 0) return -1;
     if (WIFEXITED(status)) return WEXITSTATUS(status);
     return -1;
+}
+
+/**
+ * @brief Read a whole file into memory.
+ *
+ * @param path Path of the file to read.
+ * @param len  Receives the byte count.
+ * @return     A `malloc`-owned buffer, or NULL when the file cannot be read.
+ */
+static unsigned char *ctReadAll(const char *path, size_t *len) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    size_t cap = 8192, n = 0;
+    unsigned char *b = malloc(cap);
+    if (!b) { fclose(f); return NULL; }
+    for (;;) {
+        if (n == cap) {
+            unsigned char *nb = realloc(b, cap * 2);
+            if (!nb) { free(b); fclose(f); return NULL; }
+            b = nb;
+            cap *= 2;
+        }
+        size_t r = fread(b + n, 1, cap - n, f);
+        n += r;
+        if (r == 0) break;
+    }
+    fclose(f);
+    *len = n;
+    return b;
+}
+
+/**
+ * @brief Run the build-time evaluation program under a CPU and memory budget.
+ *
+ * A `comptime` loop that does not terminate would otherwise take the build with it, so the
+ * child gets `RLIMIT_CPU` from `EXTC_COMPTIME_TIMEOUT` (10 seconds by default), an `alarm`
+ * two seconds past it so a child blocked in a system call still dies, and `RLIMIT_AS` from
+ * `EXTC_COMPTIME_MEM` (1024 MiB by default). The value file is named through
+ * `EXTC_COMPTIME_OUT`, which the runner reads.
+ *
+ * @param argv    NULL-terminated argument vector; argv[0] is the program to run.
+ * @param outPath Path the child writes its value file to.
+ * @return        0 when the child exits with status 0; the child's exit status when it exits
+ *                non-zero; -1 when the child could not be started or waited for; -2 when the
+ *                child was killed by a signal, which is what the CPU and memory budgets do.
+ */
+static int ctRunChild(char *const argv[], const char *outPath) {
+    pid_t pid = fork();
+    if (pid < 0) {
+        fprintf(stderr, "extc: fork failed: %s\n", strerror(errno));
+        return -1;
+    }
+    if (pid == 0) {
+        long secs = 10;
+        const char *ts = getenv("EXTC_COMPTIME_TIMEOUT");
+        if (ts && *ts) {
+            long v = strtol(ts, NULL, 10);
+            if (v > 0) secs = v;
+        }
+        struct rlimit rl;
+        rl.rlim_cur = (rlim_t)secs;
+        rl.rlim_max = (rlim_t)secs;
+        setrlimit(RLIMIT_CPU, &rl);
+        alarm((unsigned)(secs + 2));
+        long mb = 1024;
+        const char *ms = getenv("EXTC_COMPTIME_MEM");
+        if (ms && *ms) {
+            long v = strtol(ms, NULL, 10);
+            if (v > 0) mb = v;
+        }
+        rl.rlim_cur = (rlim_t)mb * 1024 * 1024;
+        rl.rlim_max = rl.rlim_cur;
+        setrlimit(RLIMIT_AS, &rl);
+        setenv("EXTC_COMPTIME_OUT", outPath, 1);
+        execvp(argv[0], argv);
+        fprintf(stderr, "extc: cannot exec `%s`: %s\n", argv[0], strerror(errno));
+        _exit(127);
+    }
+    int status = 0;
+    if (waitpid(pid, &status, 0) < 0) return -1;
+    if (WIFEXITED(status)) return WEXITSTATUS(status);
+    return -2;
+}
+
+/**
+ * @brief Produce the value of every recorded `@comptime` site.
+ *
+ * The plan holds the sites the checker recorded. This pass emits the same program again with
+ * the entry body replaced by the runner (`Ctx.ctRunner`), compiles that second unit with the
+ * host C compiler, runs it, and hands each record back to the plan. The product is generated
+ * afterwards and reads the values out of the plan, so the bytes cross the boundary once and
+ * no type layout enters the compiler.
+ *
+ * The temporary directory holds a C file, an executable, and the value file; every path out
+ * of this function removes all three, because a build that leaves them behind fills `/tmp`.
+ *
+ * @param ctx      Compilation context; diagnostics are reported through it.
+ * @param arena    Arena for every string this pass builds.
+ * @param tt       Type table, needed by the second emission.
+ * @param m        Module, needed by the second emission.
+ * @param ccExtra  Link and include flags from the command line.
+ * @param modExtra Link and include flags the loaded modules asked for.
+ * @return         true when every site has a value; false after reporting why not.
+ */
+static bool runComptimePass(Ctx *ctx, Arena *arena, TypeTable *tt, Module *m,
+                            Vec *ccExtra, Vec *modExtra) {
+    int want = planCtCount();
+    if (want == 0) return true;
+
+    Buf runner;
+    bufInit(&runner, arena);
+    /* The evaluator is a program, so it needs an entry point; a library unit that only uses
+     * `@comptime` has none. Add one for the length of this generation and take it back out
+     * afterwards, so the product never sees a `main` the source did not write. */
+    FuncDef *synthMain = astModuleAddRunnerMain(m, arena);
+    ctx->ctRunner = true;
+    bool emitted = generateC(ctx, arena, tt, m, false, &runner);
+    ctx->ctRunner = false;
+    if (synthMain) m->funcs.len--;
+    if (!emitted) return false;
+
+    char tmpl[] = "/tmp/extc-comptime-XXXXXX";
+    if (!mkdtemp(tmpl)) {
+        ctxError(ctx, 1, 1, NULL, "The build-time evaluation needs a temporary directory.");
+        return false;
+    }
+    const char *cPath = arenaPrintf(arena, "%s/ct.c", tmpl);
+    const char *exePath = arenaPrintf(arena, "%s/ct", tmpl);
+    const char *valPath = arenaPrintf(arena, "%s/values.bin", tmpl);
+
+    bool ok = writeFile(cPath, runner.data, runner.len);
+    if (!ok) ctxError(ctx, 1, 1, NULL, "The build-time evaluation needs a writable temporary directory.");
+    if (ok) {
+        const char *cc = getenv("CC");
+        if (!cc || !*cc) cc = "cc";
+        Vec av;
+        vecInit(&av, arena, sizeof(char *));
+        *(char **)vecPush(&av) = (char *)cc;
+        *(char **)vecPush(&av) = (char *)"-std=c11";
+        *(char **)vecPush(&av) = (char *)"-O2";
+        *(char **)vecPush(&av) = (char *)"-fwrapv";
+        *(char **)vecPush(&av) = (char *)"-w";
+        *(char **)vecPush(&av) = (char *)"-pthread";
+        *(char **)vecPush(&av) = (char *)"-o";
+        *(char **)vecPush(&av) = (char *)exePath;
+        *(char **)vecPush(&av) = (char *)cPath;
+        for (size_t k = 0; k < ccExtra->len; k++)
+            *(char **)vecPush(&av) = *(char **)vecAt(ccExtra, k);
+        for (size_t k = 0; k < modExtra->len; k++)
+            *(char **)vecPush(&av) = *(char **)vecAt(modExtra, k);
+        *(char **)vecPush(&av) = NULL;
+        if (runCmd((char **)av.data) != 0) {
+            fprintf(stderr, "extc: the build-time evaluation program does not compile -- "
+                            "this is an extc bug, not a mistake in your program\n");
+            ok = false;
+        }
+    }
+
+    unsigned char *vals = NULL;
+    size_t vn = 0;
+    if (ok) {
+        char *rav[2];
+        rav[0] = (char *)exePath;
+        rav[1] = NULL;
+        int st = ctRunChild((char *const *)rav, valPath);
+        if (st == -2) {
+            const char *ts = getenv("EXTC_COMPTIME_TIMEOUT");
+            const char *ms = getenv("EXTC_COMPTIME_MEM");
+            fprintf(stderr, "extc: the build-time evaluation was killed. The evaluator allows "
+                            "%s seconds of CPU and %s MiB of memory by default; raise "
+                            "EXTC_COMPTIME_TIMEOUT or EXTC_COMPTIME_MEM if the work is honest.\n",
+                    (ts && *ts) ? ts : "10", (ms && *ms) ? ms : "1024");
+            ok = false;
+        } else if (st != 0) {
+            fprintf(stderr, "extc: the build-time evaluation failed; the message above comes "
+                            "from the build-time evaluator, not from a run of your program\n");
+            ok = false;
+        }
+    }
+    if (ok) {
+        vals = ctReadAll(valPath, &vn);
+        if (!vals || vn < 8 || memcmp(vals, "EXTCCMP1", 8) != 0) {
+            ctxError(ctx, 1, 1, NULL,
+                     "The build-time evaluation did not write a usable value file.");
+            ok = false;
+        }
+    }
+    if (ok) {
+        int *seen = arenaAllocZero(arena, (size_t)want * sizeof *seen);
+        size_t off = 8;
+        while (off + 8 <= vn) {
+            unsigned int id = 0, n = 0;
+            memcpy(&id, vals + off, sizeof id);
+            memcpy(&n, vals + off + 4, sizeof n);
+            off += 8;
+            if (off + n > vn) break;
+            if ((int)id < want) {
+                planCtSetResult((int)id, vals + off, n);
+                seen[id] = 1;
+            }
+            off += n;
+        }
+        for (int i = 0; i < want; i++) {
+            if (seen[i]) continue;
+            const CtSite *s = planCtAt(i);
+            ctxError(ctx, s && s->line ? s->line : 1, 1, NULL,
+                     "The build-time evaluation produced no value for the site at %s:%d.",
+                     s && s->siteFile ? s->siteFile : "?", s && s->line ? s->line : 0);
+            ok = false;
+            break;
+        }
+    }
+
+    if (vals) free(vals);
+    unlink(cPath);
+    unlink(exePath);
+    unlink(valPath);
+    rmdir(tmpl);
+    return ok;
 }
 
 /**
@@ -480,7 +700,11 @@ static void usage(const char *argv0) {
         "  EXTC_RC_SHARDS=N     reclamation's shard count, the pause knob -- **CHANGES THE OUTPUT**.\n"
         "                       Default 1 = one runtime region per logical one; N > 1 splits each\n"
         "                       logical region into N runtime regions that sweep one at a time\n"
-        "  EXTC_ARENA_FILL=NN   diagnostic only: fill every **non-zeroed** arena allocation with the\n"
+        "  EXTC_COMPTIME_TIMEOUT=S  build-time evaluation budget: CPU seconds, default 10. Raising it\n"
+        "                       only matters for an honest `@comptime` that does real work\n"
+        "  EXTC_COMPTIME_MEM=M  build-time evaluation budget: address space in MiB, default 1024\n"
+        "  EXTC_COMPTIME_OUT=F  internal: where the build-time evaluator writes its values. The compiler\n"
+        "                       sets it for the child process; do not set it yourself\n"        "  EXTC_ARENA_FILL=NN   diagnostic only: fill every **non-zeroed** arena allocation with the\n"
         "                       byte NN (0-255), so \"read of never-written arena memory\" becomes\n"
         "                       deterministic instead of load-dependent -- the arena's own\n"
         "                       `MALLOC_PERTURB_`. Unset (default) writes nothing: byte-identical output\n"
@@ -1168,6 +1392,7 @@ int main(int argc, char **argv) {
 
     /* Type checking is a pass of its own that writes its results back into the tree.
      * Code generation then performs no type inference at all. */
+    planCtReset();
     if (!ctx.hasError) {
         ttRegister(tt, &m);
         g_explainRoot = true;       /* this is the file the user named */
@@ -1196,6 +1421,20 @@ int main(int argc, char **argv) {
      * translation, and keeping the two apart is what makes the LSP response small. */
     if (!ctx.hasError && !bodyDiag && symbolsJson) { emitSymbolsJson(stdout, &m, &ctx); return 0; }
     if (!ctx.hasError && !bodyDiag && checkOnly) return 0;
+
+    /* Value-level comptime: the checker recorded one site per call made from run-time
+     * code, and each of them needs a value before the product can be written. The pass
+     * runs the program's own runner, so a site's value is produced by the same code that
+     * would have produced it at run time. */
+    if (!ctx.hasError && !bodyDiag && planCtCount() > 0) {
+        if (!runComptimePass(&ctx, &arena, tt, &m, &ccExtra, &modExtra)) {
+            Buf rd;
+            bufInit(&rd, &arena);
+            ctxRenderDiag(&ctx, &rd);
+            fputs(bufCstr(&rd), stderr);
+            return 1;
+        }
+    }
 
     Buf c;
     bufInit(&c, &arena);

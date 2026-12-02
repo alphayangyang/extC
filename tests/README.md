@@ -20,7 +20,7 @@ CI（[`.github/workflows/ci.yml`](../.github/workflows/ci.yml)）只跑 `ci` 一
 
 | 组 | 套件 |
 |---|---|
-| 语言核心 | [`ops/`](ops/) [`ops2/`](ops2/) [`flow/`](flow/) [`io/`](io/) [`fstring/`](fstring/) [`generics/`](generics/) [`instimpl/`](instimpl/) [`lam/`](lam/) [`dyn/`](dyn/) [`iflet/`](iflet/) [`errors/`](errors/)（负例） [`defaults/`](defaults/) [`ergonomics/`](ergonomics/) |
+| 语言核心 | [`ops/`](ops/) [`ops2/`](ops2/) [`flow/`](flow/) [`io/`](io/) [`fstring/`](fstring/) [`generics/`](generics/) [`instimpl/`](instimpl/) [`lam/`](lam/) [`dyn/`](dyn/) [`iflet/`](iflet/) [`errors/`](errors/)（负例） [`defaults/`](defaults/) [`ergonomics/`](ergonomics/) [`comptime/`](comptime/) |
 | 内存与所有权 | [`pin/`](pin/) [`drop/`](drop/) [`move/`](move/) [`value/`](value/) [`pool/`](pool/) [`heap/`](heap/) [`arena/`](arena/) [`any/`](any/) |
 | 回收机制 | [`reclaim/`](reclaim/) [`reclaim-shapes/`](reclaim-shapes/) [`reclaim-elide/`](reclaim-elide/) [`reclaim-idle/`](reclaim-idle/) [`reclaim-perf/`](reclaim-perf/) |
 | 并发 | [`coro/`](coro/) [`par/`](par/) [`domain/`](domain/) |

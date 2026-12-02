@@ -1798,6 +1798,15 @@ def build_items() -> list:
         ["./tests/constgen/run.sh"], timeout=600,
         ok_msg=tail1, bad_msg="tests/constgen/run.sh", bad_dump=dump_fail(8)))
 
+    # ---- 值级 comptime：@comptime（检查器 + 一次真构建期求值）----
+    items.append(cmd(
+        "comptime", "tests",
+        "值级 comptime：边界（int/struct/数组/f64/enum/模块级绑定）逐条接受或拒绝，站点在构建期求值并回填"
+        "成去重的常量对象，产物单独可编；构建期 trap 与预算超时让构建失败，--check-only 不执行求值",
+        ["./tests/comptime/run.sh"], timeout=120,
+        ok_msg=ok_count_ok(" 项（9 正例 · 10 项真跑与去重 · 8 条边界反例 · trap/超时/trap · 只检查不执行）"),
+        bad_msg="tests/comptime/run.sh", bad_dump=dump_fail(8)))
+
     # ---- 全局数组字面量：表就是数据 ----
     items.append(cmd(
         "tablelit", "tests",
@@ -2327,7 +2336,7 @@ CI = (
     "gate-rc-idle-corpus", "gate-perturb-orphans", "gate-release", "gate-shard",
     # ---- 关键行为套件（语言 / 库 / ABI / 工具，自带期望输出）----
     "copy", "drop", "nocopy", "weak", "hashmap", "map", "json", "cabi", "cgen",
-    "constgen", "tablelit", "generics", "extern", "ctor", "defaults", "iflet", "sugar",
+    "constgen", "comptime", "tablelit", "generics", "extern", "ctor", "defaults", "iflet", "sugar",
     "fuse", "par", "threads", "modules", "any", "impl", "genmatrix", "showcase", "dense",
     "b64", "linmap", "extpkg-chain", "extpkg-honest", "extpkg-keeper",
     "extpkg-system", "extbind", "cbindgen", "fs-shape", "argv", "voidret",

@@ -220,6 +220,10 @@ typedef struct {
     bool noWarn;      /* `-w`: do not print any warning */
     bool warnOwnedView; /* `-Wowned-view`: warn when `new T[n]` is held as a bare view */
     bool noNarrowArith; /* `-Wno-narrow-arith`: silence the widened-narrow-arithmetic warning */
+    /* Value-level comptime: on the second emission the entry body becomes a runner that
+     * evaluates every recorded site and writes its bytes out. The product is emitted with
+     * this false, so a program that never calls a `@comptime` function pays nothing. */
+    bool ctRunner;
     Diag diags[EXTC_MAX_DIAGS];   /* recorded in the order they were found */
     int  diagCount;               /* how many slots of `diags` are live */
     bool diagOverflow;            /* a diagnostic was dropped because the cap was reached */
