@@ -1,0 +1,20 @@
+// expect-warning: narrow arithmetic is computed as `i8` and then widened to `i64`
+/* ⭐「窄算术的结果**在加宽的地方**」是**警告**，不是错误 ——
+ *
+ * extC 没有整型提升：`x * 8`（x 是 i8）是 i8 表达式，160 在 8 位里回绕成 -96；C 会先在
+ * int 里算成 160，只在写回 i8 时才截断。两个语言在值**留在窄类型里**时交出同一个数，
+ * 只有加宽使用才分道扬镳 —— 警告只盯这一种形状（反面对照是
+ * `tests/warnings/silent/narrow_stays_narrow.extc`）。
+ *
+ * 改法就一种形状：先转宽一个操作数，`i64(x) * 8`；确实想要回绕就先留在窄类型里
+ * （`var y: i8 = x * 8`）再 `i64(y)`。`-w` 与 `-Wno-narrow-arith` 能关 ✓ */
+use std::io
+
+fn main() -> i32 {
+    var x: i8 = 20
+    var wide: i64 = x * 8          /* ← 这一行响警告：C 里是 160，这里是 -96 */
+    var cast: i64 = i64(x * 8)     /* ← 也响：加宽的是表达式，回绕已经发生 */
+    if x * 8 == 160 { io::cout << "same\n" } else { io::cout << "differs\n" }
+    io::cout << wide << " " << cast << "\n"
+    return 0
+}

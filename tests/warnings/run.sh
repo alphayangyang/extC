@@ -78,6 +78,16 @@ else
     fi
 fi
 
+# ①c `-Wno-narrow-arith`：默认响，关掉不响（`-w` 已在 ① 里统一验过）
+f=tests/warnings/narrow_widen.extc
+if ! "$EXTC" "$f" -o /dev/null 2>&1 | grep -qF -- "narrow arithmetic is computed as"; then
+    echo "  FAIL narrow_widen  ->  默认该响"; fail=1
+elif "$EXTC" -Wno-narrow-arith "$f" -o /dev/null 2>&1 | grep -q "warning:"; then
+    echo "  FAIL narrow_widen  ->  `-Wno-narrow-arith` 没关掉"; fail=1
+else
+    echo "  ok   narrow_widen  ->  默认响，`-Wno-narrow-arith` 也关得掉 ✓"
+fi
+
 # ② 正例语料上**零警告**（误报判据）
 # 这一段要把 examples/ + bench/ 全量编译一遍 —— 串行时是整个套件最贵的一段（实测 ~30s）✗
 # 它没有断言、用例之间无依赖 ⇒ 交给 parrun.py 并行（保序、并发有界）✓
