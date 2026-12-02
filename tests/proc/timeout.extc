@@ -1,0 +1,17 @@
+// tests/proc/timeout.extc -- 一个不自己结束的子进程：waitTimeout 先超时，terminate 之后 wait 拿到 128+15。
+// 期望 stdout：still:true\ncode:143
+use std::io
+use std::proc
+
+fn main() -> i32 {
+    var args: [1]slice<u8> = ["30"]
+    var c = proc::child::spawn("/bin/sleep", args[..])!
+    var still: bool = true
+    if let some(v) = c.waitTimeout(i32(50)) { still = false }
+    io::cout << "still:" << still << "\n"
+    c.terminate()
+    let code = c.wait()
+    c.close()
+    io::cout << "code:" << code << "\n"
+    return 0
+}

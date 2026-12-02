@@ -58,6 +58,28 @@ if [ -x tests/tui/run.sh ]; then
     fi
 fi
 
+echo "== proc：子进程（真 fork + pipe + execv：读一行、双向、超时杀、EPIPE 不杀父）=="
+if [ -x tests/proc/run.sh ]; then
+    if out=$(tests/proc/run.sh 2>&1); then
+        printf '%s\n' "$out" | grep -E "^  ok |^tests/proc: "
+        pass=$((pass + 1))
+    else
+        echo "$out"
+        bad "proc 用例"
+    fi
+fi
+
+echo "== env：环境变量（有值 / 缺变量是 none / 空值 / 比内部块更长的值）=="
+if [ -x tests/env/run.sh ]; then
+    if out=$(tests/env/run.sh 2>&1); then
+        printf '%s\n' "$out" | grep -E "^  ok |^tests/env: "
+        pass=$((pass + 1))
+    else
+        echo "$out"
+        bad "env 用例"
+    fi
+fi
+
 echo "== arena：按块细化（150MB 上限下不许涨）=="
 if [ -x tests/arena/run.sh ]; then
     if out=$(tests/arena/run.sh 2>&1); then

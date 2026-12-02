@@ -1725,6 +1725,20 @@ def build_items() -> list:
         ok_msg=ok_count_ok(" 项（正例 + 边界 + 无参哨兵 + 3 反例）"),
         bad_msg="tests/argv/run.sh", bad_dump=dump_fail(8)))
 
+    # ---- 子进程 ----
+    items.append(cmd(
+        "proc", "tests", "子进程（std::proc）：fork + 两条 pipe + execv · 读一行 · 双向 · closeInput 发 EOF · 超时杀 · EPIPE 不杀父",
+        ["./tests/proc/run.sh"], timeout=600,
+        ok_msg=ok_count_ok(" 项（echo / cat 双向 / waitTimeout+terminate / 退出后写）"),
+        bad_msg="tests/proc/run.sh", bad_dump=dump_fail(8)))
+
+    # ---- 环境变量 ----
+    items.append(cmd(
+        "env", "tests", "环境变量（std::env::getenv 走运行期垫片）：有值 · 缺是 none · 空是 some(空) · 1200 字节逐块拼回",
+        ["./tests/env/run.sh"], timeout=600,
+        ok_msg=ok_count_ok(" 项（基础三条 + 比内部块更长的值）"),
+        bad_msg="tests/env/run.sh", bad_dump=dump_fail(8)))
+
     # ---- 有序 map ----
     items.append(cmd(
         "map", "tests", "有序 map<K, V>（B 树：七块平坦列 + 空闲 id 链）",

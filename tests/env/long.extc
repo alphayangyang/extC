@@ -1,0 +1,23 @@
+// tests/env/long.extc -- 比内部块（512 字节）更长的值必须逐块拼对：长度 + 字节和两样都查。
+// 1200 个字节 = 'a'..'z' 循环；期望 stdout：len:1200\nsum:15600
+use std::io
+use std::env
+
+fn main() -> i32 {
+    match env::getenv("EXTC_ENV_LONG") {
+        some(v) => {
+            var sum: i64 = 0
+            var i: i64 = 0
+            let bytes: slice<u8> = v.view()
+            let n: i64 = bytes.len
+            while i < n {
+                sum = sum + i64(bytes[i])
+                i = i + i64(1)
+            }
+            io::cout << "len:" << n << "\n"
+            io::cout << "sum:" << sum << "\n"
+        }
+        none => { io::cout << "long:<none>\n" }
+    }
+    return 0
+}

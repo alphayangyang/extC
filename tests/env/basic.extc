@@ -1,0 +1,20 @@
+// tests/env/basic.extc -- 三件事：读到一个值 / 缺变量是 none / 空变量是 some(空)。
+// 期望 stdout：test:42\nnope:<none>\nempty:0
+use std::io
+use std::env
+
+fn main() -> i32 {
+    match env::getenv("EXTC_ENV_TEST") {
+        some(v) => { io::cout << "test:" << v.view() << "\n" }
+        none => { io::cout << "test:<none>\n" }
+    }
+    match env::getenv("EXTC_ENV_NOPE") {
+        some(v) => { io::cout << "nope:" << v.view() << "\n" }
+        none => { io::cout << "nope:<none>\n" }
+    }
+    match env::getenv("EXTC_ENV_EMPTY") {
+        some(v) => { io::cout << "empty:" << v.len() << "\n" }
+        none => { io::cout << "empty:<none>\n" }
+    }
+    return 0
+}
