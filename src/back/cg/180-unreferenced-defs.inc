@@ -1370,42 +1370,49 @@ static void dropUnreferenced(CG *g, Buf *out, LineIndex *ix) {
 }
 
 /**
- * @brief Make sure the `EXTC_UNUSED` attribute macro is still defined in the buffer the attribute is
- *        inserted into.
+ * @brief Make sure `EXTC_UNUSED` is defined, in both branches of the portability block, in the
+ *        buffer the attribute is inserted into.
  *
- * The attribute macro is pruned before this runs, and with no use in sight it deletes the definition,
- * after which the inserted attribute would point at a macro that is gone. The definition is
- * inserted back into the `#if defined(__GNUC__)` block that holds it; when even the anchor is gone the
- * function returns false and the caller gives up the insertion instead of emitting an attribute the
- * compiler does not know.
+ * The attribute macro is pruned before this runs, and with no use in sight it deletes every
+ * definition, after which the inserted attribute would point at a macro that is gone. A definition
+ * only in the `__GNUC__` branch is not enough: the empty fallback in the `#else` branch is what makes
+ * the attribute portable, so the re-insertion puts one `#ifndef`-guarded block **after** the
+ * portability block instead of a line inside one branch. That placement covers whichever branch the
+ * prune left out and stays harmless when a definition survived.
  *
  * @param g   The code generation state, which provides the arena for the temporary buffer.
  * @param nb  The unit text the attribute is inserted into; the definition is inserted in place.
- * @return    true when the definition is already in the text or was inserted by this call; false when
- *            none of the three anchors is found.
+ * @return    true when a portable definition is present or was inserted by this call; false when the
+ *            portability block's guard is not found at all.
  */
 static bool ensureUnusedMacro(CG *g, Buf *nb) {
-    if (strstr(nb->data, "#define EXTC_UNUSED")) return true;
-    const char *anchors[3];
-    anchors[0] = "#define EXTC_INLINE";          /* preferred: right next to its sibling */
-    anchors[1] = "#if defined(__GNUC__)";        /* the block it belongs to */
-    anchors[2] = NULL;
-    for (int i = 0; anchors[i]; i++) {
-        char *a = strstr(nb->data, anchors[i]);
-        if (!a) continue;
-        char *nl = strchr(a, '\n');
-        if (!nl) continue;
-        size_t ins = (size_t)(nl - nb->data) + 1;
-        Buf t;
-        bufInit(&t, g->arena);
-        bufPutn(&t, nb->data, ins);
-        bufPuts(&t, "#define EXTC_UNUSED __attribute__((unused))\n");
-        bufPutn(&t, nb->data + ins, nb->len - ins);
-        nb->len = 0;
-        bufPutn(nb, t.data, t.len);
-        return true;
-    }
-    return false;
+    bool gnuBranch = strstr(nb->data, "#define EXTC_UNUSED __attribute__") != NULL;
+    bool plainBranch = strstr(nb->data, "#define EXTC_UNUSED\n") != NULL;
+    if (gnuBranch && plainBranch) return true;
+    /* The guard line is scaffolding: always emitted, even when every macro in the block was pruned.
+     * Its first occurrence is the `EXTC_NORETURN` block at the top of the primitive block. */
+    const char *guard = "#if defined(__GNUC__) || defined(__clang__)\n";
+    char *blk = strstr(nb->data, guard);
+    if (!blk) return false;
+    /* The two branches of that block hold `#define` lines only, no nested `#if`, so the first
+     * closing line after the guard ends the block. */
+    char *end = strstr(blk, "\n#endif\n");
+    if (!end) return false;
+    size_t ins = (size_t)(end - nb->data) + strlen("\n#endif");
+    Buf t;
+    bufInit(&t, g->arena);
+    bufPutn(&t, nb->data, ins);
+    bufPuts(&t, "\n#ifndef EXTC_UNUSED\n"
+                "#  if defined(__GNUC__) || defined(__clang__)\n"
+                "#    define EXTC_UNUSED __attribute__((unused))\n"
+                "#  else\n"
+                "#    define EXTC_UNUSED\n"
+                "#  endif\n"
+                "#endif");
+    bufPutn(&t, nb->data + ins, nb->len - ins);
+    nb->len = 0;
+    bufPutn(nb, t.data, t.len);
+    return true;
 }
 
 /**
@@ -1600,8 +1607,8 @@ static void markUnusedDecls(CG *g, Buf *out) {
     }
     if (!at.len) return;
 
-    if (!strstr(text, "#define EXTC_UNUSED") && !strstr(text, "#define EXTC_INLINE") &&
-        !strstr(text, "#if defined(__GNUC__)")) return;
+    if (!strstr(text, "#define EXTC_UNUSED") &&
+        !strstr(text, "#if defined(__GNUC__) || defined(__clang__)")) return;
     qsort(at.data, at.len, sizeof(size_t), cmpInsertDesc);
     Buf nb;
     bufInit(&nb, g->arena);
@@ -1785,6 +1792,7 @@ static const PrimPiece PRIM_BLOCK[] = {
     { PRIM_MACRO, NULL, "#define EXTC_NOINLINE __attribute__((noinline))\n" },
     { PRIM_SCAFFOLD, NULL, "#else\n" },
     { PRIM_MACRO, NULL, "#define EXTC_INLINE static inline\n" },
+    { PRIM_MACRO, NULL, "#define EXTC_UNUSED\n" },
     { PRIM_MACRO, NULL, "#define EXTC_MALLOC\n" },
     { PRIM_MACRO, NULL, "#define EXTC_NOINLINE\n" },
     { PRIM_SCAFFOLD, NULL, "#endif\n" },

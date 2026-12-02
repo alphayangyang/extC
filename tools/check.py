@@ -2039,6 +2039,18 @@ def build_items() -> list:
         bad_msg="tools/gate_tsan.py（线程用例出现 TSan 报告，或工具链没在插桩）",
         bad_dump=dump_fail(14)))
 
+    # 生成 C 的宏前导在非 GNU 方言下也要完整：`#else` 分支漏一个属性宏，GCC/clang 的每次
+    # 构建都绿，只有不在构建矩阵里的 C 编译器会在协程、par、plate 段读到没定义的宏
+    # （`EXTC_UNUSED static ...`）。判据 = 两种方言各预处理一遍、残留 `EXTC_` 宏 0，
+    # 外加"删掉 #else 那行必须变红"的注入反证。成本 0.2 s。
+    items.append(cmd(
+        "gate-prologue", "gate",
+        "闸门·生成物前导：GNU 与非 GNU 方言下属性宏都有定义（注入自测：删掉 #else 分支必须变红）",
+        sh("python3 tools/gate_prologue.py"), timeout=120,
+        ok_msg=ok_first(r"^\[prologue\] ok："),
+        bad_msg="tools/gate_prologue.py（生成物的宏前导在某个方言下不完整）",
+        bad_dump=dump_fail(14)))
+
     # ================= 基准（quick 跳过；显示项不计数）=================
     items.append(cmd(
         "gate-checkc", "bench",
@@ -2307,7 +2319,7 @@ CI = (
     "gate-mark-both", "gate-ownslab-body", "gate-reuse-chain", "gate-alloc-hot",
     "gate-retreat", "gate-slab-cap", "gate-note-part", "gate-dyn-place",
     "gate-container-refs", "gate-coro-frame-roots", "gate-home-delegation",
-    "gate-par-tls-owner", "gate-foreign-skip", "gate-hole-c", "gate-rc-desc-dedup",
+    "gate-par-tls-owner", "gate-foreign-skip", "gate-hole-c", "gate-prologue", "gate-rc-desc-dedup",
     "gate-skip-table", "gate-invariant-table", "gate-inject-anchors",
     "gate-wiring", "gate-doc-refs", "check-tree",
     # ---- 语义门禁（判据与机器无关：输出 / 内存界 / 生成物结构，不判时间）----
