@@ -101,6 +101,15 @@ repository, the excluded set inside a byte band), owns a five-case injection sel
 a dropped rule, a runaway rule, deleted evidence, a missing build file), costs 0.16 s, and is wired
 into `ci`, `precommit`, `nobench` and `nightly`.
 
+`gate-scale` was re-measured on 2026-12-03, after GitHub Actions reported `stmts20000` at
+20.7–24.3 s against a 20 s budget on 4-vCPU runners while the author machine needs 8.9 s for the same
+case. Its time budgets are a report, not a verdict: a case that exceeds its threshold prints one line
+and still passes, and only "no verdict within the wait bound" (four times the threshold, at least
+30 s) or a crash fails. That is the gate's actual claim — a finite verdict on pathological input —
+and it is the claim a shared runner can settle; comparing wall time across machines cannot. A
+calibration factor was tried first and does not hold: under a half-CPU cgroup the calibration case
+slowed 1.9× while `stmts20000` slowed 5×, so no single factor covers the case list.
+
 ## Audit
 
 Gates are audited by their failure history, not by counting them. Once a quarter (next: at 0.0.3),

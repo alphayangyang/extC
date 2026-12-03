@@ -232,14 +232,18 @@ cache_checks() {
 cache_checks
 
 # ---- ⑦ 大块数据：>256 KiB 的值走侧文件 ----------------
-cat >"$tmp/only-runner-refused.sh" <<'WRAP'
+# 外套只拒绝"构建期求值程序"的那一次编译，其余参数原样交给**同一个** C 编译器。
+# 交回 cc 而不是 $CC 会让 clang 矩阵里的冷路径（clang）与热路径（cc -> gcc）用不同编译器，
+# 两个二进制本来就不同 —— 那判的就不是缓存，是编译器差异。
+real_cc=$CC
+cat >"$tmp/only-runner-refused.sh" <<WRAP
 #!/bin/sh
-for a in "$@"; do
-  case "$a" in
+for a in "\$@"; do
+  case "\$a" in
     *extc-comptime-*) echo "runner compile refused" >&2; exit 1 ;;
   esac
 done
-exec cc "$@"
+exec "$real_cc" "\$@"
 WRAP
 chmod +x "$tmp/only-runner-refused.sh"
 big_checks() {

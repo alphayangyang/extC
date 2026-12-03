@@ -3,13 +3,16 @@
 
 这九个性能问题有同一个形状：递归/循环没有预算，
 输入稍大就从"慢"变成"挂住"或"栈溢出"（P0-10 两类栈溢出、P0-22 死循环、blkMax 指数）。
-本闸门不要求快，只要求**有结论**：退出码 ∈ {0,1}，且在各自的时间预算内。
+本闸门不要求快，只要求**有结论**：退出码 ∈ {0,1}，且在有限的等待上限内。
+    每个用例仍标一个报告阈值（标定机秒）：超过它只打印一行吐槽，不判红——同一份实现
+    在不同机器上差几倍是常态，靠墙钟判"慢"还是"机器慢"不可靠；判红的是"超时没结论"
+    与"崩溃"。阈值与等待上限分别写在 CASES 与 one_case 里。
 
 用法：
     python3 tools/gate_scale.py [--update-allowlist] [--jobs N]
 
 判据（tools/gate-scale-known-bad.txt 是基线）：
-    · 新增"崩溃/超时/超预算" ⇒ 红；基线里已不再失败的条目 ⇒ 红（棘轮）。
+    · 新增"崩溃/超时" ⇒ 红；基线里已不再失败的条目 ⇒ 红（棘轮）。
 """
 import argparse
 import os
@@ -54,8 +57,8 @@ def nested_types(n):
             f"fn main() -> i32 {{ return i32(z<{d}>()) }}\n")
 
 
-# 每个用例：名字、源码、时间预算（秒）、内存上限（MB）。
-# 预算按"最慢的合法路径"定，不是按当前实现的性能；内存上限保证闸门不会把机器拖垮
+# 每个用例：名字、源码、报告阈值（秒，标定机）、内存上限（MB）。
+# 阈值按"最慢的合法路径"定，不是按当前实现的性能；内存上限保证闸门不会把机器拖垮
 # （实测：2000 个局部变量就吃 1.3GB，20000 个不设限会 OOM 掉整个会话）。
 CASES = [
     ("blocks30", nested_blocks(30), 2.0, 2048),        # blkMax 指数
@@ -80,8 +83,9 @@ def one_case(case, verbose=False):
     name, src, budget, mem_mb = case
     d = os.path.join(G.GATEDIR, "scale")
     os.makedirs(d, exist_ok=True)
+    wait = max(30, int(budget * 4))
     if verbose:
-        print(f"  ... {name}（预算 {budget}s，内存上限 {mem_mb}MB）", flush=True)
+        print(f"  ... {name}（报告阈值 {budget:.0f}s，等待上限 {wait}s，内存上限 {mem_mb}MB）", flush=True)
     if isinstance(src, tuple) and src and src[0] == "file":
         p = os.path.join(G.ROOT, src[1])          # a real repo file: do not rewrite it
     else:
@@ -90,14 +94,14 @@ def one_case(case, verbose=False):
             f.write(src)
     t0 = time.time()
     rc, out = G.run([G.EXTC, "-w", p, "-o", os.path.join(d, name + ".c")],
-                    timeout=max(15, int(budget * 3)), mem_mb=mem_mb)
+                    timeout=wait, mem_mb=mem_mb)
     dt = time.time() - t0
     if rc == 124:
-        return (name, f"超时（>{int(budget * 6)}s）")
+        return (name, f"超时（>{wait}s，没有给出结论）")
     if rc < 0 or rc > 1:
         return (name, f"退出码 {rc}（崩溃）: {' '.join(out.split())[:120]}")
     if dt > budget:
-        return (name, f"耗时 {dt:.1f}s 超过预算 {budget}s（有结论但太慢）")
+        print(f"  -- {name} 用时 {dt:.1f}s（报告阈值 {budget:.0f}s；慢不判红，只记账）", flush=True)
     return None
 
 
@@ -108,7 +112,7 @@ def main():
     a = ap.parse_args()
     G.ensure_gatedir()
     os.makedirs(os.path.join(G.GATEDIR, "scale"), exist_ok=True)
-    # Sequential on purpose: 11 cases, each with its own timeout, and a pool would hide
+    # Sequential on purpose: each case has its own timeout, and a pool would hide
     # progress behind ordered results where one hanging case delays every message.
     fails = {}
     for c in CASES:
@@ -118,7 +122,7 @@ def main():
             print(f"  FAIL {r[0]}: {r[1].splitlines()[0]}", flush=True)
         else:
             print(f"  ok   {c[0]}", flush=True)
-    print(f"[scale] 跑了 {len(CASES)} 个规模用例（要结论，不要崩溃/挂住）")
+    print(f"[scale] 跑了 {len(CASES)} 个规模用例（要结论，不要崩溃/挂住；墙钟只记账不判红）")
     if a.update_allowlist:
         G.write_allow(ALLOW, fails)
         return 0

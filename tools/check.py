@@ -433,7 +433,8 @@ def build_items() -> list:
     # ---- 闸门·规模 ----
     items.append(cmd(
         "gate-scale", "gate",
-        "闸门·规模：任何输入都要给结论（不许 SIGSEGV / 不许挂住）；基线 tools/gate-scale-known-bad.txt 只许缩小",
+        "闸门·规模：任何输入都要给结论（不许 SIGSEGV / 不许挂住；墙钟只记账不判红）；"
+        "基线 tools/gate-scale-known-bad.txt 只许缩小",
         sh('python3 tools/gate_scale.py'), timeout=600,
         ok_msg=ok_first(r"^\[scale\]"),
         bad_msg="tools/gate_scale.py（规模用例变红）",
@@ -2365,7 +2366,8 @@ CI = (
     "gate-rc-desc-dedup",
     "gate-skip-table", "gate-invariant-table", "gate-inject-anchors",
     "gate-wiring", "gate-doc-refs", "check-tree",
-    # ---- 语义门禁（判据与机器无关：输出 / 内存界 / 生成物结构，不判时间）----
+    # ---- 语义门禁（输出 / 内存界 / 生成物结构；gate-scale 只判"有没有结论"，
+    # 墙钟慢只记账——跨机器比墙钟不可靠，等待上限才是它的判据）----
     "gate-scale", "gate-escape", "gate-difffuzz", "gate-reclaim-elide",
     "gate-rc-idle-corpus", "gate-perturb-orphans", "gate-release", "gate-shard",
     # ---- 关键行为套件（语言 / 库 / ABI / 工具，自带期望输出）----
