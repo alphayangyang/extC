@@ -1791,6 +1791,8 @@ static void usage(const char *argv0) {
         "  -march=native    allow host-specific instructions (faster, less portable)\n"
         "  --dump-tokens    lex only; print the token table\n"
         "  --dump-effects   print each function's effect summary (Addr/Cont, arena rule)\n"
+        "  -fallow-c        allow `inline_c { }` outside the standard library (for fixtures)\n"
+        "  --dump-c-bodies  print every C body and file-level C block, for the inline C gate\n"
         "  --no-line-map    do not emit `#line` directives (default: emit them)\n"
         "  --no-fuse        keep adjacent element loops separate\n"
         /* Editor integration: these four exist for `tools/extc-lsp.py` and for build
@@ -2176,6 +2178,24 @@ static bool unitSpawnsTasks(Module *m) {
 }
 
 /**
+ * @brief Print every C body in the unit in the form the inline C gate reads.
+ *
+ * The gate compares the standard library against a manifest and needs the exact text, so each entry
+ * is a header line naming the source position and the byte count, then exactly that many bytes.
+ * The byte count is what makes the format unambiguous: C text contains newlines and braces, so no
+ * delimiter alone would survive it.
+ *
+ * @param out  Stream to write to, usually stdout.
+ * @param m    The unit; its C bodies and file-level C blocks are printed in declaration order.
+ */
+static void emitCBodiesDump(FILE *out, Ctx *ctx, Arena *arena, TypeTable *tt, Module *m) {
+    Buf d;
+    bufInit(&d, arena);
+    dumpCBodies(ctx, arena, tt, m, &d);
+    if (d.len > 0) fwrite(d.data, 1, d.len, out);
+}
+
+/**
  * @brief Run one compilation: parse the command line, load, check, generate, and compile
  *        and run the result as requested.
  *
@@ -2197,6 +2217,8 @@ int main(int argc, char **argv) {
     bool marchNative = false;        /* `-march=native`, off by default: it trades
                                       * portability for speed */
     bool dumpTokens = false;
+    bool dumpCBodies = false;        /* `--dump-c-bodies`: print the C bodies and stop */
+    bool allowC = false;             /* `-fallow-c`: let a test fixture write a C body */
     bool doRun = false;
     /* `--build`: compile and link, but do not execute. A package manager needs exactly
      * this -- the same flag handling as `--run` (including each module's `<module>.link`)
@@ -2341,6 +2363,10 @@ int main(int argc, char **argv) {
             symbolsJson = true;
         } else if (strcmp(argv[i], "--check-only") == 0) {
             checkOnly = true;
+        } else if (strcmp(argv[i], "-fallow-c") == 0) {
+            allowC = true;
+        } else if (strcmp(argv[i], "--dump-c-bodies") == 0) {
+            dumpCBodies = true;
         } else if (strcmp(argv[i], "--source-stdin") == 0) {
             sourceStdin = true;
         } else if (strcmp(argv[i], "--no-line-map") == 0) {
@@ -2519,6 +2545,7 @@ int main(int argc, char **argv) {
     ctx.noWarn = noWarn;
     ctx.warnOwnedView = warnOwnedView;
     ctx.noNarrowArith = noNarrowArith;
+    ctx.allowC = allowC;
 
     Vec toks;
     vecInit(&toks, &arena, sizeof(Token));
@@ -2651,6 +2678,7 @@ int main(int argc, char **argv) {
     /* Editor integration: the declaration table, or a checker-only run, both stop here.
      * `--symbols-json` implies "do not generate C": the caller wants the outline, not a
      * translation, and keeping the two apart is what makes the LSP response small. */
+    if (!ctx.hasError && !bodyDiag && dumpCBodies) { emitCBodiesDump(stdout, &ctx, &arena, tt, &m); return 0; }
     if (!ctx.hasError && !bodyDiag && symbolsJson) { emitSymbolsJson(stdout, &m, &ctx); return 0; }
     /* `--check-only` stops after the checker, but the task gates are decided during code
      * generation (see `unitSpawnsTasks`). For a unit that starts a task, run the generator and

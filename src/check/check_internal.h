@@ -455,6 +455,10 @@ typedef struct Checker {
      * code: references, heap allocation, loops and calls with run-time arguments are all ordinary
      * there. The boundary rules apply to the value the body hands back, not to how it gets there. */
     bool        inComptime;
+    /* `-fallow-c`: the driver is compiling the compiler fixtures, where the standard-library
+     * rule that a C body is only allowed in the library is waived. The rule exists so that user
+     * code cannot hide C in an extC program; the fixtures need the diagnostics exercised. */
+    bool        allowC;
     Vec       *curParams;   /* names of the type parameters in scope, NULL outside a
                              * generic context */
     Vec        opChecks;    /* OpCheck*: overloadable operators deferred to instantiation */
@@ -3350,5 +3354,24 @@ bool ckCtConstInit(Expr *e);
  * @param g  The binding, with its annotation already resolved.
  */
 void ckCtGlobal(Checker *c, GlobalDef *g);
+
+/**
+ * @brief Check one function that carries an `inline_c` body.
+ *
+ * The signature, the shape and the place are checked here; the C text itself is checked by the C
+ * compiler, through the `tools/check_inline_c.py` gate.
+ *
+ * @param c  The checker.
+ * @param f  The function whose body is C.
+ */
+void checkCBodyDecl(Checker *c, FuncDef *f);
+
+/**
+ * @brief Check the C body declarations of a whole module against each other.
+ *
+ * @param c  The checker.
+ * @param m  The module, with every loaded unit merged into it.
+ */
+void checkCBodies(Checker *c, Module *m);
 
 #endif /* EXTC_CHECK_INTERNAL_H */

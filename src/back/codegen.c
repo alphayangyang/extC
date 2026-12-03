@@ -77,5 +77,6 @@
 #include "cg/170-struct-order.inc"
 #include "cg/180-unreferenced-defs.inc"
 #include "cg/190-lambda-envs.inc"
+#include "cg/207-inline-c.inc"
 #include "cg/200-region-reclaim.inc"
 #include "cg/210-criterion-d.inc"

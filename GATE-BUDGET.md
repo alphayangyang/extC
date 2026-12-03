@@ -17,7 +17,7 @@ claiming that a gate or a tier got cheaper. Per-item times: `./check.sh --list` 
 | Clock | Command | Budget | Must catch |
 |---|---|---|---|
 | edit loop | `make -j"$(nproc)"` + `./check.sh smoke` | ≈21 s | build errors, warnings, crashes and wrong verdicts on the high-signal smoke set |
-| commit | `./check.sh` (default = `precommit`) | ≈2.5 min | everything a commit can break, except minute-scale deep dives and frozen snapshots — including data races in the thread runtime (`gate-tsan`), the generated-C prologue in a non-GNU dialect (`gate-prologue`), and the release archive's research-layer split (`gate-archive`) |
+| commit | `./check.sh` (default = `precommit`) | ≈2.5 min | everything a commit can break, except minute-scale deep dives and frozen snapshots — including data races in the thread runtime (`gate-tsan`), the generated-C prologue in a non-GNU dialect (`gate-prologue`), the release archive's research-layer split (`gate-archive`), and the standard library's inline C bodies (`gate-inline-c`) |
 | push | `./check.sh nobench` | ≈2.5 min | the same, plus the corpus perturbation run |
 | daily / weekly | `./check.sh nightly` | ≈4.5 min | the whole-suite assert run, `lvl-witness`, the reclaim ledger |
 | release / codegen | `./check.sh all`, `./check.sh ratchet` | 15+ min | ASan/UBSan corpus, benchmarks, frozen-artifact drift |
@@ -100,6 +100,16 @@ is bidirectional (every research path absent, nothing else absent, the research 
 repository, the excluded set inside a byte band), owns a five-case injection self-test (`--selftest`:
 a dropped rule, a runaway rule, deleted evidence, a missing build file), costs 0.16 s, and is wired
 into `ci`, `precommit`, `nobench` and `nightly`.
+
+`gate-inline-c` (2026-12-04) belongs to the inline C milestone, which the freeze does not cover: the
+point of `inline_c` is that the C the runtime already contains becomes visible to a checker, and a
+manifest nobody compares against the emitted bodies is not visibility. It compares
+`--dump-c-bodies` with `stdlib/inline-c.tsv` in both directions, compiles every body as its own
+translation unit under gcc and clang with `-Werror`, holds the text to a line budget, and owns a
+three-case injection self-test (an unlisted body, an empty reason, a body that trips `-Werror`). It
+costs 0.07 s and is wired into `ci`, `precommit`, `nobench` and `nightly`. The manifest is a new
+frozen artifact of 5 lines, so the net-zero rule in the list above moves the frozen set from 29 files
+· 2,651 lines to 30 · 2,656: the deliberate act with a written reason that rule 3 asks for.
 
 `gate-scale` was re-measured on 2026-12-03, after GitHub Actions reported `stmts20000` at
 20.7–24.3 s against a 20 s budget on 4-vCPU runners while the author machine needs 8.9 s for the same

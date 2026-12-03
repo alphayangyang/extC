@@ -59,15 +59,4 @@ void osWaitEmitRuntime(Buf *out);
  */
 void osSigpipeEmitRuntime(Buf *out);
 
-/**
- * @brief Append the terminal-request shim (<tt>extc_os_ioctl</tt>).
- *
- * The declaration must live next to <tt>&lt;sys/ioctl.h&gt;</tt>, because that header and the
- * fixed-arity prototype the sys layer would write cannot coexist in one translation unit. The
- * request number and the opaque argument buffer stay on the extC side.
- *
- * @param out  Buffer for the preamble; the text is appended, not prepended.
- */
-void osIoctlEmitRuntime(Buf *out);
-
 #endif

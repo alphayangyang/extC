@@ -1,0 +1,8 @@
+// 标准库的 C 体经 `-I <repo>/stdlib` 加载时也必须被认作标准库：编译器被复制到别处
+// （夹具常这么做来固定版本）时，`<exe>/../stdlib` 不存在，判定要回落到 `-I` 目录。
+// 打印会把 `std::io` 与 `std::sys::term`（以及 `std::tui` 的 `ioctlRaw`）拉进单元。
+use std::io
+
+fn main() {
+    println("hi")
+}

@@ -82,6 +82,10 @@ typedef struct {
      * module, so the user does not have to remember which file defines `from` for an
      * `f"..."`. */
     Module *mod;
+    /* Where the next block may put an `inline_c` body. Set only around a function's **own** body
+     * block, and consumed by the first block that reads it, so a nested block cannot take it:
+     * "the C body is the whole body" is then a rule of the data flow, not a re-check. */
+    const char **cBodySink;
 } Parser;
 
 /* The compiler's nesting budget for blocks and expressions.
@@ -822,6 +826,30 @@ static void sugarNeedModule(Parser *p, const char *path, int line) {
  */
 static bool parseEffectsClause(Parser *p, FuncDef *f, bool *outSawThread) {
             take(p);
+            /* `effects noeffects`: every effect is zero, said once. The common shape in practice is
+             * a function that is pure -- it stores nothing, hands nothing back into the caller and
+             * touches no cross-thread state -- and spelling that as `Addr=0 Cont=0 Ret=0 Thread=0`
+             * is four chances to write a nonzero bit by accident, with a wrong bit being silently
+             * accepted. One word cannot be half-written. It is the whole clause: mixing it with a
+             * key would be a contradiction, so anything after it is refused instead of merged. */
+            if (at(p, "noeffects")) {
+                take(p);
+                f->hasEffects   = true;
+                f->extAddrMask  = 0;
+                f->extContMask  = 0;
+                f->extRetFresh  = true;   /* Ret=0: my return value does not point into your frames */
+                f->extThreadMask = 0;
+                if (at(p, "Addr") || at(p, "Cont") || at(p, "Ret") || at(p, "Thread") || at(p, "noeffects")) {
+                    Token *bad = cur(p);
+                    ctxError(p->ctx, bad->line, bad->col,
+                             "`noeffects` already says that every effect is zero, so a second word"
+                             " cannot be added to it -- write either `noeffects` or the individual"
+                             " keys, not both.",
+                             "`noeffects` is the whole clause");
+                    return false;
+                }
+                return true;
+            }
             f->hasEffects = true;
             f->extThreadMask = 1u;   /* conservative default: assume it touches state shared across threads */
             for (;;) {
@@ -1568,6 +1596,34 @@ bool parseModule(Ctx *ctx, Arena *arena, Vec *toks, Module *out) {
             if (!f) return false;
             f->isPrivate = isPrivate;
             *(FuncDef **)vecPush(&out->funcs) = f;
+        } else if (at(&p, "inline_c")) {
+            /* A file-level C body: text that goes before the generated program, for an include or
+             * a helper the module's C bodies share. It is not a declaration, so every annotation
+             * above is refused rather than silently dropped. */
+            Token *kw = take(&p);
+            if (isPrivate || fnInline || builtinDecl || fnUnchecked || noCopy || buffer || owning ||
+                sharesStorage || valueCopy || frozen || exported || moduleEntry || implExt || ctDecl) {
+                ctxError(ctx, kw->line, kw->col,
+                         "This block is C text placed before the generated program; it declares no"
+                         " name, has no body and belongs to no thread, so none of the annotations"
+                         " can apply to it.",
+                         "an annotation cannot be attached to `inline_c`");
+                return false;
+            }
+            Token *cb = cur(&p);
+            if (cb->kind != TK_CBODY) {
+                ctxError(ctx, cb->line, cb->col, NULL,
+                         "`inline_c` takes the C text in braces: write `inline_c { ... }`");
+                return false;
+            }
+            take(&p);
+            CBodyDecl *d = (CBodyDecl *)arenaAllocZero(p.arena, sizeof(CBodyDecl));
+            d->cText = cb->text;
+            d->line = kw->line;
+            d->cPath = p.ctx ? p.ctx->path : NULL;
+            d->ctx = p.ctx;
+            *(CBodyDecl **)vecPush(&out->cprologues) = d;
+            skipJunk(&p);
         } else if (at(&p, "fn") || at(&p, "@")) {
             if (frozen) {
                 ctxError(ctx, cur(&p)->line, cur(&p)->col,
@@ -2534,6 +2590,35 @@ static bool parseFuncAnnotations(Parser *p, bool *outInline, bool *outPrivate,
 }
 
 /**
+ * @brief Is the opening brace that comes next the first token of a C body?
+ *
+ * `parseFunc` has to know before it reads the block: a C body is raw text, not a statement list,
+ * and it also decides whether `effects Addr=`/`Cont=` is refused (a body normally answers those
+ * itself, and a C body cannot). Only the first `{` at bracket depth zero counts -- an array type or
+ * a default argument may sit between the signature and the body -- and the search stops at the
+ * depth budget, so a malformed file costs a bounded scan instead of a walk to the end.
+ *
+ * @param p  Parser.
+ * @return   `true` when the body's opening brace is followed by `inline_c`.
+ */
+static bool nextBodyIsC(Parser *p) {
+    int depth = 0;
+    for (size_t k = 0; k < 64; k++) {
+        Token *t = pk(p, k);
+        if (!t || t->kind == TK_EOF) return false;
+        if (t->kind != TK_PUNCT) continue;
+        char c0 = t->text[0];
+        if (c0 == '(' || c0 == '[') { depth++; continue; }
+        if (c0 == ')' || c0 == ']') { depth--; continue; }
+        if (c0 != '{' || depth != 0) continue;
+        Token *n = pk(p, k + 1);
+        if (n && n->kind == TK_NEWLINE) n = pk(p, k + 2);
+        return n && n->kind == TK_KEYWORD && strcmp(n->text, "inline_c") == 0;
+    }
+    return false;
+}
+
+/**
  * @brief Parse a `fn` declaration: name, type parameters, parameters, return type, and body.
  *
  * When `p->noBody` is set (`extern!` or `@builtin`) parsing stops after the return type and
@@ -2649,6 +2734,10 @@ static FuncDef *parseFunc(Parser *p) {
      * function's signature. */
     p->constParams.len = 0;
 
+    /* A C body is the whole body, and it is raw text: the parser has to know before it reads the
+     * block, because `parseBlock` would otherwise report the C code as extC syntax errors. */
+    bool cbody = !p->noBody && nextBodyIsC(p);
+
     /* A declaration **without a function body** (`extern!` or `@builtin`) stops after the
      * return type. Both have to be able to declare `effects`, because the compiler cannot see
      * through either of them. (`extern!` also reads the clause in `parseExtern`, so that it can
@@ -2674,7 +2763,7 @@ static FuncDef *parseFunc(Parser *p) {
         skipJunk(p);                       /* `effects` after a comment/newline counts too (`skipNl` skips no comments) */
         if (at(p, "effects")) {
             if (!parseEffectsClause(p, fd, &sawThread)) return NULL;
-            if (fd->extAddrMask || fd->extContMask) {
+            if (!cbody && (fd->extAddrMask || fd->extContMask)) {
                 ctxError(p->ctx, fd->line, 0,
                          "A body already says what it stores: `Addr` and `Cont` are computed from"
                          " it, so writing them here would change nothing. A function with a body"
@@ -2686,8 +2775,17 @@ static FuncDef *parseFunc(Parser *p) {
             }
         }
     }
+    /* Only this block may become a C body: the sink is set here and read by `parseBlockInner`,
+     * which gives it back NULL to every nested block. */
+    const char **sinkRestore = p->cBodySink;
+    p->cBodySink = &fd->cBody;
     fd->body = parseBlock(p);
+    p->cBodySink = sinkRestore;
     if (!fd->body) return NULL;
+    /* The C body **replaces** the statement list. Clearing `body` is what makes the rest of the
+     * compiler treat this function like a declaration: nothing to check, nothing to walk and
+     * nothing to generate from a tree. The definition is emitted from `cBody` alone. */
+    if (fd->cBody) fd->body = NULL;
     return fd;
 }
 
@@ -3155,6 +3253,42 @@ static Stmt *parseBlockInner(Parser *p) {
     vecInit(&b->u.block.stmts, p->arena, sizeof(void *));
 
     skipJunk(p);
+    /* The sink belongs to the **first** block that reads it: a function's own body. Taking it here
+     * (and leaving NULL for the nested blocks) is what makes `inline_c` inside an `if` or a
+     * `spawn` block an error rather than a body for something else. */
+    const char **cbodySink = p->cBodySink;
+    p->cBodySink = NULL;
+    if (at(p, "inline_c")) {
+        Token *kw = take(p);
+        Token *cb = cur(p);
+        if (!cbodySink) {
+            ctxError(p->ctx, kw->line, kw->col,
+                     "A C body is the function's **whole** body: the function is the unit the C"
+                     " compiler is handed, so there is nowhere else for the text to go.",
+                     "a C body must be the whole body of a function");
+            return NULL;
+        }
+        if (cb->kind != TK_CBODY) {
+            ctxError(p->ctx, cb->line, cb->col, NULL,
+                     "`inline_c` takes the C text in braces: write `inline_c { ... }`");
+            return NULL;
+        }
+        take(p);
+        skipJunk(p);
+        if (!at(p, "}")) {
+            Token *bad = cur(p);
+            ctxError(p->ctx, bad->line, bad->col,
+                     "The function's body **is** the C text: an extC statement written next to it"
+                     " would be compiled as C, and the result would be a diagnostic from the C"
+                     " compiler about a line the author never wrote. Split the extC code out into"
+                     " its own function.",
+                     "a C body is the whole body: an extC statement cannot be mixed with it");
+            return NULL;
+        }
+        *cbodySink = cb->text;
+        if (!expect(p, "}", NULL)) return NULL;
+        return b;
+    }
     while (!at(p, "}")) {
         pendingReset(p);
         Stmt *s = parseStmt(p);

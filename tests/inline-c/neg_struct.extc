@@ -1,0 +1,17 @@
+// A struct does not cross the C boundary in this milestone: its C spelling only exists after
+// the generated types, and a C body is emitted before them.
+struct point {
+    x: i64,
+    y: i64,
+}
+
+fn sum(p: point) -> i64 {
+    inline_c {
+        return 0;
+    }
+}
+
+fn main() {
+    let p = point { x: 1, y: 2 }
+    println(f"{sum(p)}")
+}

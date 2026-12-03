@@ -5,7 +5,7 @@
 
 生成方式：`tools/manual_surface.py`；`check.sh` 保证本页与源码一致。
 
-公开面共 1003 个成员，其中内部 213 个：
+公开面共 1004 个成员，其中内部 214 个：
 
 ## prelude
 
@@ -262,6 +262,7 @@
 
 - `-.csiLetter`（方法）
 - `-.csiTilde`（方法）
+- `-.ioctlRaw`（方法）
 - `-.readByte`（方法）
 - `-.readEscape`（方法）
 - `-.setNonblock`（方法）

@@ -549,4 +549,19 @@ bool  ttCanWiden(Type *from, Type *to);
  */
 bool ttIsViewType(Type *t);
 
+/**
+ * @brief Tell whether one type can be written in an `inline_c` body declaration.
+ *
+ * A body is text a C compiler reads on its own, so its signature may use only the words C has:
+ * one fixed-width scalar, or `ref T` (one `T *`), or -- in a parameter -- `slice<T>`, which the
+ * generator spells as the two parameters `T *name_data, int64_t name_len`. An aggregate by value
+ * is refused here even when `@frozen`: the declaration has to be read before the generated types
+ * are declared, so a C body cannot name one.
+ *
+ * @param t        The parameter or return type to inspect.
+ * @param isParam  True for a parameter, where a view is allowed.
+ * @return         True when the type is one C word (or the two words of a view).
+ */
+bool ttCBodySigType(Type *t, bool isParam);
+
 #endif /* EXTC_TYPES_H */

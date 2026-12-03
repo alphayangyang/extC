@@ -1286,6 +1286,13 @@ struct FuncDef {
     Vec         coroFrame;
     Vec         callees;      /* FuncDef*: callees named by the body (split planned) */
     Stmt       *body;            /* ST_BLOCK */
+    /* An C body: `inline_c { ... }` replaces the statement list entirely, and only the standard
+     * library may write one. `body` stays **NULL** on purpose -- every pass that asks "does this
+     * function have extC code" then answers no, which is exactly right: there is no tree to walk,
+     * no arena to use and no call graph to see. The text is emitted verbatim (see
+     * `cBodyCName`) and the checker treats the signature as the whole truth, the same way it
+     * treats an `extern!` declaration. */
+    const char *cBody;
     StructDef  *owner;           /* the struct a method belongs to; NULL for a free function */
     /* An external declaration, `extern!("libc") fn ...`. The C side is a black box, so
      * whoever calls it has to vouch for it:
@@ -1497,6 +1504,24 @@ struct FuncDef {
     int         line;
 };
 
+/**
+ * @brief The name a C body is written under: everything after the last module separator.
+ *
+ * The module loader rewrites a top-level name to `module$name` so that two modules can declare
+ * the same function. A hand-written body cannot know the module part, so the emitted C symbol is
+ * `extc_` plus the name **as written**; this is where that name is recovered. The pointer is into
+ * `f->name`, so nothing is allocated.
+ *
+ * @param f the function whose `inline_c` body is being emitted
+ * @return the base name, without the module prefix
+ */
+static inline const char *cBodyBaseName(const FuncDef *f) {
+    const char *base = f->name;
+    for (const char *p = f->name; *p; p++)
+        if (*p == 36) base = p + 1;
+    return base;
+}
+
 /* A global variable or constant: a top-level `let` or `var`.
  *
  * A global has depth 0, because it outlives every frame. The escape rule therefore
@@ -1690,6 +1715,23 @@ struct TraitDef {
     Vec         methods;    /* FuncDef*: signatures only (`body == NULL`) */
 };
 
+/**
+ * @brief One file-level `inline_c { ... }` block: C text that precedes the generated program.
+ *
+ * Its reason to exist is a C `#include` or a helper declaration that the module's C bodies need.
+ * The text is emitted right after the generated preamble and before any generated declaration, so
+ * it may not name a generated type -- the same rule the C bodies themselves follow.
+ */
+typedef struct CBodyDecl {
+    const char *cText;      /* the C text, already dedented */
+    const char *cPath;      /* the file that wrote it (diagnostics, `--dump-c-bodies`) */
+    Ctx        *ctx;        /* that file context, so a diagnostic names the right file */
+    int         line;       /* the line of the `inline_c` keyword */
+    /* The file lives in the standard library tree, so no `-fallow-c` is needed. The parser cannot
+     * know this -- it sees one file at a time -- so the module loader fills it in. */
+    bool        fromStdlib;
+} CBodyDecl;
+
 typedef struct {
     Vec structs;                 /* StructDef* */
     Vec types;                   /* TypeDef*: the `type` enums */
@@ -1720,6 +1762,10 @@ typedef struct {
      * file from leaking into another -- a leak would be invisible until two files
      * happened to use the same name. */
     Vec opens;                   /* Open* */
+    /* File-level `inline_c` blocks (CBodyDecl*), in the order they were written. They belong to
+     * the module, not to a function: a C body may use a helper or an include its file declared
+     * once, and the emitter has to put that text somewhere before every use. */
+    Vec cprologues;
 } Module;
 
 /**

@@ -1,0 +1,17 @@
+// A method has a hidden receiver and a mangled C name; a C body has neither.
+struct box {
+    v: i64,
+}
+
+impl box {
+    fn twice(self: ref box) -> i64 {
+        inline_c {
+            return 0;
+        }
+    }
+}
+
+fn main() {
+    let b = box { v: 1 }
+    println(f"{b.twice()}")
+}

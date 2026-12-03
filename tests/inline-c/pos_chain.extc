@@ -1,0 +1,17 @@
+// One C body may call another: the prototypes are emitted before any body, so the order the
+// functions are written in does not matter.
+fn inner(x: i64) -> i64 {
+    inline_c {
+        return (int64_t)x * 3;
+    }
+}
+
+fn outer(x: i64) -> i64 {
+    inline_c {
+        return extc_inner((int64_t)x) + 1;
+    }
+}
+
+fn main() {
+    println(f"{outer(inner(2))}")
+}

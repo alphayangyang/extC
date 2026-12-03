@@ -23,6 +23,10 @@ typedef enum {
      * any other; the difference is that the parser expands it into a `<<` chain, so it
      * costs nothing at run time. */
     TK_FSTRING,
+    /* The raw C text of an `inline_c { ... }` body, captured by the scanner because only
+     * it holds the source bytes. One token, no grammar: the parser places the text and
+     * never looks inside it. */
+    TK_CBODY,
     TK_KEYWORD,
     TK_TYPE,
     TK_PUNCT

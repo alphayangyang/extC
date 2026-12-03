@@ -1,0 +1,9 @@
+// The C text ends at the brace that matches the one after `inline_c`; a body that never
+// closes is a lexical error, not a run of extC diagnostics.
+fn f() -> i64 {
+    inline_c {
+        return 1;
+
+fn main() {
+    println(f"{f()}")
+}

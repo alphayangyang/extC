@@ -1,0 +1,13 @@
+// A returned view is built in the caller arena, and a C body has no arena. The signature
+// cannot promise what the body cannot do.
+fn viewOf(s: slice<i64>) -> slice<i64> {
+    inline_c {
+        return s_data[0..s_len];
+    }
+}
+
+fn main() {
+    var a: [2]i64 = [1, 2]
+    let v = viewOf(a[0..2])
+    println(f"{v[0]}")
+}

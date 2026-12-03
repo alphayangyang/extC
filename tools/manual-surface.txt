@@ -969,6 +969,7 @@ std::tui	-	bgColor	fn	public
 std::tui	-	csiLetter	fn	internal
 std::tui	-	csiTilde	fn	internal
 std::tui	-	fgColor	fn	public
+std::tui	-	ioctlRaw	fn	internal
 std::tui	-	pollKey	fn	public
 std::tui	-	readByte	fn	internal
 std::tui	-	readEscape	fn	internal

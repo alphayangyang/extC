@@ -2003,6 +2003,14 @@ def build_items() -> list:
         ok_msg=ok_count_ok(" 项（具体类型 · 有牙 · 泛型体 · 流运算符 · 重名分派 · mangle · 9 反例 · 两条不许漏到 gcc）"),
         bad_msg="tests/ops/run.sh", bad_dump=dump_fail(12)))
 
+    # ---- 内联 C（标准库的 C 洞：语法、边界、发射）----
+    items.append(cmd(
+        "inline-c", "tests",
+        "内联 C（inline_c：整段 C 体 · 文件级前言 · C 体互调 · slice 拆两参数 · noeffects · 十条拒绝 · dump 记录形状 · 复制走的编译器）",
+        ["bash", "tests/inline-c/run.sh"], timeout=300,
+        ok_msg=ok_count_ok(" 项（5 正例 · 4 输出 · trap 行号 · 3 生成 C 干净 · 10 拒绝 · 3 dump · 复制后仍认标准库）"),
+        bad_msg="tests/inline-c/run.sh", bad_dump=dump_fail(12)))
+
     # ---- @noCopy ----
     items.append(cmd(
         "nocopy", "tests",
@@ -2078,6 +2086,19 @@ def build_items() -> list:
         sh("python3 tools/gate_prologue.py"), timeout=120,
         ok_msg=ok_first(r"^\[prologue\] ok："),
         bad_msg="tools/gate_prologue.py（生成物的宏前导在某个方言下不完整）",
+        bad_dump=dump_fail(14)))
+
+    # 内联 C 是标准库唯一被允许的 C 洞：签名、类型、effects 由 extC 侧写，C 只填函数体。
+    # 光有检查器不算判据 —— "只许标准库"这条规则在 `-fallow-c` 与清单之外还得有牙齿：每个 C 体
+    # 都要在清单里有一行（理由 + 指向真实夹具），每段正文单独成 TU 过 gcc 与 clang 的
+    # `-Wall -Wextra -Werror`，行数有预算。三条注入各自变红（未登记的体、空理由、触 -Werror 的体）。
+    # 成本 0.07 s。
+    items.append(cmd(
+        "gate-inline-c", "gate",
+        "闸门·内联 C：清单与正文双向一一对应、每段正文单独编过 gcc/clang -Werror、行数在预算内",
+        sh("python3 tools/check_inline_c.py --gate"), timeout=120,
+        ok_msg=ok_first(r"^ok  inline C: "),
+        bad_msg="tools/check_inline_c.py（标准库里出现了清单外的 C 块，或某段 C 体单独编不过）",
         bad_dump=dump_fail(14)))
 
     # 发布包是"仓库里有什么"与"下载的人拿到什么"之间唯一的缝：研究层（paper/、prototype/、
@@ -2363,6 +2384,7 @@ CI = (
     "gate-retreat", "gate-slab-cap", "gate-note-part", "gate-dyn-place",
     "gate-container-refs", "gate-coro-frame-roots", "gate-home-delegation",
     "gate-par-tls-owner", "gate-foreign-skip", "gate-hole-c", "gate-prologue", "gate-archive",
+    "gate-inline-c",
     "gate-rc-desc-dedup",
     "gate-skip-table", "gate-invariant-table", "gate-inject-anchors",
     "gate-wiring", "gate-doc-refs", "check-tree",

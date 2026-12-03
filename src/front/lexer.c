@@ -22,6 +22,7 @@ static const char *KEYWORDS[] = {
     "break", "continue", "struct", "type", "true", "false", "ref", "mut",
     "use",                            /* semantic import: `use std::io` */
     "extern",                         /* C interop: `extern!("libc")` + effect declaration */
+    "inline_c",                       /* a function body written in C, standard library only */
     NULL
 };
 
@@ -713,6 +714,161 @@ static bool lexPunct(Lexer *lx, Vec *out, int line, int col) {
     return false;
 }
 
+/* ------------------------------------------------------------- C bodies */
+
+/**
+ * @brief Copy C text into the arena, removing the indentation every non-blank line shares.
+ *
+ * A C body is written inside an extC function in an extC file, so it is indented by
+ * whatever the surrounding extC code uses. The generated C already carries its own
+ * indentation, and keeping the source one would make the shape of the body a function of
+ * how deep its function happened to sit in the file.
+ *
+ * @param ctx   Context: supplies the arena.
+ * @param text  First byte of the body.
+ * @param n     Number of bytes.
+ * @return      Arena-owned NUL-terminated copy.
+ */
+static char *cbodyDedent(Ctx *ctx, const char *text, size_t n) {
+    /* A body that starts on the line after the brace begins with the newline that ended
+     * that line: drop it, so the first line of the copy is the first line of C. */
+    size_t i = 0;
+    while (i < n && (text[i] == 32 || text[i] == 9 || text[i] == 13)) i++;
+    if (i < n && text[i] == 10) {
+        text += i + 1;
+        n -= i + 1;
+    }
+    /* Trailing whitespace belongs to the line of the closing brace, not to the C. */
+    while (n > 0 && (text[n - 1] == 32 || text[n - 1] == 9
+                     || text[n - 1] == 13 || text[n - 1] == 10))
+        n--;
+    /* The common indentation is the smallest run of spaces/tabs on a line that has
+     * anything else on it. A blank line does not take part: it may be empty. */
+    size_t indent = (size_t)-1;
+    for (size_t k = 0; k < n; ) {
+        size_t lead = 0;
+        while (k + lead < n && (text[k + lead] == 32 || text[k + lead] == 9)) lead++;
+        size_t end = k + lead;
+        while (end < n && text[end] != 10) end++;
+        bool blank = true;
+        for (size_t j = k + lead; j < end; j++)
+            if (text[j] != 13) { blank = false; break; }
+        if (!blank && lead < indent) indent = lead;
+        k = end < n ? end + 1 : n;
+    }
+    if (indent == (size_t)-1) indent = 0;
+
+    char *out = (char *)arenaAlloc(ctx->arena, n + 1);
+    size_t w = 0;
+    for (size_t k = 0; k < n; ) {
+        size_t lead = 0;
+        while (k + lead < n && (text[k + lead] == 32 || text[k + lead] == 9)) lead++;
+        size_t end = k + lead;
+        while (end < n && text[end] != 10) end++;
+        size_t from = k + (lead < indent ? lead : indent);
+        for (size_t j = from; j < end; j++) out[w++] = text[j];
+        if (end < n) out[w++] = 10;
+        k = end < n ? end + 1 : n;
+    }
+    out[w] = 0;
+    return out;
+}
+
+/**
+ * @brief Scan the C text of an @c inline_c body and append it as one TK_CBODY token.
+ *
+ * The body is raw text, not extC tokens: capturing it here is the only place where the
+ * source bytes are at hand, and the parser has no offsets to recover the text from later.
+ * Braces are counted, and a C string, character literal, or comment hides its braces, so
+ * the body ends where a C programmer would say it ends.
+ *
+ * @param lx    Cursor, sitting just past the @c inline_c keyword.
+ * @param out   Token vector to append to.
+ * @param line  Line of the keyword, blamed by every diagnostic here.
+ * @param col   Column of that keyword.
+ * @return      @c true when one TK_CBODY was appended; @c false after reporting an error.
+ */
+static bool lexCBody(Lexer *lx, Vec *out, int line, int col) {
+    const char *need = "`inline_c` is followed by C code in braces: write `inline_c { ... }`";
+    /* A keyword on a line of its own is allowed: whitespace and comments between it and
+     * the brace are not part of the body. */
+    for (;;) {
+        if (lx->pos >= lx->len) { ctxError(lx->ctx, line, col, NULL, "%s", need); return false; }
+        char c = lxPeek(lx, 0);
+        if (c == 32 || c == 9 || c == 13 || c == 10) { lxAdvance(lx); continue; }
+        if (c == 47 && lxPeek(lx, 1) == 47) {
+            while (lx->pos < lx->len && lxPeek(lx, 0) != 10) lxAdvance(lx);
+            continue;
+        }
+        if (c == 47 && lxPeek(lx, 1) == 42) {
+            int l0 = lx->line, c0 = lx->col;
+            lxAdvance(lx); lxAdvance(lx);
+            while (lx->pos < lx->len && !(lxPeek(lx, 0) == 42 && lxPeek(lx, 1) == 47)) lxAdvance(lx);
+            if (lx->pos >= lx->len) {
+                ctxError(lx->ctx, l0, c0, NULL, "unterminated block comment");
+                return false;
+            }
+            lxAdvance(lx); lxAdvance(lx);
+            continue;
+        }
+        break;
+    }
+    if (lxPeek(lx, 0) != 123) { ctxError(lx->ctx, line, col, NULL, "%s", need); return false; }
+    lxAdvance(lx);                       /* the opening brace */
+    size_t start = lx->pos;
+    int depth = 1;
+    while (lx->pos < lx->len) {
+        char c = lxPeek(lx, 0);
+        const char qq = 34;              /* a double quote */
+        const char sq = 39;              /* a single quote (a C character literal) */
+        if (c == qq || c == sq) {
+            char q = c;
+            lxAdvance(lx);
+            while (lx->pos < lx->len) {
+                char d = lxPeek(lx, 0);
+                if (d == 92) {           /* backslash: the next byte is part of the literal */
+                    lxAdvance(lx);
+                    if (lx->pos < lx->len) lxAdvance(lx);
+                    continue;
+                }
+                lxAdvance(lx);
+                if (d == q || d == 10) break;
+            }
+            continue;
+        }
+        if (c == 47 && lxPeek(lx, 1) == 47) {
+            while (lx->pos < lx->len && lxPeek(lx, 0) != 10) lxAdvance(lx);
+            continue;
+        }
+        if (c == 47 && lxPeek(lx, 1) == 42) {
+            lxAdvance(lx); lxAdvance(lx);
+            while (lx->pos < lx->len && !(lxPeek(lx, 0) == 42 && lxPeek(lx, 1) == 47)) lxAdvance(lx);
+            if (lx->pos >= lx->len) break;
+            lxAdvance(lx); lxAdvance(lx);
+            continue;
+        }
+        if (c == 123) { depth++; lxAdvance(lx); continue; }
+        if (c == 125) {
+            depth--;
+            if (depth == 0) break;
+            lxAdvance(lx);
+            continue;
+        }
+        lxAdvance(lx);
+    }
+    if (depth != 0) {
+        ctxError(lx->ctx, line, col,
+                 "The brace that closes the body is extC again, so the C text cannot run on past it.",
+                 "this `inline_c` body never closes: the brace that ends it is missing");
+        return false;
+    }
+    size_t n = lx->pos - start;
+    char *text = cbodyDedent(lx->ctx, lx->src + start, n);
+    lxAdvance(lx);                       /* the closing brace belongs to extC again */
+    lxPushAt(lx, out, TK_CBODY, text, strlen(text), line, col);
+    return true;
+}
+
 /* ---------------------------------------------------------------- main loop */
 
 /**
@@ -790,6 +946,11 @@ void lexRange(Ctx *ctx, const char *src, size_t len, int line0, int col0, Vec *o
                 continue;
             }
             lexIdent(&lx, out, line, col);
+            /* §inline_c§ is not a keyword with ordinary tokens after it: the text that follows the brace is C. Only this stage holds the source bytes, so it is captured here. */
+            Token *it = lxLast(out);
+            if (it && it->kind == TK_KEYWORD && strcmp(it->text, "inline_c") == 0) {
+                if (!lexCBody(&lx, out, line, col)) return;
+            }
             continue;
         }
         if (c == '"')                        { lexStringTagged(&lx, out, line, col, false); if (ctx->hasError) return; continue; }
@@ -837,6 +998,7 @@ const char *tokenKindName(TokenKind k) {
         case TK_FLOAT:   return "FLOAT";
         case TK_STRING:  return "STRING";        case TK_FSTRING: return "FSTRING";
 
+        case TK_CBODY:   return "CBODY";
         case TK_KEYWORD: return "KEYWORD";
         case TK_TYPE:    return "TYPE";
         case TK_PUNCT:   return "PUNCT";
@@ -860,6 +1022,7 @@ void tokenDescribe(const Token *t, Buf *out) {
         case TK_FLOAT:   bufPrintf(out, "%g", t->fval); break;
         case TK_NEWLINE: bufPuts(out, "\\n"); break;
         case TK_EOF:     bufPuts(out, "<eof>"); break;
+        case TK_CBODY:   bufPrintf(out, "<C body: %zu bytes>", t->len); break;
         case TK_STRING:  bufPrintf(out, "\"%s\"", t->text); break;
         default:         bufPuts(out, t->text); break;
     }

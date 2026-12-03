@@ -1,0 +1,13 @@
+// A C body is the whole body: an extC statement cannot be mixed into it, because the two
+// would have to agree on the same prologue and the same return slot.
+fn f(x: i64) -> i64 {
+    inline_c {
+        return (int64_t)x;
+    }
+    let y = 1
+    return y
+}
+
+fn main() {
+    println(f"{f(1)}")
+}

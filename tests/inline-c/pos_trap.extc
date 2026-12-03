@@ -1,0 +1,13 @@
+// A C body reports an error through EXTC_C_TRAP, which reaches the same trap path an extC trap
+// uses -- and the message names the .extC line the body was written on.
+fn pick(i: i64) -> i64 {
+    inline_c {
+        if (i < 0) EXTC_C_TRAP("pick: negative index");
+        return (int64_t)i * 2;
+    }
+}
+
+fn main() {
+    println(f"{pick(5)}")
+    println(f"{pick(-1)}")
+}

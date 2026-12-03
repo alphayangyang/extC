@@ -1936,6 +1936,13 @@ static void mergeUnit(Loader *L, ModUnit *u) {
         rwLocalsRestore(mark);
         *(FuncDef **)vecPush(&L->out->funcs) = f;
     }
+    /* A file-level C block belongs to the file that wrote it, so it travels with the unit: the
+     * text is raw C and is deliberately **not** rewritten by the passes above. */
+    for (size_t i = 0; i < src->cprologues.len; i++) {
+        CBodyDecl *d = *(CBodyDecl **)vecAt(&src->cprologues, i);
+        d->fromStdlib = fromStdlib;
+        *(CBodyDecl **)vecPush(&L->out->cprologues) = d;
+    }
     ldPhase("mg-funcs", t_fn);
     ldReport();
 }
@@ -2022,10 +2029,59 @@ static char *pathNorm(Arena *a, const char *p) {
 static bool isStdlibFile(Loader *L, const char *file) {
     if (!L->stdDir || !file) return false;
     char *nFile = pathNorm(L->a, file);
+    /* The entry file is named on the command line, so its path is relative to the current
+     * directory, not to any loader directory. Comparing the text as typed would make
+     * `extc stdlib/std/io.extc` look like a user file while the same file reached through
+     * `use` counts as a standard-library one. */
+    if (nFile[0] != 47) {   /* not an absolute path: anchor it at the current directory */
+        char cwd[4096];
+        if (getcwd(cwd, sizeof cwd))
+            nFile = pathNorm(L->a, arenaPrintf(L->a, "%s/%s", cwd, nFile));
+    }
     char *nStd = pathNorm(L->a, L->stdDir);
     size_t n = strlen(nStd);
     if (strncmp(nFile, nStd, n) != 0) return false;
     return nFile[n] == '\0' || nFile[n] == '/';
+}
+/**
+ * @brief Report whether `dir` holds the standard library's `std/io.extc`.
+ *
+ * `std/io.extc` is the marker: every installation of the library has it, and a directory
+ * that merely happens to sit next to the binary does not.
+ *
+ * @param dir  directory that would be the standard library's root, or NULL.
+ * @return     true when `dir/std/io.extc` can be opened.
+ */
+static bool stdDirHoldsLib(const char *dir) {
+    if (!dir || !*dir) return false;
+    char buf[4096];
+    int n = snprintf(buf, sizeof buf, "%s/std/io.extc", dir);
+    if (n < 0 || (size_t)n >= sizeof buf) return false;
+    FILE *fp = fopen(buf, "r");
+    if (!fp) return false;
+    fclose(fp);
+    return true;
+}
+
+/**
+ * @brief Spell `dir` as an absolute, normalized path so two spellings compare equal.
+ *
+ * `isStdlibFile` compares normalized paths, and a `-I` directory may be written relative
+ * to the current directory while the module files it resolves are spelled with that same
+ * relative prefix. Anchoring both at the current directory is what makes the prefix test
+ * meaningful.
+ *
+ * @param a    arena that owns the result.
+ * @param dir  directory to anchor, or NULL.
+ * @return     the absolute normalized spelling, or `dir` itself when it cannot be anchored.
+ */
+static const char *absDir(Arena *a, const char *dir) {
+    if (!dir || !*dir) return dir;
+    char *n = pathNorm(a, dir);
+    if (n[0] == 0 + 47) return n;   /* already absolute */
+    char cwd[4096];
+    if (!getcwd(cwd, sizeof cwd)) return n;
+    return pathNorm(a, arenaPrintf(a, "%s/%s", cwd, n));
 }
 
 /**
@@ -2326,10 +2382,14 @@ bool loadModules(Arena *a, Module *out, Module *rootm, Ctx *rootCtx,
     /* The standard library directory: `$EXTC_STD` wins, otherwise it is
      * `<directory of the extc binary>/../stdlib`. The prelude is embedded and is not
      * here; a real module such as `std::io` needs a real file. */
+    bool stdFromEnv = false;
     {
         const char *env = getenv("EXTC_STD");
-        if (env && *env) { L.stdDir = env; hintIndexSetStdDir(L.stdDir); }
-        else {
+        if (env && *env) {
+            L.stdDir = env;
+            stdFromEnv = true;
+            hintIndexSetStdDir(L.stdDir);
+        } else {
             char buf[4096];
             ssize_t n = readlink("/proc/self/exe", buf, sizeof buf - 1);
             /* A negative result means the path is unavailable, and a result of exactly
@@ -2353,6 +2413,25 @@ bool loadModules(Arena *a, Module *out, Module *rootm, Ctx *rootCtx,
     else { L.ctxs = (Vec *)arenaAllocZero(a, sizeof(Vec)); vecInit(L.ctxs, a, sizeof(void *)); }
     if (searchDirs) L.searchDirs = *searchDirs;
     else vecInit(&L.searchDirs, a, sizeof(void *));
+
+    /* A compiler copied out of its installation still loads modules from the real tree named
+     * with `-I`, but the directory beside the binary has no `../stdlib`. When that directory does
+     * not hold the library, the first `-I` directory that does is the standard library for this
+     * build: otherwise every C body in `std::sys::term` is blamed as a user file, and the
+     * diagnosis names a path the build did supply.
+     * `$EXTC_STD` is the caller's word, so a wrong value is not overridden. */
+    if (stdDirHoldsLib(L.stdDir)) {
+        L.stdDir = absDir(a, L.stdDir);
+        hintIndexSetStdDir(L.stdDir);
+    } else if (!stdFromEnv) {
+        for (size_t i = 0; i < L.searchDirs.len; i++) {
+            const char *d = *(const char **)vecAt(&L.searchDirs, i);
+            if (!stdDirHoldsLib(d)) continue;
+            L.stdDir = absDir(a, d);
+            hintIndexSetStdDir(L.stdDir);
+            break;
+        }
+    }
 
     /* The same `@builtin` rule for the **entry file**, which the driver parsed before this call and
      * which therefore never goes through `loadUnit`. */

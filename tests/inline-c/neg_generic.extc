@@ -1,0 +1,11 @@
+// A C body is written once, in C, so it cannot be a generic whose body would have to be
+// specialized: there is no C text to specialize.
+fn first<T>(x: T) -> i64 {
+    inline_c {
+        return 1;
+    }
+}
+
+fn main() {
+    println(f"{first(7)}")
+}

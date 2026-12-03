@@ -1,0 +1,12 @@
+// A C body is the whole body of one extC function: the signature, the effects and the call
+// site stay extC, only the text between the braces is C.
+fn addOne(x: i64) -> i64 {
+    inline_c {
+        int64_t v = (int64_t)x + 1;
+        return v;
+    }
+}
+
+fn main() {
+    println(f"{addOne(41)}")
+}

@@ -1,0 +1,12 @@
+// An exported C body would put a name in the object file that no extC declaration
+// describes; the C ABI surface is written by @export on extC functions.
+@export
+fn exported(x: i64) -> i64 {
+    inline_c {
+        return (int64_t)x + 1;
+    }
+}
+
+fn main() {
+    println(f"{exported(1)}")
+}

@@ -220,6 +220,10 @@ typedef struct {
     bool noWarn;      /* `-w`: do not print any warning */
     bool warnOwnedView; /* `-Wowned-view`: warn when `new T[n]` is held as a bare view */
     bool noNarrowArith; /* `-Wno-narrow-arith`: silence the widened-narrow-arithmetic warning */
+    /* `-fallow-c`: allow `inline_c` outside the standard library. The rule that a C body lives
+     * only in the library exists so user code cannot hide C in an extC program; the compiler
+     * fixtures need the diagnostics exercised, and this is their door. */
+    bool allowC;
     /* Value-level comptime: on the second emission the entry body becomes a runner that
      * evaluates every recorded site and writes its bytes out. The product is emitted with
      * this false, so a program that never calls a `@comptime` function pays nothing. */

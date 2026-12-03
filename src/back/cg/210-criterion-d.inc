@@ -853,6 +853,7 @@ static void emitFuncBodies(CG *g) {
     for (size_t i = 0; i < g->funcs.len; i++) {
         FuncDef *f = *(FuncDef **)vecAt(&g->funcs, i);
         if (f->isExtern) continue;              /* an external declaration has no body */
+        if (f->cBody) continue;                 /* emitted by emitCBodySection, not here */
         SubCtx sv = substEnterFunc(g, f);      /* instances need substitution */
         /* Tell the plan which instance is being emitted: a call site inside a generic
          * body is shared by every instance, and what it calls depends on this. */
@@ -1761,7 +1762,6 @@ static void emitLateRuntime(CG *g, Buf *out, Module *m, Arena *arena) {
     if (g->needOsEnv) osEnvEmitRuntime(out);
     if (g->needOsWait) osWaitEmitRuntime(out);
     if (g->needOsSigpipe) osSigpipeEmitRuntime(out);
-    if (g->needOsIoctl) osIoctlEmitRuntime(out);
     /* The byte-search runtime, for a program that declares `extern!("extc-mem")`. Its trigger
      * also decided the `_GNU_SOURCE` preamble above; here only the bodies are appended. */
     if (g->needMemFind) memfindEmitRuntime(arena, out);
@@ -2093,6 +2093,7 @@ bool generateC(Ctx *ctx, Arena *arena, TypeTable *tt, Module *m, bool lineMap, B
     }
     emitPreamble(&g, out, m);
     emitRuntimePrologue(&g, out, m);
+    emitCBodySection(&g, out, m);
     buildRuntimeText(&g);
     emitTypes(&g, m, tt, arena);
     /* The build-time plumbing goes right after the types: the constants read by the product

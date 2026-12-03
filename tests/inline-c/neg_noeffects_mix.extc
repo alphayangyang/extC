@@ -1,0 +1,11 @@
+// `noeffects` is the whole clause: it already says every effect is zero, so no second word
+// can be added to it.
+fn f(x: i64) -> i64 effects noeffects Addr=0 {
+    inline_c {
+        return (int64_t)x;
+    }
+}
+
+fn main() {
+    println(f"{f(1)}")
+}

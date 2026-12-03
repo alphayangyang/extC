@@ -1,0 +1,20 @@
+// A slice parameter arrives as two C parameters: the data pointer and the length. A function
+// that reads no memory has no effects at all, and `noeffects` says exactly that.
+fn total(s: slice<i64>) -> i64 {
+    inline_c {
+        int64_t t = 0;
+        for (int64_t i = 0; i < s_len; i++) t += s_data[i];
+        return t;
+    }
+}
+
+fn pure(x: i64) -> i64 effects noeffects {
+    inline_c {
+        return (int64_t)x + 100;
+    }
+}
+
+fn main() {
+    var a: [4]i64 = [1, 2, 3, 4]
+    println(f"{total(a[0..4])} {pure(1)}")
+}

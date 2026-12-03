@@ -1448,6 +1448,40 @@ bool ttIsViewType(Type *t) {
 }
 
 /**
+ * @brief Tell whether one type can be written in an `inline_c` body declaration.
+ *
+ * The body is C the compiler does not read, so its signature may only use words C itself has.
+ * The fixed-width scalars are those words; `bool` is one too, because the preamble includes
+ * `<stdbool.h>`. `ref T` is one `T *`. A view is allowed in a parameter, where the generator
+ * writes the pair the C side expects. Nothing else: an aggregate by value would need its
+ * generated typedef, and a C body declaration is read before those exist.
+ *
+ * @param t        The parameter or return type to inspect.
+ * @param isParam  True for a parameter, where a view is allowed.
+ * @return         True when the type is one C word (or the two words of a view).
+ */
+bool ttCBodySigType(Type *t, bool isParam) {
+    if (!t) return false;
+    /* A reference is one pointer, and the declaration is read before the generated types exist,
+     * so only a pointer to a word C already has can be spelled there. */
+    if (t->kind == TY_REF) {
+        Type *bi = t->inner ? ttBase(t->inner) : NULL;
+        return bi && bi->kind == TY_BUILTIN;
+    }
+    /* A view in a parameter is two words. Its element follows the same rule: a word C has. */
+    if (isParam && ttIsViewType(t)) {
+        Type *el = t->targs.len > 0 ? ttBase(*(Type **)vecAt(&t->targs, 0)) : NULL;
+        return el && el->kind == TY_BUILTIN;
+    }
+    if (t->kind != TY_BUILTIN || !t->name) return false;
+    static const char *const words[] = {"bool", "i8",  "i16", "i32", "i64", "u8",
+                                        "u16",  "u32", "u64", "f32", "f64",  NULL};
+    for (int i = 0; words[i]; i++)
+        if (strcmp(t->name, words[i]) == 0) return true;
+    return false;
+}
+
+/**
  * @brief Tell whether a value of type `got` may be used where `want` is expected, allowing `mut`
  * to be dropped at any depth.
  *

@@ -1387,6 +1387,29 @@ static const char *exCall(CG *g, Expr *e) {
         return "(extc_cout_flush(), fflush((void *)0))";
     }
     if (!planCallee(e)) return "0";
+    /* A function whose body is C text is called by its plain `extc_` symbol: no module prefix, no
+     * implicit arena, no overwrite cells -- the name and the arguments are the whole signature. A
+     * `slice<T>` argument is passed as the two parameters its C body declares. */
+    if (planCallee(e)->cBody) {
+        FuncDef *cc = planCallee(e);
+        Buf cb;
+        bufInit(&cb, g->arena);
+        bufPrintf(&cb, "extc_%s(", cBodyBaseName(cc));
+        for (size_t i = 0; i < e->u.call.args.len; i++) {
+            if (i) bufPuts(&cb, ", ");
+            Expr *a = *(Expr **)vecAt(&e->u.call.args, i);
+            Type *pt = (i < cc->params.len) ? (*(Param **)vecAt(&cc->params, i))->type : a->type;
+            if (pt && ttIsViewType(pt)) {
+                const char *tmp = arenaPrintf(g->arena, "__extc_ca%d", g->tmpSeq++);
+                pfLine(g, "%s %s = %s;", cType(g, pt), tmp, genExpr(g, a));
+                bufPrintf(&cb, "%s.data, %s.len", tmp, tmp);
+            } else {
+                bufPuts(&cb, genExpr(g, a));
+            }
+        }
+        bufPuts(&cb, ")");
+        return bufCstr(&cb);
+    }
 
     /* Only `cSymName` is used, without the owner prefix: a call site names the callee itself,
      * whereas `ownerPrefix` is the instance currently being generated. This also renames a name

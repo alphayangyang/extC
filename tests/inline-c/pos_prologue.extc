@@ -1,0 +1,24 @@
+// The file-level block is where a C body gets what C needs: headers and static helpers. It is
+// emitted before any generated type, so it can only name C own words.
+inline_c {
+    #include <string.h>
+
+    static int64_t __extc_c_twice(int64_t v) { return v * 2; }
+}
+
+fn twice(x: i64) -> i64 {
+    inline_c {
+        return __extc_c_twice((int64_t)x);
+    }
+}
+
+fn length(s: slice<u8>) -> i64 {
+    inline_c {
+        return (int64_t)strlen((const char *)s_data);
+    }
+}
+
+fn main() {
+    var text: [5]u8 = [104, 101, 108, 108, 111]
+    println(f"{twice(21)} {length(text[0..5])}")
+}

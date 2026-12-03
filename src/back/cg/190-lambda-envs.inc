@@ -474,6 +474,7 @@ static void emitProtos(CG *g, Module *m, Arena *arena) {
          * it, and only its prototype is emitted. */
         /* `@inline` has to be on the prototype too, or the attribute on the definition
          * alone does not bind: C takes the first declaration as the function's type. */
+        if (f->cBody) continue;        /* its prototype is part of the inline C section */
         if (planIsCoro(f)) continue;   /* a coroutine emits `$frame` + `$step` last */
         bufPrintf(&sig, "%s%s %s(%s);",
                   entry ? (g->needModuleTramp ? "static " : "")
@@ -747,7 +748,6 @@ static void scanUnitNeeds(CG *g, Module *m) {
         if (f->name && strcmp(f->name, "extc_os_envGet") == 0)       g->needOsEnv = true;
         if (f->name && strcmp(f->name, "extc_os_waitReadable") == 0) g->needOsWait = true;
         if (f->name && strcmp(f->name, "extc_os_sigpipe") == 0)      g->needOsSigpipe = true;
-        if (f->name && strcmp(f->name, "extc_os_ioctl") == 0)        g->needOsIoctl = true;
     }
     /* The JSON half of the `any` runtime is the one place the generated C calls **extC** code: the
      * descriptor walk hands each integer to `json$fmtI64`/`json$fmtU64`, which are ordinary digit

@@ -27,4 +27,19 @@
  */
 bool generateC(Ctx *ctx, Arena *arena, TypeTable *tt, Module *m, bool lineMap, Buf *out);
 
+/**
+@brief Append every `inline_c` body and file-level C block as length-prefixed records.
+
+Used by `--dump-c-bodies`, which `tools/check_inline_c.py` reads. The format is documented
+next to the implementation; the signatures are generated here because only the generator
+knows how a type is spelled in C.
+
+@param ctx    Diagnostic context.
+@param arena  Arena for the generator state.
+@param tt     Type table.
+@param m      The checked module.
+@param out    Receives the records.
+*/
+void dumpCBodies(Ctx *ctx, Arena *arena, TypeTable *tt, Module *m, Buf *out);
+
 #endif /* EXTC_CODEGEN_H */

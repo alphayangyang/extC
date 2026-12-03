@@ -1,0 +1,5 @@
+# 标准库里允许出现的 C 正文。每一行回答三个问题：哪段、为什么在这里、哪条判据证明它跑得通。
+# 列：文件	种类（function|prologue）	名字（文件级前言写 -）	理由	判据（仓库里真实存在的文件）
+# 闸门 tools/check_inline_c.py 与它双向对账：多一行、少一行、空理由都算红。
+stdlib/std/tui.extc	prologue	-	glibc declares ioctl variadic in sys/ioctl.h, and extC cannot declare a variadic function, so the header has to be included next to the call	tests/tui/frame.extc
+stdlib/std/tui.extc	function	ioctlRaw	the ioctl call itself: variadic in C, fixed arity (fd, request, opaque bytes) in extC; only the two requests the terminal layer needs	tests/tui/frame.extc

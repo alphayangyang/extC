@@ -3749,10 +3749,11 @@ static void collectEffectsExpr(Checker *c, FuncDef *f, Expr *e) {
  * @param f  Function to summarize.
  */
 static void collectEffects(Checker *c, FuncDef *f) {
-    /* An extern declaration has no body, so the summary comes from the signed clause or
-    * is the worst case. Skipping this would leave the summary empty, which reads as
-    * "stores nothing" and would accept a dangling pointer. */
-    if (f->isExtern) {
+    /* A declaration without an extC body -- `extern!`, or a function whose body is C -- has only
+     * its signature to summarize from: the signed clause, or the worst case. Skipping this would
+     * leave the summary empty, which reads as "stores nothing" and would accept a dangling
+     * pointer. */
+    if (f->isExtern || f->cBody) {
         if (f->hasEffects) {
             anSetAddrMask(f, f->extAddrMask);
             anSetContMask(f, f->extContMask);
@@ -5177,9 +5178,16 @@ static void checkFunc(Checker *c, FuncDef *f) {
      * takes no arena parameter and needs no home arena (the arena the caller passes). Its
      * summary comes from the signed clause, or is the worst case (see `collectEffects`
      * below). */
-    if (f->isExtern) {
+    if (f->isExtern || f->cBody) {
         planSetMayUseArena(f, false);
         anSetNeedsHome(f, false);
+        if (f->cBody) {
+            /* A C body has no extC body for the passes below to read, so the declaration is all
+             * there is. `checkCBodyDecl` asks a narrower question than `ttCrossesC`: a view is
+             * allowed (it becomes two parameters) and an aggregate by value is not, because there
+             * is no generated typedef where the body sits. */
+            checkCBodyDecl(c, f);
+        } else {
         /* Only scalars and single pointers may cross the boundary. A `slice<T>` would
         * become two C arguments (data and length), so the names would not match, and a
         * struct has no frozen layout; the stdlib wrappers pass `s.data` and `s.len`
@@ -5218,6 +5226,7 @@ static void checkFunc(Checker *c, FuncDef *f) {
                         " pointer -- or a `@frozen` struct, whose layout the declaration promises.",
                         "`extern!` return type `%s` cannot cross the C boundary",
                         typeStr(c, f->ret));
+        }
         }
         double tE = ctNow();
         collectEffects(c, f);
@@ -9081,6 +9090,9 @@ bool checkModule(Ctx *ctx, Arena *arena, TypeTable *tt, Module *m) {
     c.arena = arena;
     c.tt = tt;
     c.m = m;
+    /* `-fallow-c` is the driver escape hatch for the compiler fixtures; it arrives on the root
+     * context, and the checker reads it from there. */
+    c.allowC = ctx->allowC;
     /* `EXTC_DBG_FX=1`: the growth counters, read once here so the loops below never call
      * `dbgOn` per element. `EXTC_DBG_FX_VERBOSE=1` adds one line per body (`levelPass`),
      * which is what tells "a few huge passes" from "many small ones"; the summary at the
@@ -9105,6 +9117,10 @@ bool checkModule(Ctx *ctx, Arena *arena, TypeTable *tt, Module *m) {
     vecInit(&c.narrowMarks, arena, sizeof(size_t));
     vecInit(&c.eSites, arena, sizeof(EArenaSite *));   /* arena decisions that depend on escapes */
     vecInit(&c.lvlFacts, arena, sizeof(LvlFact *));
+
+    /* The C body rules that need the whole module: two bodies may not share a C symbol, and a
+     * file-level C block follows the same standard-library rule as a function body. */
+    checkCBodies(&c, m);
 
     /* ---- The **handle** protocol, before any body is checked ----
      * `coroutine<T>` is a storage type, so `next`/`value`/`send` on it must exist whatever order the

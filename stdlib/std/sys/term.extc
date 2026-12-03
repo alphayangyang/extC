@@ -18,22 +18,17 @@ extern!("libc") fn tcsetattr(fd: i32, action: i32, buf: ref u8) -> i32
 extern!("libc") fn cfmakeraw(buf: ref u8) -> void
     effects Addr=0 Cont=0
 
-/* `ioctl` for the two requests the terminal family needs:
+/* `ioctl` requests the terminal layer needs:
  *   - `TIOCGWINSZ`: the screen size. `struct winsize` is four u16 and **never crosses
- *     this boundary** either -- the caller hands 8 opaque bytes (row, col, xpixel, ypixel).
+ *     this boundary** -- the caller hands 8 opaque bytes (row, col, xpixel, ypixel).
  *   - `FIONBIO`: switch the descriptor to non-blocking and back. In a terminal, an arrow
  *     key starts with the same byte as `ESC`; the bytes of one key arrive together, a lone
  *     `ESC` has no follow-up byte, so `std::tui` reads what has arrived and stops.
  *
- * ⚠️ The call itself is in the runtime's os.c shim (like `getenv` and `signal` there), and
- * the request numbers are the part that stays here: they are platform constants extC owns,
- * the calling convention is not. glibc declares `ioctl` variadic in `<sys/ioctl.h>`, and
- * the event loop's runtime text includes `<sys/epoll.h>`, which pulls that header in -- a
- * fixed-arity declaration here would be a conflicting type in exactly the programs that use
- * both `std::tui` and `std::loop`. os.c includes the header once and makes the call. */
-extern!("extc-runtime") fn extc_os_ioctl(fd: i32, req: u64, arg: ref u8) -> i32
-    effects Addr=0 Cont=0
-
+ * The numbers are platform constants and stay here; the call itself is C (glibc declares
+ * `ioctl` variadic in `<sys/ioctl.h>`, and extC cannot declare a variadic function), so it
+ * lives as an `inline_c` body in `std::tui`, next to its two call sites.
+ */
 /* `ioctl` requests and the one flag this family sets. */
 const TIOCGWINSZ: u64 = 21523
 const FIONBIO: u64 = 21537

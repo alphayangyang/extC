@@ -52,6 +52,10 @@ UNDOCUMENTED = {
 # 改产物 / 改接受的开关**必须**在 `--help` 里点名（它们违反了"只诊断"的默认）。
 OUTPUT_AFFECTING = ["EXTC_NO_LEVELPASS", "EXTC_SELFCHECK"]
 
+# 生成的 C 里给**程序**用的宏，不是编译器开关。发射器要在 C 体正文里查找它们，于是扫描器
+# 看见的是字符串字面量；它们不改变编译器行为，也不该出现在 `--help` 里。
+GENERATED_C_MACROS = {"EXTC_C_TRAP"}
+
 
 def switches_in_code() -> set:
     found = set()
@@ -82,7 +86,7 @@ def usage_shape_ok(text: str) -> str:
 
 
 def main() -> int:
-    code = switches_in_code()
+    code = switches_in_code() - GENERATED_C_MACROS
     doc = help_text()
     bad = 0
     undocumented = sorted(s for s in code if s not in doc)

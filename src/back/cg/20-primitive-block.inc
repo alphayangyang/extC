@@ -198,7 +198,6 @@ typedef struct {
     bool           needOsEnv;         /* `extc_os_envGet` has been declared (`std::env`) */
     bool           needOsWait;        /* `extc_os_waitReadable` has been declared (`std::io`/`std::tui`/`std::proc`) */
     bool           needOsSigpipe;     /* `extc_os_sigpipe` has been declared (`std::proc`) */
-    bool           needOsIoctl;       /* `extc_os_ioctl` has been declared (`std::sys::term`) */
     bool           needDomain;       /* the program starts a task (`ext` inside a domain block) */
     bool           coroDefPrinted;
     bool           coroDeclsDone;

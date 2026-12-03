@@ -1,0 +1,11 @@
+// Outside the standard library a C body is refused: the escape hatch belongs where the C it
+// hides is the platform, not where it is a shortcut around the type checker.
+fn addOne(x: i64) -> i64 {
+    inline_c {
+        return (int64_t)x + 1;
+    }
+}
+
+fn main() {
+    println(f"{addOne(1)}")
+}

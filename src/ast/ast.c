@@ -222,6 +222,7 @@ void moduleInit(Module *m, Arena *a) {
     vecInit(&m->impls, a, sizeof(void *));
     vecInit(&m->uses, a, sizeof(void *));
     vecInit(&m->opens, a, sizeof(Open));
+    vecInit(&m->cprologues, a, sizeof(void *));
 }
 
 /**

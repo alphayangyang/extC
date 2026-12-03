@@ -44,6 +44,26 @@ use std::io
 use std::sys::term as term
 use std::sys::time as extctime
 
+/* `ioctl` for the two requests this layer needs: the screen size (`TIOCGWINSZ`, in
+ * `termSize`) and switching a descriptor to non-blocking (`FIONBIO`, around a lone `ESC`).
+ * glibc declares `ioctl` variadic in `<sys/ioctl.h>`, and extC cannot declare a variadic
+ * function, so the header is included once here and the call is one C body -- the request
+ * numbers themselves are platform constants and stay in `std::sys::term`.
+ *
+ * `struct winsize` never crosses this boundary: the caller hands 8 opaque bytes (row, col,
+ * xpixel, ypixel), and the platform layout stays on the C side.
+ */
+inline_c {
+    #include <sys/ioctl.h>
+}
+
+@private
+fn ioctlRaw(fd: i32, req: u64, arg: ref u8) -> i32 {
+    inline_c {
+        return (int32_t)ioctl((int)fd, (unsigned long)req, arg);
+    }
+}
+
 /* ================================================================ 屏幕尺寸 */
 
 /* 一块屏幕的字符尺寸：`cols` 列、`rows` 行。 */
@@ -58,7 +78,7 @@ struct dims {
  * Linux/x86_64 的小端（项目只支持 Linux，见 README 的支持面）。 */
 fn termSize(fd: i32) -> dims {
     var b: [8]u8
-    if term::extc_os_ioctl(fd, term::TIOCGWINSZ, b[0..8].data) < i32(0) {
+    if ioctlRaw(fd, term::TIOCGWINSZ, b[0..8].data) < i32(0) {
         return { cols: i64(80), rows: i64(24) }
     }
     let rows: i64 = i64(b[1]) * i64(256) + i64(b[0])
@@ -148,7 +168,7 @@ fn readByte(fd: i32) -> i64 {
 fn setNonblock(fd: i32, on: bool) {
     var nb: [4]u8
     if on { nb[0] = u8(1) }
-    let r = term::extc_os_ioctl(fd, term::FIONBIO, nb[0..4].data)
+    let r = ioctlRaw(fd, term::FIONBIO, nb[0..4].data)
     if r < i32(0) { return }
 }
 
