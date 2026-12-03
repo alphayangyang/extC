@@ -1,0 +1,57 @@
+/* The eventfd contract: the fd is readable exactly while the queue is not empty. A loop that
+   waits on the channel fd and then receives must never miss a wakeup. A task fills a one-slot
+   ring while the main thread waits on the fd, which hits the window in "the take that empties
+   the queue lowers the counter" against "the sender blocked on the full ring wakes up, enqueues,
+   and raises it". A missed wakeup shows up as an epoll timeout with a message still queued. */
+use std::sys::net as sysnet
+
+fn produce(out: mut ref chan<i64>, n: i64) effects Thread=0 {
+    var i: i64 = 0
+    while i < n {
+        if out.send(i) == false {
+            return
+        }
+        i = i + 1
+    }
+    out.close()
+}
+
+/* Wait on the channel fd like an event loop does, then receive one message. Returns the sum of
+   the values received, or -1 if the fd was silent while a message was already queued. */
+fn waitAll(c: mut ref chan<i64>, n: i64) -> i64 {
+    let ep: i64 = sysnet::extc_epoll_new()
+    sysnet::extc_epoll_add(ep, c.fd(), 1, 7)
+    var tags: mut slice<i64> = new i64[1]
+    var i: i64 = 0
+    var sum: i64 = 0
+    while i < n {
+        let w: i64 = sysnet::extc_epoll_wait_into(ep, tags.data, 1, 1000)
+        if w == 0 {
+            match c.tryRecv() {
+                some(x) => {
+                    c.close()
+                    return 0 - 1
+                }
+                none => { }
+            }
+        }
+        match c.recv() {
+            some(x) => { sum = sum + x }
+            none => { trap("closed early") }
+        }
+        i = i + 1
+    }
+    return sum
+}
+
+fn main() -> i32 {
+    var c: chan<i64> = chan<i64>::withCap(1)
+    var sum: i64 = 0
+    nursery {
+        let t = spawn produce(c, 20000)
+        sum = waitAll(c, 20000)
+        t.join()
+    }
+    println(sum)
+    return 0
+}

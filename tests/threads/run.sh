@@ -6,7 +6,7 @@
 #   ② 拒绝：R0、R1、R2、R4、R6、R7、R8 与两条运行期禁忌各一个用例，必须失败且文案稳定；
 #   ③ 真跑：spawn/join 的返回值、任务 arena 在 join 时并入父帧、trap 传播、反复 spawn、
 #      join 按调用顺序取结果——编译、运行、比 stdout / stderr / 退出码；
-#   ④ 真跑：通道的收发、有界背压、结构体消息、关闭语义、eventfd 供 epoll 用；
+#   ④ 真跑：通道的收发、有界背压、结构体消息、关闭语义、eventfd 供 epoll 用（唤醒不丢）；
 #      拥有存储的容器与 @value 串按值过通道（一搬一拷，两个主人各一个）；
 #   ⑤ 块形态 spawn { ... }：捕获按值变成参数、嵌套 nursery、trap 之后其余任务照样跑完；
 #   ⑥ 快照发布：shared<T> 的 publish / snapshot / generation，旧快照在最后一个读者离开时才归还，
@@ -140,6 +140,7 @@ run      run_chan_handoff tests/threads/run_chan_handoff.extc "10"
 run      run_chan_many    tests/threads/run_chan_many.extc    "499500"
 run      run_chan_struct  tests/threads/run_chan_struct.extc  "66"
 run      run_chan_fd      tests/threads/run_chan_fd.extc      "$(printf -- '-1\n8\n7')"
+run      run_chan_wakeup  tests/threads/run_chan_wakeup.extc  "199990000"   # 1 槽环 + epoll 等 fd：2 万条唤醒一条都不能丢
 # 容器与 @value 串过通道：send 对具名 @noCopy 绑定标 move（调用方不再 drop），对带 clone 的 @value 元素发射 clone。
 run      run_chan_map     tests/threads/run_chan_map.extc    "rounds=200 sum=12800 last=19963"
 run      run_chan_string  tests/threads/run_chan_string.extc "msgs=5 total=205 len=41"
