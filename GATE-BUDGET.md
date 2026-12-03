@@ -17,7 +17,7 @@ claiming that a gate or a tier got cheaper. Per-item times: `./check.sh --list` 
 | Clock | Command | Budget | Must catch |
 |---|---|---|---|
 | edit loop | `make -j"$(nproc)"` + `./check.sh smoke` | ≈21 s | build errors, warnings, crashes and wrong verdicts on the high-signal smoke set |
-| commit | `./check.sh` (default = `precommit`) | ≈2.5 min | everything a commit can break, except minute-scale deep dives and frozen snapshots — including data races in the thread runtime (`gate-tsan`), the generated-C prologue in a non-GNU dialect (`gate-prologue`), the release archive's research-layer split (`gate-archive`), and the standard library's inline C bodies (`gate-inline-c`) |
+| commit | `./check.sh` (default = `precommit`) | ≈2.5 min | everything a commit can break, except minute-scale deep dives and frozen snapshots — including data races in the thread runtime (`gate-tsan`), the generated-C prologue in a non-GNU dialect (`gate-prologue`), the release archive's research-layer split (`gate-archive`), the standard library's inline C bodies (`gate-inline-c`), and the platform seam ledger (`gate-platform-seam`) |
 | push | `./check.sh nobench` | ≈2.5 min | the same, plus the corpus perturbation run |
 | daily / weekly | `./check.sh nightly` | ≈4.5 min | the whole-suite assert run, `lvl-witness`, the reclaim ledger |
 | release / codegen | `./check.sh all`, `./check.sh ratchet` | 15+ min | ASan/UBSan corpus, benchmarks, frozen-artifact drift |
@@ -76,7 +76,7 @@ The gate set is **frozen until the next minor release (0.0.3)**: no new gate, no
 meta-gate, unless it replaces one. The bandwidth goes back to the language, the standard library and
 the paper.
 
-Three exceptions are recorded. `gate-tsan` (2026-12-01) was added as milestone M6 of the approved
+Four exceptions are recorded. `gate-tsan` (2026-12-01) was added as milestone M6 of the approved
 concurrency plan. It runs the runnable `tests/threads` fixtures under ThreadSanitizer and requires
 zero reports; it costs 0.8 s, owns an injection self-test (a hand-written racing program must be
 reported, so a toolchain that silently stops instrumenting turns the gate red instead of green), and
@@ -110,6 +110,17 @@ three-case injection self-test (an unlisted body, an empty reason, a body that t
 costs under 0.2 s and is wired into `ci`, `precommit`, `nobench` and `nightly`. The manifest is a new
 frozen artifact, so the net-zero rule in the list above moves the frozen set from 29 files · 2,651
 lines to 30 · 2,688 (thirty-seven bodies after the thread runtime joined): the deliberate act with a written reason that rule 3 asks for.
+
+`gate-platform-seam` (2026-12-04) closes the inline C milestone: the point of moving the runtime's C
+into the standard library was to make the platform surface visible, and a surface nobody accounts for
+is only half visible. It reads the standard library's C bodies through `--dump-c-bodies` and the
+compiler's emitted string literals directly, collects the non-ISO headers and symbols on both sides,
+and requires that the set of files it finds equals the set of rows in `stdlib/platform-seam.tsv` in
+both directions, that every row explains why the call lives where it does, and that every row points
+at an existing test. It owns a five-case injection self-test (an unlisted body file, a stale row, an
+empty reason, a missing test, a clean ledger), costs 0.11 s, and is wired into `ci`, `precommit`,
+`nobench` and `nightly`. The ledger is a new frozen artifact: the frozen set moves from 30 files ·
+2,688 lines to 31 · 2,703.
 
 `gate-scale` was re-measured on 2026-12-03, after GitHub Actions reported `stmts20000` at
 20.7–24.3 s against a 20 s budget on 4-vCPU runners while the author machine needs 8.9 s for the same

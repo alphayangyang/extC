@@ -1,0 +1,15 @@
+# The platform seam ledger: every place the compiler's C output calls a non-ISO API.			
+# kind	where	reason	test
+body	stdlib/std/sys/rt.extc	Channels and snapshots are pthread objects with an eventfd wakeup; the mutex, condition variable and eventfd calls are plain C, so they live in C bodies that every build compiles with -Wall -Wextra -Werror.	tests/threads/run_chan_basic.extc
+body	stdlib/std/sys/thr.extc	The live task limit and the stack floor are pthread queries; keeping them as C bodies puts the GNU-only pthread_getattr_np prototype under the C compiler instead of in an emitted string.	tests/threads/run_many.extc
+body	stdlib/std/tui.extc	The terminal size and the non-blocking switch are ioctl calls; the body is the only place in the standard library that names ioctl.	tests/tui/close.extc
+text	src/back/bufrt.c	The buffer runtime maps and advises whole regions with mmap and madvise and declares them itself, because <sys/mman.h> would pull names the emitted code also declares. Moving these into bodies means giving the buffer runtime a standard library module first.	tests/bufrt/run.sh
+text	src/back/cg/180-unreferenced-defs.inc	The fallback stack floor reads RLIMIT_STACK through getrlimit; it is an emitted primitive rather than standard library code, so it stays text until the runtime moves into modules.	tests/threads/run_trap_recursion.extc
+text	src/back/cg/210-criterion-d.inc	The parallel loop pool is emitted text: pthread workers, a raw-terminal block with its own tcsetattr prototype, and EXTC_PAR_THREADS. It belongs to the parallel-for lowering, not to the concurrency runtime.	tests/par/par_for.extc
+text	src/back/coroutine.c	The coroutine scheduler is the socket and epoll backend itself; the whole file is the seam, including eleven POSIX headers.	tests/coro/echo_server.extc
+text	src/back/os.c	The OS shims (environment, poll, signal) are three small emitted functions; poll is the only foreign call and the shim exists so callers never include <poll.h>.	tests/proc/cat.extc
+text	src/back/rt/32-extent.inc	Extent reservation goes straight to mmap and madvise in emitted text; the reclaim runtime is not a standard library module yet.	tests/reclaim/run.sh
+text	src/back/rt/33-hugefree.inc	Returning huge blocks to the OS is a madvise call inside the reclaim sweep, for the same reason as the extents.	tests/reclaim/run.sh
+text	src/back/rt/52-capacity-release.inc	Releasing spare capacity hands pages back with madvise, still emitted with the reclaim runtime.	tests/reclaim/run.sh
+text	src/back/rt/62-sweep.inc	The sweep takes its timestamps from clock_gettime, a few lines inside the reclaim runtime.	tests/reclaim/run.sh
+text	src/back/threads.c	The task runtime keeps its jump shape (setjmp and longjmp) and the arena merge, so pthread_create and pthread_join stay here while the policy moved to std::sys::thr.	tests/threads/run_many.extc

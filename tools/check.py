@@ -2101,6 +2101,17 @@ def build_items() -> list:
         bad_msg="tools/check_inline_c.py（标准库里出现了清单外的 C 块，或某段 C 体单独编不过）",
         bad_dump=dump_fail(14)))
 
+    # 平台缝只有两个落点：标准库里的 C 体（每次构建都被 C 编译器按 -Werror 检查），或编译器里带理由
+    # 与测试的一行台账。闸门两边都扫出外来头与非 ISO 符号，再双向对账：多一个没登记的文件红，多一行
+    # 陈旧台账也红，理由为空或测试不存在同样红。--selftest 五例注入自证。成本 0.11 s。
+    items.append(cmd(
+        "gate-platform-seam", "gate",
+        "闸门·平台缝台账：标准库 C 体与发射字符串里的非 ISO 调用，双向一一对应且有理由与测试",
+        sh("python3 tools/check_platform_seam.py --gate"), timeout=120,
+        ok_msg=ok_first(r"^ok  platform seam: "),
+        bad_msg="tools/check_platform_seam.py（有平台调用没进台账，或台账里有过期行）",
+        bad_dump=dump_fail(14)))
+
     # 发布包是"仓库里有什么"与"下载的人拿到什么"之间唯一的缝：研究层（paper/、prototype/、
     # 回收探针记录）留在仓库当证据链，但不随包发布。光写 .gitattributes 不算判据 —— 少一行规则
     # 就悄悄把 1.2 MB 记录塞回包里，多一行规则就把 src/ 排出去（解包后 make 都过不去）。
@@ -2384,7 +2395,7 @@ CI = (
     "gate-retreat", "gate-slab-cap", "gate-note-part", "gate-dyn-place",
     "gate-container-refs", "gate-coro-frame-roots", "gate-home-delegation",
     "gate-par-tls-owner", "gate-foreign-skip", "gate-hole-c", "gate-prologue", "gate-archive",
-    "gate-inline-c",
+    "gate-inline-c", "gate-platform-seam",
     "gate-rc-desc-dedup",
     "gate-skip-table", "gate-invariant-table", "gate-inject-anchors",
     "gate-wiring", "gate-doc-refs", "check-tree",
