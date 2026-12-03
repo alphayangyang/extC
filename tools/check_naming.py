@@ -21,6 +21,9 @@ find 还有两种返回约定（-1 哨兵 vs ?T）。人读代码时要为每一
 扫描根：stdlib/ + examples/ + bench/（tests/ 故意不查：负例要写各种拼法，
 外加外来语料；门禁只管我们交付的代码面）。只扫 .extc。
 
+C 体（inline_c { … } 里的原文）不在命名面上：它是 C，由 tools/check_inline_c.py
+编译并管长度，这里整段跳过（否则 struct ExtcSnap *next; 会被当成 extC 的类型声明）。
+
 例外：tools/naming-allowlist.txt，每行 路径<TAB>类别<TAB>名字<TAB>理由。
 过期条目也报错 —— 例外是欠账，不是长期免票。
 
@@ -101,9 +104,74 @@ def camel_ok(name: str, upper: bool) -> bool:
     return bool(UPPER_CAMEL.match(name)) if upper else bool(LOWER_CAMEL.match(name))
 
 
+def mask_c_bodies(text: str) -> str:
+    """把每个 inline_c { … } 的正文换成空格（换行保留，行号不动）。
+
+    C 体里的名字不是 extC 的声明：typedef struct ExtcSnap { … } ExtcSnap; 与
+    struct ExtcSnap *next; 都会被逐行规则误读。整段跳过比在规则里加例外稳：
+    C 体有它自己的门禁（编译、长度、清单）。
+    """
+    out = list(text)
+    i = 0
+    while True:
+        j = text.find("inline_c", i)
+        if j < 0:
+            break
+        k = j + len("inline_c")
+        while k < len(text) and text[k] in " \t\r\n":
+            k += 1
+        if k >= len(text) or text[k] != "{":
+            i = j + len("inline_c")
+            continue
+        k += 1
+        depth = 1
+        while k < len(text) and depth:
+            ch = text[k]
+            if ch == "\"":
+                k += 1
+                while k < len(text) and text[k] != "\"" and text[k] != "\n":
+                    if text[k] == "\\":
+                        k += 1
+                    k += 1
+                k += 1
+                continue
+            if ch == "'":
+                k += 1
+                while k < len(text) and text[k] != "'" and text[k] != "\n":
+                    if text[k] == "\\":
+                        k += 1
+                    k += 1
+                k += 1
+                continue
+            if ch == "/" and k + 1 < len(text) and text[k + 1] == "/":
+                while k < len(text) and text[k] != "\n":
+                    k += 1
+                continue
+            if ch == "/" and k + 1 < len(text) and text[k + 1] == "*":
+                k += 2
+                while k + 1 < len(text) and not (text[k] == "*" and text[k + 1] == "/"):
+                    k += 1
+                k += 2
+                continue
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    k += 1
+                    break
+            k += 1
+        for q in range(j + len("inline_c"), min(k, len(text))):
+            if out[q] != "\n":
+                out[q] = " "
+        i = k
+    return "".join(out)
+
+
 def scan_file(path: pathlib.Path):
     """返回 (声明数, [(行号, 类别, 名字, 期望)])"""
     text = path.read_bytes().decode("utf-8", "surrogateescape")
+    text = mask_c_bodies(text)
     decls = 0
     bad = []
     in_enum = False
