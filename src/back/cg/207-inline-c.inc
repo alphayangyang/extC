@@ -146,6 +146,7 @@ static void emitCBodySection(CG *g, Buf *out, Module *m) {
         if (!bn) continue;
         if (strcmp(bn, "chanSend") == 0) g->sawChanRuntime = true;
         if (strcmp(bn, "cellPublish") == 0) g->sawCellRuntime = true;
+        if (strcmp(bn, "thrDieTask") == 0) g->sawThrRuntime = true;
     }
     bufPuts(out, "\n/* ---------------------------------------------------------------- inline C */\n");
     /* A body is part of the unit but not of any function: the attribute and the trap macro are

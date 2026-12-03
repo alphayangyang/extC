@@ -109,6 +109,7 @@ run_out pos_prologue "42 5"
 run_out pos_chain "19"
 run_out pos_slice "10 101"
 run_out pos_chan "7"
+run_out pos_spawn "42"
 run_trap pos_trap "tests/inline-c/pos_trap.extc:4: trap: pick: negative index"
 strict_c pos_prologue
 strict_c pos_chain
@@ -190,6 +191,29 @@ if "$EXTC" -w --no-line-map -o "$tmp/cell.c" tests/threads/run_cell.extc 2>"$tmp
     ok "shared -> 生成 C 里带快照运行期的 C 体"
 else
     bad "shared -> 生成 C 里没有快照运行期"
+fi
+
+echo "== ⑦ 线程运行期模块按需装入：有 spawn 才发线程的 C 体"
+if "$EXTC" -w --no-line-map -o "$tmp/thr.c" tests/inline-c/pos_spawn.extc 2>"$tmp/thr.gen"; then
+    if grep -q "static inline void extc_thrDieTask" "$tmp/thr.c" \
+       && grep -q "extc_thrLiveEnter(EXTC_THR_MAX)" "$tmp/thr.c"; then
+        ok "spawn -> 生成 C 里带线程运行期的 C 体"
+    else
+        bad "spawn -> 生成 C 里没有线程运行期的 C 体"
+    fi
+    if "$CC" -std=c11 -Wall -Wextra -Werror -fwrapv -O2 -pthread -o "$tmp/thr" "$tmp/thr.c" 2>"$tmp/thr.cerr"; then
+        ok "spawn -> 带线程 C 体的生成 C 在 -Werror 下编过"
+    else
+        bad "spawn -> 带线程 C 体的生成 C 编不过：$(grep -m1 error "$tmp/thr.cerr")"
+    fi
+else
+    bad "spawn -> 生成 C 失败：$(head -1 "$tmp/thr.gen")"
+fi
+if "$EXTC" -fallow-c -w --no-line-map -o "$tmp/nothr.c" tests/inline-c/pos_body.extc 2>/dev/null \
+   && ! grep -q "extc_thrLiveEnter" "$tmp/nothr.c"; then
+    ok "no task -> 不启动任务的生成 C 里没有线程运行期"
+else
+    bad "no task -> 不启动任务的程序被拖进了线程运行期"
 fi
 
 echo

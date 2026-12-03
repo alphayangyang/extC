@@ -224,6 +224,7 @@ typedef struct {
                              * `use a::b` is resolved relative to it */
     const char *stdDir;     /* standard library directory holding `std/io.extc` */
     bool        needRt;     /* some unit mentions a channel, so `std::sys::rt` is loaded too */
+    bool        needThr;    /* some unit starts a task, so `std::sys::thr` is loaded too */
     int         errors;     /* number of errors reported; non-zero means the load failed */
 } Loader;
 
@@ -2131,6 +2132,50 @@ static bool usesRuntimeVocabulary(Vec *toks) {
 }
 
 /**
+ * @brief Next token that is not a newline, or NULL at the end of the stream.
+ *
+ * @param toks  token stream of one unit.
+ * @param i     index of the token before it.
+ * @return      the next token, skipping newlines; NULL when the stream ends.
+ */
+static const Token *nextOnLine(Vec *toks, size_t i) {
+    for (size_t j = i + 1; j < toks->len; j++) {
+        const Token *t = (const Token *)vecAt(toks, j);
+        if (t->kind == TK_NEWLINE) continue;
+        return t;
+    }
+    return NULL;
+}
+
+/**
+ * @brief Does this token stream start a task?
+ *
+ * The thread runtime's leaf C lives in `std::sys::thr`, and its C bodies are emitted only when that
+ * module is loaded. `spawn` and `nursery` are the two spellings that bring the runtime in, and both
+ * are soft keywords: they are recognised from an identifier's position, so the scan looks at the
+ * token that follows. `spawn` is followed by a function name or an opening brace, `nursery` by an
+ * opening brace. A name that `use`s another module's function called `spawn` is followed by `(`,
+ * which is how `child::spawn(...)` stays out.
+ *
+ * @param toks  token stream of one unit, straight from the lexer.
+ * @return      true when the unit may start a task.
+ */
+static bool usesThreadVocabulary(Vec *toks) {
+    for (size_t i = 0; i < toks->len; i++) {
+        const Token *t = (const Token *)vecAt(toks, i);
+        if (t->kind != TK_IDENT) continue;
+        const Token *n = nextOnLine(toks, i);
+        bool brace = n && n->kind == TK_PUNCT && strcmp(n->text, "{") == 0;
+        if (strcmp(t->text, "nursery") == 0) {
+            if (brace) return true;
+            continue;
+        }
+        if (strcmp(t->text, "spawn") != 0) continue;
+        if (brace || (n && n->kind == TK_IDENT)) return true;
+    }
+    return false;
+}
+/**
  * @brief Load a module and everything it imports, or return the unit already loaded.
  *
  * The unit is registered before its source is parsed, and its state says "loading". A `use`
@@ -2204,6 +2249,7 @@ static ModUnit *loadUnit(Loader *L, const char *modPath, const char *importerFil
     vecInit(&toks, L->a, sizeof(Token));
     lexAll(u->ctx, &toks);
     if (!L->needRt && usesRuntimeVocabulary(&toks)) L->needRt = true;
+    if (!L->needThr && usesThreadVocabulary(&toks)) L->needThr = true;
     if (!u->ctx->hasError) parseModule(u->ctx, L->a, &toks, &u->mod);
     /* `module a::b` declares what the module is **called**: identity (diagnostics, bare-name
      * visibility) uses that name, and generated C names use its flat form with `::` replaced
@@ -2506,7 +2552,7 @@ bool loadModules(Arena *a, Module *out, Module *rootm, Ctx *rootCtx,
      * here for the same word. Diagnostics from this second lexical pass are thrown away -- the file
      * has already been reported on, and a lexical error would have stopped the build before this
      * point. */
-    if (!L.needRt) {
+    if (!L.needRt || !L.needThr) {
         Ctx scratch = *rootCtx;
         Vec rootToks;
         vecInit(&rootToks, a, sizeof(Token));
@@ -2515,6 +2561,7 @@ bool loadModules(Arena *a, Module *out, Module *rootm, Ctx *rootCtx,
         scratch.diagOverflow = false;
         lexAll(&scratch, &rootToks);
         if (usesRuntimeVocabulary(&rootToks)) L.needRt = true;
+        if (usesThreadVocabulary(&rootToks)) L.needThr = true;
     }
     /* The root file's short-name clashes are checked the same way. */
     for (size_t i = 0; i < rootm->uses.len; i++) {
@@ -2538,6 +2585,14 @@ bool loadModules(Arena *a, Module *out, Module *rootm, Ctx *rootCtx,
          * the entry file is already the unit, so the bodies would be defined twice. */
         char *rtFile = resolveModFile(&L, "std::sys::rt", rootPath);
         if (rtFile && !sameFile(a, rtFile, rootPath)) loadUnit(&L, "std::sys::rt", rootPath, 1);
+    }
+    /* The thread runtime, on the same arrangement: the C bodies that need the thread entry's own
+     * state live there, while the entry itself stays in the emitted text because its shape (a
+     * function pointer argument, a jump out of the middle of a function) is not a signature the
+     * inline-C subset can write. */
+    if (L.needThr) {
+        char *thrFile = resolveModFile(&L, "std::sys::thr", rootPath);
+        if (thrFile && !sameFile(a, thrFile, rootPath)) loadUnit(&L, "std::sys::thr", rootPath, 1);
     }
     if (dbgOn("EXTC_DBG_MOD")) fprintf(stderr, "[mod] load done: errors=%d units=%zu order=%zu\n",
                                          L.errors, L.units.len, L.order.len);

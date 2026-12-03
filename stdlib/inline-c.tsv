@@ -33,3 +33,8 @@ stdlib/std/sys/rt.extc	function	cellNew	a cell is a mutex plus a snapshot pointe
 stdlib/std/sys/rt.extc	function	cellPublish	publishing copies the elements under the lock and swaps the pointer, then drops the old snapshot	tests/threads/run_cell_swap.extc
 stdlib/std/sys/rt.extc	function	cellSnapshot	taking a snapshot is one retain under the same lock, so a reader sees a complete array	tests/threads/run_cell_tasks.extc
 stdlib/std/sys/rt.extc	function	cellGen	the generation counter is bumped in the same critical section as the pointer swap	tests/threads/run_cell.extc
+stdlib/std/sys/thr.extc	prologue	-	the thread state the entry and the C bodies share (the landing pad pointer, the live-task count) and the two glibc declarations the stack floor needs, which the headers hide behind _GNU_SOURCE	tests/threads/run_trap_recursion.extc
+stdlib/std/sys/thr.extc	function	thrDieTask	the trap hook itself: one longjmp back to the landing pad the task entry opened, which is why the hook can leave the middle of a function	tests/threads/run_trap.extc
+stdlib/std/sys/thr.extc	function	thrLiveEnter	the live-task bound: the count is taken before the thread exists, and the message names the limit the program broke	tests/threads/run_many.extc
+stdlib/std/sys/thr.extc	function	thrLiveLeave	giving the slot back when a task is joined, atomically and on the same counter the bound reads	tests/threads/run_block_copy.extc
+stdlib/std/sys/thr.extc	function	thrStackFloor	the usable end of a task stack: the static TLS block sits at the top of the same mapping, so only pthread_getattr_np can tell where the floor really is	tests/threads/run_trap_recursion.extc

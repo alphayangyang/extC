@@ -5,7 +5,7 @@
 
 生成方式：`tools/manual_surface.py`；`check.sh` 保证本页与源码一致。
 
-公开面共 1033 个成员，其中内部 243 个：
+公开面共 1037 个成员，其中内部 247 个：
 
 ## prelude
 
@@ -264,6 +264,13 @@
 - `-.snapReleaseEx`（方法）
 - `-.snapRetain`（方法）
 - `-.snapUnregister`（方法）
+
+## std::sys::thr
+
+- `-.thrDieTask`（方法）
+- `-.thrLiveEnter`（方法）
+- `-.thrLiveLeave`（方法）
+- `-.thrStackFloor`（方法）
 
 ## std::text::string
 

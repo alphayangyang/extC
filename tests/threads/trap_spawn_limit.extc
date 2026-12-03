@@ -1,0 +1,14 @@
+/* 活任务的上限：任务数超过运行期的上限时 trap，而不是把失败埋在 pthread 里。
+   主线程里 extc_thrDie 没有装钩子，所以这条 trap 直接结束进程。 */
+fn tick(x: i64) -> i64 effects Thread=0 {
+    return x
+}
+
+fn main() -> i32 {
+    nursery {
+        for i in 0..300 {
+            spawn tick(i);
+        }
+    }
+    return 0
+}

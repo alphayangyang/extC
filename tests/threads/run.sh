@@ -155,6 +155,9 @@ run      run_order      tests/threads/run_order.extc      "$(printf '3000000\n20
 run_trap run_trap       tests/threads/run_trap.extc       "trap: boom happened"
 run      run_spawn_recursive tests/threads/run_spawn_recursive.extc "500500"  # 递归函数可以是 spawn 目标
 run_trap run_trap_recursion tests/threads/run_trap_recursion.extc "trap: recursion too deep"  # 任务的 512 KB 栈到头时 trap 而不是 SIGSEGV
+# 文件名不带 run_ 前缀：这条用例故意在 256 个活任务还没收尾时结束进程，TSan 的线程泄漏报告
+# 是那个事实的正确记录、不是竞争，所以不进 gate_tsan 的语料。
+run_trap run_trap_spawn_limit tests/threads/trap_spawn_limit.extc "trap: too many live tasks (the limit is 256)"  # 活任务上限是运行期 C 体里的闸门
 
 # ---- ④ 真跑：通道 ----------------
 run      run_chan_basic   tests/threads/run_chan_basic.extc   "$(printf -- '10\nfalse\n-1')"

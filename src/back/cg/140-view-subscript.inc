@@ -1412,6 +1412,12 @@ static void genStmtInner(CG *g, Stmt *s) {
             const char *nv = arenaPrintf(g->arena, "__extc_nur%d", g->nurserySeq++);
             const char *savedNur = g->nurseryVar;
             g->needThreads = true;
+            if (!g->sawThrRuntime) {
+                ctxError(g->ctx, s->line, 1, NULL,
+                         "nursery: the thread runtime module was not loaded; this is an extc bug,"
+                         " please report");
+                return;
+            }
             cgLine(g, "{");
             g->indent++;
             cgLine(g, "ExtcNursery %s;", nv);

@@ -1752,7 +1752,6 @@ static const PrimPiece PRIM_BLOCK[] = {
      * definitions rather than in the preamble, so a program without recursion keeps the product it
      * had. */
     { PRIM_FUNC, "extc_stack_floor_rlimit", "#include <sys/resource.h>\nstatic void extc_stack_floor_rlimit(void) {\n    struct rlimit rl;\n    if (getrlimit(RLIMIT_STACK, &rl) != 0 || rl.rlim_cur == RLIM_INFINITY) return;\n    if ((int64_t)rl.rlim_cur <= (EXTC_STACK_MARGIN)) return;\n    __extc_stack_floor = (uintptr_t)__builtin_frame_address(0) - ((uintptr_t)rl.rlim_cur - (uintptr_t)(EXTC_STACK_MARGIN));\n}" },
-    { PRIM_FUNC, "extc_stack_floor_here", "\n#include <pthread.h>\nextern int pthread_getattr_np(pthread_t, pthread_attr_t *);\nextern int pthread_attr_getstack(const pthread_attr_t *, void **, size_t *);\nstatic void extc_stack_floor_here(void) {\n    pthread_attr_t at;\n    void *base = NULL;\n    size_t size = 0;\n    if (pthread_getattr_np(pthread_self(), &at) != 0) return;\n    if (pthread_attr_getstack(&at, &base, &size) == 0 && base != NULL && size > (size_t)(EXTC_STACK_MARGIN))\n        __extc_stack_floor = (uintptr_t)base + (uintptr_t)(EXTC_STACK_MARGIN);\n    (void)pthread_attr_destroy(&at);\n}" },
     { PRIM_SCAFFOLD, NULL, "\n" },
     { PRIM_FUNC, "extc_divI", "static inline int64_t extc_divI(int64_t a, int64_t b, const char *f, int l) {\n    if (b == 0) extc_trapMsg(f, l, \"division by zero\");\n    if (a == INT64_MIN && b == -1) extc_trapMsg(f, l, \"integer overflow in division\");\n    return a / b;\n}" },
     { PRIM_SCAFFOLD, NULL, "\n" },

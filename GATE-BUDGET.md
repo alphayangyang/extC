@@ -109,7 +109,7 @@ translation unit under gcc and clang with `-Werror`, holds the text to a line bu
 three-case injection self-test (an unlisted body, an empty reason, a body that trips `-Werror`). It
 costs under 0.2 s and is wired into `ci`, `precommit`, `nobench` and `nightly`. The manifest is a new
 frozen artifact, so the net-zero rule in the list above moves the frozen set from 29 files · 2,651
-lines to 30 · 2,683: the deliberate act with a written reason that rule 3 asks for.
+lines to 30 · 2,688 (thirty-seven bodies after the thread runtime joined): the deliberate act with a written reason that rule 3 asks for.
 
 `gate-scale` was re-measured on 2026-12-03, after GitHub Actions reported `stmts20000` at
 20.7–24.3 s against a 20 s budget on 4-vCPU runners while the author machine needs 8.9 s for the same

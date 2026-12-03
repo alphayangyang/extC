@@ -1,0 +1,11 @@
+/* 线程运行期按需装入的最小判据：一个 nursery 加一次 spawn，输出 42。 */
+fn work(x: i64) -> i64 effects Thread=0 {
+    return x * 2
+}
+
+fn main() {
+    nursery {
+        let t = spawn work(21)
+        println(t.join())
+    }
+}

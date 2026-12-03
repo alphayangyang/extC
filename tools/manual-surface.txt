@@ -900,6 +900,10 @@ std::sys::rt	-	snapRelease	fn	internal
 std::sys::rt	-	snapReleaseEx	fn	internal
 std::sys::rt	-	snapRetain	fn	internal
 std::sys::rt	-	snapUnregister	fn	internal
+std::sys::thr	-	thrDieTask	fn	internal
+std::sys::thr	-	thrLiveEnter	fn	internal
+std::sys::thr	-	thrLiveLeave	fn	internal
+std::sys::thr	-	thrStackFloor	fn	internal
 std::text::string	-	classBytes	fn	internal
 std::text::string	-	decode	fn	public
 std::text::string	-	decodeUrl	fn	public

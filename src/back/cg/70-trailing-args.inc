@@ -1126,6 +1126,14 @@ static const char *exSpawnCall(CG *g, Expr *e) {
         return "0";
     }
     g->needThreads = true;
+    /* The bodies the emitted C calls live in `std::sys::thr`; the loader pulls that module in
+     * when it sees `spawn`. A missing module would surface as a wall of C errors naming runtime
+     * functions, so it is reported as the compiler bug it is. */
+    if (!g->sawThrRuntime) {
+        ctxError(g->ctx, e->line, 1, NULL,
+                 "spawn: the thread runtime module was not loaded; this is an extc bug, please report");
+        return "0";
+    }
     const int k = g->thrSeq++;
     const char *st = arenaPrintf(g->arena, "struct __extc_thr_a%d", k);
     const char *ap = arenaPrintf(g->arena, "__extc_thr_ap%d", k);
