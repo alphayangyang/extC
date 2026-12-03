@@ -64,6 +64,10 @@ typedef struct {
     bool forStepDropped;
     /* coroutines */
     bool isCoro, coroNeedsZone, coroBoxed;
+    /* "this body holds at least one spawn": a whole-unit property the emission gate reads.
+     * A unit that starts a task runs the code-generation task gates even under --check-only,
+     * so the checker records the fact here instead of the reader rescanning the tree. */
+    bool funcSpawns;
     Type *yieldType, *coroFrameType;
     int  coroProto;
     /* The synthesised protocol number of a `task`/`chan` method (see `planTaskProto` /

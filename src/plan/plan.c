@@ -86,6 +86,7 @@
 #define PLAN_SNAP_PROTO         102   /* a synthesized `snapshot<T>` method: see planSetSnapProto */
 #define PLAN_CT_SITE            103   /* the call site a `comptime` value materialises: see planSetCtSite */
 #define PLAN_STDLIB             104   /* declared by the standard library: see planSetStdlib */
+#define PLAN_FUNC_SPAWNS        105   /* this body holds a spawn: see planSetFuncSpawns */
 #define PLAN_IS_EXT_TARGET       57
 #define PLAN_IS_PAR_WORKER       58
 #define AN_ADDR_MASK             59
@@ -2390,6 +2391,36 @@ void planSetForStepDropped(Stmt *s) {
 bool planIsCoro(const FuncDef *f) {
     NodeResults *s = resultsAs(f, false, RKIND_FUNC, __LINE__);
     return s && resultsBit(s, PLAN_IS_CORO) ? s->isCoro : false;
+}
+
+/**
+ * @brief Record that a function body holds a `spawn`.
+ *
+ * "This body starts a task" is a whole-unit property: `--check-only` reads it to decide whether the
+ * unit also has to run the emission-time task gates (see `planFuncSpawns`). It is recorded as a
+ * result, not rescanned later, for the same reason every other answer is.
+ *
+ * @param f  The function whose body holds the `spawn`.
+ * @param v  true when the body holds at least one `spawn` call.
+ */
+void planSetFuncSpawns(FuncDef *f, bool v) {
+    if (!f) return;
+    NodeResults *s = resultsAs(f, true, RKIND_FUNC, __LINE__);
+    if (!s) return;
+    if (s->funcSpawns != v) resultsNoteMutation();
+    s->funcSpawns = v;
+    resultsSetBit(s, PLAN_FUNC_SPAWNS);
+}
+
+/**
+ * @brief Tell whether a function body holds a `spawn`.
+ *
+ * @param f  The function to query.
+ * @return   true when the body holds at least one `spawn`; false when there is no record.
+ */
+bool planFuncSpawns(const FuncDef *f) {
+    NodeResults *s = resultsAs(f, false, RKIND_FUNC, __LINE__);
+    return s && resultsBit(s, PLAN_FUNC_SPAWNS) ? s->funcSpawns : false;
 }
 /**
  * @brief Get the type of the value a coroutine `yield`s.

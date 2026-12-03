@@ -1516,7 +1516,8 @@ static void usage(const char *argv0) {
          * compiler accepts, only what it prints and how far it goes. */
         "  --diagnostics-json  print diagnostics as one JSON object per line (for editors)\n"
         "  --symbols-json   print this file's declarations as JSON; does not generate C\n"
-        "  --check-only     stop after type checking; does not generate C\n"
+        "  --check-only     stop after type checking; does not generate C, except that a\n"
+        "                   unit starting a task also runs the code-generation task gates\n"
         "  --source-stdin   read the source from stdin, keeping the named path as its identity\n"
         "\n",
         /* The two switches named below change the output, so this text cannot claim that
@@ -1864,6 +1865,27 @@ static const char *findProjectEntry(Arena *a, const char *dir) {
 /* ---------------------------------------------------------------- main */
 
 /**
+ * @brief Tell whether any function body in the unit holds a `spawn`.
+ *
+ * `--check-only` stops after the checker, but two of the rules about tasks are decided in code
+ * generation: the reclamation runtime and the task runtime would share process-wide state in this
+ * milestone, so a unit that starts a task and also needs reclamation is refused there. The checker
+ * cannot restate that decision: it needs the unit's pruned function set and its generic instances,
+ * which code generation assembles. So a unit that starts a task runs code generation into a buffer
+ * that is thrown away, and the same code decides -- by construction, not by agreement.
+ *
+ * @param m  The module whose functions are scanned.
+ * @return   true when at least one function body holds a `spawn` call.
+ */
+static bool unitSpawnsTasks(Module *m) {
+    for (size_t i = 0; i < m->funcs.len; i++) {
+        FuncDef *f = *(FuncDef **)vecAt(&m->funcs, i);
+        if (f && planFuncSpawns(f)) return true;
+    }
+    return false;
+}
+
+/**
  * @brief Run one compilation: parse the command line, load, check, generate, and compile
  *        and run the result as requested.
  *
@@ -1873,6 +1895,7 @@ static const char *findProjectEntry(Arena *a, const char *dir) {
  *              line itself is wrong. Under `--run` it is the compiled program's own
  *              exit code.
  */
+
 int main(int argc, char **argv) {
     const char *path = NULL;
     const char *outPath = NULL;
@@ -2294,7 +2317,26 @@ int main(int argc, char **argv) {
      * `--symbols-json` implies "do not generate C": the caller wants the outline, not a
      * translation, and keeping the two apart is what makes the LSP response small. */
     if (!ctx.hasError && !bodyDiag && symbolsJson) { emitSymbolsJson(stdout, &m, &ctx); return 0; }
-    if (!ctx.hasError && !bodyDiag && checkOnly) return 0;
+    /* `--check-only` stops after the checker, but the task gates are decided during code
+     * generation (see `unitSpawnsTasks`). For a unit that starts a task, run the generator and
+     * throw its output away: the diagnostics then come from the same code path a real build uses,
+     * and nothing is written. A unit with build-time calls is left alone -- its values are not
+     * evaluated on this path, so the generator would have nothing to emit for the sites. */
+    if (!ctx.hasError && !bodyDiag && checkOnly) {
+        if (planCtCount() == 0 && unitSpawnsTasks(&m)) {
+            Buf dry;
+            bufInit(&dry, &arena);
+            generateC(&ctx, &arena, tt, &m, lineMap, &dry);
+            if (ctx.hasError) {
+                Buf diag;
+                bufInit(&diag, &arena);
+                ctxRenderDiag(&ctx, &diag);
+                fputs(bufCstr(&diag), stderr);
+                return 1;
+            }
+        }
+        return 0;
+    }
 
     /* Value-level comptime: the checker recorded one site per call made from run-time
      * code, and each of them needs a value before the product can be written. The pass

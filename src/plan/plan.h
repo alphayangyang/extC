@@ -1857,6 +1857,23 @@ bool planNeedTemp(const Expr *e);
  */
 bool   planIsCoro(const FuncDef *f);
 /**
+ * @brief Record that a function body holds a spawn.
+ *
+ * A unit that starts a task is the one case where `--check-only` also runs the emission-time
+ * task gates, so this fact has to be reachable without rescanning the tree.
+ *
+ * @param f  The function whose body holds the spawn.
+ * @param v  true when the body holds at least one spawn call.
+ */
+void   planSetFuncSpawns(FuncDef *f, bool v);
+/**
+ * @brief Tell whether a function body holds a spawn.
+ *
+ * @param f  The function to query.
+ * @return   true when the body holds at least one spawn; false when there is no record.
+ */
+bool   planFuncSpawns(const FuncDef *f);
+/**
  * @brief Get the type of the value a coroutine `yield`s.
  *
  * For `coroutine<A, B>` this is the last type argument; for the single-argument `coroutine<T>` it is

@@ -2852,6 +2852,9 @@ static Type *ckSpawnCall(Checker *c, Expr *e) {
                 "`%s` cannot come back from a task", typeStr(c, rt));
         return ttError(c->tt);
     }
+    /* The unit now starts a task: the emission-time task gates have to run for it even under
+     * --check-only, and this is the fact that says so (see planFuncSpawns). */
+    planSetFuncSpawns(c->curFunc, true);
     return ckTaskType(c, (rt && rt->kind != TY_VOID) ? rt : NULL);
 }
 

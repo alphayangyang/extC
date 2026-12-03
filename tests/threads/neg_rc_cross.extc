@@ -1,0 +1,46 @@
+/* Reclamation and tasks cannot meet yet: the reclamation runtime keeps process-wide bookkeeping
+   that is single-threaded in this milestone, so a unit that starts a task and also needs it is
+   refused. Dropping a live reference (a.next = null) is what keeps the runtime: without it the
+   unit is proved to need no reclamation and the task is fine (run_chan_* cover that direction).
+
+   The gate is decided during code generation, because only the generator knows the unit's pruned
+   function set. This case exists to pin that --check-only reports it too instead of stopping one
+   stage early and saying the program is fine. */
+use std::io
+
+struct node { val: i64  next: ?mut ref node }
+
+fn worker(out: mut ref chan<i64>, n: i64) effects Thread=0 {
+    var i: i64 = 0
+    while i < n {
+        out.send(i)
+        i = i + 1
+    }
+    out.close()
+}
+
+fn main() -> i32 {
+    var a = new node
+    a.val = 1
+    var b = new node
+    b.val = 2
+    a.next = b
+    a.next = null
+    var c: chan<i64> = chan<i64>::withCap(4)
+    var sum: i64 = 0
+    nursery {
+        let t = spawn worker(c, 4)
+        var i: i64 = 0
+        while i < 4 {
+            match c.recv() {
+                some(v) => { sum = sum + v }
+                none => { }
+            }
+            i = i + 1
+        }
+        t.join()
+    }
+    println(sum)
+    println(b.val)
+    return 0
+}

@@ -50,7 +50,8 @@ options:
   --no-fuse        keep adjacent element loops separate
   --diagnostics-json  print diagnostics as one JSON object per line (for editors)
   --symbols-json   print this file's declarations as JSON; does not generate C
-  --check-only     stop after type checking; does not generate C
+  --check-only     stop after type checking; does not generate C, except that a
+                   unit starting a task also runs the code-generation task gates
   --source-stdin   read the source from stdin, keeping the named path as its identity
 
 debug switches -- diagnostics only, **except the marked below**:

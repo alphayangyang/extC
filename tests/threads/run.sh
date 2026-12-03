@@ -118,6 +118,7 @@ reject neg_chan_ref         'cannot cross a channel'
 reject neg_spawn_coro       'cannot spawn a coroutine'
 reject neg_spawn_recursive_global 'this function cannot run on a task'  # 环检测只放行递归本身，不放行 R1/R4
 reject neg_nursery_return   'cannot leave a nursery early'
+reject neg_rc_cross        'the reclamation layer cannot cross tasks'  # 发射期任务门禁在 --check-only 下也要报
 reject neg_pool_target      'a task cannot make a place of its own yet'
 reject neg_task_result_ref  'cannot come back from a task'
 # 协程创建在任务里合法（M3：帧表/任务表/地方表都按线程分开），所以没有对应的反例；
