@@ -410,7 +410,13 @@ static const char *exCellCall(CG *g, Expr *e, FuncDef *f) {
         return arenaPrintf(g->arena, "*(%s *)extc_snap_at(%s, (int64_t)(%s))", cType(g, elem), rc,
                            i);
     }
-    if (snap && proto == 3) return arenaPrintf(g->arena, "extc_snap_release(%s)", rc);
+    if (snap && proto == 3) {
+        /* release writes NULL over the handle, so the runtime needs the handle's address: the
+         * receiver expression is the handle itself unless it came through a reference. */
+        const char *addr = viaRef ? rc0 : arenaPrintf(g->arena, "&(%s)", rc0);
+        return arenaPrintf(g->arena, "extc_snap_release_ex(%s)", addr);
+    }
+    if (snap && proto == 4) return arenaPrintf(g->arena, "extc_snap_clone(%s)", rc);
     ctxError(g->ctx, e->line, 1, NULL, "shared: unknown operation");
     return "0";
 }

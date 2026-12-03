@@ -261,12 +261,15 @@ void ckThreadsSetup(Checker *c) {
      *   shared<T>::generation(self: ref shared<T>) -> i64        -- how many publishes so far
      *   snapshot<T>::len(self: ref snapshot<T>) -> i64
      *   snapshot<T>::at(self: ref snapshot<T>, i: i64) -> T
-     *   snapshot<T>::release(self: mut ref snapshot<T>)              -- the reader leaves
+     *   snapshot<T>::release(self: mut ref snapshot<T>)              -- leave early; clears the handle
+     *   snapshot<T>::clone(self: ref snapshot<T>) -> snapshot<T>     -- a second owner of one view
      *
      * `snapshot` takes the cell by `ref`: the reader does not change the cell, it only counts
      * itself on the snapshot the cell currently holds. `release` takes `mut ref` because it
-     * gives the count back. The element type is the cell rule applied again: what may be copied
-     * in is exactly what may cross a channel (R7). */
+     * gives the count back and writes NULL over the handle; that is what makes a second release
+     * and the block-end release harmless. The handle is `@noCopy` (one owner), so `clone` is the
+     * only way to get a second one. The element type is the cell rule applied again: what may be
+     * copied in is exactly what may cross a channel (R7). */
     {
         Type *cellIns = ckInstance(c, c->cellDef, tp);
         Type *snapIns = ckInstance(c, c->snapDef, tp);
@@ -312,6 +315,11 @@ void ckThreadsSetup(Checker *c) {
         pm = ckMethod(c, c->snapDef, "release", NULL, line);
         planSetSnapProto(pm, 3);
         *(Param **)vecPush(&pm->params) = ckParam(c, "self", muts, line);
+        *(FuncDef **)vecPush(&c->snapDef->methods) = pm;
+
+        pm = ckMethod(c, c->snapDef, "clone", snapIns, line);
+        planSetSnapProto(pm, 4);
+        *(Param **)vecPush(&pm->params) = ckParam(c, "self", ros, line);
         *(FuncDef **)vecPush(&c->snapDef->methods) = pm;
     }
 }

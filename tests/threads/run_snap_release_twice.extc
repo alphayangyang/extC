@@ -1,0 +1,10 @@
+/* 判据：release 现在同时把句柄清空，所以第二次 release 是空操作，块结束的自动释放也是空操作：
+   一个句柄还两次不会踩内存。 */
+fn main() -> i32 {
+    var c: shared<i64> = shared<i64>::new()
+    var s: snapshot<i64> = c.snapshot()
+    s.release()
+    s.release()
+    println(c.generation())
+    return 0
+}

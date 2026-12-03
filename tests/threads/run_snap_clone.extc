@@ -1,0 +1,15 @@
+/* 判据：clone 给同一份快照加一个主人（引用计数加一），两个句柄各自负责还自己那一份：
+   先还掉 a，b 仍然读得到内容，块结束时 b 再还一次。 */
+fn main() -> i32 {
+    var c: shared<i64> = shared<i64>::new()
+    var buf: mut slice<i64> = new i64[2]
+    buf[0] = 1
+    buf[1] = 2
+    c.publish(buf[0..2])
+    var a: snapshot<i64> = c.snapshot()
+    var b: snapshot<i64> = a.clone()
+    a.release()
+    println(b.len())
+    println(b.at(0) + b.at(1))
+    return 0
+}

@@ -1268,6 +1268,21 @@ static void genDropBlocksDownTo(CG *g, size_t base) {
 }
 
 /**
+ * @brief Is this the snapshot marker struct whose handle the runtime frees?
+ *
+ * The handle is one reference into a snapshot's storage, and it is @noCopy: the reference goes
+ * back at the end of the block rather than through a @drop hook written in the prelude. The
+ * marker struct is recognized by the same name cType uses for the handle, so the value's type
+ * and its drop cannot drift apart.
+ *
+ * @param sd  The struct, or NULL.
+ * @return    True for snapshot<T>.
+ */
+static bool isSnapHandleStruct(StructDef *sd) {
+    return sd && sd->name && strcmp(sd->name, "snapshot") == 0;
+}
+
+/**
  * @brief Does dropping a value of this type do anything?
  *
  * True when the type has its own `@drop` hook, or when one of its fields does. A field of a `@drop`
@@ -1305,6 +1320,7 @@ static bool typeNeedsDrop(CG *g, Type *t, int depth) {
     }
     StructDef *sd = b ? structOf(b) : NULL;
     if (!sd) return false;
+    if (isSnapHandleStruct(sd)) return true;   /* the handle holds one reference to give back */
     if (sd->dropHook) return true;
     /* A field of a **generic instance** still names the struct's type parameters: the StructDef is
      * shared by every instance, so `buf<T>` stays `buf<T>` in `fd->type`. Substituting it with the
@@ -1378,6 +1394,11 @@ static void genDropValue(CG *g, const char *path, Type *t, int depth) {
     }
     StructDef *sd = b ? structOf(b) : NULL;
     if (!sd) return;
+    if (isSnapHandleStruct(sd)) {
+        g->needShared = true;
+        cgLine(g, "extc_snap_drop(%s);", path);
+        return;
+    }
     if (sd->dropHook) cgLine(g, "%s(&(%s));", cMethodName(g, b, sd->dropHook), path);
     /* See `typeNeedsDrop`: a field of a generic instance still names the struct's type parameters,
      * so it has to be substituted with this instance's arguments before its own drop is named. */

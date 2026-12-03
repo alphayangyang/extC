@@ -1,0 +1,11 @@
+/* 判据：直接从调用结果上读快照（句柄没有名字）时，那份引用也在程序退出前被收走：
+   本用例在 ASan 下必须干净。读一份快照不需要额外的句柄变量。 */
+fn main() -> i32 {
+    var c: shared<i64> = shared<i64>::new()
+    var buf: mut slice<i64> = new i64[1]
+    buf[0] = 7
+    c.publish(buf[0..1])
+    println(c.snapshot().len())
+    println(c.snapshot().at(0))
+    return 0
+}

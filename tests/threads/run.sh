@@ -102,6 +102,27 @@ run_trap_cont() {
         bad "$name -> 退出码 $rc，stdout [$got]，stderr [$(head -1 "$tmp/$name.runerr")]"
     fi
 }
+# run_clean <name> <source> <期望 stdout>：在 ASan/LSan 下跑 —— stdout 正确、退出码 0、没有任何泄漏
+# 或越界报告。快照句柄「块结束时自动归还」只有这一档判据看得见：忘了写 release 的读者在普通构建
+# 里只是慢一点，在这里是 56 字节的泄漏。
+run_clean() {
+    local name=$1 src=$2 want=$3
+    if ! "$EXTC" -w --no-line-map -o "$tmp/$name.c" "$src" >"$tmp/$name.err" 2>&1; then
+        bad "$name -> 编译失败：$(head -2 "$tmp/$name.err" | tr '\n' ' ')"
+        return
+    fi
+    if ! "$CC" -std=c11 -fwrapv -O1 -g -pthread -fsanitize=address -o "$tmp/$name" "$tmp/$name.c" 2>"$tmp/$name.cerr"; then
+        bad "$name -> ASan 编译失败：$(head -2 "$tmp/$name.cerr" | tr '\n' ' ')"
+        return
+    fi
+    local got; got=$(timeout 60 "$tmp/$name" 2>"$tmp/$name.runerr"); local rc=$?
+    if [ "$rc" = 0 ] && [ "$got" = "$want" ] && ! grep -q "LeakSanitizer\|AddressSanitizer" "$tmp/$name.runerr"; then
+        ok "$name -> ASan 干净，$got"
+    else
+        bad "$name -> 退出码 $rc，stdout [$got]，stderr [$(head -1 "$tmp/$name.runerr")]"
+    fi
+}
+
 # ---- ① 正例：语法与类型 ----------------
 accept pos_two_tasks      # 两个任务、各自 join、结果相加
 accept pos_chan           # 通道：任务里 send、父线程 recv
@@ -165,6 +186,13 @@ run      run_cell           tests/threads/run_cell.extc           "$(printf -- '
 run      run_cell_swap      tests/threads/run_cell_swap.extc      "$(printf -- '1\n3\n7\n2')"
 run      run_cell_tasks     tests/threads/run_cell_tasks.extc     "$(printf -- '9\n9')"
 run      run_cell_race      tests/threads/run_cell_race.extc      "$(printf -- '1000\nok')"   # 1000 代 + 两个读者各至少 2000 次快照
+# 快照句柄的所有权协议：@noCopy 一个主人、块结束自动归还、clone 加一个主人、release 幂等且清空句柄。
+reject   neg_snap_copy      'was moved into'                 # 句柄只有一个主人：按名字绑定到新名字是转移
+run_clean run_snap_auto      tests/threads/run_snap_auto.extc      "15"          # 忘了 release 也不泄漏
+run_clean run_snap_temp      tests/threads/run_snap_temp.extc      "$(printf -- '1\n7')"  # 临时句柄也在退出前收走
+run      run_snap_clone      tests/threads/run_snap_clone.extc     "$(printf -- '2\n3')"
+run      run_snap_release_twice tests/threads/run_snap_release_twice.extc "0"   # release 幂等、块尾自动释放是空操作
+run_trap run_snap_released   tests/threads/run_snap_released.extc  "trap: read a snapshot that was released"
 
 # ---- ⑦ 分片容器：8 个 handler 各领一片，按条数走通道，按片大小走快照 ----
 run      run_partitioned   tests/threads/run_partitioned.extc   "$(printf -- 'handled=800\nlen=800\nsnap=800\nval=798\ngen=1')"

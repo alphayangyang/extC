@@ -1,0 +1,9 @@
+/* 判据：快照句柄是 @noCopy。按名字绑定到新名字是转移，转移之后旧名字不再持有任何东西，
+   读它就是错误 —— 双主人会导致双重 release。 */
+fn main() -> i32 {
+    var c: shared<i64> = shared<i64>::new()
+    var s: snapshot<i64> = c.snapshot()
+    var t: snapshot<i64> = s
+    println(s.len())
+    return 0
+}

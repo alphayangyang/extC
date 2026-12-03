@@ -1,0 +1,19 @@
+/* 判据：快照句柄只有一个主人，块结束时自动把手里的引用还回去 —— 读者忘了写 release 既不泄漏
+   也不双重释放。本用例在 ASan 下必须干净（run.sh 的 run_clean）。 */
+fn main() -> i32 {
+    var c: shared<i64> = shared<i64>::new()
+    var buf: mut slice<i64> = new i64[3]
+    buf[0] = 4
+    buf[1] = 5
+    buf[2] = 6
+    c.publish(buf[0..3])
+    var s: snapshot<i64> = c.snapshot()
+    var sum: i64 = 0
+    var i: i64 = 0
+    while i < s.len() {
+        sum = sum + s.at(i)
+        i = i + 1
+    }
+    println(sum)
+    return 0
+}

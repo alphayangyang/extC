@@ -1,0 +1,8 @@
+/* 判据：读一个已经还掉的句柄是确定的 trap，不是 use-after-free —— 它曾经是读者的内存错误。 */
+fn main() -> i32 {
+    var c: shared<i64> = shared<i64>::new()
+    var s: snapshot<i64> = c.snapshot()
+    s.release()
+    println(s.len())
+    return 0
+}
