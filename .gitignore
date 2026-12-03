@@ -113,3 +113,5 @@ paper/main-full.pdf
 # Viper 端口的内联构建产物（若在原地构建）
 bench/viper/__vpcbuild__/
 bench/viper/**/__vpcbuild__/
+# 发布包（RELEASE.md 的 git archive 命令把 tarball 写这里）：重新生成即得，不入库
+/dist/

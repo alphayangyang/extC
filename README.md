@@ -8,7 +8,7 @@ extC is a language that compiles to C11: **memory safety, bounds and error check
 
 ```sh
 make -j"$(nproc)"                             # needs only cc; produces build/extc
-./build/extc --version                        # 0.0.1-alpha, target platform, stdlib location
+./build/extc --version                        # 0.0.2-alpha, target platform, stdlib location
 ./build/extc --run examples/hello-world.extc   # generate C, compile, run
 make install PREFIX="$HOME/.local"            # optional: install as the `extc` command
 ```

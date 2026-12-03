@@ -8,7 +8,7 @@ extC 是一门编译到 C11 的语言：**内存在编译期证明安全，越�
 
 ```sh
 make -j"$(nproc)"                             # 只需要 cc；产物是 build/extc
-./build/extc --version                        # 0.0.1-alpha、目标平台、标准库位置
+./build/extc --version                        # 0.0.2-alpha、目标平台、标准库位置
 ./build/extc --run examples/hello-world.extc   # 生成 C、编译、运行
 make install PREFIX="$HOME/.local"            # 可选：装成 extc 命令
 ```

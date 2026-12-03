@@ -2,7 +2,7 @@
 
 ## Where the version lives
 
-The single source of truth is the root [`VERSION`](VERSION) file (`0.0.1-alpha` today);
+The single source of truth is the root [`VERSION`](VERSION) file (`0.0.2-alpha` today);
 `make`, `extc --version` and the CI badge all read it. Do not write a version literal anywhere else.
 
 ## Version policy
@@ -90,10 +90,35 @@ make install PREFIX="$HOME/.local"     # installs extc, the runtime headers and 
    `check.sh`. A missing documentation project is a skip, not a pass, so check it out for a release.
 5. Confirm the `../extc-docs/devlog/changelog/` pages cover the release and its month table is
    current: `python3 tools/check_changelog.py --gate`.
-6. Tag this repository and the documentation project **separately** (`v0.0.1-alpha` for the code,
-   its own tag for the docs project) — they have independent histories.
-7. Announce with: version, supported platforms, the alpha promise above, and the link to
-   [`../extc-docs/devlog/changelog/`](../extc-docs/devlog/changelog/).
+6. Tag this repository and the documentation project **separately** (`v0.0.2-alpha` for the code,
+   its own tag for the docs project) — they have independent histories. This commit is the one the
+   release archive is built from, so it carries the final `VERSION`.
+7. Build the release archive from the tag and check it (see below): `git archive` excludes the
+   research layer, and a clean unpack is expected to build with `make` and pass `./check.sh smoke`.
+8. Announce with: version, supported platforms, the alpha promise above, the link to
+   [`../extc-docs/devlog/changelog/`](../extc-docs/devlog/changelog/), and the archive.
+
+## The release archive
+
+The published source archive is produced from the tag with `git archive`, not with the source tarball
+that GitHub generates for a tag:
+
+```sh
+mkdir -p dist
+git archive --format=tar.gz --prefix=extC-0.0.2-alpha/ -o dist/extC-0.0.2-alpha.tar.gz v0.0.2-alpha
+```
+
+`.gitattributes` decides what it holds. The repository keeps the research layer — `paper/`,
+`prototype/`, and the reclaim probe records under `tests/reclaim-*`, `bench/gc` and `bench/app` — as
+the evidence chain behind design decisions and the paper's figures. The archive leaves those out and
+ships the compiler: the build, the standard library, every `run.sh`, the gates, and the README of
+each harness stay in.
+
+`./check.sh --only gate-archive` pins the split in both directions: every research path is absent,
+nothing else is absent, the research layer is still in the repository (it is excluded from the
+archive, not deleted), and the excluded set stays inside a byte band. It reads the committed tree, so
+run it after the tag commit. `tools/check_release_archive.py --selftest` is the injection proof: a
+dropped rule, a runaway rule, deleted evidence and a missing build file each turn it red.
 
 ## Reporting a problem
 

@@ -1,6 +1,6 @@
 # Gate budget
 
-Status: current · measured 2026-12-01 · version 0.0.1-alpha
+Status: current · measured 2026-12-03 · version 0.0.2-alpha
 
 A gate earns its place by changing a decision: it turns "this might be broken" into a verdict before
 a commit, a push or a release. It stops earning it when the same verdict is cheaper to obtain, when
@@ -17,7 +17,7 @@ claiming that a gate or a tier got cheaper. Per-item times: `./check.sh --list` 
 | Clock | Command | Budget | Must catch |
 |---|---|---|---|
 | edit loop | `make -j"$(nproc)"` + `./check.sh smoke` | ≈21 s | build errors, warnings, crashes and wrong verdicts on the high-signal smoke set |
-| commit | `./check.sh` (default = `precommit`) | ≈2.5 min | everything a commit can break, except minute-scale deep dives and frozen snapshots — including data races in the thread runtime (`gate-tsan`) and the generated-C prologue in a non-GNU dialect (`gate-prologue`) |
+| commit | `./check.sh` (default = `precommit`) | ≈2.5 min | everything a commit can break, except minute-scale deep dives and frozen snapshots — including data races in the thread runtime (`gate-tsan`), the generated-C prologue in a non-GNU dialect (`gate-prologue`), and the release archive's research-layer split (`gate-archive`) |
 | push | `./check.sh nobench` | ≈2.5 min | the same, plus the corpus perturbation run |
 | daily / weekly | `./check.sh nightly` | ≈4.5 min | the whole-suite assert run, `lvl-witness`, the reclaim ledger |
 | release / codegen | `./check.sh all`, `./check.sh ratchet` | 15+ min | ASan/UBSan corpus, benchmarks, frozen-artifact drift |
@@ -72,11 +72,11 @@ The assert channel is never fully dark: `tests-assert-nodepth` (`EXTC_DBG=1 ./te
    add one, delete one. Re-freezing a baseline is a deliberate act with a written reason, never a
    reflex to a red run.
 
-The gate set is **frozen until the next minor release (0.0.2)**: no new gate, no new baseline, no new
+The gate set is **frozen until the next minor release (0.0.3)**: no new gate, no new baseline, no new
 meta-gate, unless it replaces one. The bandwidth goes back to the language, the standard library and
 the paper.
 
-Two exceptions are recorded. `gate-tsan` (2026-12-01) was added as milestone M6 of the approved
+Three exceptions are recorded. `gate-tsan` (2026-12-01) was added as milestone M6 of the approved
 concurrency plan. It runs the runnable `tests/threads` fixtures under ThreadSanitizer and requires
 zero reports; it costs 0.8 s, owns an injection self-test (a hand-written racing program must be
 reported, so a toolchain that silently stops instrumenting turns the gate red instead of green), and
@@ -92,9 +92,18 @@ generated files in two dialects (`-U__GNUC__ -U__clang__` selects the non-GNU br
 leftover `EXTC_` identifiers, owns an injection self-test (delete the `#else` definition, require
 red), costs 0.2 s, and is wired into `ci`, `precommit`, `nobench` and `nightly`.
 
+`gate-archive` (2026-12-03) pins the release archive at the 0.0.2 release, which is also what
+lifted the freeze: the window now runs to 0.0.3. It does not chase an incident — `git archive` had
+never been exercised, so every source package shipped the 1.2 MB of research records and the LaTeX
+sources, although `paper/` and `prototype/` are not what this repository releases. The criterion
+is bidirectional (every research path absent, nothing else absent, the research layer still in the
+repository, the excluded set inside a byte band), owns a five-case injection self-test (`--selftest`:
+a dropped rule, a runaway rule, deleted evidence, a missing build file), costs 0.16 s, and is wired
+into `ci`, `precommit`, `nobench` and `nightly`.
+
 ## Audit
 
-Gates are audited by their failure history, not by counting them. Once a quarter (next: at 0.0.2),
+Gates are audited by their failure history, not by counting them. Once a quarter (next: at 0.0.3),
 produce a table of "last time this gate failed" from `git log` and the CI history:
 
 * no recorded failure and >1 s: downgrade a tier, or delete;

@@ -5,7 +5,7 @@
 开关共 33 个：`--build` · `--ccflag` · `--cflags` · `--check-c` · `--check-only` · `--comptime-allow` · `--diagnostics-json` · `--dump-effects` · `--dump-tokens` · `--help` · `--libs` · `--no-comptime-cache` · `--no-fuse` · `--no-line-map` · `--pkg-config` · `--run` · `--source-stdin` · `--symbols-json` · `--version` · `-I` · `-L` · `-O0` · `-O2` · `-O3` · `-V` · `-Wno-narrow-arith` · `-fsyntax-only` · `-h` · `-l` · `-m` · `-march` · `-o` · `-w`
 
 ```text
-extC compiler 0.0.1-alpha
+extC compiler 0.0.2-alpha
 
 usage: build/extc [options] <file.extc>
        build/extc run [<file.extc> | <dir>] [-- <program arguments>]
