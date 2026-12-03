@@ -2079,6 +2079,20 @@ def build_items() -> list:
         bad_msg="tools/gate_prologue.py（生成物的宏前导在某个方言下不完整）",
         bad_dump=dump_fail(14)))
 
+    # 发布包是"仓库里有什么"与"下载的人拿到什么"之间唯一的缝：研究层（paper/、prototype/、
+    # 回收探针记录）留在仓库当证据链，但不随包发布。光写 .gitattributes 不算判据 —— 少一行规则
+    # 就悄悄把 1.2 MB 记录塞回包里，多一行规则就把 src/ 排出去（解包后 make 都过不去）。
+    # 判据双向：该排的必须不在包里、构建与自检要的一个不许排掉、研究层必须仍在库里（不许为了
+    # 缩小包而删证据），外加 --selftest 五例注入自证（删规则、误排编译器件、删证据、缺必需文件）。
+    # 成本 0.16 s（一次 git archive + 一次 ls-tree），进 precommit 与 ci。
+    items.append(cmd(
+        "gate-archive", "gate",
+        "闸门·发布包：git archive 只排研究层（注入自测：删规则/误排编译器件都必须变红）",
+        sh("python3 tools/check_release_archive.py --gate"), timeout=120,
+        ok_msg=ok_first(r"^ok release-archive: "),
+        bad_msg="tools/check_release_archive.py（发布包排错了：研究层没排净，或把构建/自检要的文件排掉了）",
+        bad_dump=dump_fail(14)))
+
     # ================= 基准（quick 跳过；显示项不计数）=================
     items.append(cmd(
         "gate-checkc", "bench",
@@ -2347,7 +2361,8 @@ CI = (
     "gate-mark-both", "gate-ownslab-body", "gate-reuse-chain", "gate-alloc-hot",
     "gate-retreat", "gate-slab-cap", "gate-note-part", "gate-dyn-place",
     "gate-container-refs", "gate-coro-frame-roots", "gate-home-delegation",
-    "gate-par-tls-owner", "gate-foreign-skip", "gate-hole-c", "gate-prologue", "gate-rc-desc-dedup",
+    "gate-par-tls-owner", "gate-foreign-skip", "gate-hole-c", "gate-prologue", "gate-archive",
+    "gate-rc-desc-dedup",
     "gate-skip-table", "gate-invariant-table", "gate-inject-anchors",
     "gate-wiring", "gate-doc-refs", "check-tree",
     # ---- 语义门禁（判据与机器无关：输出 / 内存界 / 生成物结构，不判时间）----
