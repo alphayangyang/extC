@@ -309,6 +309,11 @@ static Type *methodParamType(CG *g, Type *recvT, FuncDef *f, size_t i);
  * @return   The C expression of the operation.
  */
 static const char *exChanCall(CG *g, Expr *e, FuncDef *f) {
+    if (!g->sawChanRuntime) {
+        ctxError(g->ctx, e->line, 1, NULL,
+                 "chan: the channel runtime module was not loaded; this is an extc bug, please report");
+        return "0";
+    }
     const int proto = planChanProto(f);
     Type *ct = ttBase(subst(g, e->u.method.recv->type));
     Type *elem = (ct && ct->targs.len) ? subst(g, *(Type **)vecAt(&ct->targs, 0)) : NULL;
@@ -334,7 +339,7 @@ static const char *exChanCall(CG *g, Expr *e, FuncDef *f) {
         else if (va) { noteArgMove(g, va, elem); v = genExpr(g, va); }
         /* A compound literal hands the runtime the bytes of one message: C11 materializes the
          * value once and passes its address, so no extra local is declared. */
-        return arenaPrintf(g->arena, "extc_chan_send(%s, (%s[]){ %s }, (int64_t)sizeof(%s))", rc,
+        return arenaPrintf(g->arena, "extc_chanSend(%s, (uint8_t *)(%s[]){ %s })", rc,
                            es, v ? v : "0", es);
     }
     if (proto == 3 || proto == 4) {
@@ -349,12 +354,12 @@ static const char *exChanCall(CG *g, Expr *e, FuncDef *f) {
         }
         const char *tmp = arenaPrintf(g->arena, "__extc_chv%d", g->tmpSeq++);
         pfLine(g, "%s %s = (%s){ .tag = %s_none };", on, tmp, on, on);
-        pfLine(g, "if (extc_chan_take(%s, &%s.u.%s._0, %d)) %s.tag = %s_%s;", rc, tmp, vn,
+        pfLine(g, "if (extc_chanTake(%s, (uint8_t *)&%s.u.%s._0, %d)) %s.tag = %s_%s;", rc, tmp, vn,
                proto == 3 ? 1 : 0, tmp, on, vn);
         return tmp;
     }
-    if (proto == 5) return arenaPrintf(g->arena, "extc_chan_close(%s)", rc);
-    if (proto == 6) return arenaPrintf(g->arena, "extc_chan_fd(%s)", rc);
+    if (proto == 5) return arenaPrintf(g->arena, "extc_chanClose(%s)", rc);
+    if (proto == 6) return arenaPrintf(g->arena, "extc_chanFd(%s)", rc);
     ctxError(g->ctx, e->line, 1, NULL, "chan: unknown operation");
     return "0";
 }
@@ -378,6 +383,11 @@ static const char *exChanCall(CG *g, Expr *e, FuncDef *f) {
  * @return   The C expression of the operation.
  */
 static const char *exCellCall(CG *g, Expr *e, FuncDef *f) {
+    if (!g->sawCellRuntime) {
+        ctxError(g->ctx, e->line, 1, NULL,
+                 "shared: the snapshot runtime module was not loaded; this is an extc bug, please report");
+        return "0";
+    }
     const int proto = planCellProto(f) ? planCellProto(f) : planSnapProto(f);
     Type *ct = ttBase(subst(g, e->u.method.recv->type));
     Type *elem = (ct && ct->targs.len) ? subst(g, *(Type **)vecAt(&ct->targs, 0)) : NULL;
@@ -399,24 +409,24 @@ static const char *exCellCall(CG *g, Expr *e, FuncDef *f) {
         const char *st = cType(g, subst(g, a->type));
         const char *tmp = arenaPrintf(g->arena, "__extc_sv%d", g->tmpSeq++);
         pfLine(g, "%s %s = %s;", st, tmp, genExpr(g, a));
-        return arenaPrintf(g->arena, "extc_cell_publish(%s, %s.data, %s.len)", rc, tmp, tmp);
+        return arenaPrintf(g->arena, "extc_cellPublish(%s, (uint8_t *)%s.data, %s.len)", rc, tmp, tmp);
     }
-    if (!snap && proto == 3) return arenaPrintf(g->arena, "extc_cell_snapshot(%s)", rc);
-    if (!snap && proto == 4) return arenaPrintf(g->arena, "extc_cell_gen(%s)", rc);
-    if (snap && proto == 1) return arenaPrintf(g->arena, "extc_snap_len(%s)", rc);
+    if (!snap && proto == 3) return arenaPrintf(g->arena, "extc_cellSnapshot(%s)", rc);
+    if (!snap && proto == 4) return arenaPrintf(g->arena, "extc_cellGen(%s)", rc);
+    if (snap && proto == 1) return arenaPrintf(g->arena, "extc_snapLen(%s)", rc);
     if (snap && proto == 2) {
         const char *i = e->u.method.args.len
                             ? genExpr(g, *(Expr **)vecAt(&e->u.method.args, 0)) : "0";
-        return arenaPrintf(g->arena, "*(%s *)extc_snap_at(%s, (int64_t)(%s))", cType(g, elem), rc,
+        return arenaPrintf(g->arena, "*(%s *)extc_snapAt(%s, (int64_t)(%s))", cType(g, elem), rc,
                            i);
     }
     if (snap && proto == 3) {
         /* release writes NULL over the handle, so the runtime needs the handle's address: the
          * receiver expression is the handle itself unless it came through a reference. */
         const char *addr = viaRef ? rc0 : arenaPrintf(g->arena, "&(%s)", rc0);
-        return arenaPrintf(g->arena, "extc_snap_release_ex(%s)", addr);
+        return arenaPrintf(g->arena, "extc_snapReleaseEx(%s)", addr);
     }
-    if (snap && proto == 4) return arenaPrintf(g->arena, "extc_snap_clone(%s)", rc);
+    if (snap && proto == 4) return arenaPrintf(g->arena, "extc_snapClone(%s)", rc);
     ctxError(g->ctx, e->line, 1, NULL, "shared: unknown operation");
     return "0";
 }
@@ -1574,7 +1584,7 @@ static const char *exAssoc(CG *g, Expr *e) {
             ctxError(g->ctx, e->line, 1, NULL, "chan: the element type is not known here");
             return "0";
         }
-        return arenaPrintf(g->arena, "extc_chan_new((int64_t)(%s), (int64_t)sizeof(%s))", cap,
+        return arenaPrintf(g->arena, "extc_chanNew((int64_t)(%s), (int64_t)sizeof(%s))", cap,
                            cType(g, elem));
     }
     /* `shared<T>::new()` is the cell constructor: one handle, allocated by the runtime, whose
@@ -1588,7 +1598,7 @@ static const char *exAssoc(CG *g, Expr *e) {
             ctxError(g->ctx, e->line, 1, NULL, "shared: the element type is not known here");
             return "0";
         }
-        return arenaPrintf(g->arena, "extc_cell_new((int64_t)sizeof(%s))", cType(g, elem));
+        return arenaPrintf(g->arena, "extc_cellNew((int64_t)sizeof(%s))", cType(g, elem));
     }
     /* An associated function decorates its C name with the instance
      * name (`option_i64_some`), which is the same decoration rule

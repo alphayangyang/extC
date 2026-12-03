@@ -1,21 +1,79 @@
 // 运行期的叶子函数：生成 C 里那些原本以字符串形式存在的 C，写在标准库里，由检查器与闸门看得见。
 //
-// 这个模块不导出任何东西（成员全是 @private）。它由加载器按需装入：单元里出现并发词汇
-// (`spawn` / `nursery` / `chan` / `task`) 时才装，所以只用单线程的程序，生成 C 里一段都不多。
+// 这个模块不导出任何东西（成员全是 @private）。它由加载器按需装入：单元里出现通道或快照的
+// 词汇（`chan` / `shared` / `snapshot<`）时才装，所以只写单线程程序的生成 C 里一段都不多。
 //
 // 为什么用 `sys/eventfd.h` 而不是 `unistd.h`：程序 `use std::sys::io` 时会自己声明 `read`/`write`
 // 为 `uint8_t *` 版本，与 glibc 的 `void *` 版本同处一个翻译单元就编不过；`eventfd_read` /
 // `eventfd_write` 只声明在 `sys/eventfd.h` 里，而 `eventfd_t` 两边都是同一个 8 字节计数器。
 
 inline_c {
+    #include <pthread.h>
+    #include <errno.h>
+    #include <string.h>
+    #include <stdlib.h>
+    #include <stdio.h>
     #include <sys/eventfd.h>
+
+    /* 通道句柄在 C 侧是这一个结构；extC 侧只把它当一个 `chan<T>` 值（一个指针）。
+     * 消息按字节 malloc，所以一个结构服务所有元素类型。 */
+    typedef struct ExtcChan {
+        pthread_mutex_t mu;
+        pthread_cond_t  notEmpty;
+        pthread_cond_t  notFull;
+        int64_t elemsz;
+        int64_t cap;       /* 0 = 无界 */
+        int64_t n;
+        int64_t head;
+        int64_t slotCap;
+        void  **slots;
+        int     closed;
+        int     evSet;     /* eventfd 的计数是否抬着；在 mu 内维护 */
+        int     efd;
+    } ExtcChan;
+
+    /* 通道句柄没有编译器能看见的主人：它被复制进任务，必须活得比每一个都久。v1 因此给它
+     * 进程生命期，这张表在 exit 时把内存还回去。锁在这里是因为任务里也能创建通道。 */
+    static pthread_mutex_t extc_chanAllMu __extc_c_unused = PTHREAD_MUTEX_INITIALIZER;
+    static ExtcChan **extc_chanAll __extc_c_unused = NULL;
+    static int64_t extc_chanAllN __extc_c_unused = 0;
+    static int64_t extc_chanAllCap __extc_c_unused = 0;
+
+    /* 快照是引用计数的只读视图：发布换掉 current 时，旧快照还在读者手里，最后一个读者
+     * 放手才 free。句柄没有可供 extC 看见的布局，extC 侧只把它当一个 snapshot<T> 值（一个指针）。 */
+    typedef struct ExtcSnap {
+        int64_t refs;
+        int64_t len;
+        int64_t esz;
+        void   *data;
+        struct ExtcSnap *regPrev;
+        struct ExtcSnap *regNext;
+    } ExtcSnap;
+
+    typedef struct ExtcCell {
+        pthread_mutex_t mu;
+        ExtcSnap       *cur;
+        int64_t         esz;
+        int64_t         gen;
+    } ExtcCell;
+
+    /* 活着的快照句柄都要在 exit 时放掉：格子自己的那份，以及读者从调用里直接读出来的
+     * 匿名句柄（没有名字可以提前还）。这张表不看计数——进程要走了，格子的那份本来就还在。 */
+    static pthread_mutex_t extc_snapAllMu __extc_c_unused = PTHREAD_MUTEX_INITIALIZER;
+    static ExtcSnap *extc_snapAll __extc_c_unused = NULL;
+
+    /* 格子本身也登记：exit 时连互斥量一起还。格子持有的那份快照在上面那张表里，
+     * 两个清理器不会 free 同一个对象。 */
+    static pthread_mutex_t extc_cellAllMu __extc_c_unused = PTHREAD_MUTEX_INITIALIZER;
+    static ExtcCell **extc_cellAll __extc_c_unused = NULL;
+    static int64_t extc_cellAllN __extc_c_unused = 0;
+    static int64_t extc_cellAllCap __extc_c_unused = 0;
 }
 
 // 抬起 eventfd 的计数：这是 epoll 要的电平触发语义——队列非空时 fd 可读。
 // 调用点持有通道的互斥量（`evSet` 也在同一把锁内维护），所以这里不会与另一个生产者
 // 的抬起/落下交错——这种交错会把唤醒抹掉，让非空队列躺在静默的 fd 后面。
-// `fd < 0` 表示这个通道没有创建 fd（`chan::withCap` 之外的形状），直接返回。
-// 返回 i32 而不是 unit：C 体只收能写成 C 的类型，unit 的 C 拼写属于生成类型。
+// `fd < 0` 表示这个通道没有创建 fd，直接返回。
 @private
 fn eventfdRaise(fd: i32) -> i32 effects noeffects {
     inline_c {
@@ -38,3 +96,391 @@ fn eventfdDrain(fd: i32) -> i32 effects noeffects {
         return n;
     }
 }
+
+// 通道运行期在 C 里的那一半。参数写成 `chan<u8>`、`shared<u8>`、`snapshot<u8>` 这样的占位：
+// C 体不能是泛型，元素类型对 C 不可见（运行期只按字节搬），占位符只解释 C 名字（`ExtcChan *`）。
+// 这些函数不被 extC 调用，调用点由发射器按名字写在生成 C 里，所以名字就是 C 名字。
+
+// 分配失败统一走这里：调用点在这之前已经放掉互斥量——任务里的 trap 是 longjmp 出去，
+// 抱着一把锁离开就再也没人解锁了。
+@private
+fn chanOom() -> void {
+    inline_c {
+        EXTC_C_TRAP("out of memory in a channel");
+    }
+}
+
+// exit 时归还进程生命期的通道：先放掉还在队列里的消息，再销毁同步对象。
+@private
+fn chanFreeAll() -> void {
+    inline_c {
+        int64_t i, k;
+        for (i = 0; i < extc_chanAllN; i++) {
+            ExtcChan *c = extc_chanAll[i];
+            if (!c) continue;
+            for (k = 0; k < c->n; k++) free(c->slots[(c->head + k) % c->slotCap]);
+            free(c->slots);
+            pthread_cond_destroy(&c->notEmpty);
+            pthread_cond_destroy(&c->notFull);
+            pthread_mutex_destroy(&c->mu);
+            free(c);
+        }
+        free(extc_chanAll);
+        extc_chanAll = NULL;
+        extc_chanAllN = 0;
+        extc_chanAllCap = 0;
+    }
+}
+
+// 登记一个通道：表按需翻倍，第一个通道登记时挂上 atexit。分配失败先解锁再 trap。
+@private
+fn chanRegister(c: chan<u8>) -> void {
+    inline_c {
+        pthread_mutex_lock(&extc_chanAllMu);
+        if (extc_chanAllN == extc_chanAllCap) {
+            int64_t ncap = extc_chanAllCap ? extc_chanAllCap * 2 : 8;
+            ExtcChan **ns = (ExtcChan **)realloc(extc_chanAll, (size_t)ncap * sizeof *ns);
+            if (!ns) { pthread_mutex_unlock(&extc_chanAllMu); extc_chanOom(); }
+            extc_chanAll = ns;
+            extc_chanAllCap = ncap;
+        }
+        if (extc_chanAllN == 0) atexit(extc_chanFreeAll);
+        extc_chanAll[extc_chanAllN++] = c;
+        pthread_mutex_unlock(&extc_chanAllMu);
+    }
+}
+
+// 建一个通道：cap 为 0 表示无界。efd 供 epoll 用（唤醒由 send/take 在锁内抬落）。
+@private
+fn chanNew(cap: i64, elemsz: i64) -> chan<u8> {
+    inline_c {
+        ExtcChan *c;
+        if (cap < 0) cap = 0;
+        c = (ExtcChan *)calloc(1, sizeof *c);
+        if (!c) extc_chanOom();
+        c->elemsz = elemsz;
+        c->cap = cap;
+        c->slotCap = cap > 0 ? cap : 4;
+        c->slots = (void **)calloc((size_t)c->slotCap, sizeof *c->slots);
+        if (!c->slots) extc_chanOom();
+        if (pthread_mutex_init(&c->mu, NULL) != 0) extc_chanOom();
+        if (pthread_cond_init(&c->notEmpty, NULL) != 0) extc_chanOom();
+        if (pthread_cond_init(&c->notFull, NULL) != 0) extc_chanOom();
+        c->efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+        extc_chanRegister(c);
+        return c;
+    }
+}
+
+// 只有无界通道会长：有界通道在 cap 处把发送方挡住。调用点持有互斥量。
+@private
+fn chanGrow(c: chan<u8>) -> void {
+    inline_c {
+        int64_t i, ncap = c->slotCap * 2;
+        void **ns = (void **)calloc((size_t)ncap, sizeof *ns);
+        if (!ns) { pthread_mutex_unlock(&c->mu); extc_chanOom(); }
+        for (i = 0; i < c->n; i++)
+            ns[i] = c->slots[(c->head + i) % c->slotCap];
+        free(c->slots);
+        c->slots = ns;
+        c->slotCap = ncap;
+        c->head = 0;
+    }
+}
+
+// 发送：满则等待，关闭则返回 0（不阻塞、元素不搬）。消息先 malloc 再拷，接收方负责 free。
+@private
+fn chanSend(c: chan<u8>, val: ref u8) -> i64 {
+    inline_c {
+        void *msg;
+        pthread_mutex_lock(&c->mu);
+        while (!c->closed && c->cap > 0 && c->n == c->cap)
+            pthread_cond_wait(&c->notFull, &c->mu);
+        if (c->closed) { pthread_mutex_unlock(&c->mu); return 0; }
+        msg = malloc((size_t)c->elemsz);
+        if (!msg) { pthread_mutex_unlock(&c->mu); extc_chanOom(); }
+        memcpy(msg, val, (size_t)c->elemsz);
+        if (c->n == c->slotCap) extc_chanGrow(c);
+        c->slots[(c->head + c->n) % c->slotCap] = msg;
+        c->n++;
+        if (!c->evSet) { c->evSet = 1; (void)extc_eventfdRaise(c->efd); }
+        pthread_cond_signal(&c->notEmpty);
+        pthread_mutex_unlock(&c->mu);
+        return 1;
+    }
+}
+
+// 接收：block 为真时等在 notEmpty 上；队列空（关闭后也一样）返回 0。
+// 取空时在锁内落下 eventfd 计数——不能让发送方在这之间插进新的抬起。
+@private
+fn chanTake(c: chan<u8>, out: ref u8, block: bool) -> i64 {
+    inline_c {
+        void *msg;
+        pthread_mutex_lock(&c->mu);
+        while (block && c->n == 0 && !c->closed)
+            pthread_cond_wait(&c->notEmpty, &c->mu);
+        if (c->n == 0) {
+            /* 这里队列已经空了，所以计数也已经落下（取空与落下都在同一把锁内完成）。
+             * 再 drain 一次会和正在抬起的发送方抢。 */
+            pthread_mutex_unlock(&c->mu);
+            return 0;
+        }
+        msg = c->slots[c->head];
+        c->head = (c->head + 1) % c->slotCap;
+        c->n--;
+        memcpy(out, msg, (size_t)c->elemsz);
+        if (c->n == 0 && c->evSet) { c->evSet = 0; (void)extc_eventfdDrain(c->efd); }
+        if (c->cap > 0) pthread_cond_signal(&c->notFull);
+        pthread_mutex_unlock(&c->mu);
+        free(msg);
+        return 1;
+    }
+}
+
+// 关闭：之后 send 返回 0、recv 把剩下的取完后返回 none；两个条件变量都要唤醒。
+@private
+fn chanClose(c: chan<u8>) -> void {
+    inline_c {
+        pthread_mutex_lock(&c->mu);
+        c->closed = 1;
+        pthread_cond_broadcast(&c->notEmpty);
+        pthread_cond_broadcast(&c->notFull);
+        pthread_mutex_unlock(&c->mu);
+    }
+}
+
+// 给 epoll 的 fd。程序用 `std::sys::net` 的 epoll 等它可读 ⇔ 队列非空。
+@private
+fn chanFd(c: chan<u8>) -> i64 {
+    inline_c {
+        return (int64_t)c->efd;
+    }
+}
+
+// 快照与格子的另一半 C。发布把切片按字节拷进格子自己的存储，读者拿到的句柄在最后一个
+// 主人放手之前一直有效；所有计数都是原子的，换指针在格子的互斥量里。
+
+@private
+fn snapOom() -> void {
+    inline_c {
+        EXTC_C_TRAP("out of memory in a snapshot");
+    }
+}
+
+@private
+fn snapFreeAll() -> void {
+    inline_c {
+        ExtcSnap *s;
+        pthread_mutex_lock(&extc_snapAllMu);
+        s = extc_snapAll;
+        extc_snapAll = NULL;
+        pthread_mutex_unlock(&extc_snapAllMu);
+        while (s) {
+            ExtcSnap *next = s->regNext;
+            free(s->data);
+            free(s);
+            s = next;
+        }
+    }
+}
+
+@private
+fn snapRegister(s: snapshot<u8>) -> void {
+    inline_c {
+        pthread_mutex_lock(&extc_snapAllMu);
+        if (!extc_snapAll) atexit(extc_snapFreeAll);
+        s->regPrev = NULL;
+        s->regNext = extc_snapAll;
+        if (extc_snapAll) extc_snapAll->regPrev = s;
+        extc_snapAll = s;
+        pthread_mutex_unlock(&extc_snapAllMu);
+    }
+}
+
+@private
+fn snapUnregister(s: snapshot<u8>) -> void {
+    inline_c {
+        pthread_mutex_lock(&extc_snapAllMu);
+        if (s->regPrev) s->regPrev->regNext = s->regNext;
+        else extc_snapAll = s->regNext;
+        if (s->regNext) s->regNext->regPrev = s->regPrev;
+        pthread_mutex_unlock(&extc_snapAllMu);
+    }
+}
+
+// 一个快照的存储是自己的：len 个元素、每个 esz 字节，清零过的句柄（引用计数从 1 起）。
+@private
+fn snapNew(esz: i64, len: i64) -> snapshot<u8> {
+    inline_c {
+        ExtcSnap *s = (ExtcSnap *)calloc(1, sizeof *s);
+        if (!s) extc_snapOom();
+        s->refs = 1;
+        s->len = len;
+        s->esz = esz;
+        if (len > 0 && esz > 0) {
+            s->data = malloc((size_t)(len * esz));
+            if (!s->data) { free(s); extc_snapOom(); }
+        }
+        extc_snapRegister(s);
+        return s;
+    }
+}
+
+@private
+fn snapRetain(s: snapshot<u8>) -> void {
+    inline_c {
+        if (s) (void)__atomic_add_fetch(&s->refs, 1, __ATOMIC_RELAXED);
+    }
+}
+
+// 最后一个主人放手时归还：摘出注册表、free 存储、free 句柄。
+@private
+fn snapRelease(s: snapshot<u8>) -> void {
+    inline_c {
+        if (!s) return;
+        if (__atomic_sub_fetch(&s->refs, 1, __ATOMIC_ACQ_REL) > 0) return;
+        extc_snapUnregister(s);
+        free(s->data);
+        free(s);
+    }
+}
+
+// 同一个视图的第二个主人：计数加一，把句柄交回去；调用方用完自己放手，和它克隆的那份一样。
+@private
+fn snapClone(s: snapshot<u8>) -> snapshot<u8> {
+    inline_c {
+        extc_snapRetain(s);
+        return s;
+    }
+}
+
+// 提前归还并清空句柄：块尾的自动归还会因此变成空操作，第二次归还也不可能 double free；
+// 读一个清空的句柄是下面的 trap，不是 use-after-free。
+@private
+fn snapReleaseEx(p: ref snapshot<u8>) -> void {
+    inline_c {
+        ExtcSnap *s;
+        if (!p) return;
+        s = *p;
+        *p = NULL;
+        extc_snapRelease(s);
+    }
+}
+
+@private
+fn snapLen(s: snapshot<u8>) -> i64 {
+    inline_c {
+        if (!s) EXTC_C_TRAP("read a snapshot that was released");
+        return s->len;
+    }
+}
+
+// 越界是 trap（文案里带下标与长度）；返回的是元素地址，强转成元素类型由发射器写。
+@private
+fn snapAt(s: snapshot<u8>, i: i64) -> ref u8 {
+    inline_c {
+        if (!s) EXTC_C_TRAP("read a snapshot that was released");
+        if (i < 0 || i >= s->len) {
+            char msg[128];
+            snprintf(msg, sizeof msg, "snapshot index %lld out of range (length %lld)",
+                     (long long)i, (long long)s->len);
+            EXTC_C_TRAP(msg);
+        }
+        return (uint8_t *)((char *)s->data + (size_t)(i * s->esz));
+    }
+}
+
+@private
+fn snapDrop(s: snapshot<u8>) -> void {
+    inline_c {
+        extc_snapRelease(s);
+    }
+}
+
+@private
+fn cellFreeAll() -> void {
+    inline_c {
+        int64_t i;
+        for (i = 0; i < extc_cellAllN; i++) {
+            ExtcCell *c = extc_cellAll[i];
+            pthread_mutex_destroy(&c->mu);
+            free(c);
+        }
+        free(extc_cellAll);
+        extc_cellAll = NULL;
+        extc_cellAllN = 0;
+        extc_cellAllCap = 0;
+    }
+}
+
+@private
+fn cellRegister(c: shared<u8>) -> void {
+    inline_c {
+        pthread_mutex_lock(&extc_cellAllMu);
+        if (extc_cellAllN == extc_cellAllCap) {
+            int64_t cap = extc_cellAllCap ? extc_cellAllCap * 2 : 8;
+            ExtcCell **grown = (ExtcCell **)realloc(extc_cellAll, (size_t)cap * sizeof *grown);
+            if (!grown) { pthread_mutex_unlock(&extc_cellAllMu); extc_snapOom(); }
+            extc_cellAll = grown;
+            extc_cellAllCap = cap;
+        }
+        if (extc_cellAllN == 0) atexit(extc_cellFreeAll);
+        extc_cellAll[extc_cellAllN++] = c;
+        pthread_mutex_unlock(&extc_cellAllMu);
+    }
+}
+
+// 一个格子从空快照开始：snapshot() 总是有值，不必先 publish。
+@private
+fn cellNew(esz: i64) -> shared<u8> {
+    inline_c {
+        ExtcCell *c = (ExtcCell *)calloc(1, sizeof *c);
+        if (!c) extc_snapOom();
+        pthread_mutex_init(&c->mu, NULL);
+        c->esz = esz;
+        c->cur = extc_snapNew(esz, 0);
+        c->gen = 0;
+        extc_cellRegister(c);
+        return c;
+    }
+}
+
+// 发布：先在新存储里拷好，再在锁内换指针，最后在锁外放掉旧快照（读者还在读它）。
+@private
+fn cellPublish(c: shared<u8>, src: ref u8, n: i64) -> void {
+    inline_c {
+        ExtcSnap *s = extc_snapNew(c->esz, n);
+        ExtcSnap *old;
+        if (n > 0) memcpy(s->data, src, (size_t)(n * c->esz));
+        pthread_mutex_lock(&c->mu);
+        old = c->cur;
+        c->cur = s;
+        c->gen = c->gen + 1;
+        pthread_mutex_unlock(&c->mu);
+        extc_snapRelease(old);
+    }
+}
+
+@private
+fn cellSnapshot(c: shared<u8>) -> snapshot<u8> {
+    inline_c {
+        ExtcSnap *s;
+        pthread_mutex_lock(&c->mu);
+        s = c->cur;
+        extc_snapRetain(s);
+        pthread_mutex_unlock(&c->mu);
+        return s;
+    }
+}
+
+@private
+fn cellGen(c: shared<u8>) -> i64 {
+    inline_c {
+        int64_t g;
+        pthread_mutex_lock(&c->mu);
+        g = c->gen;
+        pthread_mutex_unlock(&c->mu);
+        return g;
+    }
+}
+

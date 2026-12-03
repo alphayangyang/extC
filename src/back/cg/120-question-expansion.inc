@@ -1396,7 +1396,7 @@ static void genDropValue(CG *g, const char *path, Type *t, int depth) {
     if (!sd) return;
     if (isSnapHandleStruct(sd)) {
         g->needShared = true;
-        cgLine(g, "extc_snap_drop(%s);", path);
+        cgLine(g, "extc_snapDrop(%s);", path);
         return;
     }
     if (sd->dropHook) cgLine(g, "%s(&(%s));", cMethodName(g, b, sd->dropHook), path);

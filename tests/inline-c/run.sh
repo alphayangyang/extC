@@ -176,6 +176,21 @@ if "$EXTC" -fallow-c -w --no-line-map -o "$tmp/nobody.c" tests/inline-c/pos_body
 else
     bad "no chan -> 单线程程序被拖进了并发运行期"
 fi
+# snapshot 也是 string / vector 的方法名：裸词不能把并发运行期拖进来。
+if "$EXTC" -w --no-line-map -o "$tmp/stlsnap.c" examples/stl-string.extc 2>"$tmp/stlsnap.gen" \
+   && ! grep -q "extc_eventfdRaise" "$tmp/stlsnap.c" \
+   && ! grep -q "extc_cellPublish" "$tmp/stlsnap.c"; then
+    ok "string.snapshot() -> 方法名不触发运行期装入"
+else
+    bad "string.snapshot() -> 方法名把并发运行期拖进了单线程程序"
+fi
+# 用 shared 的程序要装运行期模块：发布那条路径的 C 体得在。
+if "$EXTC" -w --no-line-map -o "$tmp/cell.c" tests/threads/run_cell.extc 2>"$tmp/cell.gen" \
+   && grep -q "static inline void extc_cellPublish" "$tmp/cell.c"; then
+    ok "shared -> 生成 C 里带快照运行期的 C 体"
+else
+    bad "shared -> 生成 C 里没有快照运行期"
+fi
 
 echo
 echo "inline-c: 通过 $pass，失败 $fail"

@@ -1448,13 +1448,32 @@ bool ttIsViewType(Type *t) {
 }
 
 /**
+ * @brief Tell whether a type is one of the concurrency handles whose C name is a bare struct.
+ *
+ * A `chan<T>`, `shared<T>` and `snapshot<T>` value is one pointer whatever `T` is: the generator
+ * spells it `ExtcChan *`, `ExtcCell *` and `ExtcSnap *` and the struct comes from the runtime. That
+ * makes them the one aggregate a C body may name: the declaration goes out before the generated
+ * typedefs, and these three need no typedef of their own. The element type is not part of the C
+ * name, so the signature writes a placeholder (`chan<u8>`) it never reads.
+ *
+ * @param t  The type to inspect; a handle of any element type qualifies.
+ * @return   True for a channel, cell or snapshot handle.
+ */
+static bool cBodyHandleType(Type *t) {
+    if (!t || !t->sdef || !t->sdef->name) return false;
+    const char *n = t->sdef->name;
+    return strcmp(n, "chan") == 0 || strcmp(n, "shared") == 0 || strcmp(n, "snapshot") == 0;
+}
+
+/**
  * @brief Tell whether one type can be written in an `inline_c` body declaration.
  *
  * The body is C the compiler does not read, so its signature may only use words C itself has.
  * The fixed-width scalars are those words; `bool` is one too, because the preamble includes
  * `<stdbool.h>`. `ref T` is one `T *`. A view is allowed in a parameter, where the generator
- * writes the pair the C side expects. Nothing else: an aggregate by value would need its
- * generated typedef, and a C body declaration is read before those exist.
+ * writes the pair the C side expects. The concurrency handles are already one pointer in C, so they
+ * may be named directly. `void` says a body returns nothing. Nothing else: an aggregate by value
+ * would need its generated typedef, and a C body declaration is read before those exist.
  *
  * @param t        The parameter or return type to inspect.
  * @param isParam  True for a parameter, where a view is allowed.
@@ -1463,16 +1482,19 @@ bool ttIsViewType(Type *t) {
 bool ttCBodySigType(Type *t, bool isParam) {
     if (!t) return false;
     /* A reference is one pointer, and the declaration is read before the generated types exist,
-     * so only a pointer to a word C already has can be spelled there. */
+     * so only a pointer to a word C already has can be spelled there. A handle is such a word
+     * after one more `*`; the generator spells `ref snapshot<T>` as `ExtcSnap * *`. */
     if (t->kind == TY_REF) {
         Type *bi = t->inner ? ttBase(t->inner) : NULL;
-        return bi && bi->kind == TY_BUILTIN;
+        return bi && (bi->kind == TY_BUILTIN || cBodyHandleType(bi));
     }
     /* A view in a parameter is two words. Its element follows the same rule: a word C has. */
     if (isParam && ttIsViewType(t)) {
         Type *el = t->targs.len > 0 ? ttBase(*(Type **)vecAt(&t->targs, 0)) : NULL;
         return el && el->kind == TY_BUILTIN;
     }
+    if (t->kind == TY_VOID) return true;
+    if (cBodyHandleType(t)) return true;
     if (t->kind != TY_BUILTIN || !t->name) return false;
     static const char *const words[] = {"bool", "i8",  "i16", "i32", "i64", "u8",
                                         "u16",  "u32", "u64", "f32", "f64",  NULL};

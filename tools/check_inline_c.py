@@ -9,8 +9,9 @@
   1. 双向对账：`stdlib/**/*.extc` 里出现的每个 `inline_c`（正文或文件级前言）在
      `stdlib/inline-c.tsv` 里都有一行；清单里的每一行都对应一段真实存在的正文。
   2. 预算：每段正文不超过 200 行，全库合计不超过 1500 行。
-  3. 每段正文单独成一个翻译单元，过 `gcc` 与 `clang` 的 `-std=c11 -Wall -Wextra -Werror -fsyntax-only`。
-     翻译单元由该文件自己的前言块、`--dump-c-bodies` 给出的签名和正文拼成。
+  3. 同一个文件的全部正文合成一个翻译单元，过 `gcc` 与 `clang` 的 `-std=c11 -Wall -Wextra -Werror -fsyntax-only`。
+     翻译单元由该文件自己的前言块、`--dump-c-bodies` 给出的签名和正文拼成；同文件一次编译，因为正文
+     之间会互相调用（通道的发送路径要调扩容与「内存没了」两条）。
   4. 清单的每一行都写了理由与判据，判据指向仓库里真实存在的文件。
 
 用法：
@@ -31,7 +32,7 @@ import tempfile
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 MANIFEST = ROOT / "stdlib" / "inline-c.tsv"
 EXTC = ROOT / "build" / "extc"
-HEADER = re.compile(r"^##### body (.*):(\d+) (function|prologue) (\S+) (\d+) (\d+)$")
+HEADER_B = re.compile(rb"^##### body (.*):(\d+) (function|prologue) (\S+) (\d+) (\d+)$")
 MAX_BODY_LINES = 200
 MAX_TOTAL_LINES = 1500
 
@@ -51,32 +52,39 @@ class Record:
         return (self.path, self.kind, self.name)
 
 
-def parse_records(text):
-    """把 --dump-c-bodies 的输出读成记录列表，长度字段是唯一的边界。"""
+def parse_records(blob):
+    """把 --dump-c-bodies 的字节读成记录列表：长度字段是唯一的边界，而且按字节计。
+
+    dump 里的长度来自 C 的 strlen，是字节数；正文里会有中文注释（一个字符占三字节），
+    所以这里必须按字节切，切成字符串再切就会把下一条记录的头一起吞掉。
+    """
     out = []
     at = 0
-    while at < len(text):
-        nl = text.find("\n", at)
+    while at < len(blob):
+        nl = blob.find(b"\n", at)
         if nl < 0:
             break
-        m = HEADER.match(text[at:nl])
+        m = HEADER_B.match(blob[at:nl])
         if not m:
-            raise ValueError("bad record header: " + repr(text[at:nl]))
+            raise ValueError("bad record header: " + repr(blob[at:nl]))
         path, line, kind, name, siglen, bodylen = m.groups()
         at = nl + 1
-        sig = text[at:at + int(siglen)]
+        sig = blob[at:at + int(siglen)]
         at += int(siglen)
-        if text[at:at + 1] != "\n":
+        if blob[at:at + 1] != b"\n":
             raise ValueError("signature length does not end on a newline")
         at += 1
-        body = text[at:at + int(bodylen)]
+        body = blob[at:at + int(bodylen)]
         at += int(bodylen)
-        if text[at:at + 1] != "\n":
+        if blob[at:at + 1] != b"\n":
             raise ValueError("body length does not end on a newline")
         at += 1
-        if path.startswith(str(ROOT) + "/"):
-            path = path[len(str(ROOT)) + 1:]
-        out.append(Record(path, int(line), kind, name, sig, body))
+        record = Record(path.decode("utf-8", "replace"), int(line),
+                        kind.decode("ascii", "replace"),
+                        name.decode("utf-8", "replace"), sig, body)
+        if record.path.startswith(str(ROOT) + "/"):
+            record.path = record.path[len(str(ROOT)) + 1:]
+        out.append(record)
     return out
 
 
@@ -84,9 +92,9 @@ def dump(path):
     """对一份 extC 文件跑 --dump-c-bodies，返回记录列表；失败当异常。"""
     r = subprocess.run([str(EXTC), "--dump-c-bodies", str(path)],
                        cwd=str(ROOT), stdout=subprocess.PIPE,
-                       stderr=subprocess.PIPE, text=True)
+                       stderr=subprocess.PIPE)
     if r.returncode != 0:
-        raise RuntimeError(str(path) + ": " + r.stderr.strip().split("\n")[0])
+        raise RuntimeError(str(path) + ": " + r.stderr.decode("utf-8", "replace").strip().split("\n")[0])
     return parse_records(r.stdout)
 
 
@@ -116,23 +124,38 @@ def read_manifest(root):
     return rows
 
 
-def compile_body(record, prologues, compilers):
-    """把一段正文拼成翻译单元并交给每个 C 编译器；返回失败描述列表。"""
-    line = re.sub(r";\s*$", "", record.sig.rstrip())
-    tu = ["#include <stdint.h>", "#include <stdbool.h>", "#include <stddef.h>",
-          "#include <stdlib.h>",
-          "#define __extc_c_unused __attribute__((unused))",
-          '#define EXTC_C_TRAP(msg) do { (void)(msg); } while (0)']
-    tu.extend(prologues)
-    tu.append("__attribute__((unused))")
-    tu.append(line)
-    tu.append("{")
-    tu.append(record.body)
+def compile_file(path, recs, compilers):
+    """把一个文件里的全部 C 体拼成一个翻译单元，交给每个 C 编译器；返回失败描述列表。
+
+    正文之间会互相调用，所以整份文件只有一个翻译单元：先发所有前言块，再发所有签名当原型，
+    最后一段一段地放正文。分头编译会把兄弟函数判成隐式声明。
+    """
+    prologues = [r.body for r in recs if r.kind == "prologue"]
+    funcs = [r for r in recs if r.kind == "function"]
+    if not funcs:
+        return []
+    head = ["#include <stdint.h>", "#include <stdbool.h>", "#include <stddef.h>",
+            "#include <stdlib.h>",
+            "#define __extc_c_unused __attribute__((unused))",
+            "#define EXTC_C_TRAP(msg) do { (void)(msg); } while (0)"]
+    tu = head + [p.decode("utf-8", "replace") for p in prologues]
+    tu += [r.sig.decode("utf-8", "replace").rstrip() for r in funcs]
+    for r in funcs:
+        decl = re.sub(r";\s*$", "", r.sig.decode("utf-8", "replace").rstrip())
+        tu.append(decl)
+        tu.append("{")
+        tu.append(r.body.decode("utf-8", "replace"))
+        tu.append("}")
+    # 每段正文都要被点到一次：clang 会对没人调用的 static 函数报 -Wunused-function，
+    # 而「这个文件里的函数彼此调用」不是每段正文自己的问题。
+    tu.append("__extc_c_unused static void __extc_gate_touch(void) {")
+    for r in funcs:
+        tu.append("    (void)&extc_%s;" % r.name)
     tu.append("}")
     text = "\n".join(tu) + "\n"
     fails = []
     with tempfile.TemporaryDirectory() as td:
-        src = pathlib.Path(td) / "body.c"
+        src = pathlib.Path(td) / "bodies.c"
         src.write_text(text, encoding="utf-8")
         for cc in compilers:
             r = subprocess.run([cc, "-std=c11", "-Wall", "-Wextra", "-Werror",
@@ -140,8 +163,8 @@ def compile_body(record, prologues, compilers):
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             if r.returncode != 0:
                 first = [l for l in r.stderr.split("\n") if "error:" in l][:1]
-                fails.append("%s: %s (%s:%d %s)" % (cc, (first or [r.stderr.strip()])[0],
-                                                    record.path, record.line, record.name))
+                fails.append("%s: the C bodies do not compile with %s: %s"
+                             % (path, cc, (first or [r.stderr.strip()])[0]))
     return fails
 
 
@@ -186,14 +209,10 @@ def check(root, records=None, compilers=None):
     for rec in records:
         by_path.setdefault(rec.path, []).append(rec)
     for path, recs in sorted(by_path.items()):
-        prologues = [r.body for r in recs if r.kind == "prologue"]
-        for rec in recs:
-            if rec.kind != "function":
-                continue
-            fails.extend(compile_body(rec, prologues, compilers or []))
+        fails.extend(compile_file(path, recs, compilers or []))
     total = 0
     for rec in records:
-        n = rec.body.count("\n") + (0 if rec.body.endswith("\n") else 1)
+        n = rec.body.count(b"\n") + (0 if rec.body.endswith(b"\n") else 1)
         total += n
         if n > MAX_BODY_LINES:
             fails.append("%s:%d: body is %d lines (budget %d)"
@@ -216,16 +235,16 @@ def selftest():
         (root / "tests").mkdir()
         (root / "tests" / "ok.extc").write_text("", encoding="utf-8")
         good = Record("stdlib/a.extc", 3, "function", "leaf",
-                      "static inline int64_t extc_leaf(int64_t x);",
-                      "    return (int64_t)x + 1;")
+                      b"static inline int64_t extc_leaf(int64_t x);",
+                      b"    return (int64_t)x + 1;")
         (root / "stdlib" / "inline-c.tsv").write_text(
             "stdlib/a.extc\tfunction\tleaf\twhy\t" + str(root / "tests" / "ok.extc") + "\n",
             encoding="utf-8")
         modes = []
         modes.append(("clean", [good], []))
-        modes.append(("unlisted", [good, Record("stdlib/a.extc", 9, "function", "other", "static inline int64_t extc_other(int64_t x);", "return x;")], []))
+        modes.append(("unlisted", [good, Record("stdlib/a.extc", 9, "function", "other", b"static inline int64_t extc_other(int64_t x);", b"return x;")], []))
         modes.append(("empty-reason", [good], ["", ]))
-        modes.append(("werror", [Record("stdlib/a.extc", 3, "function", "leaf", "static inline int64_t extc_leaf(int64_t x);", "int64_t unused_local = 0; return (int64_t)x;")], []))
+        modes.append(("werror", [Record("stdlib/a.extc", 3, "function", "leaf", b"static inline int64_t extc_leaf(int64_t x);", b"int64_t unused_local = 0; return (int64_t)x;")], []))
         fails = []
         base_rows = (root / "stdlib" / "inline-c.tsv").read_text(encoding="utf-8")
         for name, recs, extra in modes:
@@ -261,7 +280,7 @@ def main():
         print("  FAIL " + f)
     if fails:
         return 1
-    print("ok  inline C: %d bodies, manifest agrees, every body compiles alone"
+    print("ok  inline C: %d bodies, manifest agrees, every file's bodies compile"
           % len(dump_all()))
     return 0
 

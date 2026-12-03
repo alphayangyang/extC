@@ -1746,13 +1746,10 @@ static void emitLateRuntime(CG *g, Buf *out, Module *m, Arena *arena) {
         threadEmitRuntime(arena, out, g->needCout ? 1 : 0, g->needRecProbe ? 1 : 0);
         bufPuts(out, bufCstr(&g->thrDefs));
     }
-    /* The channel runtime goes after the task one: a channel is a handle a task carries, so a
-     * unit with both wants `ExtcThread` spelled first. Same point in the order, same reason:
-     * every body is out, so `needChannels` is settled, and the text names only primitives. */
-    if (g->needChannels) channelEmitRuntime(out);
-    /* The snapshot runtime goes after the channel one for the same reason: both are handles a
-     * task carries, and every body is out by now, so `needShared` is settled. */
-    if (g->needShared) sharedEmitRuntime(out);
+    /* The channel and snapshot runtimes are C bodies now (`stdlib/std/sys/rt.extc`), emitted
+     * with the rest of the inline C section, so there is nothing to splice in here. The section
+     * is textually before this point, and the bodies are in the unit only when the loader pulled
+     * that module in, which the call sites enforce. */
     if (g->needPool && !g->poolDone) placesEmitRuntime(arena, out);
     if (g->needHttpFile) fileLayerEmitRuntime(arena, out);
     if (g->needDns) dnsEmitRuntime(arena, out);

@@ -5,7 +5,7 @@
 
 生成方式：`tools/manual_surface.py`；`check.sh` 保证本页与源码一致。
 
-公开面共 1006 个成员，其中内部 216 个：
+公开面共 1033 个成员，其中内部 243 个：
 
 ## prelude
 
@@ -235,8 +235,35 @@
 
 ## std::sys::rt
 
+- `-.cellFreeAll`（方法）
+- `-.cellGen`（方法）
+- `-.cellNew`（方法）
+- `-.cellPublish`（方法）
+- `-.cellRegister`（方法）
+- `-.cellSnapshot`（方法）
+- `-.chanClose`（方法）
+- `-.chanFd`（方法）
+- `-.chanFreeAll`（方法）
+- `-.chanGrow`（方法）
+- `-.chanNew`（方法）
+- `-.chanOom`（方法）
+- `-.chanRegister`（方法）
+- `-.chanSend`（方法）
+- `-.chanTake`（方法）
 - `-.eventfdDrain`（方法）
 - `-.eventfdRaise`（方法）
+- `-.snapAt`（方法）
+- `-.snapClone`（方法）
+- `-.snapDrop`（方法）
+- `-.snapFreeAll`（方法）
+- `-.snapLen`（方法）
+- `-.snapNew`（方法）
+- `-.snapOom`（方法）
+- `-.snapRegister`（方法）
+- `-.snapRelease`（方法）
+- `-.snapReleaseEx`（方法）
+- `-.snapRetain`（方法）
+- `-.snapUnregister`（方法）
 
 ## std::text::string
 

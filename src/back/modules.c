@@ -2086,21 +2086,46 @@ static const char *absDir(Arena *a, const char *dir) {
 }
 
 /**
- * @brief Does this token stream name a channel?
+ * @brief Are these two paths the same file, spelled differently?
+ *
+ * The entry file is named on the command line (`extc examples/x.extc`), while a module resolved by
+ * the loader comes from a search directory; both spellings reach the same file. Comparing the
+ * anchored normalized spellings is what tells "this unit **is** the module" from "this unit uses
+ * it".
+ *
+ * @param a  arena that owns the normalized spellings.
+ * @param x  first path, or NULL.
+ * @param y  second path, or NULL.
+ * @return   true when both name the same existing file.
+ */
+static bool sameFile(Arena *a, const char *x, const char *y) {
+    if (!x || !y) return false;
+    return strcmp(absDir(a, x), absDir(a, y)) == 0;
+}
+/**
+ * @brief Does this token stream name a channel or a snapshot?
  *
  * The concurrency runtime's leaf C lives in `std::sys::rt`, and its C bodies are emitted only when
  * that module is loaded. A single-threaded program must carry none of it, and a program that only
- * starts tasks (no channel) does not need the eventfd count either, so the word that decides the
- * load is exactly `chan`. It cannot be redeclared, so a match is a real use of the feature; a
- * string or a comment is not an identifier and cannot trigger it.
+ * starts tasks (no channel, no snapshot) needs none of it either, so the words that decide the load
+ * are the feature names: `chan`, `shared`, and `snapshot` directly before `<`. None of them can be
+ * redeclared, so a match is a real use of the feature; a string or a comment is not an identifier
+ * and cannot trigger it. `snapshot` alone is not enough: it is also a method name on strings and
+ * vectors (`fn snapshot(self: ref string)`), so only the type spelling triggers the load.
  *
  * @param toks  token stream of one unit, straight from the lexer.
- * @return      true when the unit mentions `chan`.
+ * @return      true when the unit names one of the runtime handles.
  */
+
 static bool usesRuntimeVocabulary(Vec *toks) {
     for (size_t i = 0; i < toks->len; i++) {
         const Token *t = (const Token *)vecAt(toks, i);
-        if (t->kind == TK_IDENT && strcmp(t->text, "chan") == 0) return true;
+        if (t->kind != TK_IDENT) continue;
+        if (strcmp(t->text, "chan") == 0 || strcmp(t->text, "shared") == 0) return true;
+        if (strcmp(t->text, "snapshot") == 0 && i + 1 < toks->len) {
+            const Token *n = (const Token *)vecAt(toks, i + 1);
+            if (n->kind == TK_PUNCT && strcmp(n->text, "<") == 0) return true;
+        }
     }
     return false;
 }
@@ -2508,7 +2533,12 @@ bool loadModules(Arena *a, Module *out, Module *rootm, Ctx *rootCtx,
     /* The concurrency runtime: leaf functions whose C bodies the channel runtime calls. It is a
      * module like any other, so the checker and the inline-C gate see the C; it is loaded only when
      * a channel is in the unit, so nothing else grows a byte. */
-    if (L.needRt) loadUnit(&L, "std::sys::rt", rootPath, 1);
+    if (L.needRt) {
+        /* Compiling the runtime module itself is the one case where the load would be a second copy:
+         * the entry file is already the unit, so the bodies would be defined twice. */
+        char *rtFile = resolveModFile(&L, "std::sys::rt", rootPath);
+        if (rtFile && !sameFile(a, rtFile, rootPath)) loadUnit(&L, "std::sys::rt", rootPath, 1);
+    }
     if (dbgOn("EXTC_DBG_MOD")) fprintf(stderr, "[mod] load done: errors=%d units=%zu order=%zu\n",
                                          L.errors, L.units.len, L.order.len);
     if (L.errors) return false;

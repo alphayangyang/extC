@@ -216,6 +216,8 @@ typedef struct {
                                     * a nursery; saved and restored around a nested nursery */
     bool           needThreads;    /* the unit starts a task: emit the thread runtime */
     bool           needChannels;   /* the unit names a `chan<T>`: emit the channel runtime */
+    bool           sawChanRuntime; /* a `chanSend` C body was emitted: the runtime module is in */
+    bool           sawCellRuntime; /* a `cellPublish` C body was emitted: the runtime module is in */
     bool           needShared;     /* the unit names a `shared<T>`/`snapshot<T>`: emit the snapshot runtime */
     /* Coroutine frames and step functions go here and are appended **last**, after the passes that
      * rewrite the unit by byte offset (same reason as `vtDefs` below): those passes match names, and

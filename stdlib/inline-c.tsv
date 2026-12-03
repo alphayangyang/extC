@@ -6,3 +6,30 @@ stdlib/std/tui.extc	function	ioctlRaw	the ioctl call itself: variadic in C, fixe
 stdlib/std/sys/rt.extc	prologue	-	the eventfd pair is declared only in sys/eventfd.h; unistd.h would declare read/write with void *, which clashes with std::sys::io s own uint8_t * declarations in one translation unit	tests/threads/run_chan_wakeup.extc
 stdlib/std/sys/rt.extc	function	eventfdRaise	the raise itself: one eventfd_write, called with the channel mutex held so the count and evSet cannot interleave	tests/threads/run_chan_wakeup.extc
 stdlib/std/sys/rt.extc	function	eventfdDrain	the drain itself: read until the counter is zero, so the fd is silent exactly when the queue is empty	tests/threads/run_chan_wakeup.extc
+stdlib/std/sys/rt.extc	function	chanOom	a channel cannot hand out an element array, so allocation failure has nowhere to return an error to; it traps	tests/threads/run_chan_basic.extc
+stdlib/std/sys/rt.extc	function	chanFreeAll	the registry of live channels: freed only when no task is left, so a blocked waiter never loses its channel	tests/threads/run_chan_basic.extc
+stdlib/std/sys/rt.extc	function	chanRegister	records a channel so the process can free it; the registry is a C data structure with no extC counterpart	tests/threads/run_chan_basic.extc
+stdlib/std/sys/rt.extc	function	chanNew	creating a channel means two pthread objects and a slot array in one allocation; the language has no pthread type	tests/threads/run_chan_basic.extc
+stdlib/std/sys/rt.extc	function	chanGrow	growing the slot array moves pointers the extC side must never see; it is the C side of the queue	tests/threads/run_chan_fd.extc
+stdlib/std/sys/rt.extc	function	chanSend	the waiting-and-enqueue path: cond_wait, malloc and the eventfd raise all have to happen under the same lock	tests/threads/run_chan_basic.extc
+stdlib/std/sys/rt.extc	function	chanTake	the dequeue path: it lowers the eventfd count only when it empties the queue, again under the same lock	tests/threads/run_chan_basic.extc
+stdlib/std/sys/rt.extc	function	chanClose	closing wakes both condition variables; a channel is a C struct, not a value extC can inspect	tests/threads/run_chan_basic.extc
+stdlib/std/sys/rt.extc	function	chanFd	the read end for poll and epoll; the descriptor lives inside the C struct	tests/threads/run_chan_wakeup.extc
+stdlib/std/sys/rt.extc	function	snapOom	a snapshot cannot be handed out with a partial element array; allocation failure traps	tests/threads/run_snap_auto.extc
+stdlib/std/sys/rt.extc	function	snapFreeAll	the registry of live snapshots: frees whatever is left when the process exits	tests/threads/run_snap_auto.extc
+stdlib/std/sys/rt.extc	function	snapRegister	records a snapshot so the process can free it; there is no extC form of an intrusive list	tests/threads/run_snap_auto.extc
+stdlib/std/sys/rt.extc	function	snapUnregister	removes a snapshot from the registry just before it is freed	tests/threads/run_snap_clone.extc
+stdlib/std/sys/rt.extc	function	snapNew	a snapshot is a header plus an element array sized at run time; extC cannot lay that out	tests/threads/run_snap_temp.extc
+stdlib/std/sys/rt.extc	function	snapRetain	the reference count is atomic and has to be, because readers and the writer race on it	tests/threads/run_snap_clone.extc
+stdlib/std/sys/rt.extc	function	snapRelease	dropping the last reference frees the array and unregisters the snapshot	tests/threads/run_snap_auto.extc
+stdlib/std/sys/rt.extc	function	snapClone	cloning is one retain, so the same pointer comes back as a second owner	tests/threads/run_snap_clone.extc
+stdlib/std/sys/rt.extc	function	snapReleaseEx	releasing through a pointer slot clears it before the decrement, so a second release is a no-op	tests/threads/run_snap_release_twice.extc
+stdlib/std/sys/rt.extc	function	snapLen	the length lives in the C header next to the array	tests/threads/run_cell_tasks.extc
+stdlib/std/sys/rt.extc	function	snapAt	indexing into an immutable snapshot needs a bounds trap, and the message has to carry both index and length	tests/threads/run_cell_tasks.extc
+stdlib/std/sys/rt.extc	function	snapDrop	block-scope drop of a snapshot handle: release, then clear the slot	tests/threads/run_snap_auto.extc
+stdlib/std/sys/rt.extc	function	cellFreeAll	the registry of live cells: a cell owns its current snapshot, so it is freed last	tests/threads/run_cell.extc
+stdlib/std/sys/rt.extc	function	cellRegister	records a cell so the process can free it; the registry is C data	tests/threads/run_cell.extc
+stdlib/std/sys/rt.extc	function	cellNew	a cell is a mutex plus a snapshot pointer; pthread types are not visible to extC	tests/threads/run_cell.extc
+stdlib/std/sys/rt.extc	function	cellPublish	publishing copies the elements under the lock and swaps the pointer, then drops the old snapshot	tests/threads/run_cell_swap.extc
+stdlib/std/sys/rt.extc	function	cellSnapshot	taking a snapshot is one retain under the same lock, so a reader sees a complete array	tests/threads/run_cell_tasks.extc
+stdlib/std/sys/rt.extc	function	cellGen	the generation counter is bumped in the same critical section as the pointer swap	tests/threads/run_cell.extc

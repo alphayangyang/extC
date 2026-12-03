@@ -136,6 +136,17 @@ static void emitCBodySection(CG *g, Buf *out, Module *m) {
         if ((*(FuncDef **)vecAt(&m->funcs, i))->cBody) { any = true; break; }
     }
     if (!any && m->cprologues.len == 0) return;
+    /* The runtime C bodies are in the unit only when the loader pulled `std::sys::rt` in. The
+     * call sites (`exChanCall`, `exCellCall`) refuse to emit a call when the matching flag is off:
+     * a module that failed to load would otherwise show up as a wall of C errors naming runtime
+     * functions, which reads like a mistake in the program. */
+    for (size_t i = 0; i < m->funcs.len; i++) {
+        FuncDef *f = *(FuncDef **)vecAt(&m->funcs, i);
+        const char *bn = f->cBody ? cBodyBaseName(f) : NULL;
+        if (!bn) continue;
+        if (strcmp(bn, "chanSend") == 0) g->sawChanRuntime = true;
+        if (strcmp(bn, "cellPublish") == 0) g->sawCellRuntime = true;
+    }
     bufPuts(out, "\n/* ---------------------------------------------------------------- inline C */\n");
     /* A body is part of the unit but not of any function: the attribute and the trap macro are
      * spelled here rather than taken from the primitive block, whose membership the pruning pass
