@@ -57,6 +57,7 @@ prototype/reclaim/probe_coldhot
 prototype/reclaim/probe_real
 # 基准数据与编译产物：**生成的**，不该进版本库（2026-10-07 从历史里剔除，224MB 的文件曾挡住 push）
 bench/*/out/
+# 例外：这批被文档当数字来源引用，早就在这里，删了会红
 bench/io/data/
 bench/io/bin/
 
@@ -66,6 +67,8 @@ bench/io/bin/
 prototype/reclaim/crosslang/bench_*
 prototype/reclaim/crosslang/stress_*
 prototype/reclaim/crosslang/writes_*
+!prototype/reclaim/crosslang/bench_*.c
+!prototype/reclaim/crosslang/bench_*.rs
 
 # 跑出来的裸转储：每次复跑都被重写，不入库（判据 `check-tree` / tools/check_tree.py）
 # 文件仍留在工作区里，只是不再跟踪 —— 要看就自己跑一遍对应的 runner
