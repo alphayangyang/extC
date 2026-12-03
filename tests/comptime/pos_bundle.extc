@@ -1,0 +1,23 @@
+// 判据 12：--bundle 产出的目录能整体搬走、只需一个 C 编译器就能构建。
+// 这张表 280 KB，超过单条 C 初始化式的阈值，于是成为侧文件（*.ct.s + *.bin）。
+@comptime fn table(n: i64) -> [70000]i32 {
+    var a: [70000]i32
+    var i: i64 = 0
+    while i < 70000 {
+        a[i] = i32((i * 13 + n) % 1000)
+        i = i + 1
+    }
+    return a
+}
+
+fn main() -> i32 {
+    let t: [70000]i32 = table(3)
+    var sum: i64 = 0
+    var i: i64 = 0
+    while i < 70000 {
+        sum = sum + i64(t[i])
+        i = i + 1
+    }
+    println(t[0], " ", t[34999], " ", t[69999], " ", sum)
+    return 0
+}

@@ -2,7 +2,7 @@
 
 本页由编译器自身的 `--help` 生成（`tools/gen_flags.py`），因此与实现同步：`check.sh` 在本页与 `extc --help` 不一致时会失败。
 
-开关共 34 个：`--build` · `--ccflag` · `--cflags` · `--check-c` · `--check-only` · `--comptime-allow` · `--comptime-cache` · `--diagnostics-json` · `--dump-effects` · `--dump-tokens` · `--help` · `--libs` · `--no-comptime-cache` · `--no-fuse` · `--no-line-map` · `--pkg-config` · `--run` · `--source-stdin` · `--symbols-json` · `--version` · `-I` · `-L` · `-O0` · `-O2` · `-O3` · `-V` · `-Wno-narrow-arith` · `-fsyntax-only` · `-h` · `-l` · `-m` · `-march` · `-o` · `-w`
+开关共 35 个：`--build` · `--bundle` · `--ccflag` · `--cflags` · `--check-c` · `--check-only` · `--comptime-allow` · `--comptime-cache` · `--diagnostics-json` · `--dump-effects` · `--dump-tokens` · `--help` · `--libs` · `--no-comptime-cache` · `--no-fuse` · `--no-line-map` · `--pkg-config` · `--run` · `--source-stdin` · `--symbols-json` · `--version` · `-I` · `-L` · `-O0` · `-O2` · `-O3` · `-V` · `-Wno-narrow-arith` · `-fsyntax-only` · `-h` · `-l` · `-m` · `-march` · `-o` · `-w`
 
 ```text
 extC compiler 0.0.2-alpha
@@ -25,9 +25,13 @@ options:
                    and passes arguments after `--` to the program)
                    (uses $CC, default `cc`; creates ./build/ in the CWD)
   --build          same, but stop before running: the binary is `-o <file>` if
-                   (`extc build` is the same mode, with entry discovery)
                    given, otherwise build/<name> (this is what a package's build
                    step wants: link flags from <module>.link, no execution)
+                   (`extc build` is the same mode, with entry discovery)
+  --bundle <dir>   write the generated C to <dir>/prog.c plus a Makefile, then
+                   stop; build-time values too large for an initializer become
+                   side files next to it, so the directory moves and needs only
+                   a C compiler to build (`make` in the directory works)
   --check-c        syntax-check the generated C with `$CC -fsyntax-only`
   --comptime-cache=off|clear|DIR
                    off: evaluate every build-time call again instead of reusing

@@ -24,6 +24,8 @@
 #   ⑪ 库模块里的 extern!：标准库之外的 extern 是黑盒，每次构建都警告并不进缓存。
 #   ⑫ 缓存的管理开关：清空报告回收量、关掉不写缓存、换目录、坏文件不读进内存、
 #      超出预算按最近使用淘汰（命中算使用）。
+#   ⑬ 发布形态：--bundle 写出的目录能整体搬走、换一个 C 编译器也能构建，运行结果与
+#      --run 逐字节相同；小值不进侧文件；与 --run/--build/-o 组合当场拒绝。
 set -u
 cd "$(dirname "$0")/../.."
 EXTC=${EXTC:-./build/extc}
@@ -780,10 +782,98 @@ cache_management_checks() {
     fi
 }
 
+# ---- ⑬ 发布形态：--bundle 写出一个可搬走、只需要 C 编译器的目录 ----
+bundle_checks() {
+    local dir="$tmp/bundle"
+    mkdir -p "$dir"
+    local xabs=$EXTC
+    case $xabs in /*) ;; *) xabs=$(pwd)/$xabs ;; esac
+
+    # 参照：同一个程序用 --run 跑出来的 stdout，bundle 出来必须一样
+    local ref
+    if ! ref=$(EXTC_RUN_DIR="$dir/refbuild" "$xabs" --run tests/comptime/pos_bundle.extc 2>"$dir/ref.log" ); then
+        bad "bundle -> 参照构建失败：$(head -1 "$dir/ref.log")"
+        return
+    fi
+
+    # 大值（280 KB）进侧文件；目录里没有指向构建机的绝对路径
+    if "$xabs" --bundle "$dir/b1" tests/comptime/pos_bundle.extc >"$dir/b1.log" 2>&1; then
+        local blobs
+        blobs=$(ls "$dir/b1"/*.ct0.bin 2>/dev/null | wc -l)
+        if [ "$blobs" = 1 ] && [ "$(stat -c %s "$dir/b1"/*.ct0.bin)" = 280000 ]            && [ -f "$dir/b1/prog.c" ] && [ -f "$dir/b1/Makefile" ]; then
+            ok "bundle -> 大值成为侧文件（*.ct.s + *.bin），目录里有 prog.c 与 Makefile"
+        else
+            bad "bundle -> 目录形状不对（侧文件 $blobs 个）"
+        fi
+        if grep -qF -- "$dir" "$dir/b1/Makefile" || grep -qF -- "$dir" "$dir/b1/prog.c"; then
+            bad "bundle -> 目录里写了构建机的绝对路径"
+        else
+            ok "bundle -> 目录里没有绝对路径"
+        fi
+    else
+        bad "bundle -> 构建失败：$(head -1 "$dir/b1.log")"
+        return
+    fi
+
+    # 原地一条 make 就能构建，输出与参照相同
+    if ( cd "$dir/b1" && make >"$dir/make1.log" 2>&1 && [ "$(./prog)" = "$ref" ] ); then
+        ok "bundle -> 目录内一条 make 构建，输出与 --run 相同"
+    else
+        bad "bundle -> make 构建失败或输出不同：$(head -2 "$dir/make1.log" 2>/dev/null | tr '
+' ' ')"
+    fi
+
+    # 整体搬走后仍然能构建；换一个 C 编译器也一样
+    local cc2=clang
+    command -v clang >/dev/null 2>&1 || cc2=$CC
+    if mv "$dir/b1" "$dir/moved" && ( cd "$dir/moved" && make clean >/dev/null 2>&1; make CC=$cc2 >"$dir/make2.log" 2>&1 && [ "$(./prog)" = "$ref" ] ); then
+        ok "bundle -> 搬走目录、换 $cc2 构建，输出仍然相同"
+    else
+        bad "bundle -> 搬走或换编译器后构建失败：$(head -2 "$dir/make2.log" 2>/dev/null | tr '
+' ' ')"
+    fi
+
+    # 小值不进侧文件：目录里只有 prog.c 与 Makefile（外加溯源清单）
+    if "$xabs" --bundle "$dir/small" tests/comptime/pos_basic.extc >"$dir/small.log" 2>&1        && ( cd "$dir/small" && make >"$dir/makes.log" 2>&1 && [ "$(./prog)" = 42 ] ); then
+        if [ ! -e "$dir/small"/*.ct0.bin ] && [ -f "$dir/small/prog.c" ]; then
+            ok "bundle -> 小值不进侧文件，构建后输出 42"
+        else
+            bad "bundle -> 小值也写了侧文件"
+        fi
+    else
+        bad "bundle -> 小值 bundle 失败：$(head -2 "$dir/small.log" 2>/dev/null | tr '
+' ' ')"
+    fi
+
+    # 与别的输出形态组合必须当场拒绝，缺值也要说清楚
+    if "$xabs" --bundle "$dir/x" --build tests/comptime/pos_basic.extc >"$dir/c1.log" 2>&1; then
+        bad "bundle -> 与 --build 组合却成功了"
+    elif grep -qF -- 'cannot be combined with' "$dir/c1.log"; then
+        ok "bundle -> 与 --build 组合被拒绝"
+    else
+        bad "bundle -> 组合拒绝的文案不对：$(head -1 "$dir/c1.log")"
+    fi
+    if "$xabs" --bundle "$dir/x" -o "$dir/x.c" tests/comptime/pos_basic.extc >"$dir/c2.log" 2>&1; then
+        bad "bundle -> 与 -o 组合却成功了"
+    elif grep -qF -- 'cannot be combined with' "$dir/c2.log"; then
+        ok "bundle -> 与 -o 组合被拒绝"
+    else
+        bad "bundle -> 组合拒绝的文案不对：$(head -1 "$dir/c2.log")"
+    fi
+    if "$xabs" --bundle >"$dir/c3.log" 2>&1; then
+        bad "bundle -> 缺目录却成功了"
+    elif grep -qF -- 'needs a directory' "$dir/c3.log"; then
+        ok "bundle -> 缺目录报错"
+    else
+        bad "bundle -> 缺目录的文案不对：$(head -1 "$dir/c3.log")"
+    fi
+}
+
 criteria_checks
 cache_integrity_checks
 extern_checks
 cache_management_checks
+bundle_checks
 
 echo
 echo "$pass 通过 / $fail 失败"
