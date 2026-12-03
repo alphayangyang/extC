@@ -255,6 +255,13 @@ typedef struct {
         int  effState;
         bool effComplete;
         bool effUnknown;
+        /* Work state of the `@inline` recursion test (see `funcReachesItself`): "this
+         * walk has entered me". The walk marks every function it pops, so it enters each reachable
+         * function once instead of once per path -- walking paths on a shared subgraph is what
+         * makes such a walk exponential. The mark is cleared before the walk returns, so the slot
+         * looks untouched afterwards and no residue survives into another request or another
+         * module. */
+        bool inlSeen;
         /* At an `ST_ASSIGN` site, how the "write into a reference slot" is classified (`SR_*`;
          * the definition and the criteria live in `noteAcyclicStore` in check_stmt.c). 0 = not a
          * reference-slot store, or not recorded yet. */

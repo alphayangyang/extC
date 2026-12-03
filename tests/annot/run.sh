@@ -171,5 +171,94 @@ for f in tests/annot/no_*.extc; do
     if echo "$out" | grep -qF -- "$want"; then ok "$n  ->  $(echo "$out" | head -1 | sed 's/^[^ ]*: //' | cut -c1-58)"
     else bad "$n （报错了，但不是期望的那条：想要「$want」）"; echo "$out" | head -2 | sed 's/^/        /'; fi
 done
+echo "== F13：@inline 的调用图判定要线性、要精确 =="
+# 判据四条：
+#   ① 无环的深链必须编过（旧实现按"跳数 > 64"猜有环，80 层链被假拒）；
+#   ② 分叉图必须**线性**判定（旧实现按路径展开，40 层宽 2 的格点是指数，实测 30 层 2.3 s / 34 层 35.6 s）；
+#   ③ 判定要看"自己是否在环上"，不是"某个后代是否递归"：@inline 一个调用真递归函数的普通函数是合法的。
+#   ④ 同上，隔一层：调用链本身不回到自己就必须接受，无论链尾那个函数递归得多深。
+# 图由 python 现生成（层数就是判据的一部分，手抄的 80 层文件改层数时容易漏改一半）。
+F13=$TMPA/f13
+mkdir -p "$F13"
+python3 - "$F13" <<'PY'
+import sys
+
+d = sys.argv[1]
+
+def emit(name, text):
+    with open('%s/%s.extc' % (d, name), 'w', encoding='utf-8') as f:
+        f.write(text)
+
+# ① 80 层单链，无环，@inline 在链头
+n = 80
+body = ['@inline fn q0(n: i64) -> i64 { return q1(n) + 1 }']
+for i in range(1, n):
+    body.append('fn q%d(n: i64) -> i64 { return q%d(n) + 1 }' % (i, i + 1))
+body.append('fn q%d(n: i64) -> i64 { return n }' % n)
+body.append('fn main() { println(q0(7)) }')
+emit('deep_chain', '\n'.join(body) + '\n')
+
+# ② 宽 2、40 层：每个函数调下一层的两个 ⇒ 旧实现走 2^40 条路径
+lvl = 40
+body = ['@inline fn a0(n: i64) -> i64 { return a1(n) + b1(n) }',
+        'fn b0(n: i64) -> i64 { return a1(n) + b1(n) }']
+for i in range(1, lvl):
+    call = 'a%d(n) + b%d(n)' % (i + 1, i + 1)
+    body.append('fn a%d(n: i64) -> i64 { return %s }' % (i, call))
+    body.append('fn b%d(n: i64) -> i64 { return %s }' % (i, call))
+body.append('fn a%d(n: i64) -> i64 { return n }' % lvl)
+body.append('fn b%d(n: i64) -> i64 { return n }' % lvl)
+body.append('fn main() { println(a0(1)) }')
+emit('lattice', '\n'.join(body) + '\n')
+
+# ③ 80 层真环：必须拒（旧实现也拒，但拒的理由是跳数，不是环）
+body = ['@inline fn d0(n: i64) -> i64 { return d1(n) + 1 }']
+for i in range(1, n):
+    body.append('fn d%d(n: i64) -> i64 { return d%d(n) + 1 }' % (i, i + 1))
+body.append('fn d%d(n: i64) -> i64 { return d0(n) + 1 }' % n)
+body.append('fn main() { println(d0(3)) }')
+emit('deep_cycle', '\n'.join(body) + '\n')
+
+# ④ @inline 一个（隔一层）调用真递归函数的普通函数：它自己不在环上，必须编过。
+#   隔一层是关键：判定问的是"调用链能否回到自己"，不是"可达集合里有没有递归后代"。
+emit('callee_rec', '\n'.join([
+    '@inline fn top(n: i64) -> i64 { return mid(n) + 1 }',
+    'fn mid(n: i64) -> i64 { return rec(n) + 1 }',
+    'fn rec(n: i64) -> i64 { if n <= 0 { return 0 } return rec(n - 1) + 2 }',
+    'fn main() { println(top(3)) }',
+]) + '\n')
+PY
+
+if out=$(timeout 60 "$EXTC" -w --run "$F13/deep_chain.extc" 2>&1) && [ "$out" = "87" ]; then
+    ok "F13 ① 80 层无环链 + @inline 链头  ->  $out"
+else
+    bad "F13 ① 80 层无环链被拒或算错（旧实现按 64 跳猜环）: $(printf '%s' "$out" | head -1)"
+fi
+
+t0=$(date +%s%N)
+if timeout 20 "$EXTC" -w --no-line-map -o "$F13/lattice.c" "$F13/lattice.extc" 2>"$F13/lattice.err"; then
+    ms=$(( ($(date +%s%N) - t0) / 1000000 ))
+    if [ "$ms" -lt 5000 ]; then ok "F13 ② 40 层分叉图线性判定  ->  ${ms} ms"
+    else bad "F13 ② 40 层分叉图编过了但太慢（${ms} ms，判据是 <5000）"; fi
+else
+    bad "F13 ② 40 层分叉图编不过或超时（旧实现指数展开）: $(head -1 "$F13/lattice.err")"
+fi
+
+if out=$("$EXTC" "$F13/deep_cycle.extc" -o /dev/null 2>&1); then
+    bad "F13 ③ 80 层真环应该被拒"
+elif printf '%s' "$out" | grep -qF 'cannot be honoured'; then
+    ok "F13 ③ 80 层真环仍然拒  ->  $(printf '%s' "$out" | head -1 | cut -c1-58)"
+else
+    bad "F13 ③ 80 层真环报错了，但不是期望的那条: $(printf '%s' "$out" | head -1)"
+fi
+
+if out=$(timeout 60 "$EXTC" -w --run "$F13/callee_rec.extc" 2>&1) && [ "$out" = "8" ] \
+   && "$EXTC" -w --no-line-map -o "$F13/callee_rec.c" "$F13/callee_rec.extc" \
+   && grep -q EXTC_INLINE "$F13/callee_rec.c"; then
+    ok "F13 ④ @inline 隔一层调真递归函数：合法且真的内联  ->  $out"
+else
+    bad "F13 ④ @inline 调用真递归函数被误拒（后代递归不是拒绝理由）: $(printf '%s' "$out" | head -1)"
+fi
+
 echo "通过 $pass，失败 $fail"
 [ $fail -eq 0 ]

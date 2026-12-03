@@ -472,6 +472,27 @@ bool anEffUnknown(const FuncDef *f);
  */
 void anSetEffUnknown(FuncDef *f, bool v);
 
+/**
+ * @brief Tell whether the `@inline` recursion test has already entered a function in this walk.
+ *
+ * The mark is **work state**: the test that refuses `@inline` on a recursive function marks every
+ * function it pops, which is how the walk stays linear in the reachable subgraph instead of
+ * exponential in the number of paths through it. It is cleared before the walk returns, so outside
+ * the test the value is false for every function. No other pass reads or writes it.
+ *
+ * @param f  The function definition.
+ * @return   true while the current walk has entered `f`.
+ */
+bool anInlSeen(const FuncDef *f);
+
+/**
+ * @brief Mark a function as entered by the `@inline` recursion test's walk.
+ *
+ * @param f  The function definition; NULL ignores this write.
+ * @param v  true while the walk runs; false when it clears its marks.
+ */
+void anSetInlSeen(FuncDef *f, bool v);
+
 /* ---- effect summary ----------------------------------------------------------------
  *
  * The masks after the transitive closure: one call to some function may store a parameter's

@@ -78,6 +78,7 @@
 #define AN_EFF_STATE             66
 #define AN_EFF_COMPLETE          67
 #define AN_EFF_UNKNOWN           68
+#define AN_INL_SEEN             106   /* marked while the `@inline` recursion test walks: see anInlSeen */
 /* Task/chan protocol methods (M1): numbers are per kind, so `task` and `chan` both start at 1. */
 #define PLAN_TASK_PROTO          69
 #define PLAN_CHAN_PROTO          70
@@ -899,6 +900,8 @@ ANF_GET(anFreshCount, int, an, freshCount, AN_FRESH_COUNT, 0)
 ANF_SET(anSetFreshCount, int, an, freshCount, AN_FRESH_COUNT)
 ANF_GET(anParamSymCount, int, an, nParamSyms, AN_N_PARAM_SYMS, 0)
 ANF_SET(anSetParamSymCount, int, an, nParamSyms, AN_N_PARAM_SYMS)
+ANF_GET(anInlSeen, bool, an, inlSeen, AN_INL_SEEN, false)
+ANF_SET(anSetInlSeen, bool, an, inlSeen, AN_INL_SEEN)
 /**
  * @brief Get the list of allocation sites recorded for a function.
  *

@@ -1066,27 +1066,47 @@ static int countOwSites(Stmt *s) {
 }
 
 /**
- * @brief Tell whether a function can reach itself through its callees.
+ * @brief Tell whether a function reaches itself through the call graph.
  *
- * A function that can re-enter itself needs one `@overwrite` slot per activation: with a shared slot
- * a nested call overwrites the storage of the activation that is still running. The conservative
- * direction is "yes": a callee recorded as NULL answers true too, at the cost of one more slot per
- * activation; the walk stops after 64 hops and answers true, so a cycle cannot overflow the stack.
+ * The question is exactly "is `f` on a cycle": the generated C asks the C compiler for
+ * `always_inline`, and a function that re-enters itself cannot honour that. A function that merely
+ * calls some *other* recursive function is not on a cycle and is not refused -- that callee is
+ * judged on its own annotation.
  *
- * @param c      Unused; the walk only reads the call graph recorded on `FuncDef`.
+ * The walk is iterative and enters each reachable function at most once per request: every function
+ * popped from the worklist is marked, so a second path to it stops there. That is what makes the
+ * cost linear in the reachable subgraph rather than exponential in the number of paths (walking
+ * paths visits a shared subgraph once per path). The marks are cleared before returning, so the
+ * result table is left as it was found -- the test can run more than once per process (the bundled
+ * prelude is checked first, then the program) and no request may see another's traces.
+ *
+ * A callee recorded as NULL cannot be ruled a non-edge, so it answers true -- the conservative
+ * direction, and the only case where the answer is a guess rather than a fact.
+ *
  * @param f      Function to test.
- * @param depth  Call-graph hops already taken, for the cycle guard.
- * @return       True when it can reach itself or the answer cannot be decided.
+ * @param work   Scratch worklist of `FuncDef *`.
+ * @param seen   Scratch list of the marked functions, emptied at the end of every walk.
+ * @return       True when a call chain leads from `f` back to `f`, or the answer cannot be decided.
  */
-static bool funcReachesItself(Checker *c, FuncDef *f, int depth) {
-    if (depth > 64) return true;                      /* guard against a cycle: assume re-entrant */
-    for (size_t i = 0; i < f->callees.len; i++) {
-        FuncDef *g = *(FuncDef **)vecAt(&f->callees, i);
-        if (!g) return true;
-        if (g == f) return true;
-        if (funcReachesItself(c, g, depth + 1)) return true;
+static bool funcReachesItself(FuncDef *f, Vec *work, Vec *seen) {
+    work->len = 0;
+    seen->len = 0;
+    bool found = false;
+    *(FuncDef **)vecPush(work) = f;
+    while (!found && work->len > 0) {
+        FuncDef *g = *(FuncDef **)vecAt(work, --work->len);
+        for (size_t i = 0; i < g->callees.len; i++) {
+            FuncDef *h = *(FuncDef **)vecAt(&g->callees, i);
+            if (!h || h == f) { found = true; break; }   /* cannot decide / a chain leads back */
+            if (anInlSeen(h)) continue;
+            anSetInlSeen(h, true);
+            *(FuncDef **)vecPush(seen) = h;
+            *(FuncDef **)vecPush(work) = h;
+        }
     }
-    return false;
+    for (size_t i = 0; i < seen->len; i++)
+        anSetInlSeen(*(FuncDef **)vecAt(seen, i), false);
+    return found;
 }
 
 /**
@@ -10042,18 +10062,21 @@ bool checkModule(Ctx *ctx, Arena *arena, TypeTable *tt, Module *m) {
     /* `@inline` is a requirement, not a hint, so a request that cannot be honoured has to
      * be refused here -- before code generation, and at the line the request was written on.
      *
-     * The generated C asks for inlining with `always_inline`; a function that reaches
-     * itself cannot be inlined, and the C compiler then fails with "inlining failed in call
-     * to 'always_inline'" pointing into the generated file, which is no place to explain
-     * anything. The call graph is complete by now: `collectEffects` has just filled in
-     * `callees` for every function and instance.
+     * The generated C asks for inlining with `always_inline`; a function on a call-graph cycle
+     * cannot be inlined, and the C compiler then fails with "inlining failed in call to
+     * 'always_inline'" pointing into the generated file, which is no place to explain anything.
+     * The call graph is complete by now: `collectEffects` has just filled in `callees` for every
+     * function and instance.
      *
-     * `funcReachesItself` already exists for the `@overwrite` cells and answers
-     * conservatively -- a NULL callee, or a walk deeper than 64, answers yes -- which is the
-     * direction wanted: refusing a request that might have worked costs a rewrite, while
-     * accepting one that does not costs a compile error the user cannot act on. */
+     * What is asked is "does a call chain lead from `f` back to `f`", once per annotated function
+     * over the shared graph. It is deliberately not "does `f` reach some recursive function": a
+     * function that calls a recursive function is itself perfectly inlinable, and the recursive
+     * callee is refused on its own annotation. Bounded depth is no substitute either -- a deep
+     * acyclic chain is legal, and guessing "cycle" from hop count refuses it. */
     {
         Vec inl; vecInit(&inl, arena, sizeof(FuncDef *));
+        Vec work; vecInit(&work, arena, sizeof(FuncDef *));
+        Vec seen; vecInit(&seen, arena, sizeof(FuncDef *));
         for (size_t i = 0; i < m->funcs.len; i++)
             *(FuncDef **)vecPush(&inl) = *(FuncDef **)vecAt(&m->funcs, i);
         for (size_t i = 0; i < m->structs.len; i++) {
@@ -10064,7 +10087,7 @@ bool checkModule(Ctx *ctx, Arena *arena, TypeTable *tt, Module *m) {
         for (size_t i = 0; i < inl.len; i++) {
             FuncDef *f = *(FuncDef **)vecAt(&inl, i);
             if (!f || !f->isInline || !f->body) continue;
-            if (!funcReachesItself(&c, f, 0)) continue;
+            if (!funcReachesItself(f, &work, &seen)) continue;
             ckError(&c, f->line,
                     "Inlining is a requirement here, not a hint: the generated C asks the C"
                     " compiler for it, and a function that calls itself cannot be inlined."
@@ -10462,7 +10485,7 @@ bool checkModule(Ctx *ctx, Arena *arena, TypeTable *tt, Module *m) {
              * created later, during codegen, and keeps the `false` it was born with. That is the
              * case the comment above is about (a no-parameter instance whose signature then carries
              * parameters instead of `void`), which is why the flag is still read in four places in
-             * `codegen.c` -- and why `funcReachesItself` is not called here any more: the decision
+             * `codegen.c` -- and why the recursion test is not called here at all: the decision
              * it was meant to feed is a constant for this pass's functions. */
             planSetOwLocal(f, true);
         }
