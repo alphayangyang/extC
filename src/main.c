@@ -445,14 +445,199 @@ static bool mkdirParents(const char *dir) {
     return true;
 }
 
+/** @brief The cache directory the command line named, or NULL when it did not. */
+static const char *ctCacheDirArg = NULL;
+
+/** @brief True when --comptime-cache=clear asked for the cache to be deleted. */
+static bool ctCacheClear = false;
+
 /**
  * @brief The directory build-time values are cached in.
  *
- * @return EXTC_COMPTIME_CACHE_DIR when set and non-empty, else the project-local default.
+ * The command line wins over the environment, and the environment wins over the
+ * project-local default, so one build can point at a shared cache without exporting
+ * anything.
+ *
+ * @return The cache directory; never empty.
  */
 static const char *ctCacheDir(void) {
+    if (ctCacheDirArg && *ctCacheDirArg) return ctCacheDirArg;
     const char *d = getenv("EXTC_COMPTIME_CACHE_DIR");
     return (d && *d) ? d : ".extc-cache/comptime";
+}
+
+/**
+ * @brief The total size the cache may reach, in bytes.
+ *
+ * EXTC_COMPTIME_CACHE_MAX is in MiB and may carry a fraction. Unset means 256 MiB; 0 turns
+ * eviction off, which is the explicit way to say the disk is not a concern.
+ *
+ * @return The byte budget, or 0 when entries are never evicted.
+ */
+static unsigned long long ctCacheMaxBytes(void) {
+    const char *s = getenv("EXTC_COMPTIME_CACHE_MAX");
+    if (!s || !*s) return 256ULL << 20;
+    char  *end = NULL;
+    double mib = strtod(s, &end);
+    if (end == s || mib < 0) return 256ULL << 20;
+    return (unsigned long long)(mib * 1048576.0);
+}
+
+/**
+ * @brief Whether a directory entry has the shape of a cache file.
+ *
+ * The cache owns <64 hex>.bin entries and the half-written <64 hex>.bin.tmp.XXXXXX names a
+ * crash can leave behind. Everything else belongs to whoever else shares the directory and
+ * is never touched.
+ *
+ * @param name Directory entry name.
+ * @return     True when the name is one of the cache's own.
+ */
+static bool ctCacheName(const char *name) {
+    size_t n = strlen(name);
+    if (n != 68 && n != 79) return false;
+    if (strncmp(name + 64, ".bin", 4) != 0) return false;
+    if (n == 79 && strncmp(name + 68, ".tmp.", 5) != 0) return false;
+    for (size_t i = 0; i < 64; i++) {
+        char ch = name[i];
+        if ((ch < '0' || ch > '9') && (ch < 'a' || ch > 'f')) return false;
+    }
+    return true;
+}
+
+/**
+ * @brief Mark one cache entry as used now.
+ *
+ * Eviction orders entries by last use, so a hit has to move that time forward or a hot entry
+ * looks older than the cold one written after it. A failure is ignored: the entry is still
+ * valid, it only becomes a candidate a little sooner.
+ *
+ * @param path Cache file that was just read.
+ */
+static void ctCacheTouch(const char *path) {
+    struct timespec ts[2];
+    ts[0].tv_sec = 0;
+    ts[0].tv_nsec = UTIME_NOW;
+    ts[1].tv_sec = 0;
+    ts[1].tv_nsec = UTIME_NOW;
+    (void)utimensat(AT_FDCWD, path, ts, 0);
+}
+
+/** @brief One cache file as eviction sees it: name, size, and last use. */
+typedef struct {
+    char               name[80];
+    unsigned long long size;
+    long long          used;
+} CtCacheEntry;
+
+/**
+ * @brief Order cache entries oldest first, by last use.
+ *
+ * @param a Left entry.
+ * @param b Right entry.
+ * @return  Negative, zero or positive as the left entry is older, ties with, or is newer.
+ */
+static int ctCacheEntryCmp(const void *a, const void *b) {
+    const CtCacheEntry *x = (const CtCacheEntry *)a;
+    const CtCacheEntry *y = (const CtCacheEntry *)b;
+    if (x->used != y->used) return x->used < y->used ? -1 : 1;
+    return strcmp(x->name, y->name);
+}
+
+/**
+ * @brief Bring the cache back under its byte budget by dropping the oldest entries.
+ *
+ * The entry just written is never a candidate: a build that cannot keep its own result would
+ * pay the evaluation cost again on the next one. A directory that cannot be read is left
+ * alone, because the cache is best effort and a failure here is not a build failure.
+ *
+ * @param dir  Cache directory.
+ * @param keep Base name of the entry that was just stored, or NULL.
+ */
+static void ctCachePrune(const char *dir, const char *keep) {
+    unsigned long long cap = ctCacheMaxBytes();
+    if (cap == 0) return;
+    DIR *d = opendir(dir);
+    if (!d) return;
+    CtCacheEntry      *v = NULL;
+    size_t             n = 0, room = 0;
+    unsigned long long total = 0;
+    struct dirent     *e;
+    while ((e = readdir(d)) != NULL) {
+        if (!ctCacheName(e->d_name)) continue;
+        char        path[4096];
+        struct stat st;
+        if (snprintf(path, sizeof path, "%s/%s", dir, e->d_name) >= (int)sizeof path) continue;
+        if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+        if (n == room) {
+            room = room ? room * 2 : 64;
+            CtCacheEntry *nv = (CtCacheEntry *)realloc(v, room * sizeof *nv);
+            if (!nv) break;
+            v = nv;
+        }
+        snprintf(v[n].name, sizeof v[n].name, "%.79s", e->d_name);   /* ctCacheName caps this */
+        v[n].size = (unsigned long long)st.st_size;
+        v[n].used = (long long)st.st_mtim.tv_sec * 1000000000LL + st.st_mtim.tv_nsec;
+        total += v[n].size;
+        n++;
+    }
+    closedir(d);
+    if (n == 0 || total <= cap) {
+        free(v);
+        return;
+    }
+    qsort(v, n, sizeof *v, ctCacheEntryCmp);
+    for (size_t i = 0; i < n && total > cap; i++) {
+        if (keep && strcmp(v[i].name, keep) == 0) continue;
+        char path[4096];
+        if (snprintf(path, sizeof path, "%s/%s", dir, v[i].name) >= (int)sizeof path) continue;
+        if (unlink(path) == 0) total -= v[i].size;
+    }
+    free(v);
+}
+
+/**
+ * @brief Delete the cache's own files and report how much went.
+ *
+ * A missing directory means an empty cache, not an error: the switch promises an empty cache,
+ * and it already is one. Files that are not cache-shaped are left alone, so pointing
+ * EXTC_COMPTIME_CACHE_DIR at a shared directory and clearing stays safe.
+ *
+ * @param dir Cache directory.
+ * @return    The number of files removed.
+ */
+static long ctCacheClearDir(const char *dir) {
+    DIR *d = opendir(dir);
+    if (!d) {
+        printf("extc: the build-time cache is empty\n");
+        return 0;
+    }
+    long               n = 0;
+    unsigned long long bytes = 0;
+    struct dirent     *e;
+    while ((e = readdir(d)) != NULL) {
+        if (!ctCacheName(e->d_name)) continue;
+        char        path[4096];
+        struct stat st;
+        if (snprintf(path, sizeof path, "%s/%s", dir, e->d_name) >= (int)sizeof path) continue;
+        if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+        if (unlink(path) == 0) {
+            n++;
+            bytes += (unsigned long long)st.st_size;
+        }
+    }
+    closedir(d);
+    if (n == 0) {
+        printf("extc: the build-time cache is empty\n");
+    } else {
+        char amount[32];
+        if (bytes < (1ULL << 20)) snprintf(amount, sizeof amount, "%.1f KiB", (double)bytes / 1024.0);
+        else snprintf(amount, sizeof amount, "%.1f MiB", (double)bytes / 1048576.0);
+        printf("extc: cleared %ld build-time cache %s (%s)\n", n,
+               n == 1 ? "entry" : "entries", amount);
+    }
+    (void)rmdir(dir);   /* only succeeds when nothing else lives there, which is the point */
+    return n;
 }
 
 /** One file a build-time evaluation read, with the digest that proves a cache entry still matches it. */
@@ -639,6 +824,13 @@ static bool ctWriteDepsFile(Arena *arena, const char *dir, const char *base, Vec
  */
 static unsigned char *ctCacheLoad(const char *path, size_t *vn, Arena *arena, Vec *deps) {
     vecInit(deps, arena, sizeof(CtDep *));
+    /* A foreign file in the cache directory can be arbitrarily large, and reading it whole
+     * before noticing that it is not ours would let a stray file set the build's memory
+     * footprint. The largest honest entry is one 64 MiB payload plus its dependency list. */
+    struct stat cst;
+    if (stat(path, &cst) != 0 || !S_ISREG(cst.st_mode) ||
+        (unsigned long long)cst.st_size > (unsigned long long)EXTC_CT_MAX_RESULT + (32ULL << 20))
+        return NULL;
     size_t         fn = 0;
     unsigned char *f = ctReadAll(path, &fn);
     if (!f) return NULL;
@@ -791,6 +983,11 @@ static void ctCacheStore(const char *dir, const char *path, const unsigned char 
     if (!ok) unlink(tmp);
     free(buf);
     free(tmp);
+    if (!ok) return;
+    /* The entry just written is exempt: dropping it here would make every build over the
+     * budget evaluate again, which is the cost the cache exists to avoid. */
+    const char *base = strrchr(path, '/');
+    ctCachePrune(dir, base ? base + 1 : path);
 }
 
 /**
@@ -1095,6 +1292,9 @@ static bool runComptimePass(Ctx *ctx, Arena *arena, TypeTable *tt, Module *m,
         }
     }
     bool        fromCache = vals != NULL;
+    /* A hit is a use even though it writes nothing: this is what keeps a hot entry from
+     * being evicted by a cold one written later. */
+    if (fromCache) ctCacheTouch(cachePath);
     char        tmpl[32];
     const char *cPath = NULL;
     const char *exePath = NULL;
@@ -1492,8 +1692,11 @@ static void usage(const char *argv0) {
         "                   given, otherwise build/<name> (this is what a package's build\n"
         "                   step wants: link flags from <module>.link, no execution)\n"
         "  --check-c        syntax-check the generated C with `$CC -fsyntax-only`\n"
-        "  --no-comptime-cache  evaluate every build-time call again instead of reusing the\n"
-        "                   value the last build stored\n"
+        "  --comptime-cache=off|clear|DIR\n"
+        "                   off: evaluate every build-time call again instead of reusing\n"
+        "                   the value the last build stored; clear: delete the cache and\n"
+        "                   exit; DIR: keep the cache under this directory\n"
+        "  --no-comptime-cache  same as --comptime-cache=off\n"
         "  --comptime-allow=WHAT\n"
         "                   let build-time code read WHAT (`time`, `env`); the result is\n"
         "                   then not cached, because the cache key cannot name it\n"
@@ -1553,6 +1756,11 @@ static void usage(const char *argv0) {
         "  EXTC_RC_SHARDS=N     reclamation's shard count, the pause knob -- **CHANGES THE OUTPUT**.\n"
         "                       Default 1 = one runtime region per logical one; N > 1 splits each\n"
         "                       logical region into N runtime regions that sweep one at a time\n"
+        "\n");
+
+    /* The build-time switches are their own table: one fprintf kept out of the table above, so
+     * that neither literal has to cross the 4095-character floor every C compiler must support. */
+    fprintf(stderr,
         "  EXTC_COMPTIME_TIMEOUT=S  build-time evaluation budget: CPU seconds, default 10. Raising it\n"
         "                       only matters for an honest `@comptime` that does real work\n"
         "  EXTC_COMPTIME_MEM=M  build-time evaluation budget: resident memory in MiB, default 1024.\n"
@@ -1560,6 +1768,9 @@ static void usage(const char *argv0) {
         "                       so the limit is on memory it actually touches\n"
         "  EXTC_COMPTIME_CACHE_DIR=DIR  where build-time values are cached; default\n"
         "                       .extc-cache/comptime under the working directory\n"
+        "  EXTC_COMPTIME_CACHE_MAX=M  total cache budget in MiB, default 256; 0 keeps every\n"
+        "                       entry. Going over it drops the least recently used entries\n"
+        "                       (a cache hit counts as a use)\n"
         "  EXTC_COMPTIME_OUT=F  internal: where the build-time evaluator writes its values. The compiler\n"
         "                       sets it for the child process; do not set it yourself\n"
         "  EXTC_COMPTIME_ALLOW=W  internal: the --comptime-allow list, exported to the evaluator so\n"
@@ -2006,7 +2217,24 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "--build") == 0) {
             doBuild = true;
         } else if (strcmp(argv[i], "--no-comptime-cache") == 0) {
+            /* Kept as the old spelling of --comptime-cache=off. */
             noComptimeCache = true;
+        } else if (strcmp(argv[i], "--comptime-cache") == 0) {
+            fprintf(stderr, "extc: --comptime-cache needs a value: off, clear, or a directory\n");
+            return 2;
+        } else if (strncmp(argv[i], "--comptime-cache=", 17) == 0) {
+            /* One option for the cache's whole life: off never reads or writes it, clear
+             * deletes it and exits, and any other value is where it lives. A directory
+             * literally named off or clear is the one spelling this steals; ./off is the
+             * way out. */
+            const char *v = argv[i] + 17;
+            if (strcmp(v, "off") == 0) noComptimeCache = true;
+            else if (strcmp(v, "clear") == 0) ctCacheClear = true;
+            else if (*v) ctCacheDirArg = v;
+            else {
+                fprintf(stderr, "extc: --comptime-cache= needs a value: off, clear, or a directory\n");
+                return 2;
+            }
         } else if (strncmp(argv[i], "--comptime-allow=", 17) == 0) {
             comptimeAllow = argv[i] + 17;
         } else if (strcmp(argv[i], "--no-fuse") == 0) {
@@ -2076,6 +2304,13 @@ int main(int argc, char **argv) {
             fprintf(stderr, "extc: only one input file is supported\n");
             return 2;
         }
+    }
+
+    /* The cache's maintenance switch answers before the source is looked for: clearing the
+     * cache does not need a program, and a missing entry file is not a reason to refuse. */
+    if (ctCacheClear) {
+        ctCacheClearDir(ctCacheDir());
+        return 0;
     }
 
     if (path && pathIsDir(path)) {

@@ -2,7 +2,7 @@
 
 本页由编译器自身的 `--help` 生成（`tools/gen_flags.py`），因此与实现同步：`check.sh` 在本页与 `extc --help` 不一致时会失败。
 
-开关共 33 个：`--build` · `--ccflag` · `--cflags` · `--check-c` · `--check-only` · `--comptime-allow` · `--diagnostics-json` · `--dump-effects` · `--dump-tokens` · `--help` · `--libs` · `--no-comptime-cache` · `--no-fuse` · `--no-line-map` · `--pkg-config` · `--run` · `--source-stdin` · `--symbols-json` · `--version` · `-I` · `-L` · `-O0` · `-O2` · `-O3` · `-V` · `-Wno-narrow-arith` · `-fsyntax-only` · `-h` · `-l` · `-m` · `-march` · `-o` · `-w`
+开关共 34 个：`--build` · `--ccflag` · `--cflags` · `--check-c` · `--check-only` · `--comptime-allow` · `--comptime-cache` · `--diagnostics-json` · `--dump-effects` · `--dump-tokens` · `--help` · `--libs` · `--no-comptime-cache` · `--no-fuse` · `--no-line-map` · `--pkg-config` · `--run` · `--source-stdin` · `--symbols-json` · `--version` · `-I` · `-L` · `-O0` · `-O2` · `-O3` · `-V` · `-Wno-narrow-arith` · `-fsyntax-only` · `-h` · `-l` · `-m` · `-march` · `-o` · `-w`
 
 ```text
 extC compiler 0.0.2-alpha
@@ -29,8 +29,11 @@ options:
                    given, otherwise build/<name> (this is what a package's build
                    step wants: link flags from <module>.link, no execution)
   --check-c        syntax-check the generated C with `$CC -fsyntax-only`
-  --no-comptime-cache  evaluate every build-time call again instead of reusing the
-                   value the last build stored
+  --comptime-cache=off|clear|DIR
+                   off: evaluate every build-time call again instead of reusing
+                   the value the last build stored; clear: delete the cache and
+                   exit; DIR: keep the cache under this directory
+  --no-comptime-cache  same as --comptime-cache=off
   --comptime-allow=WHAT
                    let build-time code read WHAT (`time`, `env`); the result is
                    then not cached, because the cache key cannot name it
@@ -78,6 +81,7 @@ debug switches -- diagnostics only, **except the marked below**:
   EXTC_RC_SHARDS=N     reclamation's shard count, the pause knob -- **CHANGES THE OUTPUT**.
                        Default 1 = one runtime region per logical one; N > 1 splits each
                        logical region into N runtime regions that sweep one at a time
+
   EXTC_COMPTIME_TIMEOUT=S  build-time evaluation budget: CPU seconds, default 10. Raising it
                        only matters for an honest `@comptime` that does real work
   EXTC_COMPTIME_MEM=M  build-time evaluation budget: resident memory in MiB, default 1024.
@@ -85,6 +89,9 @@ debug switches -- diagnostics only, **except the marked below**:
                        so the limit is on memory it actually touches
   EXTC_COMPTIME_CACHE_DIR=DIR  where build-time values are cached; default
                        .extc-cache/comptime under the working directory
+  EXTC_COMPTIME_CACHE_MAX=M  total cache budget in MiB, default 256; 0 keeps every
+                       entry. Going over it drops the least recently used entries
+                       (a cache hit counts as a use)
   EXTC_COMPTIME_OUT=F  internal: where the build-time evaluator writes its values. The compiler
                        sets it for the child process; do not set it yourself
   EXTC_COMPTIME_ALLOW=W  internal: the --comptime-allow list, exported to the evaluator so

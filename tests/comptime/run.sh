@@ -22,6 +22,8 @@
 #   ⑩ 缓存的键与完整性：相对路径读到哪个文件由工作目录决定，所以工作目录进键；
 #      缓存负载带摘要，翻一个字节就不再命中；
 #   ⑪ 库模块里的 extern!：标准库之外的 extern 是黑盒，每次构建都警告并不进缓存。
+#   ⑫ 缓存的管理开关：清空报告回收量、关掉不写缓存、换目录、坏文件不读进内存、
+#      超出预算按最近使用淘汰（命中算使用）。
 set -u
 cd "$(dirname "$0")/../.."
 EXTC=${EXTC:-./build/extc}
@@ -634,9 +636,154 @@ EOF
         bad "library-extern -> 两次结果是同一个值"
     fi
 }
+# ---- ⑫ 缓存的管理开关：清空、关掉、换目录、预算淘汰，都是缓存自己的事
+cache_management_checks() {
+    local dir="$tmp/cachemgmt"
+    mkdir -p "$dir"
+    cp tests/comptime/pos_basic.extc "$dir/p.extc"
+    local xabs=$EXTC
+    case $xabs in /*) ;; *) xabs=$(pwd)/$xabs ;; esac
+    local cdir=$dir/cache
+
+    # 清空：有内容时报告回收量、目录消失；再清空一次说它本来就是空的
+    if ( cd "$dir" && EXTC_COMPTIME_CACHE_DIR="$cdir" "$xabs" -w --no-line-map -o "$dir/p.c" p.extc >"$dir/p.log" 2>&1 ); then
+        local n out
+        n=$(ls "$cdir"/*.bin 2>/dev/null | wc -l)
+        out=$( cd "$dir" && EXTC_COMPTIME_CACHE_DIR="$cdir" "$xabs" --comptime-cache=clear 2>&1 )
+        if [ "$n" = 1 ] && printf '%s' "$out" | grep -q 'cleared 1 build-time cache entry' && [ ! -e "$cdir" ]; then
+            ok "cache-mgmt -> 清空报告回收量并删掉目录"
+        else
+            bad "cache-mgmt -> 清空输出不对（条目 $n）：$out"
+        fi
+        out=$( cd "$dir" && EXTC_COMPTIME_CACHE_DIR="$cdir" "$xabs" --comptime-cache=clear 2>&1 )
+        if printf '%s' "$out" | grep -q 'the build-time cache is empty'; then
+            ok "cache-mgmt -> 空缓存也说清楚了"
+        else
+            bad "cache-mgmt -> 空缓存输出不对：$out"
+        fi
+    else
+        bad "cache-mgmt -> 首次构建失败：$(head -1 "$dir/p.log")"
+        return
+    fi
+
+    # off 与旧拼写：都不建立缓存目录，生成的 C 与正常构建相同
+    rm -rf "$cdir"
+    if ( cd "$dir" && "$xabs" -w --no-line-map -o "$dir/off1.c" --comptime-cache=off p.extc >"$dir/off1.log" 2>&1 \
+         && "$xabs" -w --no-line-map -o "$dir/off2.c" --no-comptime-cache p.extc >"$dir/off2.log" 2>&1 \
+         && "$xabs" -w --no-line-map -o "$dir/on.c" p.extc >"$dir/on.log" 2>&1 ); then
+        if [ ! -e "$cdir" ] && cmp -s "$dir/off1.c" "$dir/on.c" && cmp -s "$dir/off2.c" "$dir/on.c"; then
+            ok "cache-mgmt -> off 与旧拼写都不写缓存，产物相同"
+        else
+            bad "cache-mgmt -> off 仍写了缓存或产物不同"
+        fi
+    else
+        bad "cache-mgmt -> off 构建失败：$(head -1 "$dir/off1.log" 2>/dev/null)"
+    fi
+
+    # 缺值必须当场拒绝，不能悄悄当成默认
+    if "$xabs" --comptime-cache >"$dir/e1.log" 2>&1; then
+        bad "cache-mgmt -> --comptime-cache 缺值却成功了"
+    elif grep -qF -- '--comptime-cache needs a value' "$dir/e1.log"; then
+        ok "cache-mgmt -> --comptime-cache 缺值报错"
+    else
+        bad "cache-mgmt -> 缺值文案不对：$(head -1 "$dir/e1.log")"
+    fi
+    if "$xabs" --comptime-cache= >"$dir/e2.log" 2>&1; then
+        bad "cache-mgmt -> --comptime-cache= 空值却成功了"
+    elif grep -qF -- '--comptime-cache= needs a value' "$dir/e2.log"; then
+        ok "cache-mgmt -> 空值报错"
+    else
+        bad "cache-mgmt -> 空值文案不对：$(head -1 "$dir/e2.log")"
+    fi
+
+    # 换目录：条目落在给的那个目录里，而不是默认目录
+    if ( cd "$dir" && "$xabs" -w --no-line-map -o "$dir/custom.c" --comptime-cache="$dir/custom" p.extc >"$dir/custom.log" 2>&1 ); then
+        local m
+        m=$(ls "$dir/custom"/*.bin 2>/dev/null | wc -l)
+        if [ "$m" = 1 ]; then
+            ok "cache-mgmt -> --comptime-cache=DIR 用了给定目录"
+        else
+            bad "cache-mgmt -> 给定目录里是 $m 个条目"
+        fi
+    else
+        bad "cache-mgmt -> 换目录构建失败：$(head -1 "$dir/custom.log")"
+    fi
+
+    # 预算淘汰：容量正好装两条，第三条进来时最近使用的那条留下
+    rm -rf "$cdir" "$dir/s"
+    mkdir -p "$dir/s"
+    cp tests/comptime/pos_basic.extc "$dir/s/p.extc"
+    local size nameA nameB left cap
+    if ( cd "$dir/s" && EXTC_COMPTIME_CACHE_DIR="$cdir" "$xabs" -w --no-line-map -o "$dir/s/a.c" p.extc >"$dir/s/a.log" 2>&1 ); then
+        size=$(stat -c %s "$cdir"/*.bin | head -1)
+        nameA=$(basename "$(ls "$cdir"/*.bin | head -1)")
+        # 预算按 MiB 表达：取刚好装下两条的值（末位小数点后留一点余量，截断后正好是 2 条）
+        cap=$(awk -v s="$size" 'BEGIN { printf "%.6f", (s * 2 + 0.5) / 1048576 }')
+        sleep 0.05
+        sed -i 's/double(21)/double(22)/' "$dir/s/p.extc"
+        if ( cd "$dir/s" && EXTC_COMPTIME_CACHE_DIR="$cdir" EXTC_COMPTIME_CACHE_MAX=$cap \
+                "$xabs" -w --no-line-map -o "$dir/s/b.c" p.extc >"$dir/s/b.log" 2>&1 ); then
+            nameB=$(ls "$cdir"/*.bin | grep -v "$nameA" | head -1)
+            nameB=$(basename "$nameB")
+            # 把源改回第一条，命中 A 并让它成为最近使用的那条
+            sed -i 's/double(22)/double(21)/' "$dir/s/p.extc"
+            ( cd "$dir/s" && EXTC_COMPTIME_CACHE_DIR="$cdir" EXTC_COMPTIME_CACHE_MAX=$cap \
+                "$xabs" -w --no-line-map -o "$dir/s/a2.c" p.extc >"$dir/s/a2.log" 2>&1 )
+            sleep 0.05
+            sed -i 's/double(21)/double(23)/' "$dir/s/p.extc"
+            ( cd "$dir/s" && EXTC_COMPTIME_CACHE_DIR="$cdir" EXTC_COMPTIME_CACHE_MAX=$cap \
+                "$xabs" -w --no-line-map -o "$dir/s/c.c" p.extc >"$dir/s/c.log" 2>&1 )
+            left=$(ls "$cdir"/*.bin 2>/dev/null | wc -l)
+            if [ "$left" = 2 ] && [ -e "$cdir/$nameA" ] && [ ! -e "$cdir/$nameB" ]; then
+                ok "cache-mgmt -> 超预算时淘汰最久未用的条目（命中算使用）"
+            else
+                bad "cache-mgmt -> 淘汰结果不对：剩 $left 条，A=$([ -e "$cdir/$nameA" ] && echo 在 || echo 丢)，B=$([ -e "$cdir/$nameB" ] && echo 在 || echo 丢)"
+            fi
+        else
+            bad "cache-mgmt -> 第二次构建失败：$(head -1 "$dir/s/b.log")"
+        fi
+    else
+        bad "cache-mgmt -> 预算测试的首次构建失败：$(head -1 "$dir/s/a.log")"
+    fi
+
+    # 坏文件不读进内存：条目后面接 100 MiB 垃圾，仍必须重新求值
+    rm -rf "$cdir" "$dir/h"
+    mkdir -p "$dir/h"
+    cp tests/comptime/pos_basic.extc "$dir/h/p.extc"
+    if ( cd "$dir/h" && EXTC_COMPTIME_CACHE_DIR="$cdir" "$xabs" -w --no-line-map -o "$dir/h/ok.c" p.extc >"$dir/h/ok.log" 2>&1 ); then
+        local big
+        big=$(ls "$cdir"/*.bin | head -1)
+        dd if=/dev/zero bs=1M count=100 status=none >> "$big"
+        if ( cd "$dir/h" && EXTC_COMPTIME_CACHE_DIR="$cdir" CC=/bin/false "$xabs" -w --no-line-map -o "$dir/h/big.c" p.extc >"$dir/h/big.log" 2>&1 ); then
+            bad "cache-mgmt -> 超大文件仍被当成命中"
+        else
+            ok "cache-mgmt -> 超出上限的条目不被读入内存（重新求值）"
+        fi
+        rm -rf "$cdir"
+    else
+        bad "cache-mgmt -> 坏文件测试的首次构建失败：$(head -1 "$dir/h/ok.log")"
+    fi
+
+    # 清空不动同目录里别人的文件
+    rm -rf "$dir/mixed"
+    mkdir -p "$dir/mixed"
+    if ( cd "$dir" && EXTC_COMPTIME_CACHE_DIR="$dir/mixed" "$xabs" -w --no-line-map -o "$dir/m.c" p.extc >"$dir/m.log" 2>&1 ); then
+        echo keep > "$dir/mixed/notes.txt"
+        ( cd "$dir" && EXTC_COMPTIME_CACHE_DIR="$dir/mixed" "$xabs" --comptime-cache=clear >"$dir/m2.log" 2>&1 )
+        if [ -f "$dir/mixed/notes.txt" ]; then
+            ok "cache-mgmt -> 清空不碰同目录里别人的文件"
+        else
+            bad "cache-mgmt -> 清空删掉了别人的文件"
+        fi
+    else
+        bad "cache-mgmt -> 混合目录的首次构建失败：$(head -1 "$dir/m.log")"
+    fi
+}
+
 criteria_checks
 cache_integrity_checks
 extern_checks
+cache_management_checks
 
 echo
 echo "$pass 通过 / $fail 失败"
