@@ -1,0 +1,40 @@
+// 运行期的叶子函数：生成 C 里那些原本以字符串形式存在的 C，写在标准库里，由检查器与闸门看得见。
+//
+// 这个模块不导出任何东西（成员全是 @private）。它由加载器按需装入：单元里出现并发词汇
+// (`spawn` / `nursery` / `chan` / `task`) 时才装，所以只用单线程的程序，生成 C 里一段都不多。
+//
+// 为什么用 `sys/eventfd.h` 而不是 `unistd.h`：程序 `use std::sys::io` 时会自己声明 `read`/`write`
+// 为 `uint8_t *` 版本，与 glibc 的 `void *` 版本同处一个翻译单元就编不过；`eventfd_read` /
+// `eventfd_write` 只声明在 `sys/eventfd.h` 里，而 `eventfd_t` 两边都是同一个 8 字节计数器。
+
+inline_c {
+    #include <sys/eventfd.h>
+}
+
+// 抬起 eventfd 的计数：这是 epoll 要的电平触发语义——队列非空时 fd 可读。
+// 调用点持有通道的互斥量（`evSet` 也在同一把锁内维护），所以这里不会与另一个生产者
+// 的抬起/落下交错——这种交错会把唤醒抹掉，让非空队列躺在静默的 fd 后面。
+// `fd < 0` 表示这个通道没有创建 fd（`chan::withCap` 之外的形状），直接返回。
+// 返回 i32 而不是 unit：C 体只收能写成 C 的类型，unit 的 C 拼写属于生成类型。
+@private
+fn eventfdRaise(fd: i32) -> i32 effects noeffects {
+    inline_c {
+        eventfd_t one = 1;
+        if (fd < 0) return 0;
+        (void)eventfd_write((int)fd, one);
+        return 1;
+    }
+}
+
+// 落下计数：把 fd 读到不可读为止。调用点是在队列被取空之后、锁内完成的，
+// 所以这里不会被另一个生产者插进新的计数。
+@private
+fn eventfdDrain(fd: i32) -> i32 effects noeffects {
+    inline_c {
+        eventfd_t v;
+        int n = 0;
+        if (fd < 0) return 0;
+        while (eventfd_read((int)fd, &v) == 0) n++;
+        return n;
+    }
+}

@@ -3,3 +3,6 @@
 # 闸门 tools/check_inline_c.py 与它双向对账：多一行、少一行、空理由都算红。
 stdlib/std/tui.extc	prologue	-	glibc declares ioctl variadic in sys/ioctl.h, and extC cannot declare a variadic function, so the header has to be included next to the call	tests/tui/frame.extc
 stdlib/std/tui.extc	function	ioctlRaw	the ioctl call itself: variadic in C, fixed arity (fd, request, opaque bytes) in extC; only the two requests the terminal layer needs	tests/tui/frame.extc
+stdlib/std/sys/rt.extc	prologue	-	the eventfd pair is declared only in sys/eventfd.h; unistd.h would declare read/write with void *, which clashes with std::sys::io s own uint8_t * declarations in one translation unit	tests/threads/run_chan_wakeup.extc
+stdlib/std/sys/rt.extc	function	eventfdRaise	the raise itself: one eventfd_write, called with the channel mutex held so the count and evSet cannot interleave	tests/threads/run_chan_wakeup.extc
+stdlib/std/sys/rt.extc	function	eventfdDrain	the drain itself: read until the counter is zero, so the fd is silent exactly when the queue is empty	tests/threads/run_chan_wakeup.extc

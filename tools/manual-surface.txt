@@ -871,6 +871,8 @@ std::sys::domain	-	single	fn	public
 std::sys::file	-	open	fn	public
 std::sys::file	-	openAt	fn	public
 std::sys::heap	-	extc_viewOf	fn	public
+std::sys::rt	-	eventfdDrain	fn	internal
+std::sys::rt	-	eventfdRaise	fn	internal
 std::text::string	-	classBytes	fn	internal
 std::text::string	-	decode	fn	public
 std::text::string	-	decodeUrl	fn	public

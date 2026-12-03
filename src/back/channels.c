@@ -16,12 +16,6 @@
 void channelEmitRuntime(Buf *out) {
     bufPuts(out, "/* ---- channels: `chan<T>` [thread] ---- */\n");
     bufPuts(out, "#include <pthread.h>\n");
-    /* `<sys/eventfd.h>` declares `eventfd_read`/`eventfd_write`, so the runtime needs no
-     * `<unistd.h>`. That matters: a program that `use`s `std::sys::io` declares `read` and
-     * `write` itself (with `uint8_t *`), and glibc's `unistd.h` declares them with `void *`;
-     * both declarations in one translation unit do not compile. eventfd_t is the same
-     * 8-byte counter either way. */
-    bufPuts(out, "#include <sys/eventfd.h>\n");
     bufPuts(out, "#include <errno.h>\n");
     bufPuts(out, "#include <string.h>\n");
     bufPuts(out, "\n");
@@ -54,18 +48,6 @@ void channelEmitRuntime(Buf *out) {
     bufPuts(out, " * empties the queue lowers it. Both the raise and the drain happen **while the mutex is\n");
     bufPuts(out, " * held**, so no sender can slip a new count in between the decision and the eventfd call --\n");
     bufPuts(out, " * that interleaving would erase a wakeup and strand a non-empty queue behind a silent fd. */\n");
-    bufPuts(out, "__attribute__((unused)) static void extc_chan_evAdd(ExtcChan *c) {\n");
-    bufPuts(out, "    eventfd_t one = 1;\n");
-    bufPuts(out, "    if (c->efd < 0) return;\n");
-    bufPuts(out, "    (void)eventfd_write(c->efd, one);\n");
-    bufPuts(out, "}\n");
-    bufPuts(out, "\n");
-    bufPuts(out, "__attribute__((unused)) static void extc_chan_evDrain(ExtcChan *c) {\n");
-    bufPuts(out, "    eventfd_t v;\n");
-    bufPuts(out, "    if (c->efd < 0) return;\n");
-    bufPuts(out, "    while (eventfd_read(c->efd, &v) == 0) { }\n");
-    bufPuts(out, "}\n");
-    bufPuts(out, "\n");
     bufPuts(out, "/* A channel handle has no owner the compiler can name: it is copied into tasks and has to\n");
     bufPuts(out, " * outlive every one of them. v1 therefore gives it process lifetime, and this registry hands\n");
     bufPuts(out, " * the memory back at exit, so the program still ends with nothing outstanding. The lock is\n");
@@ -150,7 +132,7 @@ void channelEmitRuntime(Buf *out) {
     bufPuts(out, "    if (c->n == c->slotCap) extc_chan_grow(c);\n");
     bufPuts(out, "    c->slots[(c->head + c->n) % c->slotCap] = msg;\n");
     bufPuts(out, "    c->n++;\n");
-    bufPuts(out, "    if (!c->evSet) { c->evSet = 1; extc_chan_evAdd(c); }\n");
+    bufPuts(out, "    if (!c->evSet) { c->evSet = 1; (void)extc_eventfdRaise(c->efd); }\n");
     bufPuts(out, "    pthread_cond_signal(&c->notEmpty);\n");
     bufPuts(out, "    pthread_mutex_unlock(&c->mu);\n");
     bufPuts(out, "    return 1;\n");
@@ -172,7 +154,7 @@ void channelEmitRuntime(Buf *out) {
     bufPuts(out, "    c->head = (c->head + 1) % c->slotCap;\n");
     bufPuts(out, "    c->n--;\n");
     bufPuts(out, "    memcpy(out, msg, (size_t)c->elemsz);\n");
-    bufPuts(out, "    if (c->n == 0 && c->evSet) { c->evSet = 0; extc_chan_evDrain(c); }\n");
+    bufPuts(out, "    if (c->n == 0 && c->evSet) { c->evSet = 0; (void)extc_eventfdDrain(c->efd); }\n");
     bufPuts(out, "    if (c->cap > 0) pthread_cond_signal(&c->notFull);\n");
     bufPuts(out, "    pthread_mutex_unlock(&c->mu);\n");
     bufPuts(out, "    free(msg);\n");

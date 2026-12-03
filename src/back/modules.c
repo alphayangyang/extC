@@ -223,6 +223,7 @@ typedef struct {
     const char *rootDir;    /* project root, the directory of the entry file; every
                              * `use a::b` is resolved relative to it */
     const char *stdDir;     /* standard library directory holding `std/io.extc` */
+    bool        needRt;     /* some unit mentions a channel, so `std::sys::rt` is loaded too */
     int         errors;     /* number of errors reported; non-zero means the load failed */
 } Loader;
 
@@ -2085,6 +2086,26 @@ static const char *absDir(Arena *a, const char *dir) {
 }
 
 /**
+ * @brief Does this token stream name a channel?
+ *
+ * The concurrency runtime's leaf C lives in `std::sys::rt`, and its C bodies are emitted only when
+ * that module is loaded. A single-threaded program must carry none of it, and a program that only
+ * starts tasks (no channel) does not need the eventfd count either, so the word that decides the
+ * load is exactly `chan`. It cannot be redeclared, so a match is a real use of the feature; a
+ * string or a comment is not an identifier and cannot trigger it.
+ *
+ * @param toks  token stream of one unit, straight from the lexer.
+ * @return      true when the unit mentions `chan`.
+ */
+static bool usesRuntimeVocabulary(Vec *toks) {
+    for (size_t i = 0; i < toks->len; i++) {
+        const Token *t = (const Token *)vecAt(toks, i);
+        if (t->kind == TK_IDENT && strcmp(t->text, "chan") == 0) return true;
+    }
+    return false;
+}
+
+/**
  * @brief Load a module and everything it imports, or return the unit already loaded.
  *
  * The unit is registered before its source is parsed, and its state says "loading". A `use`
@@ -2157,6 +2178,7 @@ static ModUnit *loadUnit(Loader *L, const char *modPath, const char *importerFil
     Vec toks;
     vecInit(&toks, L->a, sizeof(Token));
     lexAll(u->ctx, &toks);
+    if (!L->needRt && usesRuntimeVocabulary(&toks)) L->needRt = true;
     if (!u->ctx->hasError) parseModule(u->ctx, L->a, &toks, &u->mod);
     /* `module a::b` declares what the module is **called**: identity (diagnostics, bare-name
      * visibility) uses that name, and generated C names use its flat form with `::` replaced
@@ -2455,6 +2477,20 @@ bool loadModules(Arena *a, Module *out, Module *rootm, Ctx *rootCtx,
         u->file = dep ? dep->file : NULL;
         u->unit = dep;
     }
+    /* The entry file is parsed by the driver, so it never goes through `loadUnit`; scan its tokens
+     * here for the same word. Diagnostics from this second lexical pass are thrown away -- the file
+     * has already been reported on, and a lexical error would have stopped the build before this
+     * point. */
+    if (!L.needRt) {
+        Ctx scratch = *rootCtx;
+        Vec rootToks;
+        vecInit(&rootToks, a, sizeof(Token));
+        scratch.diagCount = 0;
+        scratch.hasError = false;
+        scratch.diagOverflow = false;
+        lexAll(&scratch, &rootToks);
+        if (usesRuntimeVocabulary(&rootToks)) L.needRt = true;
+    }
     /* The root file's short-name clashes are checked the same way. */
     for (size_t i = 0; i < rootm->uses.len; i++) {
         UseDecl *x = *(UseDecl **)vecAt(&rootm->uses, i);
@@ -2469,6 +2505,10 @@ bool loadModules(Arena *a, Module *out, Module *rootm, Ctx *rootCtx,
             }
         }
     }
+    /* The concurrency runtime: leaf functions whose C bodies the channel runtime calls. It is a
+     * module like any other, so the checker and the inline-C gate see the C; it is loaded only when
+     * a channel is in the unit, so nothing else grows a byte. */
+    if (L.needRt) loadUnit(&L, "std::sys::rt", rootPath, 1);
     if (dbgOn("EXTC_DBG_MOD")) fprintf(stderr, "[mod] load done: errors=%d units=%zu order=%zu\n",
                                          L.errors, L.units.len, L.order.len);
     if (L.errors) return false;

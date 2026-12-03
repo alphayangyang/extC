@@ -1,0 +1,11 @@
+/* 一个最小的通道程序：它测的是**发射**，通道语义由 tests/threads 负责。生成 C 里必须有
+   `std::sys::rt` 的 C 体 —— 加载器看见了这个 `chan`，才装入那个模块。 */
+fn main() -> i32 {
+    var c: chan<i64> = chan<i64>::withCap(1)
+    c.send(7)
+    match c.recv() {
+        some(v) => println(v)
+        none => println(0)
+    }
+    return 0
+}

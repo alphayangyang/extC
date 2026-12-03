@@ -108,6 +108,7 @@ run_out pos_body "42"
 run_out pos_prologue "42 5"
 run_out pos_chain "19"
 run_out pos_slice "10 101"
+run_out pos_chan "7"
 run_trap pos_trap "tests/inline-c/pos_trap.extc:4: trap: pick: negative index"
 strict_c pos_prologue
 strict_c pos_chain
@@ -152,6 +153,29 @@ else
     bad "copied -> 复制后失败：$(head -1 "$tmp/dup.err")"
 fi
 
+
+echo "== ⑥ 并发运行期模块按需装入：有 chan 才发 eventfd 的 C 体"
+if "$EXTC" -w --no-line-map -o "$tmp/chan.c" tests/inline-c/pos_chan.extc 2>"$tmp/chan.gen"; then
+    if grep -q "static inline int32_t extc_eventfdRaise" "$tmp/chan.c" \
+       && grep -q "extc_eventfdRaise(c->efd)" "$tmp/chan.c"; then
+        ok "chan -> 生成 C 里带运行期的 eventfd 辅助函数"
+    else
+        bad "chan -> 生成 C 里没有 eventfd 辅助函数"
+    fi
+    if "$CC" -std=c11 -Wall -Wextra -Werror -fwrapv -O2 -pthread -o "$tmp/chan" "$tmp/chan.c" 2>"$tmp/chan.cerr"; then
+        ok "chan -> 带 C 体的生成 C 在 -Werror 下编过"
+    else
+        bad "chan -> 带 C 体的生成 C 编不过：$(grep -m1 error "$tmp/chan.cerr")"
+    fi
+else
+    bad "chan -> 生成 C 失败：$(head -1 "$tmp/chan.gen")"
+fi
+if "$EXTC" -fallow-c -w --no-line-map -o "$tmp/nobody.c" tests/inline-c/pos_body.extc 2>/dev/null \
+   && ! grep -q "extc_eventfd" "$tmp/nobody.c"; then
+    ok "no chan -> 单线程程序的生成 C 里没有并发运行期"
+else
+    bad "no chan -> 单线程程序被拖进了并发运行期"
+fi
 
 echo
 echo "inline-c: 通过 $pass，失败 $fail"

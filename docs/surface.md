@@ -5,7 +5,7 @@
 
 生成方式：`tools/manual_surface.py`；`check.sh` 保证本页与源码一致。
 
-公开面共 1004 个成员，其中内部 214 个：
+公开面共 1006 个成员，其中内部 216 个：
 
 ## prelude
 
@@ -232,6 +232,11 @@
 - `child.sawEof`（字段）
 - `child.takeLine`（方法）
 - `child.takeWhole`（方法）
+
+## std::sys::rt
+
+- `-.eventfdDrain`（方法）
+- `-.eventfdRaise`（方法）
 
 ## std::text::string
 
