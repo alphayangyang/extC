@@ -77,7 +77,7 @@ make install PREFIX="$HOME/.local"     # installs extc, the runtime headers and 
 ## Release checklist
 
 1. Bump [`VERSION`](VERSION) in one commit; `make` rebuilds `build/extc` without warnings.
-2. `make -j"$(nproc)" && ./tests/run.sh` — expect `通过 380，失败 0`.
+2. `make -j"$(nproc)" && ./tests/run.sh` — expect `失败 0`（用例数会随语料增长，看末尾那行）.
 3. `./check.sh nightly` — all non-benchmark gates green, including the documentation gates for
    this repository. (CI runs only the slim `ci` tier; a release must also judge the gates whose
    lines are calibrated on a lab machine — `nightly` adds the whole-suite assert run,

@@ -1,6 +1,6 @@
 # tests —— 判据
 
-80 多个套件、1,400 多个 `.extc` 文件。**不要一个一个跑**：统一入口是仓库根上的 `./check.sh`，它调 `tools/check.py`，把每个套件按档位编排（预算与准入规则见 [GATE-BUDGET.md](../GATE-BUDGET.md)）。
+一百多个套件目录、1,500 多个 `.extc` 文件（九成左右的目录带 `run.sh`）。**不要一个一个跑**：统一入口是仓库根上的 `./check.sh`，它调 `tools/check.py`，把每个套件按档位编排（预算与准入规则见 [GATE-BUDGET.md](../GATE-BUDGET.md)）。
 
 ```sh
 ./check.sh smoke     # 改完代码第一件事：高信号集，约 20 秒
@@ -29,13 +29,14 @@ CI（[`.github/workflows/ci.yml`](../.github/workflows/ci.yml)）只跑 `ci` 一
 | 产物质量 | [`cgen/`](cgen/)（`-Wall -Wextra -Werror` 编生成 C） [`frozen/`](frozen/)（AST 冻结） |
 | 安全 | [`asan/`](asan/) [`hostile/`](hostile/) [`attacks/`](attacks/) [`escape-fuzz/`](escape-fuzz/) |
 
-其余目录是专项与历史套件，同样接在 `tools/check.py` 里、同样参与 `nobench`。
+其余目录是专项与历史套件：接了线的那部分同样参与 `nobench`；少数手工探针目录不接线，见下一节。
 
 ## 一个套件的形状
 
-每个 `tests/<name>/run.sh` 自己负责编译、运行、比对，约定是：
+每个套件的入口脚本自己负责编译、运行、比对，约定是：
 
-- 有 `run.sh` 就跑；没注册进 `tools/check.py` 的套件不会被任何档位跑到 —— 加套件时**必须**注册。
+- 注册进 `tools/check.py` 的条目才会被档位跑到 —— 加套件时**必须**注册。多数入口是 `run.sh`，回收与安全的主门禁是 `gate-*.sh` / `run-*.sh`。
+- 没注册的目录（`tests/gc-p0/`、`tests/gc-torture/`、`tests/reclaim-rootstack/`、`tests/reclaim-unified/`、`tests/gomoku/`、`tests/http/`、`tests/tui/` 等）不会因为自己的 `run.sh` 被跑到。有的仍会被语料类闸门扫到（ASan 语料、发射身份），有的是纯手工复核 —— 用 `grep -l "tests/<目录>" tools/*.py` 看它归谁管。
 - 常用助手：`one`（跑一个正例、比单行 stdout）、`neg`（期望编译失败并匹配报文）、`dump_fail`（失败时打印产物便于定位）、`withrc`（要求生成 C 里真的有回收运行期符号）。
 - 负例放在套件的 `errors/` 子目录或 `*_neg.extc`，断言的是**编译错误文本**，不是"退出码非零"。
 - 涉及内存的套件再跑一遍 ASan/UBSan 变体；涉及回收的套件要断言生成 C 里有没有 `extc_rc_` 符号（否则"没跑回收"会被当成"回收很快"）。

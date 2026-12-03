@@ -48,6 +48,8 @@
 | 目录 | 量的是什么 | 需要的工具链 |
 |---|---|---|
 | [`list/`](list/) | 链表写法：两星指针 vs `prev` 跟踪、指针 hlist vs 索引 hlist（摘链与遍历），用于弱引用的句柄链 | `cc` |
+| [`buf/`](buf/) | `buf<T>` 对 `std::vector`：增长、短命缓冲、还页、24 B 结构体 | `cc` `g++` |
+| [`containers/`](containers/) | 容器存储基质四臂 A/B：池板块 / `buf<T>` 预留 / C++ / Rust | `cc` `g++` `rustc` |
 
 ## 跨语言横评（需要多套工具链）
 
@@ -64,6 +66,7 @@
 | [`httpd/`](httpd/) | 最小 HTTP/1.1 静态服务器的功能判据与数字 | `cc` |
 | [`llm-decode/`](llm-decode/) | extC 端到端跑 tiny LLM 的 decode | `cc`，外加 [`third_party/ggml`](../third_party/ggml/) |
 | [`fortran/`](fortran/) | extC / C / gfortran 三臂 2-D Jacobi | `cc` `gfortran` |
+| [`viper/`](viper/) | Viper 1.0.6 四个形状移植，与 extC 同纪律交错横比 | `viperbuild` |
 
 ## 规矩
 

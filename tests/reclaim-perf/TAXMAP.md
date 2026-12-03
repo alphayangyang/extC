@@ -228,7 +228,8 @@ while i < n {
 * 只测默认档与 `EXTC_RECLAIM=0`；**未测** `EXTC_RC_NOCOUNT=0`（计数档）、`EXTC_RC_SHARDS>1`、
   协程/`ext`/并行（`parTls`）形状的代价。
 * `bench/stress/stress.extc` 未进 probe（只出现在普查里）。
-* 12 个原型里 **5 个已接进 `gate-event-bounded`**（事件档内存界）；纯税族与悬崖在默认档下
+* 12 个原型里 **5 个曾接进 `gate-event-bounded`**（事件档内存界；该门禁已删除，见
+  [`tests/reclaim-acyclic/README.md`](../reclaim-acyclic/README.md)）；纯税族与悬崖在默认档下
   仍无红判据（见 §5.2 与 `../extc-docs/plans/TODO.md` 的缺陷条目）。
 * 不承诺"没有任何新风险"。
 
@@ -237,8 +238,9 @@ while i < n {
 ## 7. 事件档（原型 `ev` 那条路）：现在卡在哪、修了什么
 
 **口径**：事件档 = `EXTC_RC_SWEEPFREE=1`（计数开、清扫关）。判据脚本
-[`gate-event-bounded.py`](../reclaim-acyclic/gate-event-bounded.py)（电池项 `gate-event-bounded`，
-已知欠账在 `tools/gate-event-bounded-known-bad.txt`，棘轮只许缩）。
+原先的判据 `gate-event-bounded.py` 已随事件档一起删除（见
+[`tests/reclaim-acyclic/README.md`](../reclaim-acyclic/README.md)）；欠账清单
+`tools/gate-event-bounded-known-bad.txt` 留在仓库里作为历史记录。
 
 ### 7.1 自动档从不生效（粒度）
 

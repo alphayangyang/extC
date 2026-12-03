@@ -1,6 +1,6 @@
 # `tests/arena-soundness/` —— arena 健全性的**反例库**（2026-09-23）
 
-> 配套文档：[`ARENA-SOUNDNESS.md`](../../ARENA-SOUNDNESS.md)（形式化证伪 + 边界清单）
+> 配套文档：[`ARENA-SOUNDNESS.md`](../../../extc-docs/archive/topics/ARENA-SOUNDNESS.md)（形式化证伪 + 边界清单）
 > 运行：`./run.sh`（全部 21 条）或 `./run.sh C`（只跑 C 打头的）
 
 ## 这个目录的语义是**反的**

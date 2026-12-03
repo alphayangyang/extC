@@ -228,7 +228,7 @@ env GODEBUG=gctrace=1 taskset -c 6-9 /tmp/gopause/digraph_go 1000000 20261013
 - [Go 1.5 GC announcement](https://go.dev/blog/go15gc)（并发 GC 的原始设计说明；GC 指南“Additional resources”里推荐）
 - 本机源码：`runtime/extern.go:114-135`（`gctrace` 格式与三段含义）、`runtime/mgc.go:835/1084/1672/1750/259`、
   `runtime/mgcmark.go:499`、`runtime/mgcsweep.go:272/359`、`runtime/mgcpacer.go:17-30`、`runtime/proc.go:1452-1453`
-- 本仓库：[MARK-MODEL.md](../tests/reclaim-perf/MARK-MODEL.md)（§9/§10/§11/§13）、[CHAIN-BLOCKERS.md](../tests/reclaim-perf/CHAIN-BLOCKERS.md)、
+- 本仓库：[MARK-MODEL.md](../../tests/reclaim-perf/MARK-MODEL.md)（§9/§10/§11/§13）、[CHAIN-BLOCKERS.md](../../tests/reclaim-perf/CHAIN-BLOCKERS.md)、
   [DIGRAPH.md](DIGRAPH.md) §6.9/§6.10
 
 

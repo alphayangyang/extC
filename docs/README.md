@@ -3,7 +3,7 @@
 状态：当前口径 · 版本 0.0.1-alpha · 平台 Linux x86_64 / WSL2
 
 本目录**只放随代码一起变的东西**。活文档、设计、计划、开发历史与分析都在兄弟仓库
-[`../extc-docs/`](../extc-docs/)（独立项目），不在这里。第一次来，先看根 [README.md](../README.md)。
+[`../extc-docs/`](../../extc-docs/)（独立项目），不在这里。第一次来，先看根 [README.md](../README.md)。
 
 ## 这是什么
 
@@ -39,7 +39,7 @@ make -j"$(nproc)"                          # 只需要 cc，产出 build/extc
 | 系统与 C | `extern!` 声明 C 原语 · `@export` 反向给 C 调 · 动态加载 · 链接开关与 `--pkg-config` |
 | 标准库 | 控制台与文件 · 时间 · 终端 · JSON · Base64 · sha1/sha256/hmac · 套接字 · HTTP · WebSocket · 进程 · 线程 · 堆板 · 动态加载 · 事件循环 · 容器 |
 
-逐项现状以文档项目的 [reference/](../extc-docs/reference/) 为准。
+逐项现状以文档项目的 [reference/](../../extc-docs/reference/) 为准。
 
 ## 本目录的页
 
@@ -73,7 +73,7 @@ make -j"$(nproc)"                          # 只需要 cc，产出 build/extc
 跨仓库的文本引用（注释、脚本输出、bench 报告）统一写 `../extc-docs/…`，即相对编译器仓库根的兄弟目录路径；
 Markdown 链接按所在文件的实际深度重算。
 
-写作与维护规则见文档项目的 [STYLE.md](../extc-docs/STYLE.md)：活文档只写现状、不写历史；
+写作与维护规则见文档项目的 [STYLE.md](../../extc-docs/STYLE.md)：活文档只写现状、不写历史；
 引用符号不引用行号；示例必须能编过；历史进 `devlog/changelog/`。
 
 ## 改文档时

@@ -134,7 +134,7 @@ handle_does_not_rebind : 世代不变 ⇒ 句柄仍指向签发时那个对象
 
 ## 3.5 精度：可证的部分与可算的部分
 
-### 可证（[ExtCPrecision.lean](proofs/ExtCPrecision.lean)）
+### 可证（[ExtCPrecision.lean](ExtCPrecision.lean)）
 
 三条定理把"精度"钉死：
 
@@ -145,7 +145,7 @@ handle_does_not_rebind : 世代不变 ⇒ 句柄仍指向签发时那个对象
 | `any_sound_rule_le_maxSound` / `loss_is_forced` | 抽象点里混进不安全具体化 ⇒ **任何**健全规则都必须拒绝 | 损失不可能来自"规则写保守了"，**只能来自"抽象太粗"** |
 | `store_granular_loss` | 同一刀存储：后续覆盖 ⇒ 安全；后续释放 ⇒ 不安全 | 逐存储纪律**必然**误拒"坏指针先被覆盖"那一族 |
 
-### 可算（[precision.py](proofs/precision.py)，穷举）
+### 可算（[precision.py](precision.py)，穷举）
 
 | 量 | 数 |
 |---|---|
@@ -175,7 +175,7 @@ handle_does_not_rebind : 世代不变 ⇒ 句柄仍指向签发时那个对象
 **健全性的义务因此换了形状**：从"一只区域满足所有路径"变成
 "**每条路径各自满足 + 条件在分配点可重放（纯、同作用域、同值）**"。
 
-实测（[pathsensitivity.py](proofs/pathsensitivity.py)，47,304 个程序，检查会读到合流后的记账）：
+实测（[pathsensitivity.py](pathsensitivity.py)，47,304 个程序，检查会读到合流后的记账）：
 
 | 量 | 合流版 | 路径版 |
 |---|---|---|
@@ -203,7 +203,7 @@ handle_does_not_rebind : 世代不变 ⇒ 句柄仍指向签发时那个对象
 | `Best(P)` | ∃ 分配使**模型判据**放行（神谕分配）⇒ 与 Opt 的差 = **规则层距离** |
 | `Inferred(P)` | 模型用**自己的推断**（从最深处出发只往下调 = 约束系统的最大解）⇒ 与 Best 的差 = **推断层距离** |
 
-**实测**（[precision_gap.py](proofs/precision_gap.py)，1,234,250 个程序实例，含"栈局部区域定死 / `new` 可提升"的真实结构）：
+**实测**（[precision_gap.py](precision_gap.py)，1,234,250 个程序实例，含"栈局部区域定死 / `new` 可提升"的真实结构）：
 
 | 量 | 数 | 占上限 |
 |---|---|---|
@@ -214,7 +214,7 @@ handle_does_not_rebind : 世代不变 ⇒ 句柄仍指向签发时那个对象
 | **总距离** | 15,272 | **1.75%** |
 | **⇒ 相对上限的精度** | | **98.25%** |
 
-* **推断层恒为 0 是可证的**（[ExtCGap.lean](proofs/ExtCGap.lean)）：约束都是 `x ≤ y` 形状
+* **推断层恒为 0 是可证的**（[ExtCGap.lean](ExtCGap.lean)）：约束都是 `x ≤ y` 形状
   ⇒ 解集对逐点取 max 封闭（`max_of_sols`）；允许落点是区间 ⇒ 盒内解集也封闭（`box_sol_closed`）
   ⇒ 逐点最大解存在 ⇒ **最大解放行 ⟺ 存在放行解**。
 * **规则层那 1.75% 全部是同一族**：`store_granular_loss` 的
@@ -232,7 +232,7 @@ handle_does_not_rebind : 世代不变 ⇒ 句柄仍指向签发时那个对象
 上面 §3.7 算的是**接受集**精度。内存精度是另一回事——arena 只能整块释放，
 所以"每轮分配、却留在长命区域"会线性累积。
 
-**阈值定律**（[ExtCMemGap.lean](proofs/ExtCMemGap.lean) 两侧都证了）：
+**阈值定律**（[ExtCMemGap.lean](ExtCMemGap.lean) 两侧都证了）：
 
 ```
 内存差距 ≈ n / (|E| + 1)        n = 循环轮数，E = 真正逃逸的轮次集合
@@ -242,7 +242,7 @@ handle_does_not_rebind : 世代不变 ⇒ 句柄仍指向签发时那个对象
 `gap_unbounded_of_rare`：|E| 有界 ⇒ 差距可任意大（不是 O(1)）。
 `gap_bounded_of_frequent`：|E| ≥ n/2 ⇒ 差距 ≤ 2 倍。
 
-**全类别**（[memory_gap.py](proofs/memory_gap.py)，n = 64…4096，对数-对数拟合定阶）：
+**全类别**（[memory_gap.py](memory_gap.py)，n = 64…4096，对数-对数拟合定阶）：
 
 | 逃逸集合 E | vs 逐路径最优（类内上限） | vs 逐对象理想（覆盖式使用） |
 |---|---|---|

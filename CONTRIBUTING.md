@@ -90,7 +90,7 @@ The tiers exist so that expensive criteria do not run on every edit; the budget,
 (edit / commit / push) and the admission rules live in [GATE-BUDGET.md](GATE-BUDGET.md).
 
 ```sh
-./tests/run.sh          # 380 cases: behaviour only
+./tests/run.sh          # behaviour only: positive cases run right, negative ones get caught
 ./check.sh              # = precommit: gates + subsystem suites, minus minute-scale deep dives (commit-time)
 ./check.sh nobench      # push-time: adds back the corpus perturbation run
 ./check.sh nightly      # daily/weekly: adds back whole-suite asserts, lvl-witness, the reclaim ledger
