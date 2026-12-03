@@ -157,7 +157,7 @@ struct map<K, V> {
      *
      * 1.5x rather than 2x: the last generation of 1e6 entries holds ~157,000 nodes instead of
      * 262,144, and the step stays O(used) either way. */
-    fn growStores(self: mut ref map<K, V>) {
+    @private fn growStores(self: mut ref map<K, V>) {
         var want: i64 = self.ncap + self.ncap / 2
         if want < 4 { want = 4 }
         /* 先报「用到的元素数」：块的搬移与钩子只走 `[0, used)`，尾巴是块上一个使用者留下的
@@ -182,7 +182,7 @@ struct map<K, V> {
     /* Carve a fresh node out of the stores. No allocation happens here, which is what keeps a
      * node created inside `put`'s split loop alive (see the note on the stores above).
      * A recycled node only has its scalars reset. */
-    fn newNode(self: mut ref map<K, V>, leaf: bool) -> i32 {
+    @private fn newNode(self: mut ref map<K, V>, leaf: bool) -> i32 {
         if self.freeHead >= i32(0) {
             let id = self.freeHead
             self.freeHead = self.nx(id)
@@ -203,7 +203,7 @@ struct map<K, V> {
     }
 
     /* Sum of the key counts of children [0, upto) of an internal node. */
-    fn kidsCnt(self: ref map<K, V>, id: i32, upto: i64) -> i64 {
+    @private fn kidsCnt(self: ref map<K, V>, id: i32, upto: i64) -> i64 {
         var s: i64 = 0
         var i: i64 = 0
         while i < upto {
@@ -215,7 +215,7 @@ struct map<K, V> {
 
     /* The smallest key of a SUBTREE (a node id, not the map): kids[0] all the way down. Not to be
      * confused with the public `firstKey()` below, which is the smallest key of the whole map. */
-    fn subMinKey(self: ref map<K, V>, id: i32) -> K {
+    @private fn subMinKey(self: ref map<K, V>, id: i32) -> K {
         var cur: i32 = id
         while !self.leafOf(cur) { cur = self.kd(cur, 0) }
         return self.kn(cur, 0)
@@ -224,7 +224,7 @@ struct map<K, V> {
     /* ---------------------------------------------------------------- search */
     /* First index in [0, n) whose key is not less than `k` (the lower bound inside one node). */
 @inline
-    fn lowerIn(self: ref map<K, V>, id: i32, k: K) -> i64 {
+    @private fn lowerIn(self: ref map<K, V>, id: i32, k: K) -> i64 {
         var lo: i64 = 0
         var hi: i64 = self.bn(id)
         while lo < hi {
@@ -236,7 +236,7 @@ struct map<K, V> {
 
     /* Child slot to descend into: the first `i` with `k < keys[i]`, else n (the last child). */
 @inline
-    fn childSlot(self: ref map<K, V>, id: i32, k: K) -> i64 {
+    @private fn childSlot(self: ref map<K, V>, id: i32, k: K) -> i64 {
         var lo: i64 = 0
         var hi: i64 = self.bn(id)
         while lo < hi {
@@ -246,7 +246,7 @@ struct map<K, V> {
         return lo
     }
 
-    fn leafFor(self: ref map<K, V>, k: K) -> i32 {
+    @private fn leafFor(self: ref map<K, V>, k: K) -> i32 {
         var id: i32 = self.root
         while !self.leafOf(id) { id = self.kd(id, self.childSlot(id, k)) }
         return id
@@ -460,14 +460,14 @@ struct map<K, V> {
     /* ---------------------------------------------------------------- rebalancing */
     /* Hand a node back for reuse. The store slot is never returned (the stores only grow), so a
      * churn of insert/delete cycles reuses node ids instead of walking the store forward. */
-    fn freeNode(self: mut ref map<K, V>, id: i32) {
+    @private fn freeNode(self: mut ref map<K, V>, id: i32) {
         self.setNext(id, self.freeHead)
         self.freeHead = id
     }
 
     /* Drop keys[ci-1] and kids[ci] from internal node `p`: the separator and the child it bounded
      * are removed together. */
-    fn dropChild(self: mut ref map<K, V>, p: i32, ci: i64) {
+    @private fn dropChild(self: mut ref map<K, V>, p: i32, ci: i64) {
         var j: i64 = ci - 1
         while j + 1 < self.bn(p) {
             self.setKey(p, j, self.kn(p, j + 1))
@@ -482,7 +482,7 @@ struct map<K, V> {
     }
 
     /* One entry moves from the left sibling into `cur` (children ci-1 and ci of `p`). */
-    fn borrowLeft(self: mut ref map<K, V>, p: i32, ci: i64) {
+    @private fn borrowLeft(self: mut ref map<K, V>, p: i32, ci: i64) {
         let cur: i32 = self.kd(p, ci)
         let left: i32 = self.kd(p, ci - 1)
         if self.leafOf(cur) {
@@ -521,7 +521,7 @@ struct map<K, V> {
     }
 
     /* One entry moves from the right sibling into `cur`. */
-    fn borrowRight(self: mut ref map<K, V>, p: i32, ci: i64) {
+    @private fn borrowRight(self: mut ref map<K, V>, p: i32, ci: i64) {
         let cur: i32 = self.kd(p, ci)
         let right: i32 = self.kd(p, ci + 1)
         if self.leafOf(cur) {
@@ -563,7 +563,7 @@ struct map<K, V> {
     /* Merge `cur` into its left sibling and drop the separator. In this layout an internal node's
      * key is a COPY of a subtree minimum, so nothing has to be "pulled down" twice: the separator
      * becomes left's new last key and the child counts add up unchanged. */
-    fn mergeLeft(self: mut ref map<K, V>, p: i32, ci: i64) {
+    @private fn mergeLeft(self: mut ref map<K, V>, p: i32, ci: i64) {
         let cur: i32 = self.kd(p, ci)
         let left: i32 = self.kd(p, ci - 1)
         if self.leafOf(cur) {
@@ -597,7 +597,7 @@ struct map<K, V> {
 
     /* Merge the right sibling into `cur` and drop the separator. `cur` keeps its identity, so the
      * caller may still refresh the separator above it. */
-    fn mergeRight(self: mut ref map<K, V>, p: i32, ci: i64) {
+    @private fn mergeRight(self: mut ref map<K, V>, p: i32, ci: i64) {
         let cur: i32 = self.kd(p, ci)
         let right: i32 = self.kd(p, ci + 1)
         if self.leafOf(cur) {

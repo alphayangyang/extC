@@ -5,7 +5,7 @@
 
 生成方式：`tools/manual_surface.py`；`check.sh` 保证本页与源码一致。
 
-公开面共 1003 个成员，其中内部 194 个：
+公开面共 1003 个成员，其中内部 213 个：
 
 ## prelude
 
@@ -72,19 +72,31 @@
 - `linMap.n`（字段）
 - `linMap.vals`（字段）
 - `map.bn`（方法）
+- `map.borrowLeft`（方法）
+- `map.borrowRight`（方法）
+- `map.childSlot`（方法）
 - `map.cntOf`（方法）
+- `map.dropChild`（方法）
 - `map.freeHead`（字段）
+- `map.freeNode`（方法）
+- `map.growStores`（方法）
 - `map.kc`（字段）
 - `map.kd`（方法）
 - `map.keys`（字段）
 - `map.kids`（字段）
+- `map.kidsCnt`（方法）
 - `map.kl`（字段）
 - `map.kn`（方法）
 - `map.kn_`（字段）
 - `map.kx`（字段）
+- `map.leafFor`（方法）
 - `map.leafOf`（方法）
+- `map.lowerIn`（方法）
+- `map.mergeLeft`（方法）
+- `map.mergeRight`（方法）
 - `map.n`（字段）
 - `map.ncap`（字段）
+- `map.newNode`（方法）
 - `map.nnodes`（字段）
 - `map.nx`（方法）
 - `map.path`（字段）
@@ -97,6 +109,7 @@
 - `map.setNext`（方法）
 - `map.setVal`（方法）
 - `map.side`（字段）
+- `map.subMinKey`（方法）
 - `map.vn`（方法）
 
 ## std::data::partitioned
@@ -137,6 +150,7 @@
 - `-.isSpaceByte`（方法）
 - `-.nextI64StateSlow`（方法）
 - `-.peekNumberStart`（方法）
+- `reader.newlineAfter`（方法）
 - `terminal.rawbuf`（字段）
 - `terminal.saved`（字段）
 - `writer.buf`（字段）
@@ -162,6 +176,7 @@
 - `builder.pStr`（方法）
 - `builder.puts`（方法）
 - `builder.sep`（方法）
+- `doc.nodes`（字段）
 - `doc.st`（字段）
 - `parser.depth`（字段）
 - `parser.fail`（方法）
@@ -172,6 +187,7 @@
 - `parser.pObject`（方法）
 - `parser.skipWs`（方法）
 - `parser.value`（方法）
+- `value.nodes`（字段）
 
 ## std::loop
 
@@ -230,6 +246,9 @@
 - `string.freeStorage`（方法）
 - `string.frozen`（方法）
 - `string.n`（字段）
+- `string.pNumeric`（方法）
+- `string.pPoison`（方法）
+- `string.pStale`（方法）
 - `string.pins`（字段）
 - `string.pushByte`（方法）
 - `string.sByte`（方法）

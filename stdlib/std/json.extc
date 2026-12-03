@@ -1201,7 +1201,7 @@ fn typeName(v: ref any, out: mut slice<u8>) -> i64 {
  */
 struct value {
     text: slice<u8>
-    nodes: slice<node>
+    @private nodes: slice<node>
     idx: i64
 
     fn ok(self: ref value) -> bool { return self.idx >= 0 && self.idx < self.nodes.len }
@@ -1264,7 +1264,7 @@ struct value {
 struct doc {
     @private st: parsed
     text: slice<u8>
-    nodes: slice<node>
+    @private nodes: slice<node>
 
     /* 把「解析结果 + 两片缓冲」绑成一个值。
      * 不在这里代跑解析：解析要写节点池（mut 视图），而本函数返回的值要**留着**这两片视图 ——

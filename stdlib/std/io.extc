@@ -601,7 +601,7 @@ struct reader {
     /* Is this byte a newline that should be eaten (LF, or CR followed by LF)?
      * Character for character the same as the byte-at-a-time version: only a
      * newline is eaten, every other whitespace byte is pushed back. */
-    fn newlineAfter(self: mut ref reader, b: i64) -> bool {
+    @private fn newlineAfter(self: mut ref reader, b: i64) -> bool {
         if b == 10 { return true }
         if b == 13 {
             if self.pos < self.len {

@@ -11149,16 +11149,6 @@ static void coroFrameLay(Checker *c, FuncDef *f) {
             dl->type = d->type;
             *(CoroDeferred **)vecPush(&c->coroDeferred) = dl;
         }
-        if (0 && typeContainsRef(c->tt, d->type)) {
-            ckError(c, line,
-                    "A local that lives across a `yield` may not carry a reference: its storage is"
-                    " gone when the coroutine resumes (the C stack of this call is, and a block's"
-                    " arena is). Two fixes: allocate it yourself with `new` so it lands in the"
-                    " task's own place, or keep the offset and take the view again after the"
-                    " resume",
-                    "`%s` lives across a `yield` and carries a reference", d->cname);
-            continue;
-        }
         Param *p = (Param *)vecPush(&f->coroFrame);
         p->name = d->cname;
         p->cname = d->cname;

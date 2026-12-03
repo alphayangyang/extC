@@ -299,7 +299,7 @@ struct string {
     }
 
     /* 复制接收者再追加一个十进制数字：`+` 的数字重载共用这一条。 */
-    fn pNumeric(self: ref string, v: i64) -> string {
+    @private fn pNumeric(self: ref string, v: i64) -> string {
         var out: string
         out.append(self.subView(0, self.n))
         out.appendI64(v)
@@ -908,11 +908,11 @@ struct string {
      * 值语义之后没有"共享一块存储"这件事：拷贝都是深拷贝（`clone`），释放只影响自己，
      * 所以答案恒为 `false`。名字与调用点留着（每个 mutator 都问一次），这样"陈旧"这个概念
      * 从实现里彻底消失时，调用点不需要跟着改一遍。 */
-    fn pStale(self: ref string) -> bool { return false }
+    @private fn pStale(self: ref string) -> bool { return false }
 
     /* 收成**零值**（内联空串）：把存储还给基质。陈旧不再出现，这里是防御性入口 ——
      * 万一将来又出现共享，走这一条至少不会写已归还的内存。 */
-    fn pPoison(self: mut ref string) { self.freeStorage() }
+    @private fn pPoison(self: mut ref string) { self.freeStorage() }
 
     /* 释放存储并收成内联空串；`@drop` 钩子（离开作用域、以及每份拷贝各自结束时）走这里。
      * 显式调用也合法：之后这个字符串就是空串，读它不再需要"记得它会 trap"。 */

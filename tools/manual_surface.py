@@ -28,6 +28,10 @@ newlineAfter nextI64State pairsReady errWrite flushCout fmtI64 fmtI64Fast rawbuf
 
 # 手册里**明确写成"存储字段、不是 API"**的那一类：它们是公开的（子系统代码按位置读写、
 # 文档示例也会读），但名字看起来像内部齿轮。`--worklist` 不再提示它们。
+
+# 手册里**逐项写过**的公开成员：名字像内部齿轮，但确实是 API（参考页的 map 读数表
+# 与 json 对象层表里有它们）。`--worklist` 不再提示它们。
+DOCUMENTED_API = {'firstKey', 'lastKey', 'height', 'nodeCount', 'nth', 'root'}
 DOCUMENTED_STORAGE = {'vals', 'depth', 'chunk', 'len', 'pos', 'slot', 'gen', 'epoch',
                       'fd', 'buf', 'n', 'cap', 'pid', 'pidGen', 'big', 'small'}
 
@@ -38,7 +42,7 @@ SHARED_CONTAINER_INTERNALS = {'atDense', 'setAtDense', 'valAtDense', 'liveAt', '
 
 
 def looks_internal(name):
-    if name in DOCUMENTED_STORAGE or name in SHARED_CONTAINER_INTERNALS:
+    if name in DOCUMENTED_API or name in DOCUMENTED_STORAGE or name in SHARED_CONTAINER_INTERNALS:
         return False
     return bool(INTERNAL_PREFIX.match(name)) or name in INTERNAL_NAMES or name in INTERNAL_MACHINERY
 
