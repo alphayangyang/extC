@@ -1,0 +1,21 @@
+# 发布包（`git archive` 出的源码包）里不含研究产出与研究记录。
+#
+# 仓库保留它们（历史、证据链、论文数据都在），发布的是编译器：下载源码包的人要能
+# `make` 出 `build/extc`、跑 `./check.sh`，其余是研究层的记录。哪些文件被排除由
+# `tools/check_release_archive.py --gate` 双向钉住：该排的必须排掉、构建/自检要的
+# 一个都不许排掉，且研究层必须仍在库里（不许为了缩小包而删文件）。
+#
+# 判据：`/paper/`、`/prototype/` 全排；研究记录按目录排掉 `*.md`，但保留该目录的
+# `README.md` / `RESULTS.md`（它们是跑这个卡具的说明书）与 `bench/gc/PAUSE-CORPUS.md`
+# （`tools/rc-*.py` 读它，属于数据而不是报告）。
+/paper/ export-ignore
+/prototype/ export-ignore
+tests/reclaim-perf/*.md export-ignore
+tests/reclaim-perf/README.md -export-ignore
+tests/reclaim-unified/*.md export-ignore
+tests/reclaim-rootstack/*.md export-ignore
+tests/reclaim-idle/report-refactor.md export-ignore
+tests/escape-fuzz/RECON.md export-ignore
+bench/gc/*.md export-ignore
+bench/gc/PAUSE-CORPUS.md -export-ignore
+bench/app/STALL.md export-ignore
