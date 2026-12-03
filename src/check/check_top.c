@@ -6309,13 +6309,18 @@ static void runRefCheck(Checker *c, RefCheck *rc, const char *instName) {
             c->substArgs   = NULL;
             if (!ot || ot->kind == TY_REF || ttHasParam(ot)) return;
             StructDef *osd = structOf(ttBase(ot));
-            if (!osd || !osd->noCopy || !rc->val) return;
+            StructDef *oblock = typeCopyBlocker(c->tt, ttBase(ot));
+            if (!oblock || !rc->val) return;
             if (rc->val->kind != EX_INDEX && rc->val->kind != EX_DEREF && rc->val->kind != EX_FIELD)
                 return;
             char omsg[EXTC_MAXERR];
-            snprintf(omsg, sizeof omsg,
-                     "in instance `%s`: `%s` is `@noCopy`: it may not be copied by value",
-                     instName, DN(osd));
+            if (!osd || osd == oblock)
+                snprintf(omsg, sizeof omsg, "in instance `%s`: `%s` is `@noCopy`: it may not"
+                         " be copied by value", instName, osd ? DN(osd) : typeStr(c, ot));
+            else
+                snprintf(omsg, sizeof omsg, "in instance `%s`: `%s` may not be copied by value:"
+                         " it holds `%s`, which cannot be copied", instName, DN(osd),
+                         DN(oblock));
             ctxError(rc->ctx ? rc->ctx : c->ctx, rc->line, 1,
                      "An element, a field or a pointee hands back bytes that the aggregate still"
                      " owns, so two names would free one storage. Read it through a method call on"

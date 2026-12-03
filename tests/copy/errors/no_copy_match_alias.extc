@@ -1,0 +1,16 @@
+/* 判据：别名不是拷贝点，但也不能把载荷搬出去 —— 那块存储随被匹配的值一起释放，
+   搬走之后被匹配值与新名字会拥有同一块预留。 */
+use std::data::vector
+
+fn main() -> i32 {
+    var o: ?vector<i64> = none
+    o = some(vector<i64>::withCap(2))
+    match o {
+        some(v) => {
+            var b = v
+            return i32(b.len())
+        }
+        none => { return 1 }
+    }
+    return 0
+}

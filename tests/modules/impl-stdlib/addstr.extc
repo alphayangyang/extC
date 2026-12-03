@@ -12,7 +12,7 @@ struct tag { text: string }
 
 @ext
 impl ostream {
-  fn <<(self: ref ostream, v: tag) -> ostream {
+  fn <<(self: ref ostream, v: ref tag) -> ostream {
     return self << v.text
   }
 }

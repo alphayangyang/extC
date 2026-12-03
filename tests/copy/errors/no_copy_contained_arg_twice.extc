@@ -1,0 +1,20 @@
+/* 判据：含 `@noCopy` 字段的值按值传给函数是**转移**，转移后就不可再读 ——
+   否则第二次传参会把已被调用方释放的存储再交出去一次。 */
+@noCopy
+struct counter {
+    n: i64
+}
+
+struct box {
+    c: counter
+    tag: i64
+}
+
+fn take(b: box) -> i64 { return b.tag }
+
+fn main() -> i32 {
+    var a = box { c: counter { n: 3 }, tag: 7 }
+    println(take(a))
+    println(take(a))
+    return 0
+}

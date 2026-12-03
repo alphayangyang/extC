@@ -1,0 +1,23 @@
+/* 判据：含拥有存储的字段（这里是 vector）的普通 struct 按名字绑定到新名字是转移 ——
+   新名字独占预留，旧名字转为死亡；转移后新名字照常可读，读出的长度/标签与原值一致。 */
+use std::io
+use std::data::vector
+
+struct inner {
+    v: vector<i64>
+    tag: i64
+}
+
+struct holder {
+    i: inner
+    k: i64
+}
+
+fn main() -> i32 {
+    var o = holder { i: inner { v: vector<i64>::withCap(1), tag: 5 }, k: 9 }
+    o.i.v.push(1)
+    o.i.v.push(2)
+    var b = o
+    println(b.i.v.len() * 100 + b.i.tag * 10 + b.k)
+    return 0
+}

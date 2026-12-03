@@ -3050,7 +3050,7 @@ static void checkMatchArmBody(Checker *c, MatchArm *arm) {
  * @return           The matched enum's definition; NULL after reporting an error.
  */
 TypeDef *checkMatchHead(Checker *c, Expr *scrutinee, Vec *arms, int line) {
-    Type *st = checkValue(c, scrutinee);
+    Type *st = checkMatchSubject(c, scrutinee);
     Type *sb = ttBase(st);
     if (ttIsError(st)) return NULL;
 
@@ -3171,9 +3171,18 @@ _Bool checkMatchArmBinds(Checker *c, Type *sb, TypeDef *td, Expr *scrutinee, Mat
     for (size_t k = 0; k < arm->binds.len; k++) {
         const char *bn = *(const char **)vecAt(&arm->binds, k);
         Type *bt = payloadType(c->tt, sb, v, k);
+        /* The bound name is an alias of the scrutinee's storage, not a new owner: the emitted C
+         * copies the bytes and attaches no destructor. Reading it is fine, but a value that owns
+         * storage could be moved out of the alias (`var b = v`, a by-value argument), which would
+         * leave the scrutinee and the new name owning one reservation. An `@value` payload copies
+         * through `clone`, so only a type whose copy is forbidden is rejected here. */
         /* A payload binding is a copy of the value (value semantics) and the name is read-only;
-         * copy into a `var` to modify it. */
+         * copy into a `var` to modify it. When that copy would have to be owned -- the payload is
+         * a container, or holds one -- the name is marked as an alias: reading through it and
+         * borrowing it are still fine, but its value cannot be moved or copied out, because the
+         * storage stays with the scrutinee. */
         Sym *bs = declare(c, bn, bt, false, false, arm->line, c->scopes.len);
+        if (bt && typeCopyBlocker(c->tt, ttBase(bt))) bs->aliasLine = arm->line;
         if (bt && typeContainsRef(c->tt, bt))
             anSetRefDepth(bs, targetDepth(c, scrutinee));
         *(const char **)vecAt(&arm->binds, k) = bs->cname;

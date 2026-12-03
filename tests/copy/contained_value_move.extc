@@ -1,0 +1,38 @@
+/* 判据：含 @value 字段的普通 struct 按名字绑定到新名字是转移，不调用字段的 clone ——
+   外层聚合体自己没有 clone，位拷贝字段会让两个值共享同一块预留、各跑一次 @drop。
+   转移之后字段的缓冲仍只有一份，并且 @drop 只跑一次（ASan 判据在 run.sh 的 gcc 行）。 */
+use std::io
+use std::data::buf
+
+var gClones: i64 = 0
+
+@value
+struct blob {
+    @private b: buf<i64>
+
+    fn clone(self: ref blob) -> blob {
+        gClones = gClones + 1
+        return blob { b: self.b.clone() }
+    }
+    fn push(self: mut ref blob, v: i64) { self.b.push(v) }
+    fn len(self: ref blob) -> i64 { return self.b.len() }
+    @drop
+    fn dispose(self: mut ref blob) { self.b.release() }
+}
+
+struct wrap {
+    b: blob
+    tag: i64
+}
+
+fn main() -> i32 {
+    {
+        var w = wrap { b: blob { b: buf<i64>::withCap(1) }, tag: 5 }
+        w.b.push(1)
+        w.b.push(2)
+        var m = w
+        println(m.b.len() + m.tag * 10)
+        println(gClones)
+    }
+    return 0
+}

@@ -616,8 +616,10 @@ void ckOwningArgMoveOnly(Checker *c, Type *dst, Expr *a, const char *what) {
     if (!dt || dt->kind == TY_REF) return;
     if (ttHasParam(dt)) { ckDeferOwningRead(c, dst, a, what); return; }  /* opaque inside a template */   /* a reference borrows: nothing is owned */
     Type *b = ttBase(dt);
-    StructDef *sd = b ? structOf(b) : NULL;
-    if (!sd || !sd->noCopy) return;
+    /* Not only the annotation on the type itself: an aggregate holding a `@noCopy` field (or an
+     * `@value` one, whose copy runs `clone`) has no implicit copy either -- the copy would give
+     * that field storage two owners. */
+    if (!typeCopyBlocker(c->tt, b)) return;
     if (a->kind == EX_IDENT) return;         /* a plain name is transferred, not copied */
     /* A value the callee just produced (a call, a literal, a `new`) is a temporary and moves in
      * place. Reading an element, a pointee or a field hands over a **copy**: that storage belongs

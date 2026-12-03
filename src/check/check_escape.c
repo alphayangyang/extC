@@ -3553,6 +3553,36 @@ Type *checkValue(Checker *c, Expr *e) {
 }
 
 /**
+ * @brief Check the subject of a `match`, which is read but never copied.
+ *
+ * The generated C copies the scrutinee's bytes into a temporary that carries no destructor, and
+ * each arm binds a read-only alias of one payload field, so no storage gets a second owner here.
+ * A copy rejection at this point would forbid matching on an `option<string>`, where
+ * nothing is owned twice: the payload is an `@value` type, and copying *it* anywhere is
+ * what would call `clone`.
+ *
+ * @param c  Checker.
+ * @param e  The scrutinee expression.
+ * @return   Its type, with a reference in value position reported and unwrapped as in
+ *           `checkValue`.
+ */
+Type *checkMatchSubject(Checker *c, Expr *e) {
+    Type *t = checkExpr(c, e);
+    if (t && t->kind == TY_REF && e->kind != EX_REF && e->kind != EX_GENCALL) {
+        ckError(c, e->line,
+                t->nullable
+                  ? "it is a nullable reference (`?ref T`) -- check it first:"
+                    " `if p != null { ... *p ... }`"
+                  : "write `*p` where the value is needed (`*p + 1`,"
+                    " `let v = *p`, `f(*p)`)",
+                "`%s` is a **reference**, not a value -- dereference it first: `*p`",
+                typeStr(c, t));
+        return t->inner;
+    }
+    return t;
+}
+
+/**
  * @brief Check an expression against an expected type.
  *
  * When the expected type is an option or a result, a bare constructor is completed first;
@@ -3702,8 +3732,10 @@ void warnSharedReturn(Checker *c, Expr *e, Type *t) {
            " plate, not its own", DN(sd));
 }
 
+static void reportAliasCopy(Checker *c, Expr *e, Type *t);
+
 /**
- * @brief Record that a `@noCopy` binding is moved into a new name.
+ * @brief Record that a binding whose value has an owner is moved into a new name.
  *
  * The annotated form goes through `rejectNoCopy`, which sees `Checker.moveOkHere`; the unannotated
  * form takes `checkExpr`, which never looks at copies, so the transfer is recorded here. Only a
@@ -3719,32 +3751,90 @@ bool ckMoveNoCopyInto(Checker *c, Expr *e, const char *dest) {
     if (!e || e->kind != EX_IDENT) return false;
     Sym *src = lookup(c, e->u.ident.name);
     if (!src || src->movedLine) return false;
-    StructDef *sd = structOf(ttBase(src->type ? src->type : e->type));
-    if (!sd || !sd->noCopy) return false;
+    Type *st = src->type ? src->type : e->type;
+    if (!typeCopyBlocker(c->tt, ttBase(st))) return false;
+    if (src->aliasLine) {
+        reportAliasCopy(c, e, st);
+        src->movedLine = e->line;
+        src->movedInto = dest;
+        return true;
+    }
     src->movedLine = e->line;
     src->movedInto = dest;
     return true;
 }
 
 /**
- * @brief Report that an `@noCopy` value would be copied by value.
+ * @brief Report a move or copy out of a `match` arm's payload alias.
  *
- * One wording for both paths that can reach it: a copy of a place (a binding, a field or an
- * element) and a read of an owned value out of storage the reader does not own.
+ * The arm binds a name for a payload of the scrutinee, and that name holds no storage of its own:
+ * the generated C copies the bytes and attaches no destructor. Reading through the alias, calling
+ * its methods and borrowing it are fine, but taking the value out would leave the scrutinee and the
+ * new name owning one reservation.
  *
  * @param c  Checker, for reporting.
- * @param e  Expression that would be copied.
- * @param sd Its structure definition, which carries the annotation.
+ * @param e  The aliased name.
+ * @param t  Its type.
  */
-static void reportNoCopyCopy(Checker *c, Expr *e, StructDef *sd) {
+static void reportAliasCopy(Checker *c, Expr *e, Type *t) {
+    StructDef *sd = structOf(ttBase(t));
     ckError(c, e->line,
-            "Pass it as `ref` / `mut ref` instead: `f(ref s)`, or declare the parameter"
-            " `mut ref T`. The state it carries has an identity, so a copy would give two"
-            " names to one position.",
-            "`%s` is `@noCopy`: it may not be copied by value", DN(sd));
+            "The arm binds a read-only alias of the matched value: the storage stays with the place"
+            " that was matched. Read through the name, call its methods, or borrow it with `ref`;"
+            " when the value is needed outside the arm, keep the owner outside and match it by"
+            " reference.",
+            "`%s` is a read-only `match` alias: it cannot be moved or copied out of the arm",
+            sd ? DN(sd) : typeStr(c, t));
+}
+
+/**
+ * @brief Report that a value whose storage has an owner would be copied by value.
+ *
+ * One wording for both paths that can reach it: a copy of a place (a binding, a field or an
+ * element) and a read of an owned value out of storage the reader does not own. When the
+ * blocking annotation sits on a **field** rather than on the copied type itself, the diagnostic
+ * names that field type: the copy is unsafe for the same reason, but the fix is on the aggregate.
+ *
+ * @param c        Checker, for reporting.
+ * @param e        Expression that would be copied.
+ * @param t        Its type.
+ * @param blocker  The struct whose annotation forbids the copy (see `typeCopyBlocker`).
+ */
+static void reportNoCopyCopy(Checker *c, Expr *e, Type *t, StructDef *blocker) {
+    StructDef *outer = structOf(ttBase(t));
+    if (outer == blocker) {
+        ckError(c, e->line,
+                "Pass it as `ref` / `mut ref` instead: `f(ref s)`, or declare the parameter"
+                " `mut ref T`. The state it carries has an identity, so a copy would give two"
+                " names to one position.",
+                "`%s` is `@noCopy`: it may not be copied by value", DN(outer));
+        return;
+    }
+    const char *onm = outer ? DN(outer) : typeStr(c, t);
+    if (blocker->noCopy) {
+        ckError(c, e->line,
+                "Copying the aggregate would give one position two names. Pass the whole"
+                " value as `ref` / `mut ref`, or move it out by name: what `@noCopy` forbids"
+                " is the copy, and a field, an element or a pointee of it is still a copy.",
+                "`%s` may not be copied by value: it holds `%s`, which is `@noCopy`",
+                onm, DN(blocker));
+    } else if (blocker->valueCopy) {
+        ckError(c, e->line,
+                "Copying the aggregate would copy that field as bytes, so two values would"
+                " name one storage. An `@value` copy is built by `clone`: declare the"
+                " aggregate `@value` too and write its `clone`, or pass it as `ref`.",
+                "`%s` may not be copied by value: it holds `%s`, whose copies are built by"
+                " `clone`", onm, DN(blocker));
+    } else {
+        ckError(c, e->line,
+                "Copying the aggregate would run the hook of that field twice. Pass it as"
+                " `ref` / `mut ref`, or declare the aggregate `@value` with its own copy.",
+                "`%s` may not be copied by value: it holds `%s`, which runs a `@drop` hook",
+                onm, DN(blocker));
+    }
 }
 /**
- * @brief Reject a copy of a `@noCopy` value.
+ * @brief Reject a copy of a value whose storage already has an owner.
  *
  * Only a **place** is rejected: `var s: ifstream = f()` binds the value the call just
  * produced, not a copy of anything, whereas `var s2 = s` gives one reader a second name and
@@ -3762,8 +3852,17 @@ static bool rejectNoCopy(Checker *c, Expr *e, Type *t) {
      * decides between borrow and copy. `setOpCallArgs` applies the copy rule to a by-value
      * parameter once the operator has been resolved, which is after this point. */
     if (c->opOperandL == e || c->opOperandR == e) return false;
-    StructDef *sd = structOf(ttBase(t));
-    if (!sd || !sd->noCopy || !isPlace(e)) return false;
+    StructDef *blocker = typeCopyBlocker(c->tt, ttBase(t));
+    if (!blocker || !isPlace(e)) return false;
+    if (e->kind == EX_IDENT) {
+        Sym *alias = lookup(c, e->u.ident.name);
+        if (alias && alias->aliasLine) {
+            reportAliasCopy(c, e, t);
+            alias->movedLine = e->line;
+            alias->movedInto = c->moveIntoName;
+            return true;
+        }
+    }
     /* A `var`/`let` binding of a plain name **moves** the value instead of copying it: the
      * language transfers `@noCopy` values (they carry an identity, so two names for one state is
      * what the annotation forbids -- transferring gives the state a single name, which is fine).
@@ -3784,7 +3883,7 @@ static bool rejectNoCopy(Checker *c, Expr *e, Type *t) {
             return false;
         }
     }
-    reportNoCopyCopy(c, e, sd);
+    reportNoCopyCopy(c, e, t, blocker);
     return true;
 }
 
@@ -3815,9 +3914,9 @@ bool ckRejectNoCopyCopy(Checker *c, Expr *e, Type *t) { return rejectNoCopy(c, e
  */
 bool ckRejectOwningRead(Checker *c, Expr *e, Type *t) {
     if (!e || !t) return false;
-    StructDef *sd = structOf(ttBase(t));
-    if (!sd || !sd->noCopy) return false;
-    reportNoCopyCopy(c, e, sd);
+    StructDef *blocker = typeCopyBlocker(c->tt, ttBase(t));
+    if (!blocker) return false;
+    reportNoCopyCopy(c, e, t, blocker);
     return true;
 }
 /**

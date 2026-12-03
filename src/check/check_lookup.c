@@ -722,6 +722,78 @@ bool typeHoldsNoCopy(TypeTable *tt, Type *t) {
     return typeHoldsNoCopyAt(tt, t, 0);
 }
 
+static StructDef *typeCopyBlockerAt(TypeTable *tt, Type *t, int depth, bool held);
+
+/**
+ * @brief Find the struct whose ownership makes a by-value copy of `t` unsafe.
+ *
+ * A `@noCopy` value has one owner, and a `@value` value needs its `clone` to build a copy, which
+ * the implicit copy of an aggregate cannot call. Both make a plain copy of the bytes wrong; the
+ * walker answers the first such struct so the diagnostic can name it instead of guessing.
+ *
+ * One shape counts only when it is **held**: a `@value` value copied at the top level is the
+ * `clone` call the checker already plans, while the same value reached through a field, an array
+ * element or a variant payload is copied as bytes and has no planned copy routine.
+ *
+ * @param tt  Type table, for substituting the arguments of generic instances.
+ * @param t   Type to check; NULL is copyable.
+ * @return    The blocking struct, or NULL when copying the type by value is safe.
+ */
+StructDef *typeCopyBlocker(TypeTable *tt, Type *t) {
+    return typeCopyBlockerAt(tt, t, 0, false);
+}
+
+/**
+ * @brief Walk one type for `typeCopyBlocker`.
+ *
+ * A reference, a view and a `dyn` handle borrow what they name, so they are copyable. Past the
+ * depth limit the answer is conservative: the struct at the bottom is reported, so a nesting
+ * this deep is not silently treated as copyable.
+ *
+ * @param tt     Type table; substitutes the arguments of generic instances.
+ * @param t      Type to check; NULL is copyable.
+ * @param depth  Current recursion depth.
+ * @param held   True when the value is reached through a field, an element or a payload.
+ * @return       The blocking struct, or NULL.
+ */
+static StructDef *typeCopyBlockerAt(TypeTable *tt, Type *t, int depth, bool held) {
+    if (!t) return NULL;
+    if (depth > ZERO_VALUE_DEPTH_LIMIT) return structOf(ttBase(t));   /* conservative */
+    if (t->kind == TY_REF || t->kind == TY_DYN || ttIsViewType(t)) return NULL;
+    if (t->kind == TY_ARRAY) return typeCopyBlockerAt(tt, t->inner, depth + 1, true);
+    if (t->kind == TY_ENUM && t->edef) {
+        for (size_t v = 0; v < t->edef->variants.len; v++) {
+            Variant *va = *(Variant **)vecAt(&t->edef->variants, v);
+            for (size_t i = 0; i < va->types.len; i++) {
+                StructDef *vb = typeCopyBlockerAt(tt, payloadType(tt, t, va, i), depth + 1, true);
+                if (vb) return vb;
+            }
+        }
+        return NULL;
+    }
+    Type *base = ttBase(t);
+    StructDef *sd = structOf(base);
+    if (!sd) return NULL;
+    if (sd->noCopy) return sd;
+    /* A `@value` type copies through its own `clone`: a copy of that type is a deep copy, so it
+     * is not what forbids copying the aggregate around it. A field of such a type is reached with
+     * `held`: the plain aggregate around it has no `clone`, so copying the aggregate would copy
+     * that field as bytes. */
+    if (sd->valueCopy) return held ? sd : NULL;
+    if (sd->dropHook) return sd;
+    Vec *sp = NULL, *sa = NULL;
+    if (base->kind == TY_GENERIC && base->targs.len == sd->typeParams.len) {
+        sp = &sd->typeParams;
+        sa = &base->targs;
+    }
+    for (size_t i = 0; i < sd->fields.len; i++) {
+        Type *ft = (*(FieldDef **)vecAt(&sd->fields, i))->type;
+        StructDef *fb = typeCopyBlockerAt(tt, ttSubstitute(tt, ft, sp, sa), depth + 1, true);
+        if (fb) return fb;
+    }
+    return NULL;
+}
+
 static bool typeOwnsStorageAt(TypeTable *tt, Type *t, int depth);
 
 /**

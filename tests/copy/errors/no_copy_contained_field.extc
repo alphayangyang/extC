@@ -1,0 +1,17 @@
+/* 判据：含 `@noCopy` 字段的 struct 也不可按值拷贝 —— 拷贝会给一个身份造出第二个主人。
+   字段读出来同样是拷贝：那块存储仍归外层聚合所有，两份都以为自己该释放它。 */
+@noCopy
+struct counter {
+    n: i64
+}
+
+struct box {
+    c: counter
+    tag: i64
+}
+
+fn main() -> i32 {
+    var a = box { c: counter { n: 3 }, tag: 7 }
+    var b = a.c
+    return i32(b.n)
+}

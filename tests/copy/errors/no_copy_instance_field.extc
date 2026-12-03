@@ -1,0 +1,23 @@
+/* 判据：泛型体里读字段在模板上看不出类型，实例化之后才判定。实例的字段类型含 @noCopy 时，
+   读出来同样是拷贝，诊断要说明是哪个实例、哪个内层类型拦下的。 */
+use std::data::vector
+
+struct inner {
+    v: vector<i64>
+    tag: i64
+}
+
+struct pair<T> {
+    a: T
+}
+
+impl<T> pair<T> {
+    fn first(self: ref pair<T>) -> T { return self.a }
+}
+
+fn main() -> i32 {
+    var x = inner { v: vector<i64>::withCap(1), tag: 3 }
+    var h: pair<inner> = pair { a: x }
+    var g = h.first()
+    return i32(g.tag)
+}

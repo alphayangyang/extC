@@ -1,0 +1,18 @@
+/* 判据：含 `@noCopy` 字段的值按**名字**绑定到新名字是转移，不是拷贝：旧名字转为死亡，
+   新名字独占那份身份。转移后新名字照常可读，输出与直接用原名字一致。 */
+@noCopy
+struct counter {
+    n: i64
+}
+
+struct box {
+    c: counter
+    tag: i64
+}
+
+fn main() -> i32 {
+    var a = box { c: counter { n: 3 }, tag: 7 }
+    var b = a
+    println(b.tag + b.c.n)
+    return 0
+}

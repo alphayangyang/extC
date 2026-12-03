@@ -1,0 +1,20 @@
+/* 判据：数组元素读出来也是按值拷贝。元素类型本身不是 @value，但它含 @value 字段，
+   位拷贝字段会绕过 clone 造出两个主人；诊断必须指出这个字段的拷贝是由 clone 造的。 */
+@value
+struct num {
+    n: i64
+    fn clone(self: ref num) -> num { return num { n: self.n } }
+    @drop
+    fn dispose(self: mut ref num) { }
+}
+
+struct cell {
+    x: num
+    tag: i64
+}
+
+fn main() -> i32 {
+    var arr: [2]cell = [cell { x: num { n: 1 }, tag: 4 }, cell { x: num { n: 2 }, tag: 5 }]
+    var y = arr[0]
+    return i32(y.tag)
+}

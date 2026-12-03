@@ -1,0 +1,18 @@
+/* 判据：字段读出来也是按值拷贝。外层聚合体本身可以拷贝，但它持有的 vector 是 @noCopy，
+   拷贝外层会把同一块预留同时交给两份值；诊断必须点出是哪个内层类型拦下的。 */
+use std::data::vector
+
+struct inner {
+    v: vector<i64>
+    tag: i64
+}
+
+struct outer {
+    i: inner
+}
+
+fn main() -> i32 {
+    var o = outer { i: inner { v: vector<i64>::withCap(1), tag: 3 } }
+    var b = o.i
+    return i32(b.tag)
+}

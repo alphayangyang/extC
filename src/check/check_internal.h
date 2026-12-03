@@ -121,6 +121,10 @@ typedef struct Sym {
      * survives as a place a program may assign to again, but reading it is a compile error. */
     int         droppedLine;
     const char *movedInto;  /* destination binding, for the diagnostic */
+    /* Line of the `match` arm that bound this name as a read-only alias of the matched value,
+     * or 0. The storage stays with the scrutinee, so the name may be read but its value may not
+     * be moved or copied out of the arm. */
+    int         aliasLine;
     /* True once the address of this binding has been handed out: `ref x`, `x[..]`, or
      * passing it as a `mut ref` argument.
      *
@@ -1605,6 +1609,18 @@ Expr *extcRootLeaf(Expr *e, unsigned steps, int maxHops);
  */
  Type *checkValue (Checker *c, Expr *e);
 /**
+ * @brief Fetch the type of a `match` scrutinee without treating it as a copy point.
+ *
+ * `match` reads the subject through a byte-wise temporary that carries no destructor, so the
+ * subject is not where an owned value is copied. This is `checkValue` without the `@noCopy` /
+ * `@drop` rejection; references in value position are still errors.
+ *
+ * @param c  Checker.
+ * @param e  Scrutinee expression.
+ * @return   The subject's type; the pointee type when a reference appears in value position.
+ */
+ Type *checkMatchSubject (Checker *c, Expr *e);
+/**
  * @brief Fetch the type of the k-th payload of a variant.
  *
  * When the enum is a generic instance, type parameters inside the payload type are substituted
@@ -2236,6 +2252,18 @@ _Bool checkMatchArmBinds (Checker *c, Type *sb, TypeDef *td, Expr *scrutinee, Ma
 
 /** @brief Tell whether a type is, or contains, a `@noCopy` struct (boxing would copy an identity). */
  _Bool typeHoldsNoCopy (TypeTable *tt, Type *t);
+/**
+ * @brief Find the struct whose ownership makes a by-value copy of a type unsafe.
+ *
+ * A `@noCopy` value has one owner, and an `@value` value is copied by its `clone`, which the
+ * implicit copy of an aggregate cannot call. Both make a field, an element or a payload of the
+ * type uncopyable, so the aggregate that holds it has no copy either.
+ *
+ * @param tt  Type table, for substituting the arguments of generic instances.
+ * @param t   Type to check; NULL is copyable.
+ * @return    The blocking struct, or NULL when a plain copy is safe.
+ */
+ StructDef *typeCopyBlocker (TypeTable *tt, Type *t);
 /** @brief Tell whether a type owns every piece of storage it points at (containers do). */
  _Bool typeOwnsStorage (TypeTable *tt, Type *t);
 /**

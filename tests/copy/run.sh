@@ -35,9 +35,20 @@ one copy_points "$(src copy_points.extc)" \
 one literal_field_move "$(src literal_field_move.extc)" "len=2 live=16|after=0"
 one generic_arg_clone "$(src generic_arg_clone.extc)" \
   "forward=7|kept=5|hit-short=10|hit-long=20|len=2|live=16"
+one contained_move "$(src contained_move.extc)" "10"
+one contained_move_vector "$(src contained_move_vector.extc)" "259"
+one contained_value_move "$(src contained_value_move.extc)" "52|0"
+one match_alias_read "$(src match_alias_read.extc)" "2|16"
 neg no_clone    "$(src errors/no_clone.extc)"     '`@value` needs a `clone` method'
 neg with_nocopy "$(src errors/with_nocopy.extc)"  '`@value` and `@noCopy` cannot both'
 neg moved_into_literal "$(src errors/moved_into_literal.extc)" 'was moved into'
+neg no_copy_contained_field "$(src errors/no_copy_contained_field.extc)" 'is `@noCopy`: it may not be copied'
+neg no_copy_contained_arg_twice "$(src errors/no_copy_contained_arg_twice.extc)" 'was moved into'
+neg no_copy_aggregate_field "$(src errors/no_copy_aggregate_field.extc)" 'may not be copied by value: it holds'
+neg value_aggregate_elem "$(src errors/value_aggregate_elem.extc)" 'whose copies are built by'
+neg no_copy_match_alias "$(src errors/no_copy_match_alias.extc)" 'is a read-only `match` alias'
+neg no_copy_match_alias_arg "$(src errors/no_copy_match_alias_arg.extc)" 'is a read-only `match` alias'
+neg no_copy_instance_field "$(src errors/no_copy_instance_field.extc)" 'may not be copied by value: it holds'
 
 printf '通过 %d，失败 %d\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]
