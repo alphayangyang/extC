@@ -58,9 +58,11 @@ one, so the live set is bounded and the garbage is promoted-then-replaced.
 collector must not disturb the cache.
 \emph{cycleratio} creates and destroys a region per iteration, so region death and the closing queue
 are the interesting path.
-All four are written five times (extC, C++17, Rust, Go, Java, and a JavaScript variant for the
-browser-shaped comparison) by the same person from the same algorithm and checked against the same
-checksum.
+All four are written in six languages (extC, C++17, Rust, Go, Java, and JavaScript) by the same person
+from the same algorithm and checked against the same checksum.  Two of the six arms are tracing
+collectors, so the comparison already carries a collector baseline: the question it answers is not
+whether reclamation can be cheap in principle, but whether deciding it per unit at compile time beats
+a general-purpose collector and hand-written ownership on the same shapes.
 
 \subsection{Against mature runtimes}
 \label{sec:eval-crosslang}
