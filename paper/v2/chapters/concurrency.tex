@@ -1,0 +1,168 @@
+\section{Concurrency Without a Data-Race Detector}
+\label{sec:conc}
+
+The reclamation design of \S\ref{sec:design} is a statement about one thread.
+This section describes what the language does when there is more than one, and the design constraint is
+the same as everywhere else: the compiler must be able to answer the safety question statically, and
+when it cannot, the syntax has to say so.
+
+The answer is not a thread pool with a race detector attached.
+It is a small structured-concurrency calculus --- nurseries, tasks, channels, read-only borrows, and one
+explicitly shared cell --- chosen so that \emph{data races are not expressible}: a mutable value has
+exactly one owning thread at any moment, and the only things two threads can name at the same time are
+read-only views and handles whose operations are themselves synchronised.
+
+\subsection{Nurseries and tasks}
+\label{sec:conc-nursery}
+
+A nursery is a lexical block, and the block is the unit of joining:
+\begin{quote}\small\ttfamily
+nursery \{\\
+\hspace*{2em}var a = spawn sum(lo, mid);\hspace*{2em}// task<i64>\\
+\hspace*{2em}var b = spawn sum(mid, hi);\\
+\hspace*{2em}total = a.join() + b.join();\\
+\}
+\end{quote}
+Tasks spawned inside the block are joined before it ends, in spawn order, so the block cannot fall
+through with a task still running, and a task cannot outlive the arena chain it was given.
+\code{join} is idempotent and returns the task's value; a trap inside a task is captured at the task
+entry (a per-thread \code{setjmp} and a thread-local re-raise hook in \code{extc\_die}) and re-raised at
+the nursery's join, on the owning thread, so a failure is a value the owner handles rather than a
+process exit inside a thread.
+A task's body may also be a block, in which case the parser synthesises a private top-level function,
+lowers its captured bindings to parameters passed by value, and rejects captures of module-level
+bindings and of lambdas --- the two shapes whose lifetime the boundary cannot describe.
+This is a deliberately small surface: v1 has no cancellation, no timeouts, no \code{select} and no
+non-blocking send. Cancelling a task is a scheduling decision that would need its own contract, and
+\S\ref{sec:limitations} names it as the next lever rather than pretending it is absent.
+
+\subsection{One owner, frozen borrows, moved values}
+\label{sec:conc-rules}
+
+The checker enforces the rules of \tab\ref{tab:rules} in three places, and each place is worth
+describing because each replaces a run-time mechanism.
+
+\paragraph{Freezing a borrow.}
+An argument may be passed to a spawned task when it is a moved value or a read-only borrow of a value
+the nursery owns.
+In the second case the lender's binding is \emph{frozen} until the nursery ends: a stack of restore
+marks in the checker (\code{ckLendMark}, \code{ckLendArg}, \code{ckLendUnwind}) records the root symbol
+and the line of the loan, and the mutability checks (\code{requireMutable}, the drop statement, a store
+through the binding) report \code{cannot assign through x: it is lent to a nursery}.
+Nesting is handled by restoring the previous mark at the end of the inner nursery, so a block can lend
+the same value to an inner block after the outer loan ends.
+The important half is that this is \emph{not} a run-time lock: the lender's code between the spawn and
+the join may not touch the value at all, so there is nothing for a lock to protect.
+
+\paragraph{Moving a value.}
+A value that is not borrowable can be moved, and the checker's transferability rule decides when a move
+is sound for a composite: a struct is transferable when it has no drop hook, or when it is annotated
+\code{@owning}, which promises that every pointer field points into storage the value owns and gives
+back in its drop hook.
+The checker verifies that promise field by field (\code{ckOwnedFieldsTransferable}) and rejects
+anything else with \code{a value of type map<string, i64> cannot cross a thread}.
+The payoff is that a heap container crosses a boundary by moving three words, not by cloning its
+contents: the owning attribute is what makes a map transferable without a deep copy.
+The same rule is what a snapshot handle uses (\S\ref{sec:conc-shared}); it is also what forbids copying
+it.
+
+\paragraph{Sending through a channel.}
+A channel is typed, optionally bounded, and sends by move:
+\code{chan::send(self: mut ref chan<T>, v: T) -> bool} returns \code{false} when the channel is closed,
+which is the documented contract and the shape a producer loop tests
+(\code{while (c.send(x)) \{ ... \}}).
+The element type must be self-contained (R7): a channel of views or of borrowed slices is rejected,
+because the receiver cannot know the lender's scope.
+The run-time is a mutex, two condition variables, and an eventfd whose counter is maintained as
+\emph{exactly} the queue length: the producer raises it under the lock when the queue becomes non-empty,
+the consumer drains it under the same lock when the queue becomes empty, so the readable and non-empty
+states cannot disagree. That invariant is what lets a program wait for a message with \code{epoll} on
+\code{c.fd()} instead of polling \code{tryRecv}, and it was the first real defect the concurrency audit
+found: the earlier implementation drained the eventfd outside the lock and could silently lose a wakeup
+under a fast producer.
+
+\subsection{Shared state: publish and snapshot}
+\label{sec:conc-shared}
+
+The one place the design allows two threads to touch the same data is a \code{shared<T>} cell, and it
+allows it in one direction only: a single writer publishes an immutable snapshot, and any number of
+readers take it.
+\begin{quote}\small\ttfamily
+var cell = shared<i64>::new();\\
+\hspace*{2em}... \hspace*{2em}// writer task\\
+cell.publish(values[0..n]);\hspace*{2em}// copies into the cell, under its lock\\
+\hspace*{2em}... \hspace*{2em}// reader task\\
+var s = cell.snapshot();\hspace*{2em}// retains the current snapshot\\
+total = s.at(i);\hspace*{2em}// safe while s is alive
+\end{quote}
+\code{publish} copies the slice into storage the cell owns, swaps a pointer under the lock, and releases
+the previous snapshot; \code{snapshot} retains the current one.
+The snapshot object is reference counted with atomics, but the \emph{handle} in the program is
+\code{@noCopy}: it has one owner, \code{clone} is the only way to make a second owner (a retain and the
+same pointer), and the drop hook returns it at the end of the block.
+That is what makes the copy-and-double-release bugs that a plain reference-counted handle invites
+impossible to write: a program that copies a snapshot handle does not compile
+(\code{snapshot<i64> cannot be copied; it is @noCopy}), reading a handle after \code{release} traps
+(\code{read a snapshot that was released}) instead of touching freed memory, and a released handle is
+cleared so a second release is a no-op.
+The cost is honest: every read of \code{s.at(i)} goes through the handle, and the reader arena is frozen
+for the lifetime of the snapshot, which is what makes \code{at} return a value rather than a reference.
+
+\subsection{Partitioned containers}
+\label{sec:conc-partition}
+
+A shared cell is for read-mostly data. For write-heavy parallel work the design uses partitioned
+containers: \code{partitionedMap<K, V>} holds $N$ independent shards and a hash function \code{part(k)},
+and a task that owns a key range owns its shard.
+The container is not thread safe and does not pretend to be; the type system's contribution is that a
+task cannot reach a shard it was not given, because the shard is a moved value.
+This is the same shape as the industrial answer (sharding plus a single writer per shard), and it is the
+one the language can check.
+
+\subsection{The run-time and what it costs}
+\label{sec:conc-runtime}
+
+The concurrency run-time is small enough to read: pthreads, a per-task stack of 512\,KiB, a live-task
+cap of 256, a create failure that runs the task inline on the calling thread rather than failing the
+nursery, and a join that splices the child's arena blocks onto the parent's home arena so the parent's
+rewind reclaims them.
+Thread-local tables (for frames, dynamic slots, coroutine frames and tasks) are freed through weak
+symbols at thread exit, so a task can itself create and drive a coroutine.
+
+
+\tab\ref{tab:concurrency} is the price, measured against the hand-written alternatives on four pinned
+cores.
+Spawning and joining a task costs $11.1\,\mu$s against $8.4\,\mu$s for a bare pthread create and join
+($1.33\times$), and $10.1\,\mu$s for \code{std::thread}; the structured block, the arena splicing and the
+trap capture together cost a third of a bare thread, which is the number that decides whether
+concurrency is usable for fine-grained work.
+A rendezvous through two one-slot channels costs $2.97\,\mu$s per round trip against $2.35\,\mu$s for a
+hand-written mutex-and-condition-variable echo thread, and $5.09\,\mu$s for Rust's
+\code{sync\_channel(0)}.
+One million messages through four producers and one consumer take 254\,ms (3.9\,M messages/s) against
+160\,ms for a hand-written atomic ring buffer and 52\,ms for Rust channels; the run-time allocates,
+copies and frees each message, which is the correctness-first choice, and it still clears the language's
+own acceptance criterion of one million messages per second by $3.9\times$.
+The CPU-bound row is the one that says the ownership rules are not paying for themselves in parallelism:
+the same $8\times10^{8}$-step loop takes 332\,ms on one task, 169\,ms on two, 85\,ms on four
+($3.9\times$), and does not improve at eight because the machine pins four cores; the C and Go arms are
+within a millisecond of the same curve, and Rust's single-threaded time is 1.8 times faster because LLVM
+schedules the dependency chain better --- a compiler effect, not an ownership effect.
+Go's M:N scheduler is $36\times$ cheaper to spawn and $10\times$ faster on channels; that is the price of
+a run-time that owns scheduling, and the design does not have one.
+
+\subsection{Safety evidence}
+\label{sec:conc-evidence}
+
+The concurrency suite has 57 programs: positive cases for spawn, nested nurseries, block bodies,
+captures, channels with and without capacity, eventfd wakeups, shared cells in one and two tasks,
+snapshots cloned, released twice, read after release, and negative cases for every rule of
+\tab\ref{tab:rules}.
+Two gates make the suite mean something.
+The thread-sanitizer gate compiles every concurrency program with \code{-fsanitize=thread}, requires zero
+reports, and carries a canary: a program with an unsynchronised increment on two threads must be
+reported, so a toolchain that fails to instrument cannot let the gate pass silently.
+The address-sanitizer gate runs the same programs with \code{-fsanitize=address} and requires no leaks,
+which is what caught the snapshot handle's missing drop hook.
+The ownership rules themselves are tested from the other side by 20 copy-semantics programs and by a
+corpus-wide check that a new rejection never appears outside them.

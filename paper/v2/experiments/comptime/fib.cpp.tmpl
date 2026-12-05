@@ -1,0 +1,21 @@
+#include <cstdint>
+#include <cstdio>
+using u64 = std::uint64_t;
+constexpr u64 fib(u64 n) {
+    u64 a = 0, b = 1;
+    for (int i = 63; i >= 0; --i) {
+        u64 d = a * (2*b - a);
+        u64 e = a*a + b*b;
+        if (((n >> i) & 1) == 1) { a = e; b = d + e; }
+        else { a = d; b = e; }
+    }
+    return a;
+}
+constexpr u64 K = @@K@@;
+constexpr u64 bench() {
+    u64 s = 0;
+    for (u64 i = 1; i <= K; ++i) s += fib(1000000000000000000ull + i);
+    return s;
+}
+constexpr u64 R = bench();
+int main() { std::printf("%llu\n", (unsigned long long)R); }

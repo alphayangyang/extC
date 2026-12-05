@@ -1,0 +1,18 @@
+\begin{table*}[t]
+\centering
+\setlength{\tabcolsep}{4pt}
+\scriptsize
+\caption{Mechanism ablation: wall clock in milliseconds (minimum of seven interleaved runs).  Every column is the same generated C with one constant changed, so a difference is  attributable to the mechanism named by the column: b17 a smaller slab, chunk1k/1m  scan chunk, seg0 no segment deadline, segchk64 a check every 64 words, nofin no  sweep-finish credit, off no reclamation at all.}
+\label{tab:ablate}
+\resizebox{\ifdim\width>\linewidth\linewidth\else\width\fi}{!}{
+\begin{tabular}{@{}lrrrrrrrrr@{}}
+\toprule
+shape & def & off & b17 & chunk1k & chunk1m & seg0 & segchk64 & nofin \\
+\midrule
+promote & 35.5 & 56.2 & 36.8 & 36.1 & 34.9 & 34.3 & 36.8 & 35.8 \\
+sizeratio & 14.5 & 50.1 & 15.7 & 14.9 & 14.6 & 14.7 & 14.4 & 14.7 \\
+chase & 101.4 & 92.0 & 100.3 & 98.6 & 101.0 & 99.0 & 100.1 & 101.3 \\
+cycleratio & 13.8 & 20.3 & 14.0 & 13.9 & 14.1 & 14.3 & 13.9 & 13.8 \\
+\bottomrule
+\end{tabular}}
+\end{table*}

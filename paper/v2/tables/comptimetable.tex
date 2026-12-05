@@ -1,0 +1,19 @@
+\begin{table*}[t]
+\centering
+\setlength{\tabcolsep}{4pt}
+\small
+\caption{One million 32-bit entries (4\,MiB of static data) produced at build time; the three  producing languages emit the same 4\,MB read-only image, every row prints the same  checksum, and the last row computes the table on each start instead.}
+\label{tab:comptimetable}
+\resizebox{\ifdim\width>\linewidth\linewidth\else\width\fi}{!}{
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+build of a $10^6$-entry table & build (ms) & artifact (KiB) & startup (ms) \\
+\midrule
+extC \texttt{@comptime}, cold cache & 308 & 3920 & 3 \\
+extC, cache hit & 26 & 0 & -- \\
+g++ \texttt{constexpr} & 6425 & 3920 & 1 \\
+Zig \texttt{comptime} & 9161 & 3932 & 1 \\
+extC, table filled at run time & 145 & 16 & 3 \\
+\bottomrule
+\end{tabular}}
+\end{table*}

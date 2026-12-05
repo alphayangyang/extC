@@ -1,0 +1,20 @@
+\begin{table}[t]
+\centering
+\setlength{\tabcolsep}{4pt}
+\small
+\caption{Tier census: every 1602 program under \texttt{tests/}, compiled  one file at a time and classified by the tier mark in the generated C.  A program that  does not compile is counted separately; most of those are negative tests.  731 of the compiled programs emit no reclamation code at all.}
+\label{tab:census}
+\resizebox{\ifdim\width>\linewidth\linewidth\else\width\fi}{!}{
+\begin{tabular}{@{}lrr@{}}
+\toprule
+class & programs & share of compiled \\
+\midrule
+programs examined & 1{,}602 & - \\
+compiled, no runtime emitted (T0) & 731 & $72.4\%$ \\
+compiled, counting tier (T1) & 2 & $0.2\%$ \\
+compiled, sweep tier (T2) & 277 & $27.4\%$ \\
+compiled, total & 1{,}010 & 100\% \\
+did not compile standalone & 592 & (435 in negative-test directories) \\
+\bottomrule
+\end{tabular}}
+\end{table}

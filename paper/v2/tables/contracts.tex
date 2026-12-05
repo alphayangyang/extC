@@ -1,0 +1,25 @@
+\begin{table*}[t]
+\centering
+\setlength{\tabcolsep}{4pt}
+\small
+\caption{The runtime constants are compile-time contracts: the same generated C is compiled  with each override, and the runtime refuses a value that would break its invariant  instead of silently accepting a slower configuration.}
+\label{tab:contracts}
+\resizebox{\ifdim\width>\linewidth\linewidth\else\width\fi}{!}{
+\begin{tabular}{@{}lll@{}}
+\toprule
+generated-C flag & build & first error \\
+\midrule
+\texttt{-} & accepted &  \\
+\texttt{-DEXTC\_RC\_SLAB\_BITS=17} & accepted &  \\
+\texttt{-DEXTC\_RC\_SLAB\_BITS=19} & accepted &  \\
+\texttt{-DEXTC\_RC\_SLAB\_BITS=20} & refused at compile time & \texttt{the live-page summary is too small for a block that big} \\
+\texttt{-DEXTC\_RC\_SCAN\_CHUNK=1024} & accepted &  \\
+\texttt{-DEXTC\_RC\_SCAN\_CHUNK=1048576} & accepted &  \\
+\texttt{-DEXTC\_RC\_SEG\_DEADLINE\_US=0} & accepted &  \\
+\texttt{-DEXTC\_RC\_SEG\_CHECK\_WORDS=64} & accepted &  \\
+\texttt{-DEXTC\_RC\_SWEEP\_FINISH\_MAX=0} & accepted &  \\
+\texttt{-DEXTC\_RC\_FREE\_DEADLINE\_US=10000} & accepted &  \\
+\texttt{-DEXTC\_RC\_SLOWSTEP=0} & accepted &  \\
+\bottomrule
+\end{tabular}}
+\end{table*}

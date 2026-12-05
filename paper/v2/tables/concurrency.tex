@@ -1,0 +1,24 @@
+\begin{table*}[t]
+\centering
+\setlength{\tabcolsep}{4pt}
+\small
+\caption{One microbenchmark per row, written four times: extC, a pthreads program in C, Go  goroutines, and Rust std threads; four pinned cores.  Every language computes the same  checksum, checked across languages for the channel and speedup rows; the speedup rows use  the same $8\times10^{8}$-step loop, so four tasks on four cores is the interesting  point.}
+\label{tab:concurrency}
+\resizebox{\ifdim\width>\linewidth\linewidth\else\width\fi}{!}{
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+microbenchmark & \multicolumn{4}{c}{same program, four languages} \\
+\cmidrule(lr){2-5}
+ & extC & pthreads (C) & goroutines (Go) & std threads (Rust) \\
+\midrule
+task spawn and join ($\mu$s) & 11.1 & 8.4 & 0.3 & 10.1 \\
+unbuffered rendezvous, round trip (ns) & 2965 & 2349 & 241 & 5085 \\
+one million messages (ms) & 254.2 & 160.0 & 25.3 & 52.3 \\
+message throughput (M/s) & 3.9 & 6.2 & 39.6 & 19.1 \\
+CPU-bound work, 1 task (ms) & 332 & 338 & 338 & 188 \\
+CPU-bound work, 2 tasks (ms) & 169 & 169 & 170 & 94 \\
+CPU-bound work, 4 tasks (ms) & 85 & 85 & 87 & 47 \\
+CPU-bound work, 8 tasks (ms) & 95 & 96 & 89 & 58 \\
+\bottomrule
+\end{tabular}}
+\end{table*}

@@ -1,0 +1,31 @@
+A managed language owes its users three answers that are usually left to run time: how much
+memory the program may use, how long a pause may last, and which thread may touch which object.
+extC answers all three at compile time.
+Its reclamation is decided per translation unit --- most units get no reclamation run-time at all,
+the rest get one of two tiers with bounded steps --- and the two numbers a latency-sensitive user
+signs are proofs about the emitted text rather than statistics about a distribution.
+Its concurrency is structured: tasks live in lexical nurseries, a mutable object has exactly one
+owner, and the only things that cross a thread boundary are values moved by the type system,
+read-only borrows, and channels.
+Its build-time evaluation is not an interpreter: a \code{@comptime} call is evaluated by compiling the
+same program into a native runner with the same compiler and the host C compiler, so evaluation is
+as fast as native C and the result enters the program as a constant with a byte-level boundary.
+
+We describe the three subsystems as one design and measure each.
+On a corpus of 1{,}602 programs, 72.4\% of the 1{,}010 that compile standalone emit no reclamation
+code at all.
+On four cross-language workloads extC is within $1.01$--$2.33\times$ of the best C++ arm --- faster
+than it on pointer chasing, where it also holds 15\% less peak memory --- and no single reclamation
+step exceeds one millisecond (99.9th percentile $22$--$46\,\mu$s).
+A loop that runs eight million rounds finishes in 19.6\,ms at a flat 3.7\,MB, against 51.6\,ms and
+127.8\,MB with reclamation off.
+Spawning a task costs $11.1\,\mu$s against $8.4\,\mu$s for a bare pthread, and a CPU-bound workload
+scales $3.9\times$ on four cores; a channel moves 3.9 million messages per second.
+Build-time evaluation of a million Fibonacci numbers takes 452\,ms against 52.2\,s for
+\code{g++ constexpr}, and a one-million-entry table takes 308\,ms against 6.4\,s, with the same
+artifact in both cases.
+The same design is what makes the C boundary auditable: the standard library's inline C is a
+manifest of 34 function bodies and three prologues, each checked as its own translation unit, and
+every platform call in the emitted text is on a 13-row ledger.
+The core of the reclamation model is machine-checked in 13 Lean~4 modules with no \code{sorry},
+cross-checked by seven independent SMT queries.

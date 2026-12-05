@@ -1,0 +1,345 @@
+\section{Implementation}
+\label{sec:impl}
+
+extC is a compiler written in C (91{,}461 lines over 114 source files, of which 36{,}939 are the
+checker, 29{,}840 the backend, 19{,}601 the code generator's include files, 8{,}624 the parser and
+5{,}944 the planner) that emits C11.
+The compiler is not bootstrapped: a single \code{make -j8} builds it with zero warnings, and the
+emitted C is compiled by the user's C compiler with no extC-specific runtime library to install.
+This section describes what the compiler decides, then the run-time pieces the generated code
+depends on: the reclamation runtime, the concurrency runtime, and the build-time evaluator.
+Throughout, a number in \code{typewriter} is a compile-time constant of the runtime, listed with
+the theorem it serves in \tab\ref{tab:budgets}.
+
+\subsection{What the compiler decides}
+\label{sec:impl-decide}
+
+Four analyses run before code generation, and each of them can remove work from the emitted program
+rather than speed it up.
+
+\paragraph{Placement.}
+The escape analysis of \S\ref{sec:design} assigns every allocation site a region level and seeds the
+per-frame root table with the slots that can hold a reference.
+The planner merges the candidate sites of a possibly cyclic store into the shallowest of them, which
+is what makes the root table of the surviving region complete: a cycle can only be built inside one
+region, so one root table sees all of its edges.
+Nothing is moved at run time; the placement is a decision, not a heuristic the program pays for.
+
+\paragraph{Unit tier.}
+The tier of a translation unit is decided by a chain of three predicates, each of which can
+short-circuit the next.
+If no region in the unit can need reclamation, the unit is compiled at \emph{T0} and no reclamation
+code is emitted at all.
+Otherwise, if the unit satisfies the acyclicity conditions (i)--(iv) of \S\ref{sec:formal}, it is
+compiled at \emph{T1}: counting is on, sweeping is off, and a count that reaches zero frees the
+object immediately.
+If neither predicate holds, the unit is compiled at \emph{T2}, where counting is off and the region
+is reclaimed by incremental mark and sweep.
+The decision is a property of the whole unit, which is why the emitted artifact of a T0 program has
+no trace of the mechanism.
+
+\paragraph{Per-function idleness.}
+Independently of the unit tier, the idle proof is evaluated per function.
+A function that cannot discard a reference without a fresh allocation emits no reclamation code even
+when the unit keeps the runtime: it neither colours nor counts, and its allocations are plain slot
+hand-outs.
+Functions that start tasks, or that are callable from a task, are re-checked against the
+thread-safety mask of every callee before the mask propagates (\S\ref{sec:conc}); the mask is a
+compile-time fact, not a lock annotation.
+
+\paragraph{Ownership and the build-time table.}
+The checker records two things besides types: the lending state of every binding, so that a value lent
+to a nursery cannot be mutated through another name for the rest of the nursery, and the value-level
+copyability of every struct, derived structurally (a struct with a \code{@noCopy} field is itself
+\code{@noCopy}), so a handle that must not be duplicated cannot be duplicated by enclosing it in a
+struct.
+For build-time evaluation the checker also records every call site of a \code{@comptime} function with
+its result type and source location; the planner owns that table and the emitter consumes it in the
+staging pass (\S\ref{sec:impl-ct}).
+
+The consequence reaches the artifact.
+In \tab\ref{tab:codesize} a shape compiled with reclamation and the same shape compiled without it
+(\code{EXTC\_RECLAIM=0}) differ by an order of magnitude in generated code, and the difference is
+entirely runtime functions plus the call sites that invoke them; the program text itself is the same
+in both.
+
+\begin{table}[t]
+\centering
+\small
+\caption{Generated C for the four benchmark shapes, with reclamation enabled and disabled.
+The two configurations differ in the runtime and in the call sites that reach it; program
+functions are the same in both.}
+\label{tab:codesize}
+\begin{tabular}{@{}lrrrrrr@{}}
+\toprule
+& \multicolumn{2}{c}{reclamation on} & \multicolumn{2}{c}{reclamation off} &
+\multicolumn{2}{c}{ratio} \\
+\cmidrule(lr){2-3} \cmidrule(lr){4-5} \cmidrule(lr){6-7}
+shape & lines & bytes & lines & bytes & lines & bytes \\
+\midrule
+promote    & 5{,}427 & 346{,}026 & 882 & 31{,}876 & 6.15$\times$ & 10.86$\times$ \\
+sizeratio  & 5{,}541 & 350{,}156 & 992 & 35{,}700 & 5.59$\times$ & 9.81$\times$ \\
+chase      & 5{,}448 & 347{,}215 & 902 & 32{,}675 & 6.04$\times$ & 10.63$\times$ \\
+cycleratio & 5{,}469 & 347{,}554 & 916 & 32{,}870 & 5.97$\times$ & 10.57$\times$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Allocation}
+\label{sec:impl-alloc}
+
+A region is a sequence of 512\,KiB slabs (\code{EXTC\_RC\_SLAB\_BITS} $=19$), each partitioned into
+slots of one of 32 size classes (\code{EXTC\_RC\_CLS\_BUCKETS}), the smallest holding 16 bytes and
+every class at least 8-byte aligned.
+A slot header is one word for the size class and one for the type descriptor; the payload starts
+after them, so a slot's address is enough to recover both without a side table lookup, and a slot
+reference is the payload address.
+Allocation from the bump area is three instructions: load the bump pointer, add the object size
+rounded to the class, store the header words.
+An allocation that crosses a slab boundary takes a new slab from the size class's free list, or scans
+the next few slabs for a free word before asking the operating system for memory.
+The capacity pass at compile time refuses a slab geometry whose live-page summary cannot describe a
+full slab (\code{#error "capacity pass: a block above 512 KiB needs a wider live-page summary"}), so
+the geometry is a checked invariant of the runtime rather than a tuning knob
+(\S\ref{sec:eval-contracts}).
+
+\subsection{Slot metadata, reuse and zeroing}
+\label{sec:impl-meta}
+
+Each slab carries three bitmaps: occupied, marked and live. The first two are per slot and the third
+is per page (a slot counts as live if the page holds any live slot), so a full sweep can skip a whole
+page with one read.
+A free slot stores its successor in the free list in the payload words, which is why the smallest
+class is 16 bytes: the list node has to fit.
+A slot also carries two bytes of in-edge count for cross-region registration and two bytes of type id;
+the type id indexes the descriptor table, and the in-edge count is what makes unlinking a dead region
+a matter of walking its occupied slots rather than the heap.
+Zeroing a fresh slot is a switch over size classes that writes the payload with direct stores: a call
+to \code{memset} would be turned into a fortified call by a distribution's headers, and the call
+overhead dominates a small object (13.5 instructions per object measured on the allocation-heavy
+shape).
+
+\subsection{Barriers and the grey set}
+\label{sec:impl-barrier}
+
+The marker is incremental and tri-colour.
+An allocation during a round is black by construction.
+A field store shades the new value (insertion barrier) and, when it replaces a reference, the old one
+(deletion barrier); both shade operations go through one inline function that tests a generation
+counter, so a store outside a round is one predictable branch and one compare.
+The shade set is a table of 2{,}048 entries indexed by \code{((address >> 3) + generation) mod 2048},
+which is enough to make duplicate pushes rare without a per-object bit and does not require the object
+to be writeable at shading time.
+
+\subsection{Roots without a stack scan}
+\label{sec:impl-roots}
+
+The collector never scans a stack.
+The checker computes the set of local and parameter slots that can hold a reference and the code
+generator emits a root table per function: a static array of slot offsets that is registered on entry
+and unregistered on exit, with the frame's arena.
+The contents of the table are written by the frame as it stores references, so a trigger inside a
+callee sees exactly the references that are live there, plus the cross-region bits that were
+registered when a shallow region received a reference from a deeper one.
+Pins are kept in an open-addressed table because a pin is a property of a slot that a trigger must
+find in a few probes.
+Concurrency does not change this: a task has its own arena and its own root tables, and the nursery
+is what makes its roots visible to the join (\S\ref{sec:conc}).
+
+\subsection{Trigger, wall and admission}
+\label{sec:impl-trigger}
+
+Reclamation starts when retained bytes since the last collection exceed a multiple of the live set
+(\code{EXTC\_RC\_CAP\_MULT} $=2$), or when a sweep is already behind and pressure is
+\code{EXTC\_RC\_SWEEP\_PRESSURE\_MUL} times higher.
+Under an explicit wall the trigger line additionally satisfies
+$\mathit{thr} + R_{\max} \le M_{\max}$, so a request of at most $R_{\max}$ bytes always fits: an
+allocation larger than the remaining room is not accepted and the collector runs before the request.
+Admission is part of the contract of \S\ref{sec:design} and is what makes the memory bound of
+\thm\ref{thm:mem} a theorem about the program rather than a hope about the allocator.
+
+\subsection{Incremental marking}
+\label{sec:impl-mark}
+
+A mark step pops at most \code{EXTC\_RC\_MARK\_BATCH\_MAX} $=256$ objects, each at a per-object
+trace cost, and pushes its children; if the stack is empty and a large object scan is in progress,
+the step resumes that scan at most \code{EXTC\_RC\_SCAN\_CHUNK} $=8{,}192$ words at a time, checking
+the clock every \code{EXTC\_RC\_SEG\_CHECK\_WORDS} $=512$ words and stopping at the next check
+after \code{EXTC\_RC\_SEG\_DEADLINE\_US} $=40$ microseconds, with a finer
+\code{EXTC\_RC\_SEG\_FINE\_US} $=256$-microsecond ceiling for a scan that has already restarted.
+The work one allocation triggers is a quota: one mark unit per 8 requested bytes
+(\code{EXTC\_RC\_QUOTA\_SHIFT\_MARK} $=3$), capped at
+\code{EXTC\_RC\_QUOTA\_MAX\_WORDS} $=8{,}192$ units, with a physical ceiling of
+\code{EXTC\_RC\_QUOTA\_DEADLINE\_US} $=800$ microseconds per quota loop so that a program made of a
+few huge allocations cannot spend an unbounded time in one step.
+The quota is what couples the pause to allocation rather than to heap size: a program that allocates
+nothing triggers nothing.
+
+\subsection{Incremental sweeping}
+\label{sec:impl-sweep}
+
+A sweep step visits at most \code{EXTC\_RC\_SWEEP\_BUDGET} $=8$ words of a slab's live bitmap and
+frees the slots of the dead words; a slab that is entirely dead is detected in $O(1)$ from its live
+count and parked whole, which is why the sweep floor is per byte rather than per slot.
+The finishing credit for a slab is clamped by \code{EXTC\_RC\_SWEEP\_FINISH\_MAX} $=64$ so that the
+bound on a step does not scale with the slab size.
+Sweeping is off in T1 units and off inside idle functions; in a T2 unit it is the step that turns
+unreachable slots back into free ones.
+
+\subsection{Bounded teardown: the closing queue}
+\label{sec:impl-close}
+
+A region does not free its slabs when its frame exits.
+The exit sets a dead flag, drops the region's pins, unlinks its cross-region edges from a bounded
+prefix, and appends the region to a closing queue; the whole operation is $O(1)$.
+The queue holds at most \code{EXTC\_RC\_CQ\_MAX\_REGIONS} $=32$ regions; exceeding that forces an
+immediate bounded drain, so a program that closes regions in a tight loop cannot accumulate garbage
+faster than it is released.
+Draining pops regions and returns their slabs to the allocator, at most
+\code{EXTC\_RC\_FREE\_BUDGET\_SLABS} $=8$ slabs or
+\code{EXTC\_RC\_FREE\_DEADLINE\_US} $=40$ microseconds per step, with a hard ceiling of
+\code{EXTC\_RC\_FREE\_HARD\_DEADLINE\_US} $=50$ microseconds.
+This is the mechanism that makes region death a bounded event and therefore makes the pause bound of
+\thm\ref{thm:pause} hold even for a program that allocates a region per iteration.
+
+\subsection{Instrumentation and its two audiences}
+\label{sec:impl-instr}
+
+The runtime can report pauses per step (\code{[pause]} lines), work per collection
+(\code{[step]}, \code{[work]}, \code{[ubwork]}) and quota deadline hits (\code{[quota]}), all behind
+compile-time switches that a normal build does not define.
+The instrumentation counts events; it does not subtract timestamps inside the hot path, because a
+clock pair around a sub-microsecond operation costs more than the operation and perturbs what it
+measures.
+Timing attribution in this paper therefore comes from A/B comparison of whole builds
+(\S\ref{sec:eval-ablation}) and from the pause samples themselves, and the model constants of
+\S\ref{sec:roofline} were obtained from an instrumented build that is not part of the shipped
+runtime (\S\ref{sec:roofline-calib}).
+
+\begin{table}[t]
+\centering
+\small
+\caption{The constants that bound a step, and the theorem each one serves. All are
+compile-time constants of the runtime; the tests of \S\ref{sec:eval-contracts} show that the ones
+whose change would break an invariant are refused at compile time.}
+\label{tab:budgets}
+\begin{tabular}{@{}llrl@{}}
+\toprule
+constant & value & governs & serves \\
+\midrule
+\code{MARK\_BATCH\_MAX} & 256 & objects popped per mark step & \thm\ref{thm:pause} \\
+\code{SCAN\_CHUNK} & 8{,}192 words & words per resumed large scan & \thm\ref{thm:pause} \\
+\code{SEG\_DEADLINE\_US} & 40 & scan segment deadline & \thm\ref{thm:pause} \\
+\code{SEG\_FINE\_US} & 256 & restarted scan ceiling & \thm\ref{thm:pause} \\
+\code{QUOTA\_DEADLINE\_US} & 800 & mark quota loop ceiling & \thm\ref{thm:pause} \\
+\code{SWEEP\_BUDGET} & 8 words & live bitmap words per sweep step & \thm\ref{thm:pause} \\
+\code{SWEEP\_FINISH\_MAX} & 64 & finishing credit per slab & \thm\ref{thm:pause} \\
+\code{FREE\_BUDGET\_SLABS} & 8 & slabs returned per drain step & \thm\ref{thm:progress} \\
+\code{FREE\_DEADLINE\_US} & 40 & drain step deadline & \thm\ref{thm:pause} \\
+\code{CQ\_MAX\_REGIONS} & 32 & closing queue length & \thm\ref{thm:progress} \\
+\code{SLAB\_BITS} & 19 & slab size, 512\,KiB & capacity pass \\
+\code{CLS\_BUCKETS} & 32 & size classes & allocation \\
+\code{CAP\_MULT} & 2 & retained-to-live trigger & \thm\ref{thm:mem} \\
+\code{SWEEP\_PRESSURE\_MUL} & 4 & pressure multiplier & \thm\ref{thm:mem} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{The concurrency runtime}
+\label{sec:impl-conc}
+
+The concurrency runtime is generated into the program, like the reclamation runtime, and is emitted
+only when a unit uses the corresponding construct: a program with no \code{spawn} has no threads code,
+and a program with no \code{chan} has no channel code.
+This is what lets the paper claim that the surface is optional: the tiers of \S\ref{sec:design} decide
+whether the reclamation runtime is emitted at all, and the same idea decides the concurrency runtime,
+except that the predicate is syntactic (the unit mentions the construct) rather than an analysis.
+
+\paragraph{Tasks and nurseries.}
+A task is a pthread with a 512\,KiB stack and a nursery-local arena; the runtime caps live tasks at
+256 and, when the operating system refuses a thread, runs the task inline rather than failing.
+The task entry establishes the trap context of the task --- a \code{setjmp} in the entry function and a
+per-thread hook that a trap calls before the process-wide exit --- so a trap inside a task propagates
+to its nursery instead of killing the process, and the nursery joins its tasks in start order.
+Joining is idempotent and splices the child arena's block list onto the parent's home arena, so a
+value that a task promoted to its own arena is visible to the joiner without a copy and is released by
+the joiner's scope.
+
+\paragraph{Channels.}
+A channel is a mutex, two condition variables, a ring of \code{void *} slots, an element size and an
+optional capacity; a zero capacity means unbounded (\code{withCap(0)}), and the two rendezvous
+channels of \S\ref{sec:conc} use capacity one at each end.
+A send copies the element into a heap node and waits when the ring is full; a receive takes the node
+and frees it, so the message is moved, not aliased.
+An eventfd carries the queue's non-emptiness so that a channel can be placed in \code{epoll} with the
+rest of the program's file descriptors; the invariant is that the eventfd counter is positive if and
+only if the queue is non-empty, and both ends of that invariant are maintained inside the lock (an
+earlier build drained the counter outside the lock and could lose a wakeup; the test that reproduces
+it is part of the suite).
+
+\paragraph{Shared cells and snapshots.}
+A \code{shared<T>} is a handle to a cell with a mutex, a pointer to the current value and an element
+size; \code{publish} copies a slice into a fresh value, swaps the pointer inside the lock and releases
+the old value, and \code{snapshot} retains the pointer and returns a handle the reader can read without
+a lock.
+Reference counts are atomic, a released snapshot traps when read, and the handle type is
+\code{@noCopy}, so copying it is a compile error and a block's exit releases it automatically.
+The ownership rules of \S\ref{sec:conc} are what make this small runtime sufficient: a value is
+either owned by one thread and moved, or shared read-only through a snapshot, and there is no case in
+which two threads write the same managed object.
+
+\paragraph{Partitioned containers.}
+\code{partitionedMap<K,V>} is an array of $N$ ordinary maps plus a routing function; the array itself
+is not thread-safe and the type system does not pretend otherwise. The pattern is the one the
+evaluation uses: each task owns one partition, the map is moved (\code{@owning}) into the task, and no
+lock is needed because no two tasks touch the same part.
+
+\subsection{The build-time evaluator}
+\label{sec:impl-ct}
+
+The evaluator is not a separate program.
+When a unit contains a \code{@comptime} call site, the compiler runs its own emitter a second time
+with the entry point renamed and a driver appended that calls each recorded site in order and writes
+its result to a file; that C file is then compiled with the host compiler and the user's flags and
+executed under the budgets of \S\ref{sec:comptime}.
+The value file is a magic number, a length-prefixed record per site, and a payload digest; the reader
+checks the digest, assigns each record to a \code{static const union} whose byte array holds the
+value and whose typed member is what the call site reads, and emits a warning-free program that
+contains the value and not the code that computed it.
+Because the evaluator is the emitter, the language it evaluates is the language the compiler checks:
+there is no second interpreter to keep in sync, and a value computed at build time is subject to the
+same type checker, the same escape analysis and the same code generation as a value computed at run
+time.
+
+\subsection{The C boundary}
+\label{sec:impl-inline}
+
+Three platform-dependent pieces of the runtime would rather be C than generated C: the thread
+entry, the channel and eventfd plumbing, and the terminal ioctl.
+They are written as \code{inline_c} bodies inside the standard library, in the standard library's own
+modules: the signature, the types and the effects are extC, and only the body is C
+(\S\ref{sec:c-boundary}).
+The compiler emits those bodies as ordinary C functions with names derived from the extC function,
+with a \code{\#line} directive pointing at the extC source, so a compile warning, a sanitizer report
+or a debugger frame names the standard library file and the line the body was written on.
+Three files currently use the feature, with 34 bodies and 3 file-level preambles (299 lines of C in
+total), and a gate reconciles the source tree against a manifest in both directions, compiles each body
+as its own translation unit under \code{-Wall -Wextra -Werror} with two compilers, and enforces a
+per-body and per-library line budget.
+
+\subsection{Artifact and gates}
+\label{sec:impl-artifact}
+
+The artifact is the compiler and its repository; there is no runtime to install.
+A generated program is one C file (plus side files for build-time values above 256\,KiB) and links
+against libc and pthreads only.
+The repository is checked by a single driver with 196 registered checks, run in tiers: a 16-case smoke
+tier in 21 seconds, a commit tier of a few minutes, a nightly tier, and a release tier.
+The checks that matter for this paper are the corpus of 1{,}602 programs classified by tier
+(\S\ref{sec:eval-census}), the ablation and boundedness harnesses, the ThreadSanitizer gate over the
+concurrency corpus (29 programs, with a canary that must be reported so that a silently
+uninstrumented build cannot pass), an AddressSanitizer gate over the reclamation corpus, the
+escape-fuzzing corpus, and the Lean development of \S\ref{sec:formal}.
+Every constant in \tab\ref{tab:budgets} is either exercised by a test that would notice its removal
+(the ablation) or refused at compile time when it is set to a value that breaks its invariant
+(\S\ref{sec:eval-contracts}).

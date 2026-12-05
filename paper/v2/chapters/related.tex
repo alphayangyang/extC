@@ -1,0 +1,131 @@
+\section{Related Work}
+\label{sec:related}
+
+\paragraph{Reference counting and cycles.}
+Counting~\cite{collins1960} and tracing are the two poles of one trade-off~\cite{bacon2004unified}. Counting is the oldest automatic reclamation and the one closest to this
+design's barrier, but its classical costs are a write barrier on every store and cycles that no
+count can break \cite{jones2011handbook}. Cycle collection has been attacked with trial deletion
+and concurrent variants \cite{bacon2001concurrent}, with deferred and hybrid counting
+\cite{blackburn2003ulterior}, and with reuse-based optimizations in a functional setting
+\cite{reinking2021perceus}.  extC keeps a counting mode but makes it a tier that the compiler
+chooses, not the default: the default emits no counter at all, and the shapes where counting would
+pay --- a reference stored into a long-lived slot and dropped later --- are covered by a budgeted
+sweep whose trigger is memory pressure rather than a decrement to zero.
+
+\paragraph{Tracing collectors and bounded pause.}
+Tracing through roots \cite{jones2011handbook} can move objects and can schedule work on other
+threads, and real-time variants bound pauses by work-based scheduling \cite{bacon2003realtime}.
+Uncooperative environments require conservative root discovery \cite{boehm1988uncooperative}, and
+mark-region collectors combine tracing with size-class allocation \cite{blackburn2008immix}, which
+is the closest published relative of our sweep tier.  The difference we exploit is that extC emits
+the root set statically: there is no stack scan, so the collector never needs to interpret a frame,
+and a function that provably stores no escaping reference gets no code from the runtime at all.
+The pause bound we state is per step and independent of the heap; the difference from incremental
+real-time collectors is that the steps are chosen at compile time and the admission rule is part of
+the language's contract rather than a tuning parameter of the runtime.
+
+\paragraph{Regions, ownership, and lifetimes.}
+Region inference \cite{tofte1997region} and region-based dialects of C
+\cite{grossman2002cyclone,gay2001regions} place objects in lexically scoped regions and free a
+region as a unit, which is what our frame arena and the wholesale release of \S\ref{sec:design} do.
+Ownership and linear type systems make deallocation explicit and checkable
+\cite{clarke1998ownership,bernardy2018linearhaskell}, Rust's borrow checker is the industrial form of
+the same idea \cite{jung2018rustbelt}, and reference capabilities with actor-local heaps show how far
+the discipline can be pushed concurrently \cite{clebsch2013pony}.
+extC keeps the region half of this lineage and adds ownership only at the boundary where threads make
+it necessary: inside one thread values are copied and mutable references may alias, so the reclamation
+analysis is an escape analysis and not a borrow checker, while a value that crosses a task boundary
+must be self-contained and a binding lent to a nursery is frozen until the nursery ends
+(\S\ref{sec:conc}).  That weaker discipline is what allows the fallback ladder: when the static
+analysis cannot prove a free, the compiler emits the reason and the runtime finishes the job under a
+budget.
+
+\paragraph{Escape analysis and placement.}
+Escape analysis decides where an allocation may live \cite{choi1999escape,whaley1999rinard}, and
+partial escape analysis with scalar replacement can remove allocations entirely
+\cite{stadler2014partial}.  In extC escape depth is not only a placement decision: it is the number
+that the root table, the cross-region reference bit and the acyclicity judgement are all stated in.
+Promotion is therefore a static decision --- the allocation is born in the shallow region --- rather
+than a runtime copy, which is why the safety proof of \S\ref{sec:formal} needs no move rule.
+
+\paragraph{Structured concurrency and ownership at thread boundaries.}
+Structured concurrency makes the lifetime of a concurrent task lexical: Trio's nurseries in Python,
+Kotlin's coroutine scopes, Java's structured-concurrency preview and Swift's task groups all join
+before the enclosing block ends, so a task cannot outlive the scope that started it
+\cite{smith2018structured,jep453,kotlin2018coroutines,swift2021concurrency}.  extC's nursery is the
+same shape, with two differences that come from the rest of the language: the task's arena is spliced
+into the joiner's at join, so a value promoted by a task does not need a copy back, and a trap is
+propagated to the nursery instead of terminating the process.
+The actor lineage \cite{agha1986actors,armstrong2003reliable} reaches the same isolation by moving
+the heap into the process and using message passing as the only interaction; extC instead keeps one
+shared heap and enforces isolation statically, which is why a channel element is a value that must be
+self-contained and why the checker can reject a shared reference at compile time
+(Theorem~\ref{thm:conc}).
+Pony's reference capabilities \cite{clebsch2013pony} are the closest full language design, and the
+comparison is instructive: Pony encodes the capability in the type and proves data-race freedom by
+subtyping, extC encodes a smaller rule set (unique mutable access, frozen lends, self-contained
+messages, immutable snapshots) and proves the same property per execution by case analysis.
+What extC does not have --- and this is deliberate --- is a work-stealing scheduler or a cancellation
+protocol; a task is a thread, and the only structured interaction is join.
+
+\paragraph{Build-time evaluation.}
+Compile-time computation has two established forms.  Multi-stage programming and partial evaluation
+represent the program as a staged artifact and evaluate the early stages at compile time
+\cite{taha2000metaml,jones1993partial}; Template Haskell exposes the compiler's own evaluation as a
+library \cite{sheard2002template}, and C++'s \code{constexpr}, Rust's \code{const} evaluation and
+Zig's \code{comptime} evaluate a subset of the language during the build
+\cite{iso2020cpp,zig2023comptime}.  extC's staging is different in the direction of the evaluator: the
+language does not define a second semantics or a subset, it emits the program it would have emitted
+and runs it natively, so the evaluated language is the checked language and the marginal cost is the
+marginal cost of native code (\S\ref{sec:comptime}).  The price is that a build-time value is computed
+for the host and that the evaluator is the compiler's own output; both are consequences of the same
+choice.  Caching and provenance are the part of build systems that this literature rarely treats:
+Bazel-style hermeticity \cite{bazel2023} is a build-system property, and \S\ref{sec:comptime} makes the
+evaluator's inputs (files read, their digests, the flags) part of the cache key rather than an
+assumption.
+
+\paragraph{Analytic performance models.}
+The roofline model \cite{williams2009roofline} puts a workload on a plane of achieved rate against
+operational intensity and says which of two hardware ceilings binds.  \S\ref{sec:roofline} makes the
+same move for reclamation policy, with allocation bytes as the unit of work, collector time per
+allocated byte as the intensity, and the memory and pause contracts as the two ceilings.  The analogy
+is not a metaphor: the cost law, the memory law, the pause law and the feasibility condition are
+theorems about the same measured constants, and the policy question (which batch, which trigger ratio)
+is a corner of a two-dimensional region, as it is on a roofline.
+
+\paragraph{The cost of automatic memory management.}
+Hertz and Berger \cite{hertz2005quantifying} measured collectors against explicit management and found
+the trade to be roughly a factor of two in time for a factor of three to four in memory; our numbers
+have the same shape but invert the sign on allocation-bound programs, because the alternative we
+compare against is not a tuned allocator but a bump arena that never reuses memory
+(\tab\ref{tab:ablate}: 1.5 to 3.5 times the time and 14 to 52 times the memory with reclamation off on
+the three allocation-bound shapes).  The analogy has one boundary worth naming: the store barrier is
+the cost that cannot be removed by a better collector, and extC's reduction of that cost is not a
+better barrier but the observation that most functions do not need one (\S\ref{sec:impl-barrier}).
+
+\paragraph{Safe systems languages with an escape hatch.}
+Cyclone and C++ are the two reference points for a language that keeps C's representation but adds
+safety, and both expose an explicitly unsafe layer to which the type system does not apply
+\cite{grossman2002cyclone,iso2020cpp}.  extC's \code{inline_c} is the same idea with a much narrower
+door: only the standard library may open it, the signature and the effects are extC, a manifest
+reconciles every body in both directions, and each body is compiled as its own translation unit under
+the strictest warning set (\S\ref{sec:c-boundary}).  The design question that decides the rest of the
+language is what the escape hatch costs: a body that can touch a managed slot would invalidate the
+reclamation proof, so the body's type language is restricted to scalars, references to scalars and
+slices of scalars, which is exactly the set of shapes the runtime needs and no more.
+
+\paragraph{What is new here.}
+Three things, in the terms of this literature.
+First, the reclamation analysis is a \emph{compile-time contract} rather than a runtime policy: the
+unit's tier, the placement of every allocation, the trigger line and the step budgets are all fixed by
+the compiler, the constants that the proof depends on are refused when they would break the invariant,
+and the artifact of a program that needs no reclamation contains none.  The census of
+\S\ref{sec:eval-census} is what that buys: 72.4\% of the compiled programs in the corpus pay nothing
+at run time.
+Second, ownership is introduced where concurrency forces it and nowhere else: a small rule set over
+task boundaries (unique mutable access, frozen lends, self-contained messages, immutable snapshots)
+gives data-race freedom by a compositional argument, without a scheduler, a borrow checker inside a
+thread, or a lifetime annotation.
+Third, build-time evaluation is staged through the compiler's own output: there is no interpreter and
+no second language subset, so the evaluator is native and the value boundary is a type-system rule
+rather than an implementation limitation.

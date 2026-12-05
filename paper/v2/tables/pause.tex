@@ -1,0 +1,18 @@
+\begin{table}[t]
+\centering
+\setlength{\tabcolsep}{4pt}
+\small
+\caption{Step pauses of the reclaiming build, in microseconds. Every sub-step the mutator  thread spends inside the runtime is one sample; the last column counts samples above  one millisecond.}
+\label{tab:pause}
+\resizebox{\ifdim\width>\linewidth\linewidth\else\width\fi}{!}{
+\begin{tabular}{@{}lrrrrrrrr@{}}
+\toprule
+shape & steps & total (ms) & \% of wall & $p_{50}$ & $p_{99}$ & $p_{99.9}$ & max & $\ge 1$~ms \\
+\midrule
+promote & 10705 & 16.5 & 43.3\% & 1.20 & 4.90 & 21.62 & 49.8 & 0 \\
+sizeratio & 1712 & 2.3 & 13.3\% & 1.20 & 2.30 & 45.87 & 48.2 & 0 \\
+chase & 932 & 3.2 & 3.0\% & 1.80 & 14.78 & 30.00 & 40.8 & 0 \\
+cycleratio & 381 & 0.9 & 5.7\% & 2.40 & 4.06 & 40.09 & 59.2 & 0 \\
+\bottomrule
+\end{tabular}}
+\end{table}

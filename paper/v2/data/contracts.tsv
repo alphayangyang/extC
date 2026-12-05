@@ -1,0 +1,12 @@
+constant	flags	status	message
+artifact default	-	accepted	
+EXTC_RC_SLAB_BITS	-DEXTC_RC_SLAB_BITS=17	accepted	
+EXTC_RC_SLAB_BITS	-DEXTC_RC_SLAB_BITS=19	accepted	
+EXTC_RC_SLAB_BITS	-DEXTC_RC_SLAB_BITS=20	refused at compile time	#error "capacity pass: a block above 512 KiB needs a wider live-page summary (livepg[] is two 64-bit words)"
+EXTC_RC_SCAN_CHUNK	-DEXTC_RC_SCAN_CHUNK=1024	accepted	
+EXTC_RC_SCAN_CHUNK	-DEXTC_RC_SCAN_CHUNK=1048576	accepted	
+EXTC_RC_SEG_DEADLINE_US	-DEXTC_RC_SEG_DEADLINE_US=0	accepted	
+EXTC_RC_SEG_CHECK_WORDS	-DEXTC_RC_SEG_CHECK_WORDS=64	accepted	
+EXTC_RC_SWEEP_FINISH_MAX	-DEXTC_RC_SWEEP_FINISH_MAX=0	accepted	
+EXTC_RC_FREE_DEADLINE_US	-DEXTC_RC_FREE_DEADLINE_US=10000	accepted	
+EXTC_RC_SLOWSTEP	-DEXTC_RC_SLOWSTEP=0	accepted	

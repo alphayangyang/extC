@@ -1,0 +1,20 @@
+\begin{table*}[t]
+\centering
+\setlength{\tabcolsep}{4pt}
+\scriptsize
+\caption{Wall clock in milliseconds (minimum and median of seven interleaved runs, one core,  44 arms, stdout of every arm byte-identical to the reference) and peak resident set.  Each competitor column is the better of its two configurations.}
+\label{tab:crosslang}
+\resizebox{\ifdim\width>\linewidth\linewidth\else\width\fi}{!}{
+\begin{tabular}{@{}lrrrrrrrrrrrrr@{}}
+\toprule
+shape & \multicolumn{2}{c}{extC} & \multicolumn{2}{c}{C++ (best)} & \multicolumn{2}{c}{Rust (best)} & \multicolumn{2}{c}{other (best)} & \multicolumn{2}{c}{time relative to extC} & \multicolumn{3}{c}{peak RSS (MB)} \\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}\cmidrule(lr){6-7}\cmidrule(lr){8-9}\cmidrule(lr){10-11}\cmidrule(lr){12-14}
+ & min & med & min & med & min & med & min & med & C++ / extC & Rust / extC & extC & C++ & Rust \\
+\midrule
+promote & 35.5 / 36.6 & 82.4 / 87.9 & 36.3 / 36.5 & 84.1 / 90.5 & $2.32\times$ & $1.02\times$ & 7.4 / 143.1 / 7.5 \\
+sizeratio & 15.8 / 16.7 & 16.6 / 17.9 & 19.9 / 20.3 & 43.0 / 44.0 & $1.05\times$ & $1.26\times$ & 7.4 / 7.4 / 7.4 \\
+chase & 101.2 / 103.2 & 102.2 / 103.3 & 183.5 / 194.3 & 131.3 / 137.5 & $1.01\times$ & $1.81\times$ & 64.5 / 75.8 / 90.2 \\
+cycleratio & 14.8 / 15.5 & 34.6 / 35.4 & 17.6 / 18.1 & 32.2 / 33.1 & $2.33\times$ & $1.19\times$ & 7.5 / 7.6 / 7.4 \\
+\bottomrule
+\end{tabular}}
+\end{table*}

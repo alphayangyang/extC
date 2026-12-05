@@ -1,0 +1,69 @@
+\label{sec:artifact}
+
+\paragraph{What is in the repository.}
+The compiler is built with \code{make} into \code{build/extc}; it needs a C compiler and nothing
+else, and the generated C links only against libc and pthreads.  The reclamation runtime is not a
+library either: it is emitted from \code{src/back/rt}, 26 include files that the code generator
+splices into the translation unit of any program whose unit needs it, and a unit the analysis judges
+idle takes none of it.  The compiler itself is 91{,}461 lines across 114 files in \code{src}, of
+which 24 are the \code{cg} fragments that write C and 26 are those \code{rt} fragments.  The standard
+library is 37 \code{.extc} files and 13{,}920 lines, and three of those files carry 34 C bodies and
+three file-level preambles under the manifest of \S\ref{sec:c-boundary}.  The four shape programs and
+the eleven comparison arms are in \code{bench/gc/v2}, the pause harness in
+\code{bench/gc/v2/pause}, the reclamation driver in \code{tests/reclaim} (243 assertions, also run
+under AddressSanitizer and UBSan and with the runtime forced out of line), the concurrency suite in
+\code{tests/threads} (57 checks, 29 of them under a ThreadSanitizer gate with a deliberate-race
+canary), the build-time suite in \code{tests/comptime}, the C bodies' suite in \code{tests/inline-c},
+and the Lean development in \code{proofs} (13 modules, 2{,}555 lines, rebuilt by
+\code{proofs/verify.sh}).  The compiler's own checks are \code{tools/}, and \code{check.sh} runs them
+in tiers.
+
+\paragraph{How to re-run each table.}
+Every table in this paper is a rendering of a \code{.tsv} that a script in the repository writes.
+The copies the paper reads are in \code{paper/v2/data/}, and the tables are generated from those
+copies and are never edited by hand.
+\begin{itemize}
+\item \tab\ref{tab:crosslang} and \tab\ref{tab:allarms}: \code{bench/gc/v2/run.sh align} builds
+every arm into the directory named by \code{B}, then \code{run.sh bench} with \code{REPS=7} writes
+the matrix.
+\item \tab\ref{tab:pause}: \code{pause/extc.sh} with \code{REPS=2} writes the pause logs, and
+\code{pause\_report.py} renders \code{pause\_v2.tsv}; the cross-language pause table is produced the
+same way from the per-language scripts beside it.
+\item \tab\ref{tab:ablate} and \tab\ref{tab:ablatepause}: \code{paper/v2/figures/measure\_ablation.py},
+with \code{--pause} for the second.  The script generates the C for each shape once, then recompiles
+it with one \code{-D} constant changed and checks that every variant prints the same bytes as the
+reference before timing it.
+\item \tab\ref{tab:contracts}: \code{paper/v2/experiments/contracts/probe.py} compiles the same
+generated C once per constant and records whether the build accepts it and the first error when it
+does not.
+\item \tab\ref{tab:bounded}: \code{measure\_bounded.py} runs \code{bounded.extc} at three orders of
+magnitude of round count, with reclamation on and off.
+\item \tab\ref{tab:concurrency}: \code{paper/v2/experiments/concurrency/run.sh} builds the extC, C,
+Go and Rust arms, interleaves five repetitions, and checks that every language computes the same
+sums before reporting.
+\item \tab\ref{tab:comptimefib} and \tab\ref{tab:comptimetable}:
+\code{paper/v2/experiments/comptime/run.sh}, which builds the three languages' arms and compares
+the printed checksums.
+\item \tab\ref{tab:census}: \code{paper/v2/figures/census.py} compiles every \code{.extc} under
+\code{tests/} one file at a time and reads the tier of the emitted header.
+\item the two figures: \code{gen\_tables.py} and \code{gen\_roofline.py}, both reading only
+\code{paper/v2/data/*.tsv}.
+\end{itemize}
+
+\paragraph{Frozen build.}
+Every number in this paper is from the tree at commit \code{f5208786} of the repository, in which
+the compiler driver is \code{src/main.c} (2{,}974 lines, md5 \code{b022eb9c7ce2453c31eb8d03c3532bc7}),
+the reclamation runtime is \code{src/back/rt} (26 files, 5{,}012 lines) and the driver suite is
+\code{tests/reclaim/driver.c} (1{,}762 lines, md5 \code{cc11d6e9f5d782efc71b4416bb52f714}).  Two
+properties are held by gates rather than by tests: the instruction count of the generated code for
+each shape, frozen per shape, and the byte-identity of the emitted C for every shape, so that a
+change to an unrelated section of the compiler cannot silently move the measurements.
+
+\paragraph{Provenance of the numbers.}
+The numbers that are measured are the \code{.tsv} files in \code{paper/v2/data/}: the cross-language
+run and the pause run (copies of the harness output), the mechanism ablation, the pause ablation, the
+boundedness run, the contracts probe, the concurrency and build-time runs, and the census.  The model
+output of \code{gen\_roofline.py} is model output and not measurement, and the constants of
+\tab\ref{tab:calib} are transcribed from calibration runs on an instrumented build of the runtime,
+recorded in \code{devlog/analysis/CALIBRATION.md} of the documentation repository; \S\ref{sec:roofline}
+states how they are used.  Where a table and a \code{.tsv} disagree, the \code{.tsv} is correct.

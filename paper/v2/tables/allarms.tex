@@ -1,0 +1,25 @@
+\begin{table*}[t]
+\centering
+\setlength{\tabcolsep}{4pt}
+\scriptsize
+\caption{All eleven arms: milliseconds (minimum / median) and peak RSS in MB, per shape.}
+\label{tab:allarms}
+\resizebox{\ifdim\width>\linewidth\linewidth\else\width\fi}{!}{
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+arm & promote & sizeratio & chase & cycleratio \\
+\midrule
+extc\texttt{:}default & 35.5 / 36.6 / 7.4 & 15.8 / 16.7 / 7.4 & 101.2 / 103.2 / 64.5 & 14.8 / 15.5 / 7.5 \\
+extc\texttt{:}off & 59.0 / 67.4 / 107.2 & 53.5 / 57.1 / 154.4 & 91.8 / 93.7 / 60.9 & 20.1 / 21.0 / 43.8 \\
+cpp\texttt{:}default & 82.4 / 87.9 / 143.1 & 73.1 / 74.7 / 187.0 & 104.2 / 106.2 / 79.6 & 51.8 / 53.7 / 115.3 \\
+cpp\texttt{:}careful & 83.9 / 87.5 / 143.1 & 16.6 / 17.9 / 7.4 & 102.2 / 103.3 / 75.8 & 34.6 / 35.4 / 7.6 \\
+rust\texttt{:}default & 36.8 / 37.1 / 7.5 & 20.0 / 20.5 / 7.4 & 183.5 / 194.3 / 90.2 & 47.1 / 49.4 / 113.3 \\
+rust\texttt{:}careful & 36.3 / 36.5 / 7.5 & 19.9 / 20.3 / 7.4 & 183.8 / 189.3 / 90.2 & 17.6 / 18.1 / 7.4 \\
+go\texttt{:}default & 101.6 / 102.9 / 7.7 & 43.0 / 44.0 / 7.4 & 131.3 / 137.5 / 64.4 & 32.2 / 33.1 / 7.5 \\
+go\texttt{:}off & 95.5 / 108.4 / 112.6 & 74.2 / 75.7 / 160.4 & 102.3 / 104.5 / 63.6 & 35.6 / 36.5 / 46.0 \\
+java\texttt{:}default & 84.1 / 90.5 / 128.1 & 86.7 / 89.7 / 127.5 & 156.3 / 161.2 / 114.9 & 58.6 / 72.6 / 98.9 \\
+node\texttt{:}split & 91.0 / 94.1 / 75.1 & 71.2 / 74.0 / 72.2 & 882.5 / 935.5 / 356.2 & 53.2 / 54.7 / 70.8 \\
+node\texttt{:}bigint & 143.8 / 144.7 / 81.4 & 99.5 / 102.2 / 80.1 & 974.5 / 1053.3 / 352.8 & 79.5 / 82.2 / 71.2 \\
+\bottomrule
+\end{tabular}}
+\end{table*}

@@ -1,0 +1,20 @@
+/* The same table, built at run time: the baseline the build-time version removes. */
+const N: i64 = 1000000
+
+fn main() -> i32 {
+    var t: [1000000]u32
+    var i: i64 = 0
+    while i < N {
+        let x: i64 = (i * 2654435761 + 7 * 40503) % 1000003
+        t[i] = u32(x)
+        i = i + 1
+    }
+    var s: i64 = 0
+    i = 0
+    while i < N {
+        s = s + i64(t[i])
+        i = i + 1
+    }
+    println(s)
+    return 0
+}

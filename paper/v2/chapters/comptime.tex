@@ -1,0 +1,182 @@
+\section{Build-Time Evaluation by Staging}
+\label{sec:comptime}
+
+Build-time evaluation has two known implementations, and they fail in opposite directions.
+An interpreter (or a \code{constexpr} evaluator inside the compiler) is easy to integrate and supports
+a subset of the language, but its speed is the speed of interpretation and its subset is a second
+language to specify.
+Template metaprogramming has neither a separate subset nor an interpreter --- it has the full language,
+expressed through a mechanism that was never designed to run programs, and its cost is exponential in
+the wrong places.
+extC takes a third road: \emph{staging}.
+A call marked \code{@comptime} is evaluated by compiling the program into a native executable and
+running it during the build, so the evaluator is the compiler's own output and the language it
+evaluates is the whole language.
+
+\subsection{Surface}
+\label{sec:ct-surface}
+
+The annotation is accepted in exactly two positions: on a free function with a body, and on a
+module-level binding.
+\begin{quote}\small\ttfamily
+@comptime\\
+fn decodeModel(path: string) -> [3876]i32 \{\\
+\hspace*{2em}var out: [3876]i32;\\
+\hspace*{2em}... \hspace*{2em}// reads the file, inflates it, slices the table out\\
+\hspace*{2em}return out;\\
+\}
+\end{quote}
+A \code{@comptime} function may be called only while building; a call from run-time code is a check
+error (\code{comptime function called at run time}), and naming the function as a value is rejected for
+the same reason.
+Arguments at a call site must be compile-time constants --- literals, constants, and the result of
+another \code{@comptime} call --- and each distinct (function, arguments) pair produces one value.
+A module-level \code{@comptime} binding is evaluated and materialised as a constant before the program
+starts.
+The restrictions are not about expressiveness inside the function --- loops, recursion, generics, heap
+allocation, file reads, even tasks and channels are available --- but about the value that leaves it,
+which is where the next subsection lives.
+
+\subsection{The value boundary}
+\label{sec:ct-boundary}
+
+A result is a \emph{value}, in the strict sense: a scalar, an array of values, or a struct whose fields
+are all values.
+Anything with an address is rejected at check time, with the type named:
+a reference, a slice, a buffer, a dynamic value, a function pointer, a task, channel, shared cell or
+snapshot handle (\code{a comptime result cannot contain a reference}).
+A payload-carrying enum is rejected for a layout reason: the C representation is a tag plus a union and
+the reader writes bytes per leaf, so a value the packer cannot write is not admitted.
+A non-finite float is rejected when the result is packed (\code{comptime result contains a non-finite
+float}), because the value file is a byte image and an IEEE special would make two builds of the same
+program differ in the artifact.
+The boundary is what keeps the claim honest: the checked property is that the program's run-time
+behaviour is a function of values, and reals, references and handles would each break it in a different
+way.
+
+\subsection{How a call becomes a constant}
+\label{sec:ct-stage}
+
+The build runs in four steps.
+The checker records every call site (the enclosing function, the call expression, the result type and
+the source location) in a table owned by the planner; \code{--check-only} stops there and evaluates
+nothing.
+The emitter then regenerates the whole program in \emph{runner} mode: the entry point is renamed, a
+driver is emitted that calls each recorded site, and each result is written to a file with a header and
+a length-prefixed record (id, length, bytes).
+The driver is compiled with the host C compiler and the user's flags, and executed under a CPU limit of
+10\,s, an address-space limit of 1\,GiB, a stack of 512\,MiB and a file-system policy (\S\ref{sec:ct-io}).
+Finally the value file is read back: each record is assigned a constant, constants with the same
+(type, bytes) pair are deduplicated, and the call site is replaced by a read of the constant's member
+in a \code{static const union} that holds both the byte image and the typed value --- so the compiler
+needs no knowledge of the layout it is materialising.
+A module-level binding becomes a \code{static} object plus an idempotent initialiser that the entry
+point calls, so a binding whose initialiser reads a file happens once per program, not once per use.
+
+\subsection{Determinism, caching and I/O}
+\label{sec:ct-io}
+
+An evaluator that can read files is a build step with inputs, and a build step with inputs needs a
+digest.
+Reads are allowed and accounted: each opened file contributes its path, size and SHA-256 to the cache
+key and to a manifest written next to the cache entry, so a stale value is impossible to obtain by
+silently reading a file the key does not describe.
+Writes are allowed only inside the build directory and are refused before the open call, so an
+evaluation cannot modify the source tree.
+Standard input is \code{/dev/null}: a read is end-of-file, never a wait.
+Wall-clock and environment reads are refused unless the build opts in with
+\code{--comptime-allow=time,env}, and an opt-in disables caching, because a value that depends on the
+moment is not a function of the sources.
+An \code{extern!} binding outside the standard library is not accountable (its effects are not in the
+key) and therefore also disables caching for that unit, with a warning.
+
+The cache key is a SHA-256 over the compiler version, the host identity (architecture, pointer width,
+libc), the working directory, every flag that reaches the C compiler, the full text of the emitted
+runner, and the digest and size of every file read; the entry carries its own payload digest, so a
+corrupted cache is a miss rather than a wrong answer.
+The directory is \code{.extc-cache/comptime} by default; \code{--comptime-cache=off|clear|DIR} turns
+it off, empties it (reporting the bytes reclaimed), or moves it, and an LRU bound
+(\code{EXTC\_COMPTIME\_CACHE\_MAX}, 256\,MiB by default) evicts by modification time so the directory
+cannot grow without a valve.
+
+\subsection{Big values do not go through C source}
+\label{sec:ct-side}
+
+An initialiser expression is a poor encoding for a large table: a four-megabyte array expressed as
+thousands of lines of C literals makes the C compiler do the work of a linker.
+Values above 256\,KiB therefore leave the generated C: the build writes \code{<name>.ct<k>.bin} and a
+seven-line assembly stub that \code{.incbin}s it into \code{.rodata}, and the C source refers to the
+symbol.
+The mode is chosen by the output mode: with \code{--bundle <dir>} the bundle contains the C file, the
+side files and a Makefile that links them; with \code{-o}, the output must stay a single file, so the
+initialiser form is used and the compiler reports the size it is about to write to stderr.
+A single value above 64\,MiB, or more than 64\,MiB in one build, is an error rather than a slow build.
+
+\subsection{Measurements}
+\label{sec:ct-eval}
+
+The first question is what staging buys over an interpreter, and \tab\ref{tab:comptimefib} answers it
+with a kernel that stresses evaluation rather than parsing: $k$ independent 64-bit Fibonacci numbers
+computed by fast doubling, with a fixed 64-iteration loop inside, written in the three languages that
+offer build-time evaluation with the same algorithm.
+The extC time is nearly flat (339\,ms at $k=10^3$, 452\,ms at $k=10^6$) because almost all of it is the
+fixed cost of emitting and compiling the runner; the marginal cost is 113\,ns per Fibonacci number,
+within 20\% of the same kernel compiled as ordinary C (94.7\,ns), which is what it means for the
+evaluator to be native.
+\code{g++ constexpr} costs 52\,$\mu$s per Fibonacci number at $k=10^6$ (a factor of 460 on the marginal
+cost) once its limits are raised from the defaults, which reject the program outright; Zig
+\code{comptime} costs 583\,$\mu$s per number and reaches only $k=10^5$ in under a minute.
+The crossover is around $k=10^4$: below it the fixed cost dominates and the three languages are within a
+factor of three; above it extC's curve is flat and the interpreters' is linear.
+A warm cache is the third point: the same $k=10^6$ build takes 9\,ms when the key is unchanged, and the
+two builds emit byte-identical C, which is the property that makes caching safe to use in a build system.
+
+
+The second question is whether a constant produced this way is as good as one written by hand.
+\tab\ref{tab:comptimetable} builds a one-million-entry table of 32-bit integers (4\,MiB of read-only
+data) in four ways: evaluated at build time, evaluated and cached, produced by \code{g++ constexpr},
+produced by Zig, and filled by the program at start-up.
+The three build-time artifacts are the same size to within 0.2\% and every row prints the same
+checksum; the extC build is 20 times faster than \code{g++} and 30 times faster than Zig, and the cache
+hit is two orders of magnitude faster again.
+The run-time-filled row is the control: it is the cheapest to build and has the smallest binary, and it
+pays 3\,ms on every start, which is exactly the trade a constant moves from the program's life into the
+build.
+
+
+\subsection{An acceptance case}
+\label{sec:ct-accept}
+
+A feature that computes Fibonacci numbers is a demonstration; a feature that replaces a generated source
+file is an acceptance test.
+The evaluation uses a 9-table weight file for a Gomoku engine: 116{,}208 bytes of raw weights produced
+by an external trainer, with four tables of 3{,}876 and four of 2{,}048 entries and a policy table of
+4{,}232, stored in a compressed container.
+The version before build-time evaluation checked in a 133{,}052-byte generated \code{.extc} source file
+containing the nine tables as literals.
+The \code{@comptime} version decompresses the model file during the build and slices the nine tables
+out, so the checked-in artifact is the 57{,}624-byte model file instead of the table source, and the
+program is a build away from a new model.
+The acceptance criterion is byte equality: the concatenation of the nine arrays printed by the program
+must be identical to the checked-in table source, 133{,}052 bytes over 34{,}024 integers, and the
+generated program must contain no reference to the decompressor or to the model file path, and must
+produce the same output when run from a different working directory.
+It is, and the run that produces it takes 0.34\,s cold and 0.04\,s warm.
+
+\subsection{What staging costs}
+\label{sec:ct-limits}
+
+The design is not free of consequences, and four are worth naming.
+The evaluator is the compiler's own code, so a miscompile in a corner of the language is a wrong
+constant rather than a crash; the mitigation is that the value file carries a payload digest and that
+the checker's value boundary excludes the constructs (references, handles, payload enums) whose layout
+a byte image cannot describe.
+The runner is native code for the host, so build-time evaluation does not cross-compile: it computes
+constants for the machine doing the build, and a target whose layout differs must evaluate on that
+target.
+The evaluator can read files, so a build depends on the file system; the manifest and the key are what
+keep that dependency visible, but a build that reads a large tree is slower to key than one that does
+not.
+And the construct is value-level: there is no type-level evaluation, no compile-time reflection over
+types, and no way for an evaluation to influence the shape of a type (the design keeps that as a
+separate, larger feature rather than smuggling it in).

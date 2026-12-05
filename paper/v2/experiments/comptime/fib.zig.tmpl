@@ -1,0 +1,30 @@
+extern fn write(fd: c_int, buf: [*]const u8, count: usize) isize;
+
+fn fib(n: u64) u64 {
+    var a: u64 = 0;
+    var b: u64 = 1;
+    var i: i32 = 63;
+    while (i >= 0) : (i -= 1) {
+        const sh: u6 = @intCast(i);
+        const d = a *% (@as(u64, 2) *% b -% a);
+        const e = a *% a +% b *% b;
+        if (((n >> sh) & 1) == 1) { a = e; b = d +% e; } else { a = d; b = e; }
+    }
+    return a;
+}
+
+const K: u64 = @@K@@;
+const R: u64 = blk: {
+    @setEvalBranchQuota(@@QUOTA@@);
+    var s: u64 = 0;
+    var i: u64 = 1;
+    while (i <= K) : (i += 1) {
+        s +%= fib(1000000000000000000 +% i);
+    }
+    break :blk s;
+};
+
+pub fn main() void {
+    var b: [8]u8 = @bitCast(R);
+    _ = write(1, &b, 8);
+}

@@ -1,0 +1,82 @@
+\section{Conclusion}
+\label{sec:conclusion}
+
+This paper asked whether three properties of a running program --- where its memory goes, when its
+collector runs, and which task may touch which value --- can be decided when the program is compiled.
+The answer is yes for all three, and in a form a user can sign: the compiler decides, per unit of
+compilation, whether the unit needs a reclamation run-time at all, what the ownership rules are at
+every task boundary, and which values are computed during the build; the run-time it emits satisfies
+bounds that the paper states as theorems and the build checks as gates.
+
+\paragraph{What the machine is.}
+Five storage substrates --- a frame arena, a slab-allocated region with occupancy and mark bitmaps, a
+container pool, per-task arenas, and an \code{mmap}-backed plate --- are enough to cover the language
+and small enough to reason about.  Above them sit four release layers that collapse, per unit, into
+three tiers: no run-time at all, an event tier that counts and never sweeps, and a sweep tier that
+reclaims without counting.  The tier is chosen from a static acyclicity judgement, and a separate
+per-function analysis removes the run-time from functions that store no escaping reference.  The
+census is where the design pays for itself: 72.4\% of the 1{,}010 corpus programs that compile emit no
+reclamation code whatsoever, so the mechanism that carries the corpus is the analysis, not the
+collector.
+
+\paragraph{What is proved.}
+Seven theorems.  Safety: no execution reaches a freed slot, with the static root table as the only
+structural assumption, and with the four release layers --- block exit, static placement, sweep, and
+release at the store that orphans a structure --- each discharged as a lemma.  Tier soundness: the
+event tier cannot collect a reachable object, and the tier switch is semantics-preserving.  Idle: a
+unit judged idle can have its run-time dropped without changing the observable trace.  Memory: a loop
+with a constant live set runs in \mth{L + G + O(B)}, flat in the number of iterations, which
+\tab\ref{tab:bounded} shows as 3.7\,MB at 125 thousand and at eight million rounds.  Pause: a single
+step is bounded by the batch, the scan chunk, the segment deadline, the sweep credit and a constant,
+all of which are compile-time numbers.  Amortised work: linear in allocated bytes per region for the
+acyclic tier, and linear in capacity plus live set for the sweep tier.  Progress: a deferred free
+queue drains under its budget or the allocation that could not find room aborts instead of piling up.
+On top of these, the ownership rules of \S\ref{sec:conc} give data-race freedom as a compositional
+argument over task boundaries; its five cases are the paper argument that the ThreadSanitizer gate
+and the concurrency suite discharge empirically.  The Lean development rebuilds all thirteen modules
+from a clean tree with no \code{sorry} and only the two standard axioms.
+
+\paragraph{What the roofline buys.}
+The four laws turn the tuning questions into geometry.  Cost: reclamation time per allocated byte
+falls as \mth{c_s F + (c_t + c_s F)/(r-1)}, so the trigger ratio is the only knob that matters and
+its floor is set by the slab walk.  Memory: peak heap is \mth{L + \kappa_M H}, which fixes the
+largest achievable \mth{r}.  Pause: a step costs \mth{b \tau_t + W_s 64 \tau_s}, which fixes the
+largest usable batch.  Keep-up: the collector must retire garbage as fast as the program makes it,
+which needs \mth{r \ge 1 + gK/b}.  Feasibility is then one inequality between the memory budget and
+the pause budget, and the operating point is its corner.  The six constants come from calibration
+runs on an instrumented build of the runtime; the current runtime only counts events, so the model is
+now validated against wall-clock and pause measurements rather than re-calibrated, and it locates the
+default policy far below the allocation platform: the runtime finishes its work well inside the
+budget the roofline says it has.
+
+\paragraph{What the numbers say.}
+Against the best of C++ and Rust on the same four shapes, extC is 2.32 times faster and 1.02 times
+the cost on \code{promote}, 1.05 and 1.26 on \code{sizeratio}, level with C++ and 1.81 times faster
+than Rust on \code{chase} while using 15\% less memory than the best C++ arm, and 2.33 and 1.19 on
+\code{cycleratio}; its resident set is never larger than the best arm of any comparison language.  No
+shape has a single step above one millisecond, the 99.9th percentile of a step is between 22 and
+46\,\us, and the total time in reclamation ranges from 3\% of wall clock on \code{chase} to 43\% on
+\code{promote} --- a share that a concurrent collector hides on another thread, and that this design
+charges to the mutator precisely so that it can be bounded.  The concurrency layer costs 11.1\,\us per
+spawn and join against 8.4\,\us for a bare pthread pair, scales 3.91 times on four cores on a
+compute-bound loop, and moves 3.9 million messages per second through a channel.  The build-time
+evaluator computes a 64-bit Fibonacci chain whose value a C++ compiler needs 52\,s to compute in
+452\,ms, and a four-megabyte table in 308\,ms against 6.4\,s for \code{g++ constexpr} and 9.2\,s for
+Zig, with the same artifact bytes and the same checksum.
+
+\paragraph{What the contracts unlock.}
+Four levers, in the order we would pull them.  First, the acyclicity proof: the counting tier is
+proved, sound, and removes the sweep entirely, and it fires on two of 1{,}010 corpus programs because
+its freshness conditions are what a heap built by a loop rarely satisfies; widening those conditions
+with a proof is the highest-leverage change on the table, because it deletes work rather than
+dividing it.  Second, the store barrier is the remaining cost on pointer-chasing code, and the
+ablation locates it in a layout choice rather than in the collector; the design space of moving
+collectors that preserve the deterministic layout the language promises is open, and entering it is
+the natural next question.  Third, the ownership rules are a small set with a large hole: there is no
+cancellation, timeout, \code{select} or non-blocking send, so a task that waits cannot be told to
+stop, and a shared structure has one writer by convention.  Closing that hole without a scheduler ---
+cancellation tokens as a value, a select over channels, a partitioned container whose partitions are
+moved rather than shared --- is a language question with a proof obligation, and the machinery of
+\S\ref{sec:conc} is where it would be answered.  Fourth, build-time evaluation has the value level
+and not the type level, and the C boundary has a manifest and not a second platform: those are the
+two places where the paper's contracts end and the next design begins.

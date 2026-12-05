@@ -1,0 +1,36 @@
+/* Fast-doubling Fibonacci, K times, summed.  @@K@@ is substituted by run.sh. */
+@comptime fn fib(n: u64) -> u64 {
+    var a: u64 = u64(0)
+    var b: u64 = u64(1)
+    var i: i64 = 63
+    while i >= 0 {
+        let d: u64 = a * (u64(2) * b - a)
+        let e: u64 = a * a + b * b
+        if ((n >> u64(i)) & u64(1)) == u64(1) {
+            a = e
+            b = d + e
+        } else {
+            a = d
+            b = e
+        }
+        i = i - 1
+    }
+    return a
+}
+
+@comptime fn bench(k: u64) -> u64 {
+    var s: u64 = u64(0)
+    var i: u64 = u64(1)
+    while i <= k {
+        s = s + fib(u64(1000000000000000000) + i)
+        i = i + u64(1)
+    }
+    return s
+}
+
+@comptime let R: u64 = bench(u64(@@K@@))
+
+fn main() -> i32 {
+    println(R)
+    return 0
+}

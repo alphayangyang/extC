@@ -1,0 +1,18 @@
+\begin{table}[t]
+\centering
+\setlength{\tabcolsep}{4pt}
+\small
+\caption{Build-time evaluation of $k$ independent Fibonacci numbers (fast doubling, 64-bit;  the same kernel in all three languages), build wall clock in milliseconds, including the  native compile.  A warm extC cache builds the $k=10^6$ case in 9\,ms instead of  272\,ms, and both builds emit byte-identical C.}
+\label{tab:comptimefib}
+\resizebox{\ifdim\width>\linewidth\linewidth\else\width\fi}{!}{
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+$k$ & extC & g++ \texttt{constexpr} & Zig \texttt{comptime} \\
+\midrule
+1{,}000 & 339.0 & 203.0 & 679.0 \\
+10{,}000 & 313.0 & 556.0 & 5845.0 \\
+100{,}000 & 302.0 & 4841.0 & 58428.0 \\
+1{,}000{,}000 & 452.0 & 52201.0 & -- \\
+\bottomrule
+\end{tabular}}
+\end{table}

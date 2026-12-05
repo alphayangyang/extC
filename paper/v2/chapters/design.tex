@@ -1,0 +1,346 @@
+\section{Design}
+\label{sec:design}
+
+extC keeps the part of a C-like language that makes memory behaviour predictable: objects never move,
+layouts are deterministic (there is no object header, and no word of a value is ever reserved for the
+run-time), and there are no write barriers on data stores.
+The design question is how three things that are usually run-time services fit into that shape without
+giving up the ability to state a bound: reclamation, thread ownership, and build-time evaluation.
+
+Our answer has five parts.
+(1) \emph{Storage is stratified by lexical scope.} Every allocation point has a statically known
+level, and the level selects one of five substrates (\S\ref{sec:substrates}), each with a different
+reclamation rule.
+(2) \emph{Reclamation is a compile-time decision.} A unit is analysed and placed in one of three tiers
+(\S\ref{sec:tiers}): no run-time at all, an event tier where reference counts free objects on the
+spot, or a sweep tier where each region is marked and swept under explicit budgets.
+(3) \emph{The run-time obeys a two-dimensional contract.} Memory is bounded by a wall that the
+collector's trigger line respects, and each synchronous step of the collector is bounded by a budget
+independent of the heap size (\S\ref{sec:contract}).
+(4) \emph{Ownership is a syntactic discipline, not a scheduler.} Tasks live in lexical nurseries, a
+mutable value has one owner, a borrow is read-only and frozen, and values cross threads by move
+(\S\ref{sec:ownership}).
+(5) \emph{Build-time evaluation is staging, not interpretation.} A \code{@comptime} call is evaluated
+by compiling the program into a native runner and reading values back, so the evaluator inherits the
+speed of the language it evaluates (\S\ref{sec:buildtime}).
+
+\begin{table}[t]
+\centering
+\small
+\begin{tabular}{@{}p{0.15\linewidth}p{0.19\linewidth}p{0.26\linewidth}p{0.28\linewidth}@{}}
+\toprule
+Substrate & Lifetime owner & Allocation & Reclamation \\
+\midrule
+Frame arena & lexical scope of a block & bump pointer in a chunked arena & whole arena rewound on scope exit \\
+RC region & frame level (a function or block) & slot in a slab, size class by request & budgeted mark--sweep inside the region \\
+Pool & the \texttt{place} the container was created in & slab chain rooted at that place & chain rewound with the place \\
+Task arena & coroutine frame or parallel worker & bump, thread-local & arena discarded when the task ends \\
+Plate & explicit \texttt{plate} value, OS pages & \texttt{mmap} of page-rounded bytes & \texttt{mprotect} / \texttt{munmap} \\
+\bottomrule
+\end{tabular}
+\caption{The five storage substrates. Only the third row is managed by the reclamation run-time;
+the others are released wholesale, so their cost is paid once per scope or per task.}
+\label{tab:substrates}
+\end{table}
+
+\subsection{Storage substrates}
+\label{sec:substrates}
+
+\tab\ref{tab:substrates} lists the substrates.
+Which one a \texttt{new} lands on is decided by the level of its frame, not by its type, so the same
+struct can be arena-allocated in one place and region-allocated in another.
+
+\paragraph{Frame arenas.}
+A block that is not a reclamation region gets a bump arena: a chunk list whose allocation is one
+pointer increment, and whose exit restores the pointer to the block entry.
+The zero cost of this row is what the whole design is trying to preserve, and \S\ref{sec:eval} shows
+that most of the compiling programs in our corpus still get it for free (\S\ref{sec:eval-census}).
+
+\paragraph{Reclamation regions.}
+A region is a set of slabs owned by one frame level.
+Each object occupies exactly one slot; the slot stride is the request rounded up to a multiple of
+eight, so an 80-byte object occupies 80 bytes rather than the next power of two.
+Per-slot metadata is kept in three bitmaps (occupied, marked, cross-region registration) plus a 16-bit
+type number and a 16-bit in-edge count, so the payload is byte-exact and the layout of a value is never
+perturbed by the run-time (\S\ref{sec:impl-meta}).
+
+\paragraph{Pools and plates.}
+Containers whose element type is known allocate from a slab chain attached to the \emph{place} where
+they were created, so a container that dies with a block releases its storage with that block instead
+of being swept.
+Plates are the escape hatch for data that must outlive the process's own structure: page-aligned
+\texttt{mmap}, optionally protected, released explicitly.
+
+\paragraph{Task arenas.}
+A coroutine frame and a parallel worker each get a thread-local arena that is discarded when the task
+ends.
+A task spawned into a nursery writes into its owner's frame arena only through the ownership rules of
+\S\ref{sec:ownership}: the task's own arena is joined into the parent's when the task joins, so a
+task can never leave a dangling edge behind when it is torn down, and the parent's arena reclaims the
+whole chain in one rewind.
+
+\subsection{Placement and escape}
+\label{sec:placement}
+
+Levels are assigned by the escape analysis: parameters are at level $0$, a function body at $1$, and
+each nested block adds one.
+An allocation point's region is the level where its storage must live:
+\begin{equation}
+\ell(pi) = \max(0, k - \mathit{escapeDepth}(pi)),
+\label{eq:placement}
+\end{equation}
+where $k$ is the lexical depth of the allocation point and $escapeDepth$ is the number of levels the
+value escapes.
+Three rules keep the stratified store sound:
+
+\begin{itemize}
+\item \emph{D1 (no downward edge).} Storing a reference into a slot at depth $e$ requires the
+  pointed-to storage to be at depth $d \le e$. Storing a younger object into an older slot is allowed;
+  the reverse would let a scope outlive its referent.
+\item \emph{D2 (promotion is static).} If a value may escape to level $d$, its allocation point is
+  placed at level $d$ at compile time: the storage is born there, nothing is copied or moved at run
+  time, and the object's address is fixed from birth. The only run-time cost at an escape site is the
+  one pointer store that puts the reference into an outer slot. Whether a value lives in a long-lived
+  region is therefore known statically, and \S\ref{sec:formal} never has to reason about a move.
+\item \emph{D3 (views).} A view may not outlive the storage it views: $d \le c$ for view $c$ of
+  container $d$.
+\end{itemize}
+
+Promotion is where unbounded memory can appear: the storage now lives until the outer level ends,
+although only one of the values written into it may still be reachable. That is the shape the
+reclamation tier exists for, and the shape \S\ref{sec:formal} reasons about.
+
+\subsection{Choosing a tier}
+\label{sec:tiers}
+
+After placement, the unit is analysed as a whole and assigned a tier.
+The assignment is a pure compile-time decision; two user-visible switches
+(\texttt{EXTC\_RECLAIM}, \texttt{EXTC\_RC\_SWEEPFREE}) only force or forbid a tier, and they exist for
+the experiments in \S\ref{sec:eval}.
+
+\paragraph{Tier 0: no run-time.}
+If no allocation point is governed by reclamation, the emitted program contains no reclamation call
+and the run-time text is not even emitted.
+This is the default outcome for programs that never promote.
+
+\paragraph{Idle units.}
+A unit is \emph{idle} when every reference field is written at most once per object, no reference local
+or parameter is reassigned in a way that drops a reference, and no operation drops a reference
+(\S\ref{sec:thm-idle} formalises this).
+An idle unit needs no reclamation work at all: objects only disappear when their whole region is
+released. The judgement is conservative and whole-unit, so one function that fails it keeps the
+run-time for the unit.
+
+\paragraph{The event tier (T1).}
+The event tier is taken when the unit is \emph{acyclic}: every reference write either stores a freshly
+allocated value, \texttt{null}, or a value from a strictly older level, and every slot that can drop a
+reference is a counted slot.
+Under those conditions no cycle can form and every object that becomes unreachable reaches count zero,
+so the run-time keeps reference counting and does not emit sweeping.
+
+\paragraph{The sweep tier (T2).}
+Otherwise the unit gets cyclic-capable regions: counting is off by default (the \emph{no-count}
+configuration) and unreachable storage is recovered by budgeted mark--sweep over one region at a time.
+Counting is not needed for safety in this tier --- the marker finds its seeds from the static root table
+and the cross-region registration bits, not from counts --- so switching it off only removes a fast
+path, never a guarantee.
+
+\begin{table*}[t]
+\centering
+\small
+\resizebox{\ifdim\width>\linewidth\linewidth\else\width\fi}{!}{\begin{tabular}{@{}llccc@{}}
+\toprule
+Tier & When & Counting & Sweeping & Contract \\
+\midrule
+T0 & user forces \texttt{EXTC\_RECLAIM=0} & no & no & memory not bounded (control group) \\
+none & $\mathit{idle}(U)$ & no & no & region wholesale release only \\
+T1 & $\mathit{acyclic}(U)$ & yes & no & $O(1)$ free, memory $\le L + G + O(B)$ \\
+T2 & otherwise & no (default) & yes & budgeted mark--sweep \\
+\bottomrule
+\end{tabular}}
+\caption{Tier assignment. The last two rows are the ones that emit a run-time; T0 and the idle case emit
+none. \S\ref{sec:formal} gives the soundness statement for each row.}
+\label{tab:tiers}
+\end{table*}
+
+\subsection{The two-dimensional contract}
+\label{sec:contract}
+
+Let $L$ be the live set of a region (bytes reachable from a complete root table), $M$ the bytes the
+region has ever admitted, and $M_{\max}$ the wall.
+Two properties are promised for every program that runs in T1 or T2:
+
+\begin{description}
+\item[Bounded memory.] $M \le L + G + O(B)$ where $G$ is the trigger floor and $B$ the size of one
+  slab, and the bound does not depend on the number of loop iterations, i.e.~it is a function of the
+  live set, not of the total allocation volume.
+\item[Bounded pause.] Every synchronous step the collector takes on the mutator thread is bounded by a
+  constant $P_{\max}$ fixed at compile time, independent of the heap size and of the size of the object
+  being scanned. Pause here means the sum of all collector time on that thread, not a stop-the-world
+  window: there is no separate collector thread to hide work in.
+\end{description}
+
+The contract is maintained by four release layers, each of which removes a different class of garbage:
+\begin{enumerate}
+\item \emph{Scope exit} rewinds the arena (zero cost).
+\item \emph{Static placement} puts the storage of an escaping value directly at the level it escapes
+  to; at run time an escape costs one pointer store, never a copy.
+\item \emph{Count zero} frees exactly one object at the moment its last holder drops it (T1, and
+  optionally T2).
+\item \emph{Region sweep} recovers what the first three cannot: cycles, and storage whose counts were
+  saturated deliberately.
+\end{enumerate}
+
+Counting is a knob, not a guarantee: turning it off changes which layer reclaims a given object, not
+whether the program is safe, and the sweep tier therefore stays correct with counting disabled.
+The constants in the emitted text that bound these layers are not tunables in the ordinary sense: a
+mechanism probe that recompiles the same generated C with one constant changed at a time shows that the
+build refuses the values that would break a bound, and \S\ref{sec:eval-contracts} reports it.
+
+\subsection{Deliberate non-goals}
+\label{sec:non-goals}
+
+We do not move objects, so no compaction and no copying collection: fragmentation is bounded by the
+size-class layout, not eliminated.
+We do not scan stacks: the root table is static, emitted at each trigger point, which is why the
+collector needs no shadow stack and why a suspended coroutine registers its frame fields instead.
+We do not run the collector on another thread, so \emph{every} collector instruction is mutator time;
+this is the reading our pause numbers support and the reason \S\ref{sec:eval} reports both the
+armed-window total and the per-step total.
+We do not attempt to bound the pause of a program that allocates an object larger than the wall in a
+single request: the admission rule (\S\ref{sec:impl-trigger}) reserves room for one maximum-sized
+request, so such a program is rejected by the bound rather than silently breaking it.
+
+\begin{table*}[t]
+\centering
+\small
+\resizebox{\ifdim\width>\linewidth\linewidth\else\width\fi}{!}{\begin{tabular}{@{}lll@{}}
+\toprule
+Property & Status & Mechanism or reason \\
+\midrule
+peak memory & bounded by $L+G+O(B)$ & trigger line $\ge 2L$, wall $M_{\max}$ \\
+per-step collector time & bounded & batch cap 256, segment deadline 40\,\us \\
+region destruction & $O(1)$ & closing queue drained at allocation points \\
+one request larger than wall & reserved & admission: $\mathit{thr} + R_{\max} \le M_{\max}$ \\
+long-lived garbage in a region & bounded, not zero & sweep is triggered by pressure, not by time \\
+count saturation & not a leak & saturated slots stay countable-by-sweep \\
+pause of a single huge scan & bounded & object scan chunked into 512-word segments \\
+\bottomrule
+\end{tabular}}
+\caption{What the design does and does not bound. Each bounded row is backed by a theorem in
+\S\ref{sec:formal} or by a measured gate in \S\ref{sec:eval}.}
+\label{tab:contract}
+\end{table*}
+
+\subsection{Ownership: the concurrency model in one page}
+\label{sec:ownership}
+
+A nursery is a lexical block:
+\begin{quote}\small\ttfamily
+nursery \{\\
+\hspace*{2em}var t = spawn work(input);\hspace*{2em}// a task<result>\\
+\hspace*{2em}var u = spawn work(other);\hspace*{2em}// another\\
+\hspace*{2em}var r = t.join();\hspace*{2.8em}// join, in any order\\
+\}
+\end{quote}
+Tasks spawned in it are joined before the block ends, in spawn order, and a trap in one task is
+captured at the task entry and re-raised at the nursery's join, so a failure is a value on the owning
+thread rather than a process exit from inside a thread.
+The checker then has one question to answer --- may this value be named from two threads? --- and one
+rule to answer it with: a mutable value has one owner.
+
+\begin{table}[t]
+\centering
+\small
+\begin{tabular}{@{}p{0.08\linewidth}p{0.86\linewidth}@{}}
+\toprule
+Rule & Statement \\
+\midrule
+R0 & A \code{spawn} may appear only inside a nursery, and a nursery is the unit of joining. \\
+R1 & A task's body calls a function that the checker proves does not touch shared mutable state. \\
+R2 & An argument carried across a thread boundary is a moved value, or a frozen read-only borrow. \\
+R3 & A mutable value lent to a nursery cannot be read or written by the lender until the nursery ends. \\
+R4 & A module-level binding cannot be captured by a task block. \\
+R5 & A task block captures by copy; a write to a capture writes the copy. \\
+R6 & A channel sends by move; the sender may not use the value afterwards. \\
+R7 & A channel's element type must be self-contained (no reference to a frame that outlives nothing). \\
+R8 & A \code{shared} handle may cross a thread; a \code{snapshot} handle may not (it has one owner). \\
+R9 & A task may not outlive its nursery; the arena chain joins at the join. \\
+\bottomrule
+\end{tabular}
+\caption{The ownership rules the checker enforces in addition to the reclamation analysis. R3 is what
+replaces a lock: a value is either owned by one thread or read-only for all of them, never mutable and
+shared.}
+\label{tab:rules}
+\end{table}
+
+\tab\ref{tab:rules} states the rules; \S\ref{sec:conc} develops them and reports what they cost.
+Three of them deserve a sentence here because they are the design decisions, not the details.
+\emph{R3} is what replaces a lock: a value is either owned by one thread or read-only for all of them,
+never mutable and shared, so there is no data race to detect and no barrier to emit.
+\emph{R2} plus the \code{@owning} attribute is how a container moves without cloning: a struct whose
+pointer fields point only into storage it owns and gives back in its drop hook is transferable as a
+whole, and this is the rule that lets a heap-allocated map cross a boundary cheaply.
+\emph{R8} plus \code{@noCopy} is how a snapshot is read by many threads without a shared counter on
+each read: the handle is \code{@noCopy}, \code{clone} is the only way to make a second owner, and the
+drop hook returns it at the end of the block, so a released handle is a compile-time impossibility
+rather than a run-time trap.
+
+\subsection{Build-time evaluation}
+\label{sec:buildtime}
+
+A function marked \code{@comptime} is called only during the build; a module-level binding marked
+\code{@comptime} is evaluated during the build and becomes a constant.
+The evaluation itself is staged:
+the checker records the call sites and the value boundary;
+the emitter, on request, emits the same program in a \emph{runner} mode, in which the entry is renamed
+and a driver writes the values of the call sites to a file;
+the driver is compiled with the host C compiler and run under CPU, address-space and file-system
+budgets;
+the values are read back and become constants in the real program, one object per distinct
+(type, bytes) pair, so a table that appears at three sites is emitted once.
+
+The boundary is the interesting part, because it is what keeps the claim checkable: a result is a
+value --- scalars, arrays, and plain structs of those; a reference, a slice, a buffer, a handle or a
+non-finite float is rejected at check time.
+Inputs are read files, allowed and recorded (path, digest, size) in the cache key and in a manifest, or
+nothing at all: standard input is closed, and wall-clock and environment reads trap unless the build
+opts in, in which case the result is not cached.
+A result larger than 256\,KiB leaves the generated C as a side file linked as a binary object, so the
+compiler never emits a megabyte of initializer text, and a result above 64\,MiB is an error rather
+than a slow build.
+
+Because the evaluator is the compiler's own generated code, the language it evaluates is the whole
+language: loops, recursion, generics, heap allocation, even channels and tasks are available, and the
+checker has no separate subset to keep in sync.
+\S\ref{sec:comptime} reports what that costs and what it buys.
+
+\subsection{An auditable C boundary}
+\label{sec:c-boundary}
+
+Every compiler of this kind has a place where it stops reasoning and hands the machine to C: the
+allocator's \texttt{mmap}, the channel's eventfd, the thread entry, the terminal's ioctl.
+Handing over by emitting a string chosen by the emitter has three problems: the C is invisible to the
+compiler's own diagnostics, it has no types the checker knows, and nothing guarantees that the
+declaration in the string and the call site agree.
+extC therefore makes the boundary a language construct:
+a standard-library function may write \code{inline_c \{ ... \}} as its whole body, which makes the C
+text a named function with an extC signature, checked by both the extC checker (it must not be a
+method, generic, coroutine or exported, and its types must be expressible in C) and by the C compiler
+(as its own translation unit, with \code{-Wall -Wextra -Werror}, by both gcc and clang).
+
+Three devices keep the boundary from growing silently.
+A line budget (200 per body, 1{,}500 for the library) makes an addition a decision rather than a
+side-effect.
+A manifest (\code{stdlib/inline-c.tsv}) must agree with the tree in both directions, so a body that is
+not listed fails the build and a row that names a body that no longer exists fails too.
+And every platform call that remains in the emitted text --- \texttt{pthread}, \texttt{eventfd},
+\texttt{epoll}, \texttt{mmap}, \texttt{ioctl}, \texttt{fork} --- is a row on a ledger
+(\code{stdlib/platform-seam.tsv}) that the build checks against the text it actually emits.
+The library as measured has 34 inline-C bodies and three prologues (299 lines), and the ledger has 13
+rows; \S\ref{sec:impl-inline} describes the gates.
+
+The value of this is not aesthetic. The measurements of \S\ref{sec:eval} are measurements of code that
+a reviewer can open at a source location: a sanitizer report names a line of the standard library, and
+a trap raised from the channel code prints the source path and line of \code{stdlib/std/sys/rt.extc}, not an offset into a
+string the emitter assembled.

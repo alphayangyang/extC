@@ -1,0 +1,6 @@
+bench	variant	build_ms	bytes	run_ms	ok
+table	extc-comptime	308	4014288	3	ok
+table	extc-warm	26	0	0	ok
+table	cpp-constexpr	6425	4013688	1	ok
+table	zig-comptime	9161	4026504	1	ok
+table	extc-runtime	145	16768	3	ok

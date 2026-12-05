@@ -1,0 +1,25 @@
+/* A one-million-entry u32 table computed at build time (4 MiB, side file). */
+const N: i64 = 1000000
+
+@comptime fn mk(seed: i64) -> [1000000]u32 {
+    var a: [1000000]u32
+    var i: i64 = 0
+    while i < N {
+        let x: i64 = (i * 2654435761 + seed * 40503) % 1000003
+        a[i] = u32(x)
+        i = i + 1
+    }
+    return a
+}
+
+fn main() -> i32 {
+    let t: [1000000]u32 = mk(7)
+    var s: i64 = 0
+    var i: i64 = 0
+    while i < N {
+        s = s + i64(t[i])
+        i = i + 1
+    }
+    println(s)
+    return 0
+}

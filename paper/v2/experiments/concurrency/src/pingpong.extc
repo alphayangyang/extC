@@ -1,0 +1,53 @@
+/* Unbuffered-style round trip: main sends, one task echoes back, N times.
+
+   extC channels always have a capacity; withCap(0) means "unbounded", so the
+   handoff is two capacity-1 channels, which is the same rendezvous shape as an
+   unbuffered channel: a send blocks until the other side has room. */
+use std::loop
+
+const WARM: i64 = 2000
+const RTT: i64 = 100000
+
+fn echo(inp: mut ref chan<i64>, out: mut ref chan<i64>, n: i64) effects Thread=0 {
+    var i: i64 = 0
+    while i < n {
+        match inp.recv() {
+            some(v) => {
+                if !out.send(v + 1) { trap("closed early") }
+            }
+            none => trap("closed early")
+        }
+        i = i + 1
+    }
+}
+
+fn rttRound(n: i64) -> i64 {
+    var toEcho: chan<i64> = chan<i64>::withCap(1)
+    var toMain: chan<i64> = chan<i64>::withCap(1)
+    var t0: i64 = 0
+    var dt: i64 = 0
+    nursery {
+        spawn echo(toEcho, toMain, n)
+        var i: i64 = 0
+        t0 = loop::now()
+        while i < n {
+            if !toEcho.send(i) { trap("closed early") }
+            match toMain.recv() {
+                some(v) => { if v != i + 1 { trap("bad echo") } }
+                none => trap("closed early")
+            }
+            i = i + 1
+        }
+        dt = loop::now() - t0
+        toEcho.close()
+        toMain.close()
+    }
+    return dt
+}
+
+fn main() -> i32 {
+    let _w: i64 = rttRound(WARM)
+    let dt: i64 = rttRound(RTT)
+    println("rtt_ns=", dt / RTT)
+    return 0
+}

@@ -1,0 +1,15 @@
+bench	lang	K	ms	bytes	ok
+fib	extc	1000	339	16648	ok
+fib	zig-comptime	1000	679	25936	ok
+fib	cpp-constexpr	1000	203	15968	ok
+fib	extc	10000	313	16648	ok
+fib	zig-comptime	10000	5845	25944	ok
+fib	cpp-constexpr	10000	556	15968	ok
+fib	extc	100000	302	16648	ok
+fib	zig-comptime	100000	58428	25952	ok
+fib	cpp-constexpr	100000	4841	15968	ok
+fib	extc	1000000	452	16648	ok
+fib	cpp-constexpr	1000000	52201	15968	ok
+fixed	zig-comptime	0	100	25424	ok
+fib-cache	extc	1000000	272	0	ok
+fib-cache	extc-warm	1000000	9	0	ok

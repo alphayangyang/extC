@@ -1,0 +1,115 @@
+\section{Scope of the Contracts}
+\label{sec:limitations}
+
+A contract is useful in proportion to how clearly its boundary is drawn.  This section draws the
+boundary of each of the three claims: what the two bounds assume, what each measurement stands for,
+what the ownership rules do and do not enforce, and where build-time evaluation and the C boundary
+stop.
+
+\paragraph{One machine, one toolchain, seven runs.}
+Every cross-language number comes from a single 24-core laptop running Linux under WSL2 with gcc
+15.2, clang 21.1, rustc 1.93.1, Go 1.26.8, OpenJDK 25, Node 24 and Zig 0.14.1.  Runs are interleaved
+and reversed in parity, and we compare only arms measured in the same session, because the same two
+binaries drift by up to 13\% between sessions on this host.  Seven repetitions order arms that differ
+by more than a few percent, and arms that differ by less are read as ties.  The ordering is a property
+of this host; the mechanisms the ablation attributes are properties of the emitted text.
+
+\paragraph{The ablation is controlled at the level of the emitted program.}
+\tab\ref{tab:ablate} changes one \code{-D} constant of the same generated C file, which is the right
+unit for attributing an effect to a mechanism: the same compiler decisions, the same allocation
+sequence, one constant different.  Two mechanisms have no arm --- static placement (there is no build
+in which an object that escapes is nevertheless allocated in the frame) and the per-unit idle
+analysis (turning it off changes which units emit a run-time, which the census of
+\S\ref{sec:eval-census} measures instead).  The reclamation-off arm keeps the bump arena and the
+block-exit release, so the 1.5 to 3.5 times and 14 to 52 times of \S\ref{sec:eval-ablation} are the
+cost of the sweep and count tiers alone: a lower bound on what the whole substrate saves.
+
+\paragraph{The reservation is a contract for explicit walls.}
+\S\ref{sec:impl} reserves room for the largest single request so that the reservation inequality
+holds, and it binds when the user sets \code{EXTC\_RC\_M\_MAX}.  Under the default implicit wall of
+three times the live set, the peak is bounded by the trigger law instead, by construction: the
+implicit wall grows with the program, so a promise of the form \mth{thr + R_{\max} \le M_{\max}} is
+not what that configuration states, and the admitted request is bounded by the wall itself.
+
+\paragraph{Recall of the acyclicity proof is the next lever.}
+Two of the 1{,}010 corpus programs that compile satisfy the side conditions of \S\ref{sec:tiers}.  The
+tier is sound and it is the one that removes the sweep entirely; its conditions --- every cell that
+can hold a reference is counted, every stored value is provably fresh or strictly deeper --- are what
+a heap graph built by a loop rarely gives.  We report the number rather than widen the conditions
+without a proof, and \S\ref{sec:conclusion} names the widening with a proof as the first lever.
+
+\paragraph{The sweep's unit is capacity.}
+\thm\ref{thm:pause} charges the collector for the words it scans, and the sweep scans the occupancy
+bitmap of a region, so a region whose live set is tiny but whose capacity is large costs what its
+capacity implies.  The elide counters of \S\ref{sec:impl} skip the fully-dead region, which is the
+common case in a design whose regions have a scope; for a sparse region of mostly live slots, a
+mark-to-slot list is the structural alternative.
+
+\paragraph{What the pause tables measure.}
+The run-time does all of its work on the mutator thread, so every microsecond the collector spends is
+a microsecond the program does not run, and \tab\ref{tab:pause} is the distribution of exactly that.
+A concurrent collector moves most of the same work off the mutator and reports a population an order
+of magnitude smaller, because it measures the hand-off rather than the work
+(\S\ref{sec:eval-pause} gives the arithmetic for Go from its own metrics).  The table therefore
+answers a question the concurrent designs do not answer: what a single-threaded design must spend,
+per step and per program.  The tail is host-sensitive, because a step within a few microseconds of
+the timer resolution is dominated by scheduling noise, so a distribution is a property of the
+run-time, while a single worst step is a report about the machine.
+
+\paragraph{What the corpus is.}
+The census of \S\ref{sec:eval-census} counts 1{,}602 \code{.extc} files, of which 592 do not compile
+as a single file: they are deliberately invalid programs in negative-test directories, multi-module
+or library sources that need more than one command line, or fragments exercised only through a module
+fixture.  The tier percentages are over the 1{,}010 that compile as a unit.  The C++, Rust, Go, Java
+and Node arms were written from the same shape description and every arm is checked for
+byte-identical output, so the comparison is between designs, each implemented in its idiomatic style,
+not between two implementations of one design.
+
+\paragraph{Ownership is checked, not proved.}
+The rules of \S\ref{sec:conc} are a type system over task boundaries, not a concurrency theorem about
+the implementation.  \thm\ref{thm:conc} is a paper argument whose five cases are discharged
+empirically: 57 concurrency programs and a ThreadSanitizer gate over 29 of them, with a canary that
+must be reported.  The rules deliberately stop short of a complete answer to shared mutable state.
+A \code{shared} cell has one writer by convention; the checker enforces which values may cross and
+which may not, but it does not prevent two tasks from writing the same cell handle.  There is no
+cancellation, timeout, \code{select} or non-blocking send in the language: a task runs to completion,
+a channel receive blocks until an element or a close arrives, and closing a channel is visible to
+senders through the boolean returned by send, not to a descriptor waiter.  A task is an operating
+system thread, with a 512\,KiB stack and a ceiling of 256 live tasks, not a green thread with a
+work-stealing scheduler; the channel is the correctness-first implementation of \S\ref{sec:conc}, and
+it is 1.6 times slower than a hand-written ring buffer and ten times slower than Go on the same
+message count.  A value that crosses a boundary must be self-contained, so a snapshot cannot hold
+references at all.  Nothing in this section weakens the two memory bounds: they are per task arena,
+and the arena a task promotes into is spliced into the joiner's when the task ends.
+
+\paragraph{Build-time evaluation computes values, not types.}
+\code{@comptime} lives at the level of expressions and module bindings.  A type cannot be computed at
+build time, a generic argument cannot be a computed value, and a computed value cannot become a type
+--- the type-level form is a separate design.  The evaluator is the compiler's own output, compiled
+by the host toolchain and run on the host, so build-time values are host values: a program that reads
+a file eats the host's filesystem, and no cross-compilation story exists yet.  The input manifest
+that makes the cache honest is a record of what the program opened, not an operating-system sandbox;
+a body of C, an \code{extern!} outside the standard library, or a time and environment call that the
+user allowed defeats the cache rather than being prevented.  Determinism is therefore an obligation
+of the program, checked for the common cases by refusing non-finite floating-point results and by
+digesting the value payload, not a theorem.
+
+\paragraph{The C boundary is a manifest, not a proof.}
+\code{inline\_c} is available only in the standard library, because a body that could touch a managed
+slot would invalidate the reclamation proof.  Its type language is limited to scalars, references to
+scalars, slices of scalars and the three runtime handles: a struct cannot be passed by value into a
+body and a pointer to a struct cannot be named, which is why the C bodies of \S\ref{sec:c-boundary}
+are written against flat signatures.  Inside a body there is no memory safety, no reclamation
+analysis and no escape analysis: the manifests and the per-body translation units make the bodies
+visible to the compiler that reads them, not safe.  The platform seam is the same kind of ledger: 13
+rows, three of which are C bodies and ten of which are still text emitted by the compiler, all
+targeting a single operating-system family.
+
+\paragraph{Each claim has a named discharge.}
+The Lean development of \S\ref{sec:formal-status} establishes the safety invariants of the region
+machine, the maximality of the idle criterion, the memory gap law and the precision of the store
+rule, with no \code{sorry}.  \thm\ref{thm:pause} is a statement about the emitted code, and it is
+discharged by the work-budget gate, which recomputes the bound from the emitted text and fails if a
+path of allocation lacks a budget.  The escape analysis is tested by the corpus rather than proved.
+The gap between \emph{the checker accepts} and \emph{the theorem applies} is therefore machine checked
+at the leaves, gate-checked at the emitted code, and paper-checked in the middle.
