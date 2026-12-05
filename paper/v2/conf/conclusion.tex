@@ -1,0 +1,39 @@
+\section{Conclusion}
+\label{sec:conclusion}
+
+This paper asked whether a program's memory can be decided in full when the program is compiled: how
+much it may use, and how long any single step of reclamation may take.  The answer is a decision the
+compiler makes per unit, and two bounds on the text it emits, written in numbers that appear in that
+text.
+
+Five substrates and four release layers collapse into three tiers: nothing at all, counting without
+sweeping, sweeping without counting.  The tier is chosen from a static acyclicity judgement, and a
+per-function analysis removes the run-time from functions that store no escaping reference.  The census
+is where the design pays for itself: 72.4\% of the corpus programs that compile emit no reclamation code,
+so what carries the corpus is the analysis, not the collector, and one real application outside the
+corpus lands in the same tier without having been written for it.
+
+Seven claims carry the contract, and one more is a model rather than a claim.  Safety: no execution
+reaches a freed slot, with the static root table as the only structural assumption and the four release
+layers discharged as lemmas over five invariants, two of which separate a dead region from an edge
+overwritten while a round is in flight.  Tier soundness: the event tier cannot collect a reachable object.
+Idleness: a unit judged idle can lose its run-time without changing its observable trace.  Memory:
+$M_{\text{peak}} \le T(L) + D_{\text{round}} + O(B)$, constant in the number of iterations for a constant
+live set --- 3.7\,MiB at 125 thousand and at eight million rounds.  Pause: a step performs a bounded
+number of pops, scanned words, freed slabs and queue entries, all compile-time numbers.  Amortised work
+and progress: traversal is linear in allocated bytes per region in the acyclic tier and in capacity plus
+live set otherwise, and the deferred queue drains under its budget.  The step from bounded work to
+bounded time is not a theorem of the design: it needs a machine model, so the roofline calibrates one
+and the evaluation reports the distribution behind it.
+
+The roofline turns the tuning questions into geometry: cost falls as
+$c_s F + (c_t + c_s F)/(r-1)$, memory fixes the largest retention ratio, the pause budget fixes the
+largest batch, and keeping up with the mutator is $r \ge 1 + gK/b$.  Feasibility is one inequality
+between the two budgets, below which no knob setting satisfies both contracts.  Four levers remain, in
+the order we would pull them: widen the acyclicity proof, which deletes work rather than dividing it;
+measure a real T2 application; bound the cascade by resuming it at the next allocation; and close the gap
+between the checker and the model by proving that an accepted program is one the calculus admits.
+
+Ownership at task boundaries and evaluation during the build are the same decision applied at two other
+boundaries.  The claims of this paper are about memory; the other two are what the same loop in the
+compiler does when it is pointed somewhere else.

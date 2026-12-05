@@ -1,0 +1,206 @@
+\section{A core calculus, and what it buys}
+\label{sec:formal}
+
+The model is small on purpose: it has to be the same object the compiler emits, or the theorems say
+nothing about the implementation.
+
+\subsection{Store, frames, regions}
+\label{sec:transitions}
+
+A machine has a stack of frames, each at a depth $\ell$, and a heap of slots.  Every live slot belongs
+to exactly one region $\rho^{\ell}$, owned by a frame at depth $\ell$; a region dies when its owner
+frame exits, and its storage is then released as a unit.
+An allocation places a slot in the region of the depth at which it is used: a value that escapes the
+frame that creates it is allocated directly in the deeper region.
+A reference stored in a slot of the current frame is a \emph{root} of that frame's region, so the root
+table of a region is a static object the compiler emits.
+A reference stored from one region into another is recorded as a \emph{foreign seed} in the target's
+registration table, which is why the collector finds its entry points without scanning a heap.
+The depth rules allow a reference to be stored into a slot of depth $d$ only if its target has depth at
+most $d$, and a frame may hold at most finitely many outstanding references at each depth.
+
+The runtime transitions are allocation, store, frame exit, and a collector step: a mark step that pops
+up to a batch of slots and scans up to a chunk of bitmap words, a sweep step that frees a bounded
+number of slabs, a drain step from the closing queue, and the synchronous release of a structure at its
+last count update.  Nothing else runs on the mutator thread.
+
+\subsection{Invariants and safety}
+\label{sec:thm-safe}
+
+Five invariants carry the safety argument.  (I1) the root table of a region covers every live slot
+reachable from outside it, and every entry into the region from outside is in its seed set.
+(I2) every live slot that holds a reference points at a live slot.
+(I3) no live slot points at released storage.
+(I4) a dead region is unreachable.
+(I5) the shade set over-approximates the reachable set at the moment marking began.
+I4 and I5 are different obligations --- one is about a region that has already died, the other about
+edges overwritten while a round is in flight --- and the store barrier shades both the new value and
+the old one (SATB), which is what keeps I5.
+
+\begin{assumption}[Escape and root soundness]
+\label{as:sound}
+(i) the placement and depth rules are enforced; (ii) at every trigger point the emitted root table is
+complete in the sense of (I1); (iii) type descriptors list exactly the reference words of a layout;
+(iv) C externs never write a reference word of a region slot.
+\end{assumption}
+
+\begin{assumption}[Quota pacing]
+\label{as:quota}
+Marking is advanced by the allocation-funded quota of \S\ref{sec:thm-bounds}, not cut short by the
+$800\,\us$ deadline: the number of deadline hits does not grow with the number of rounds.
+\end{assumption}
+
+\begin{theorem}[No dangling reference]
+\label{thm:safe}
+Under Assumption~\ref{as:sound}, no execution dereferences a freed slot.
+\end{theorem}
+
+The proof maintains (I1)--(I5) over the transitions and discharges the four release layers as four
+lemmas --- local release is safe (a block's arena cannot free storage named by a live reference),
+sweep only frees unreachable slots, trial deletion at an orphaning store is conservative, and deferred
+region death keeps (I4) --- with the store case using I5 and the drain case using I4.
+The Lean development rebuilds thirteen modules from a clean tree with no \code{sorry} and only the two
+standard axioms; it also proves, for three invariants, that dropping them makes the safety statement
+false, which is why the run-time pays for the cross-region bit and for SATB shading.
+
+\begin{theorem}[Both tiers are sound, and the switch is a decision]
+\label{thm:tier}
+(a) If $\mathit{acyclic}(U)$, then in T1 no slot is freed while reachable, and every unreachable slot
+is freed within one count update after it becomes unreachable.  (b) If $U$ is placed in T2, a sweep
+frees only unreachable slots, whether or not counting is enabled.
+\end{theorem}
+
+A corollary is what makes the switch safe to expose: forcing an acyclic unit into T2 cannot introduce a
+dangling reference, it can only raise peak memory, because more garbage waits for the sweep.
+
+\begin{theorem}[Removing collection work from an idle function is transparent]
+\label{thm:idle}
+If $\mathit{idle}(f)$, emitting no collection work for $f$ leaves the observable trace unchanged;
+only timing changes.
+\end{theorem}
+
+\subsection{Ownership and data-race freedom}
+\label{sec:thm-conc}
+
+The thread rules (R0)--(R9) are stated operationally in the compiler: a spawn is legal only inside a
+nursery, the callee must be proved thread-safe and coroutine-free, arguments must be scalars, whole
+values, or shared handles, and a mutable argument's root binding is frozen for the life of the nursery.
+Read-only borrows may cross; mutable references may not.
+
+\begin{theorem}[No data race on managed objects]
+\label{thm:conc}
+If a unit passes (R0)--(R9), then in every execution, every pair of conflicting accesses to a managed
+object is ordered by happens-before.
+\end{theorem}
+
+The proof is a case analysis on how the second access obtained the object; the frozen-binding rule is
+what turns the lexical structure of the nursery into a happens-before edge.
+
+\subsection{Bounds}
+\label{sec:thm-bounds}
+
+Let $L$ be the live set at the start of a round, $B$ one slab, and $s$ the back-off factor the trigger
+uses after an empty round.  Three quantities of the implementation matter: the \emph{trigger line}
+$T(L) = \min(s\cdot\max(2L,F),\; \max(2.75L,F))$ with floor $F = 1$\,MiB, the \emph{round credit}
+$R(L) = \max(L,F)$, and the \emph{retained excess} $\kappa_M \in [0.772, 1.010]$, measured against the
+live set.
+The region is described by three byte counts, kept apart throughout: $M_{\text{managed}}$ (admitted
+bytes), $M_{\text{committed}}$ (resident slab bytes, i.e.\ the first rounded up to slabs, a gap of
+$O(B)$), and $M_{\text{process}}$ (RSS, which \S\ref{sec:eval} reports and the theorem below does not
+bound).
+
+\begin{theorem}[Bounded memory]
+\label{thm:mem}
+For a loop whose per-round allocation escapes into a bounded set of long-lived slots and whose other
+allocations die with the round,
+\[
+M_{\text{peak}} \le T(L) + D_{\text{round}} + O(B),
+\]
+independent of the number of rounds, where $D_{\text{round}}$ is the mutator bytes admitted between the
+moment a round is triggered and the moment it completes.  With the implicit wall
+$D_{\text{round}} \le 8L/s_{\min} + H/512 + O(B)$ for smallest slot step $s_{\min} = 16$ and resident
+bytes $H$, so $M_{\text{peak}} \le 3.25\,L + F + O(B)$; with an explicit wall $M_{\max}$ the trigger
+line is capped by $M_{\max} - L/4$ and $M_{\text{peak}} \le M_{\max} + L/2 + O(B)$.
+\end{theorem}
+
+The proof bounds two quantities separately: admission and the trigger sit on the same allocation path,
+so the region cannot cross $T(L)$ without arming a round; and while a round is in flight the mutator
+keeps allocating, but marking is advanced by the allocation-funded quota (every eight requested bytes
+fund one work unit, a unit pops one slot, a round pops at most $L/s_{\min}$ slots, so marking completes
+within $8L/s_{\min}$ admitted bytes), while sweeping finishes a slab per step and turns the resident
+bytes over within $H/512$ admitted bytes.  Assumption~\ref{as:quota} is what keeps the first term
+honest, and the run-time exposes the deadline-hit counter so that the evaluation can check it.
+
+\begin{theorem}[Bounded collector work per step]
+\label{thm:pause}\label{thm:pause-work}
+Every synchronous collector step on the mutator thread performs at most a constant amount of work,
+fixed at compile time and independent of the heap size, the number of live objects and the size of the
+object being scanned: a mark step pops at most $\mathit{MARK\_BATCH\_MAX} = 256$ slots and visits at
+most $\mathit{SCAN\_CHUNK} = 8192$ bitmap words or stops at the next segment boundary after $40\,\us$;
+a sweep step visits at most $8\sigma$ bitmap words plus a closing credit of at most 64 words; a drain
+frees at most $\mathit{SLABS}$ slabs or stops after $40\,\us$ (hard deadline $50\,\us$); and the
+closing queue holds at most $\mathit{CQ\_MAX} = 32$ regions before it forces a drain.
+\end{theorem}
+
+\paragraph{From work to time.}
+Theorem~\ref{thm:pause-work} bounds work; the paper does not claim it proves a wall-clock bound.
+Three effects separate the two and are stated rather than hidden: the quota loop inside an allocation
+stops at a $800\,\us$ deadline; page faults, preemption and the allocator's slow path are outside the
+collector's control; and the calibration $P(b) \approx 17.49\,b + 234.5\,\text{ns} + c_0$ is a linear
+model, not a hardware guarantee.  What the contract promises is therefore a distribution with a bounded
+work mechanism behind it, and the evaluation reports the distribution: no allocation point of the four
+default shapes exceeds $59.2\,\us$, the $99.9$th percentile stays under $46\,\us$, and a deliberately
+hostile configuration (one-megabyte objects, chunked) shows steps up to $1{,}620\,\us$.
+
+\paragraph{The event tier is outside the pause contract.}
+The synchronous free of T1 runs a whole work list inside one count update: there is no batch cap and no
+deadline on that path.  The pause contract therefore covers T0 and T2, and the census reports the tier
+distribution instead of folding T1 into the pause numbers.
+
+\begin{theorem}[Amortized traversal work]
+\label{thm:amortized}
+Over an execution, the traversal work charged to a region is $O(\text{allocated bytes})$ if the
+checker proves it acyclic, and $O(\text{allocated bytes} + L)$ otherwise; the second bound constrains
+the total, not a single step.
+\end{theorem}
+
+\begin{theorem}[Deferred freeing makes progress]
+\label{thm:progress}
+After a region $\rho$ is closed, releasing it needs $O(\text{slabs}(\rho))$ work, at most
+$\mathit{SLABS}$ slabs of which are done per allocation point, so a program that allocates releases
+$\rho$ after at most $\lceil \text{slabs}(\rho)/\mathit{SLABS} \rceil$ allocation points; the closing
+queue holds at most $\mathit{CQ\_MAX}$ regions and exceeding that forces a bounded drain.
+\end{theorem}
+
+\subsection{Status of each claim}
+\label{sec:formal-status}
+
+Table~\ref{tab:evidence} is the audit: what is proved on paper, what the Lean development covers, what a
+gate enforces, and what is only measured.  The distinction is the point.  An empirical statement that
+is presented as a theorem is the failure mode this table exists to prevent, which is why the pause
+claim appears as two rows: the work bound is a theorem, the wall-clock distribution is a measurement.
+
+\begin{table*}[t]
+\centering
+\small
+\caption{Evidence per claim.  Proof: on paper, in this paper.  Lean: machine-checked in the artifact.
+Gate: a build-time check failing when the implementation drifts.  Measured: a number, not a theorem.}
+\label{tab:evidence}
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}p{0.215\linewidth}p{0.125\linewidth}p{0.29\linewidth}p{0.28\linewidth}@{}}
+\toprule
+claim & evidence & where & what would overturn it \\
+\midrule
+no dangling reference (\mbox{\thm\ref{thm:safe}}) & proof, Lean & \S\ref{sec:thm-safe}; 13 modules, no \code{sorry} & a machine that reaches (I1)--(I5) and dereferences a freed slot \\
+tier soundness (\mbox{\thm\ref{thm:tier}}) & proof & \S\ref{sec:transitions} & an acyclic unit that loses reachable storage \\
+idle transparency (\mbox{\thm\ref{thm:idle}}) & proof, Lean & \S\ref{sec:transitions} & an idle function whose trace changes when work is dropped \\
+no data race (\mbox{\thm\ref{thm:conc}}) & proof & \S\ref{sec:thm-conc} & a checked program with a conflicting unordered pair \\
+memory bound (\mbox{\thm\ref{thm:mem}}) & proof on the model, measured & \S\ref{sec:thm-bounds}, \tab\ref{tab:bounded} & a loop with constant $L$ whose peak grows with rounds \\
+memory constant $\kappa_M$ & measured & \S\ref{sec:roofline}, \S\ref{sec:eval-bounded} & a shape outside the calibrated family \\
+work per step (\mbox{\thm\ref{thm:pause-work}}) & proof, gate & \S\ref{sec:thm-bounds}; step caps in the emitted C & a step walking more than its cap \\
+pause in time & model, measured & \S\ref{sec:roofline}, \S\ref{sec:eval-pause} & a measured step far above the model \\
+amortized work (\mbox{\thm\ref{thm:amortized}}) & proof & \S\ref{sec:thm-bounds} & a region whose traversal work exceeds allocation \\
+progress (\mbox{\thm\ref{thm:progress}}) & proof & \S\ref{sec:thm-bounds} & a closed region never released by an allocating program \\
+\bottomrule
+\end{tabular}
+\end{table*}

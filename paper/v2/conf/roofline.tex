@@ -1,0 +1,94 @@
+\section{A roofline for reclamation policy}
+\label{sec:roofline}
+
+The design decides the mechanism; a user choosing a memory budget and a pause budget still needs to know
+what is achievable.  This section answers with a roofline, in the shape of the GPU roofline
+\cite{williams2009roofline}: an application has a \emph{rate} (bytes allocated per second) and a
+\emph{cost per unit of work} (nanoseconds of collector time per byte reclaimed), and the two are linked
+by a machine roof and by two walls.  The difference is that the GPU's walls are hardware constants while
+ours are contract parameters, which makes the model a policy tool rather than a measurement plot.
+
+Fix a region and one collection round.  Let $L$ be the live bytes at the trigger and $H = rL$ the heap
+at the trigger, so $r = H/L$ is the \emph{retention ratio} and $\sigma = 1/r$ the liveness fraction; let
+$b$ be the batch, the most objects a mark step may pop (\texttt{MARK\_BATCH\_MAX} $= 256$); let $K$ be
+the number of allocations after which the mechanism may make one unit of progress
+(\texttt{MARK\_EVERY} $= 64$) and $g$ the average pushes per marked object ($2.76$ on our shapes).  The
+calibration gives $c_t = 0.4114$\,ns per live byte traced, $c_s = 0.0108$\,ns per heap byte swept,
+$F_{\text{slab}} = 1.30$ slab bytes per live byte, $\tau_t = 17.49$\,ns per marked object and
+$\tau_s = 0.458$\,ns per freed slot.
+
+\begin{theorem}[Cost law]
+\label{thm:cost}
+For $r > 1$ the amortized reclamation cost per allocated byte is
+$\lambda(r) = c_s F_{\text{slab}} + (c_t + c_s F_{\text{slab}})/(r-1)$, strictly decreasing in $r$
+with infimum $c_s F_{\text{slab}}$ and independent of $b$.
+\end{theorem}
+
+\begin{theorem}[Memory law]
+\label{thm:memlaw}
+At a trigger, resident bytes are $M = L + \kappa_M(T(L) + D_{\text{round}}) + O(B)$, so the retention
+ratio the region can reach is $r_{\max} = (T(L) + D_{\text{round}})/L$, and a wall $M_{\max}$ allows
+$r_{\max}(M_{\max}) = (M_{\max}/L - 1)/\kappa_M$.
+\end{theorem}
+
+\begin{theorem}[Pause law]
+\label{thm:pauselaw}
+A mark step taking batch $b$ costs $P(b) = b\,\tau_t + W_s \cdot 64 \cdot \tau_s + c_0
+= 17.49\,b + 234.5\,\text{ns} + c_0$, with $W_s = 8$ words of sweep per step and $c_0$ the fixed step
+overhead; at $b = 256$ this is $4.71\,\us$.
+\end{theorem}
+
+\begin{theorem}[Keep-up law]
+\label{thm:keepup}
+A policy with batch $b$ keeps up with the mutator only if
+$\sigma \le b/(b + gK)$, i.e.\ $r \ge r_{\min}(b) = 1 + gK/b$.
+\end{theorem}
+
+The four laws turn the two contracts into one inequality.  A policy $(b, r)$ exists that meets a memory
+budget $M_{\max}$ and a pause budget $P_{\max}$ if and only if the pause budget admits a batch large
+enough to make the memory budget feasible:
+\begin{equation*}
+\lambda_{\min}(M_{\max}) \le \lambda_{\text{keep}}(b_{\max}(P_{\max}))
+\end{equation*}
+which, written in the quantities of the memory law, is
+\begin{equation*}
+M_{\max} \ge L\,(1 + \kappa_M\, r_{\min}(b_{\max})).
+\end{equation*}
+There is therefore a minimum feasible heap, $M_{\min} = L(1 + \kappa_M r_{\min}(b))$ --- $6.28$\,MB for a
+$2.333$\,MB live set at $b = 256$ and $\kappa_M = 1$ --- and below it no choice of knobs satisfies both
+contracts.  That corollary is the model's practical value: it tells a user, before running anything,
+whether a memory target is reachable at all, and if not which of the two budgets to relax.
+
+Inside the window the tax is minimized at a corner: the largest allowed batch,
+$b^{\ast} = \min(256, \lfloor (P_{\max} - W_s 64 \tau_s)/\tau_t \rfloor)$, and the largest feasible
+retention ratio, $r^{\ast} = (M_{\max}/L - 1)/\kappa_M$, with per-byte cost
+$\lambda^{\ast} = \lambda(r^{\ast})$ and collection tax $\lambda^{\ast} a/(1 + \lambda^{\ast} a)$ at
+allocation rate $a$.  Both knobs sit against a wall: memory decides the retention ratio, the pause
+budget decides the batch.  The implementation's measured working point sits a ratio $0.4$ above
+$r^{\ast}$: a round is armed at the trigger line and reclaims the garbage admitted since the previous
+round, so the ratio the tax sees over a run is set by the trigger line, not by the wall.  That offset is
+a calibration, not a term of the theorem, and the paper does not claim the implementation attains the
+corner --- it reports where the implementation sits and why.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.95\columnwidth]{figures/roofline.pdf}
+\caption{The reclamation roofline for a $2.333$\,MB live set and the measured constants.
+(a) Horizontal: the mutator platform $a_{\text{peak}} = 10.2$\,GB/s; curved: the compute roof
+$a = \rho/\lambda$, dotted where it lies above the platform and does not bind.  Shaded: the feasible
+window for $M_{\max} = 7$\,MB and $P_{\max} = 5\,\us$.  The star is the measured working point on
+pointer chasing.  (b) The same model against the memory budget, at $a = 0.335$\,GB/s.}
+\label{fig:roofline}
+\end{figure}
+
+\fig\ref{fig:roofline} is the model in one picture: a policy moves vertically only by becoming cheaper
+per byte, and horizontally only by spending memory.  On pointer chasing the measured working point is
+$\lambda = 0.2508$\,ns/B at $a_{\text{all}} = 0.309$\,GB/s, a factor $33$ below the platform --- deep in
+the mutator-limited region, which matches the $3.9\%$ total collection share that \S\ref{sec:eval}
+reports for that shape.
+
+The constants come from calibration runs on an instrumented build; the current run-time only counts
+events, so the model is validated against wall-clock and pause measurements rather than re-calibrated.
+Two warnings belong with it: the corner is a prediction for the shapes the constants were measured on,
+and the model says nothing about the resident set, which is the region plus the C allocator's
+bookkeeping and the program's stack.

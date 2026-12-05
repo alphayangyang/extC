@@ -116,7 +116,7 @@ KEEP_DIRS = (("paper/", 40), ("prototype/", 30))
 # .gitattributes rule reads as zero, a runaway rule as millions.
 EXCLUDED_MIN_FILES = 100
 EXCLUDED_MIN_BYTES = 2_000_000
-EXCLUDED_MAX_BYTES = 5_000_000
+EXCLUDED_MAX_BYTES = 6_000_000
 
 
 def git(*args):

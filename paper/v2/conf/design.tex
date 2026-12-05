@@ -1,0 +1,126 @@
+\section{Design}
+\label{sec:design}
+
+A program is compiled unit by unit (a file, or a module with its dependencies).  For each unit the
+compiler answers, in this order: where does each allocation live, is the unit idle, how often can a
+cycle form, and how much garbage can one round admit.  The answers are static, and everything the
+run-time does is a consequence of them.
+
+\subsection{Storage substrates and placement}
+
+Five substrates cover the language and are small enough to reason about.
+\emph{Frame arenas} hold values whose lifetime is the scope that owns them; releasing a frame rewinds
+its arena to the mark, at zero cost.
+\emph{Reclamation regions} are slab-allocated, carry an occupancy bitmap and a mark bitmap, and are
+released as a unit when the frame that owns them dies; within a region, unreachable storage is
+recovered by the sweep tier.
+\emph{Container pools} serve fixed-size nodes of the library containers, with free lists per size
+class.
+\emph{Task arenas} belong to a spawned task and are spliced into the joiner's arena when the task
+finishes, so a task's garbage never outlives its nursery.
+\emph{Plates} are \code{mmap}-backed byte extents for buffers whose size is not known statically.
+
+Placement is a depth-indexed escape analysis.  Every value gets a \emph{depth} from the scope that
+owns it, and an allocation is placed at the depth it escapes to, directly: a value that escapes one
+frame is allocated in the callee's region even though it is created in the caller, so an escape costs
+one pointer store and never a copy.  Two consequences matter downstream.
+First, the root set is static: a reference stored in a slot of depth $d$ is reachable from the
+scope-$d$ root table, which the compiler emits, so no stack map and no stack scan is needed at
+collection time.
+Second, the release order is the depth order: storage at depth $d$ is released no later than the
+frame at depth $d$, and a reference from a shallower scope into a deeper one is what the depth rules
+forbid.
+
+\subsection{Choosing a tier}
+\label{sec:tiers}
+
+After placement the unit as a whole is analysed and assigned a tier (Table~\ref{tab:tiers}).  The
+assignment is a pure compile-time decision; two user-visible switches force or forbid a tier, and they
+exist for the experiments of \S\ref{sec:eval}.
+
+\begin{table}[t]
+\centering
+\small
+\setlength{\tabcolsep}{3pt}
+\caption{Tier assignment.  The last two rows emit a run-time; the first two emit none.}
+\label{tab:tiers}
+\resizebox{\columnwidth}{!}{\begin{tabular}{@{}llccc@{}}
+\toprule
+tier & static condition & counting & sweeping & memory \\
+\midrule
+T0 & forced off (control) & no & no & unbounded \\
+none & $\mathit{idle}(U)$ & no & no & region release only \\
+T1 & $\mathit{acyclic}(U)$ & yes & no & $\le T(L)+O(B)$ \\
+T2 & otherwise & no & yes & $\le T(L)+D_{\text{round}}+O(B)$ \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\emph{No run-time.}  If no allocation point is governed by reclamation, the emitted program contains
+no reclamation call and the run-time text is not even emitted.  This is the outcome for programs that
+never promote, and for units that pass the idleness judgement: every reference field written at most
+once per object, no reference local or parameter reassigned in a way that drops a reference, and no
+operation that drops one.  An idle unit needs no collection work --- objects disappear when their
+whole region is released --- and the judgement is conservative and whole-unit, so one function that
+fails it keeps the run-time for the unit.
+
+\emph{The event tier.}  A unit is \emph{acyclic} when every reference write stores a freshly allocated
+value, \texttt{null}, or a value from a strictly older level, and every slot that can drop a reference
+is a counted slot.  No cycle can then form, so every unreachable object reaches count zero and the
+run-time keeps counting without emitting a sweeper.
+
+\emph{The sweep tier.}  Otherwise the unit gets cyclic-capable regions: counting is off by default and
+unreachable storage is recovered by budgeted mark--sweep over one region at a time.  Counting is not
+needed for safety here --- the marker finds its seeds from the static root table and from cross-region
+registration bits, not from counts --- so turning it off removes a fast path, never a guarantee.
+
+\subsection{The contract}
+
+Let $L$ be the live set of a region (bytes reachable from a complete root table), $T(L)$ the trigger
+line, $M$ the bytes the region has admitted and $M_{\max}$ the wall.  Two properties are promised for
+every T2 program, and the first also for T1.
+
+\emph{Bounded memory.}  $M \le T(L) + D_{\text{round}} + O(B)$, where $D_{\text{round}}$ is the bytes
+the program admits while one round is in flight and $B$ is one slab.  The bound is a function of the
+live set, not of the number of loop iterations: with the trigger line of \S\ref{sec:thm-bounds} a
+steady-state program settles at a small multiple of its live set, and the content of the theorem is
+the constant.
+
+\emph{Bounded collector work.}  Every synchronous step the collector takes on the mutator thread
+performs a compile-time bounded amount of work, independent of heap size and of the size of the object
+being scanned.  \emph{Pause} here means the sum of all collector work on that thread, not a
+stop-the-world window: there is no separate collector thread to hide work in.  A step's \emph{time} is
+a calibrated model plus a measurement, not a theorem --- the process is preemptible, page faults exist,
+and one allocation may spend a quota deadline --- and \S\ref{sec:eval} reports the distribution.
+
+\emph{The event tier exception.}  T1 frees a dropped structure synchronously inside one count update,
+so its release time is proportional to the structure and is outside the pause contract.  The census
+takes that tier on 2 of 1{,}010 programs, so the exception is narrow but it is stated rather than
+folded away.
+
+Four release layers implement the contract, each removing a different class of garbage: scope exit
+rewinds an arena at zero cost; static placement puts an escaping value at its escaping level;
+count--zero frees exactly one object when its last holder drops it (T1, optionally T2); region sweep
+recovers what the first three cannot, namely cycles and storage whose counts were saturated.  Counting
+is therefore a knob, not a guarantee: turning it off changes which layer reclaims an object, not
+whether the program is safe.
+
+\subsection{Non-goals}
+
+The design does not move objects, so there is no compaction and no copying collection; fragmentation is
+bounded by size classes rather than eliminated.  It does not collect foreign memory: C storage
+allocated across the boundary is the C program's to free.  It does not run the collector on a second
+thread; the work is charged to the mutator precisely so that it can be bounded.  And it does not
+parallelise a computation by itself: concurrency is structured --- tasks inside a nursery, channels,
+read-only borrows --- and the memory story at that boundary is the ownership rules of the thread boundary.
+
+\subsection{Two other boundaries}
+
+The same loop in the compiler answers two further questions, and the paper reports them as consequences.
+At a thread boundary, mutable data has exactly one owner, what may be shared is read-only, what may be
+transferred is a whole value or a channel message, and references do not cross; the checker enforces
+this lexically, so a data race is a rejected program rather than a detected one.
+At a build-time boundary, a function may be marked for evaluation during the build; the compiler emits
+a native runner, runs it, and takes the result as a value with a byte-level boundary (scalars,
+arrays, plain structs; no references).  Neither boundary moves the memory bounds: the pause contract
+is per arena, and the arena of a task is spliced into its joiner's.

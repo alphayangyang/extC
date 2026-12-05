@@ -218,7 +218,7 @@ def bounded():
                 R + "multicolumn{2}{c}{reclamation off}"),
             R + "cmidrule(lr){2-3}" + R + "cmidrule(lr){4-5}",
             row("", "ms", "peak RSS (MiB)", "ms", "peak RSS (MiB)")]
-    cap = ("A loop whose live set does not grow, run for three orders of magnitude of rounds.",
+    cap = ("A loop whose live set does not grow, run across a factor of 64 in round count.",
            " Peak RSS of the reclaiming build is flat; without reclamation the same program",
            " accumulates every node it ever allocated.")
     write("bounded.tex", table("tab:bounded", " ".join(cap), "@{}lrrrrr@{}", head, body, size="small"))
@@ -248,7 +248,7 @@ def census():
             "(" + str(neg) + " in negative-test directories)"),
     ]
     head = [row("class", "programs", "share of compiled")]
-    cap = ("Tier census: every " + str(n) + " program under " + R + "texttt{tests/}, compiled",
+    cap = ("Tier census: every " + format(n, ",") + " programs under " + R + "texttt{tests/}, compiled",
            " one file at a time and classified by the tier mark in the generated C.  A program that",
            " does not compile is counted separately; most of those are negative tests.",
            " " + str(c["tier0"]) + " of the compiled programs emit no reclamation code at all.")

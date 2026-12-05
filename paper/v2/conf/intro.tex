@@ -1,0 +1,82 @@
+\section{Introduction}
+\label{sec:intro}
+
+A managed language owes its users two numbers before it can be trusted with a server: how much memory
+the program may use, and how long a pause may last.  Conventional implementations answer both at run
+time.  A tracing collector finds the live objects from the roots, which needs stack and register maps,
+a dedicated thread or a stop-the-world rendezvous, and a representation in which a pointer can be told
+from an integer; the numbers it can offer are statistics over a distribution, and the tail of that
+distribution is what the user feels.  A reference counter answers on the hot path and moves the tail
+into a cascade.  Either way the language hands its users a mechanism and asks them to infer the two
+numbers from it.
+
+This paper describes extC, a language whose compiler answers both questions before the program runs.
+The answer is a decision made per unit of compilation.  The compiler derives the root set statically
+from a depth-indexed escape analysis, places every allocation in one of five substrates whose lifetime
+follows from the scope that owns it, and emits, for each unit, either no reclamation run-time at all,
+an event-counting tier, or an incremental mark-and-sweep tier.  Because the decision is explicit in the
+emitted text, the two numbers are properties of that text, and the paper writes both of them down as
+bounds on it and proves them.  A distribution is not a promise, because it has a tail; a bound on the
+emitted code is.
+
+\noindent\emph{A contract rather than a distribution.}
+Every step of reclamation work has a work bound that depends on neither the size of the heap nor the
+size of the object being scanned; the heap obeys a trigger law that ties its peak to the live set
+through a trigger line and the bytes one round in flight can admit; the destruction of a whole frame
+is deferred through an $O(1)$ queue; and the admission of an allocation reserves room for the largest
+request, so one large object cannot overrun the wall between two collections.  Each property is
+enforced by a gate that fails the build when the implementation stops keeping it, and one gate is a
+mechanism ablation: the same generated C is recompiled with one constant changed at a time, and the
+build refuses the constants that would break a bound.
+
+The step from bounded work to bounded time is where the paper is deliberately careful.  A bounded
+number of pops, scanned words and free slabs per step is a theorem about the emitted text.  Turning
+work into microseconds needs a machine model, so the paper calibrates one, reports the measured
+distribution, and labels it as a measurement wherever it appears.
+
+\noindent\emph{The same decision at other boundaries.}
+Two further questions are answered by the same loop in the compiler, and the paper treats them as
+consequences of the design rather than as separate contributions.  At a thread boundary the question
+is which thread may touch which object: lexical nurseries, one owner for mutable state, a read-only
+borrow frozen for the life of a nursery, values that move as a whole, and a reference-counted snapshot
+whose handle has one owner make a data-race detector unnecessary at a task cost of $11.1\,\us$ against
+$8.4\,\us$ for a bare pthread.  At a build-time boundary the question is which computation may leave
+the running program; extC compiles the same program into a native evaluation runner, so the evaluator
+is native rather than interpreted and the boundary is a byte-level contract.  Both are measured, and
+both leave the memory argument intact: the pause contract is per arena, and the arena a task promotes
+into is spliced into the joiner's when the task ends.
+
+\noindent\emph{Results.}
+On a corpus of 1{,}602 \code{.extc} programs, 1{,}010 compile standalone and 731 of those (72.4\%)
+emit no reclamation run-time at all, so the mechanism that carries the corpus is the analysis, not the
+collector.  On four cross-language workload shapes extC is $1.01$--$2.33\times$ faster than the best
+hand-written C++ arm, ahead of it on pointer chasing, where it also holds 15\% less peak memory.  No
+shape shows a single reclamation step above one millisecond, and the $99.9$th percentile of a step is
+$22$--$46\,\us$.  A loop of eight million rounds runs at a flat 3.7\,MiB peak in 19.6\,ms, against
+124.8\,MiB and 51.6\,ms with reclamation off.  One stress shape moves the declared wall across two
+orders of magnitude and the peak follows it (9.2\,MB, 38.1\,MB, 75.7\,MB), which is how the memory
+constant is read honestly.  A gomoku engine whose sources predate the design --- 4{,}460 lines, nine
+modules, written for play rather than for measurement --- lands in T0: no reclamation code is emitted
+for it, and it runs inside the contract with no collector step at all.
+
+\noindent\emph{Contributions.}
+\begin{itemize}
+\item A memory management design as five substrates and a three-tier compile-time switch, with the
+  exact static conditions under which each tier is emitted, and a census of a whole tree showing that
+  72.4\% of the programs that compile need no reclamation run-time.
+\item A memory contract with a proof and an operating point: soundness covering deferred destruction,
+  admission and the tier switch; a peak-memory theorem in terms of the trigger line and the bytes one
+  round can admit; a per-step work theorem with a calibrated step from work to time; the idle
+  analysis and the memory-gap law machine-checked in Lean~4; and a roofline that turns the two bounds
+  into one feasibility inequality whose corner the implementation is compared against.
+\item An evaluation from one frozen interleaved run (six languages, nine arms, four shapes), a
+  mechanism ablation whose constants are shown to be contracts, pause distributions with the total
+  work share, a boundedness experiment across $8\times$ in round count, a stress shape that moves the
+  memory wall, a census, and one real application outside the corpus.
+\end{itemize}
+
+\noindent\emph{Roadmap.}
+Section~\ref{sec:design} describes the design operationally; Section~\ref{sec:formal} states the
+calculus and its theorems; Section~\ref{sec:roofline} derives the roofline; Section~\ref{sec:impl}
+maps the design onto the compiler; Section~\ref{sec:eval} measures it; Section~\ref{sec:limitations}
+draws the boundary inside which the contracts hold.

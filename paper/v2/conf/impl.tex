@@ -1,0 +1,65 @@
+\section{Implementation}
+\label{sec:impl}
+
+The compiler is 91{,}461 lines of C, does not bootstrap, and emits C11.  The reclamation mechanism is
+about a tenth of it; the rest is a language: modules, generics, effects, coroutines, and the checks
+that make the design's static judgements trustworthy.
+
+\paragraph{What the compiler decides.}
+Placement is a depth-indexed escape analysis over the typed tree; the same pass records for every
+allocation the depth at which it is created and the depth at which it is used, and the difference is
+the promotion the emitter performs as one pointer store.  The unit tier is decided after the whole unit
+is in memory: the acyclicity judgement walks every reference store and every counted slot, and the
+idleness judgement walks every function that could drop a reference.  Both are conservative and both
+are all-or-nothing per unit, because the run-time is emitted per unit: a unit that needs the collector
+emits it, a unit that does not emits no trace of it.
+
+\paragraph{Allocation and region layout.}
+A region is a sequence of slabs of $2^{\mathit{SLAB\_BITS}}$ bytes with an occupancy bitmap, a mark
+bitmap and a live-page summary of two 64-bit words.  Allocation is a bump pointer plus a size-class
+free list; freeing returns the slot to its class.  Because the live-page summary is two words, a block
+above 512\,KiB cannot be described, and the emitted C refuses such a geometry at compile time with an
+\texttt{\#error} naming the summary rather than miscompiling at run time --- the first instance of the
+paper's notion of a contract.
+
+\paragraph{Barriers and roots.}
+The store barrier shades the new and the old value (SATB) when the unit has a marker; units in T0 and
+T1 pay nothing, and the marker of a swept region also sets a cross-region bit when the target lies in
+another region, which is the seed a later round starts from.  Roots are never found by scanning the
+stack: the emitter materialises a static root table per frame, and the collector walks that table, the
+live-page summary and the foreign seeds.  This is why the calculus could assume (I1) rather than prove
+it from a representation invariant about pointers.
+
+\paragraph{Trigger, wall and admission.}
+A round is armed when admitted bytes cross the trigger line $T(L) = \min(s \max(2L,F), \max(2.75L,F))$
+with $F = 1$\,MiB; the back-off $s$ grows to at most 4 after a round that frees nothing.  An explicit
+wall caps the trigger line at $M_{\max} - L/4$, and admission reserves room for the largest request so
+that one allocation cannot overrun the wall between two rounds.  Pressure mode --- per-step budgets
+multiplied by four, round credit divided by four --- is armed at $7/8$ of the wall or at four times the
+trigger line, and it is the regime in which the memory constant of \S\ref{sec:eval-bounded} is read.
+
+\paragraph{Incremental work.}
+Marking is advanced by an allocation-funded quota: every $\texttt{MARK\_EVERY} = 64$ requested bytes
+fund one work unit, a unit pops up to $\mathit{MARK\_BATCH\_MAX} = 256$ slots, and a scan visits at most
+$\mathit{SCAN\_CHUNK} = 8192$ bitmap words or stops at the next segment boundary after $40\,\us$.
+Sweeping walks the occupancy bitmap with a credit of $8\sigma$ words per step and a finishing credit of
+at most 64; freeing reuses slots.  Frame destruction is deferred: a closing region goes on a queue of at
+most $\mathit{CQ\_MAX} = 32$ entries and each allocation point drains at most $\mathit{SLABS}$ slabs of
+it, which is Theorem~\ref{thm:progress} in code.
+
+\paragraph{Gates and instrumentation.}
+The constants above are in the emitted text and are refused when they would break an invariant;
+the artifact tabulates each override and the build error it produces.  A gate recompiles the same generated C with one constant
+changed at a time and requires the build to fail exactly where the proof says it must.  The run-time
+counts events rather than time: steps, steps above a slow-step threshold, quota-deadline hits, the
+tier, and the peak of managed bytes.  Every number in \S\ref{sec:eval} either comes from those counters
+or from the kernel's \code{ru\_maxrss}, which is why the evaluation can separate a claim about work from
+a claim about time.
+
+\paragraph{The other two boundaries.}
+Spawned tasks get their own arena, a 512\,KiB stack, and a trap that is caught at the task entry; a
+nursery joins in spawn order and splices the child arena's block chain onto the parent's.  Channels are
+a bounded ring with an eventfd for waiting; shared cells publish immutable snapshots whose handle has
+one owner.  A function marked for build-time evaluation is compiled by the same emitter into a native
+runner, executed by the host C compiler, and its result is read back as bytes into a constant object;
+there is no interpreter in the pipeline, which is why the cost of evaluation is the cost of native code.

@@ -121,8 +121,8 @@ paper/v2/*.synctex.gz
 paper/v2/*.toc
 paper/v2/*.pass.log
 paper/v2/*.bib.log
-# v2 是重写稿（旧稿 paper/ 原样保留）：同样只入库主稿 main.pdf 与 artifact 附录，
-# journal/full 两个变体由 build.sh 从同一份源码生成
+# v2 是重写稿（旧稿 paper/ 原样保留）：入库主稿 main.pdf、12 页会议版 main-conf.pdf
+# 与 artifact 附录，journal/full 两个变体由 build.sh 从同一份源码生成
 paper/v2/main-journal.pdf
 paper/v2/main-full.pdf
 # Viper 端口的内联构建产物（若在原地构建）

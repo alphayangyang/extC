@@ -1,0 +1,39 @@
+\section{Scope of the Contracts}
+\label{sec:limitations}
+
+The contracts hold inside a boundary that is worth drawing explicitly.
+
+\emph{One machine, one toolchain, seven runs.}  Every number comes from one WSL2 machine, the same gcc,
+and the minimum of seven interleaved runs.  The comparison is protected against frequency excursions by
+the interleaving, not against a different microarchitecture, and the absolute times would move on other
+hardware; the ratios are the claim, the constants are not.
+
+\emph{The ablation is controlled at the emitted program.}  Comparing two builds of extC compares two
+generated programs, not two implementations of one algorithm, so the speedups of \S\ref{sec:eval}
+should be read as the cost of the policy relative to doing without it, not as a compiler optimisation.
+
+\emph{Four workloads are microbenchmarks.}  They are the shapes a policy is asked about, written in six
+languages from one algorithm and checked against one checksum, and they do not stand in for an
+application.  The gomoku engine of \S\ref{sec:eval-realapp} is the one application outside the corpus,
+and all it shows is the fast path: a program that needs no collector pays nothing.  A real T2
+application --- an engine or a server whose peak memory and pause tail are measured under the contract
+--- is missing, and it is the most useful next measurement.
+
+\emph{The bound is about managed bytes.}  The point of \S\ref{sec:eval-bounded} is that the region's
+peak tracks the declared wall.  The process's resident set is the region plus the C allocator's
+bookkeeping, the stack, and static tables, and the theorem says nothing about that sum; a program whose
+own data structure is larger than the contract's live set is outside the contract by construction.
+
+\emph{The wall binds in the pressure regime.}  With the wall removed the peak grew by a factor of eight
+while the trigger was unchanged, because pressure mode is armed at a fraction of the wall.  The
+operating point is therefore the implicit $3L$ wall or an explicit wall near the trigger line, and a
+user who sets a wall far above their live set gets no bound from it.
+
+\emph{The counting tier is outside the pause contract.}  A cascade at count zero is proportional to the
+subtree and has no batch cap.  It is the remaining unbounded step, and the smallest change that would
+extend the contract is a cascade that resumes at the next allocation.
+
+\emph{The analysis is assumed, not proved.}  Assumption~\ref{as:sound} is a claim about the escape
+analysis and the emitted root table; the Lean development checks the consequences of the invariants, not
+that the compiler establishes them.  Closing that gap --- a proof that a program the checker accepts is
+a program the model admits --- is the largest piece of work the design leaves open.

@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
-# Build the paper.  One source (main.tex + chapters/), three outputs:
+# Build the paper.  One source (main.tex + chapters/, plus the condensed conf/ text),
+# five outputs:
 #
-#   ./build.sh              anonymous SIGPLAN submission  -> main.pdf      (26 pp, body 21 pp)
+#   ./build.sh              anonymous SIGPLAN submission  -> main.pdf      (full paper)
 #   ./build.sh journal      anonymous journal submission  -> main-journal.pdf (ACM Small format)
 #   ./build.sh full         named camera-ready / arXiv    -> main-full.pdf   (reads authors.tex)
 #   ./build.sh artifact     ACM artifact appendix         -> artifact-appendix.pdf
-#   ./build.sh all          the four above
+#   ./build.sh conf         the 12-page SIGPLAN submission -> main-conf.pdf
+#   ./build.sh all          the five above
 #   ./build.sh clean        remove every generated file (keeps .tex/.tsv/.pdf sources)
 #
 # Requirements: pdflatex, bibtex (TeX Live), python3 + the python packages only for the
@@ -61,8 +63,11 @@ case "$mode" in
   artifact)
     build_job artifact-appendix
     ;;
+  conf)
+    build_job main-conf
+    ;;
   all)
-    "$0" sigplan && "$0" artifact && "$0" journal && { [ -f authors.tex ] && "$0" full || echo "skip full: authors.tex missing"; }
+    "$0" sigplan && "$0" conf && "$0" artifact && "$0" journal && { [ -f authors.tex ] && "$0" full || echo "skip full: authors.tex missing"; }
     ;;
   clean)
     rm -f ./*.aux ./*.bbl ./*.blg ./*.out ./*.log ./*.pass.log ./*.bib.log
@@ -71,6 +76,6 @@ case "$mode" in
     echo "cleaned (kept main.pdf, artifact-appendix.pdf, sources, data, figures)"
     ;;
   *)
-    echo "usage: $0 [sigplan|journal|full|artifact|all|clean]" >&2; exit 2
+    echo "usage: $0 [sigplan|conf|journal|full|artifact|all|clean]" >&2; exit 2
     ;;
 esac

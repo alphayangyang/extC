@@ -97,7 +97,7 @@ lifted the freeze: the window now runs to 0.0.3. It does not chase an incident â
 never been exercised, so every source package shipped the 1.2 MB of research records and the LaTeX
 sources, although `paper/` and `prototype/` are not what this repository releases. The criterion
 is bidirectional (every research path absent, nothing else absent, the research layer still in the
-repository, the excluded set inside a byte band, widened to 5 MB when the rewritten paper landed), owns a five-case injection self-test (`--selftest`:
+repository, the excluded set inside a byte band, widened to 6 MB when the 12-page version landed), owns a five-case injection self-test (`--selftest`:
 a dropped rule, a runaway rule, deleted evidence, a missing build file), costs 0.16 s, and is wired
 into `ci`, `precommit`, `nobench` and `nightly`.
 

@@ -1,0 +1,168 @@
+\section{Evaluation}
+\label{sec:eval}
+
+The evaluation asks, in the order a user would: does a program written in extC run as fast as the same
+program in a mature language and what does it cost in memory (\S\ref{sec:eval-crosslang}); does the
+mechanism pay for itself and is a constant a contract (\S\ref{sec:eval-ablation}); do the
+promise-shaped properties hold, bounded memory over a long run and pauses that never become a
+millisecond (\S\ref{sec:eval-bounded}, \S\ref{sec:eval-pause}); and how often is the fast path
+available at all (\S\ref{sec:eval-census}, \S\ref{sec:eval-realapp}).
+
+\paragraph{Setup.}
+One machine: Intel Core Ultra 9 275HX (24 threads, 19\,GiB), Linux 6.18 on WSL2, gcc 15.2.0, clang
+21.1.8, rustc 1.93.1, go 1.26.8, OpenJDK 25.0.5, node 24.21.0, extC 0.0.2-alpha compiled with
+\code{-O2 -fwrapv -pthread}.  Every measurement pins a core, interleaves the arms so that a frequency
+excursion hits all of them, and reports the minimum of seven runs (three for the boundedness harness)
+with the median.  Peak memory is the kernel's \code{ru\_maxrss} for the child, read with \code{wait4},
+not a sampling of \code{/proc}.  Every arm of every comparison prints the same checksum and the harness
+compares them before reporting a time: a language that computes the wrong answer is a failed
+measurement, not a fast one.  The four shapes are the ones a policy is asked about: \emph{promote}
+allocates a small object, links it into a long-lived structure and drops the previous one;
+\emph{sizeratio} uses mixed sizes; \emph{chase} builds a list and then walks it, so the mutator is
+memory-bound; \emph{cycleratio} creates and destroys a region per iteration.
+
+\subsection{Against mature runtimes}
+\label{sec:eval-crosslang}
+
+\tab\ref{tab:crosslang} is the headline.  Against the better of two configurations of each competitor,
+extC is $2.32\times$ faster than C++ on \emph{promote}, $1.05\times$ on \emph{sizeratio}, $1.01\times$
+on \emph{chase} (a tie, 1\% ahead), and $2.33\times$ on \emph{cycleratio}.  Against Rust, the closest
+language in the space of guarantees, it is within 2\% on \emph{promote}, 26\% faster on
+\emph{sizeratio}, $1.81\times$ on \emph{chase} and $1.19\times$ on \emph{cycleratio}.  The C++ arm is
+not a strawman: on \emph{promote} the faster C++ configuration is the careful one, which uses a pool and
+an arena and reaches 82\,ms against 35.5\,ms.
+
+\input{tables/crosslang}
+
+The memory column is the other half of the answer.  On \emph{chase} extC peaks at 64.5\,MB against
+75.8\,MB for the best C++ arm, 15\% less, while being 1\% faster; on the other three shapes the peaks
+are within 2\% of the best competitor (7{,}540 against 7{,}636\,kB on \emph{promote}, 7{,}600 against
+7{,}568\,kB on \emph{sizeratio}, 7{,}704 against 7{,}760\,kB on \emph{cycleratio}).  The C++ and Java
+arms that allocate without a bound peak at 130--190\,MB on \emph{sizeratio}, where the reclaiming extC
+build sits at 7.6\,MB: that is the shape where the mechanism is the difference between fitting in cache
+and not.
+
+\subsection{What each mechanism is worth}
+\label{sec:eval-ablation}
+
+The ablation compiles the same generated C once per constant.  Turning reclamation off is the largest
+term: \emph{sizeratio} goes from 14.5 to 50.2\,ms ($3.5\times$), \emph{cycleratio} from 13.8 to
+20.3\,ms, \emph{promote} from 35.6 to 56.2\,ms.  On \emph{chase} turning reclamation off is 10\%
+\emph{faster}: the mutator is memory-bound, the collector is 3\% of the wall clock, and the extra page
+faults of reuse cost more than the collection saves --- for a pointer-chasing mutator the honest
+statement is that reclamation is nearly free, not that it is a win.
+
+The other variants move a constant, not a mechanism, and the defaults sit on the flat part of the
+curve: a smaller slab costs 3\% on \emph{promote} and 9\% on \emph{sizeratio}; a 1{,}024-word scan chunk
+costs 1--2\%; removing the segment deadline, halving the finish credit or checking the clock every 64
+words changes the time by less than 4\% in either direction.  That is the intended outcome: the
+constants are chosen for the pause bound and the time is not very sensitive to them, so the bound can be
+bought without paying throughput.
+
+The same experiment read as pause distributions is where the constants matter.  With defaults no shape
+has a single step above 1\,ms and the largest is 50.7\,$\us$.  Enlarging the scan chunk to a million
+words gives \emph{chase} three steps above 1\,ms and a maximum of $1{,}620\,\us$ --- the
+millisecond-scale pause that the chunk bound of Theorem~\ref{thm:pause-work} exists to prevent; removing
+the segment deadline raises the maximum on \emph{promote} from 50.7 to 64.1\,$\us$ and triples the
+number of steps above $50\,\us$.  The ablation is a direct check of the theorem's mechanism: the
+constant the proof needs is the constant whose removal makes the tail appear.
+
+\subsection{Bounded memory over a long run}
+\label{sec:eval-bounded}
+
+\tab\ref{tab:bounded} runs a loop whose live set is constant for 125 thousand, one million and eight
+million rounds and reports the peak RSS of the reclaiming and non-reclaiming builds.  The reclaiming
+build is flat to within 4\% (3.5, 3.5 and 3.7\,MiB) while its wall clock rises from 1.9 to 3.8 to
+19.6\,ms.  The non-reclaiming build starts at 1.8\,ms and ends at 51.6\,ms with 124.8\,MiB resident,
+which is the line Theorem~\ref{thm:mem} says must not exist: memory and time both grow with the run
+length.  The 35-fold growth between the first and last row is the practical content of the memory
+theorem.
+
+\input{tables/bounded}
+
+\paragraph{Where the wall binds.}
+That experiment is the easiest case: a constant live set and no wall.  To see the wall, a second shape
+keeps a $50{,}000$-node chain live ($L = 2.4$\,MB, declared $M_{\max} = 3L$) and injects $4L$ bytes of
+two-node cycle garbage per round for a hundred rounds, reporting the peak of \code{VmHWM} over three
+interleaved repetitions.  Three settings of \code{EXTC\_RC\_M\_MAX} give 9{,}248\,kB (default),
+38{,}136\,kB ($32$\,MiB) and 75{,}672\,kB ($1$\,TiB, i.e.\ removed).  Two things follow from the
+ordering.  First, the wall is load-bearing: the same program settles two orders of magnitude apart and
+the peak tracks the setting instead of the allocation volume.  Second, a wall far above the trigger line
+does \emph{not} give a bound by itself, because pressure mode is armed at $7/8$ of the wall: with the
+wall removed the trigger still fires at $2L$ but the collector never speeds up, and the backlog of
+in-flight rounds becomes the peak.  The contract's constant therefore lives in the regime where
+pressure engages, which is the implicit $3L$ wall or an explicit wall close to the trigger line.
+In the default setting the run also checks Assumption~\ref{as:quota}: the quota deadline counter reads
+zero hits in both settings and on a one-million-cycle churn shape.
+
+\subsection{Pauses}
+\label{sec:eval-pause}
+
+\tab\ref{tab:pause} is the pause distribution of the reclaiming build, one sample per sub-step the
+mutator thread spends inside the run-time.  No shape has a step above 1\,ms: the maxima are 49.8, 48.2,
+40.8 and 59.2\,$\us$, and the $99.9$th percentiles are 21.6, 45.9, 30.0 and 40.1\,$\us$.  The tax is
+where the model says it is: collection is 43.3\% of the wall clock on \emph{promote} (constant
+allocation, tiny live set), 13.3\% on \emph{sizeratio}, 5.7\% on \emph{cycleratio} and 3.0\% on
+\emph{chase}.  The distribution is not a long tail hiding a rare stall: the number of steps above
+$250\,\us$ is zero in all four shapes.
+
+\input{tables/pause}
+
+\input{tables/pauseruntimes}
+
+The populations in \tab\ref{tab:pauseruntimes} are not comparable one for one and are reported as
+they are.  Go's collector shows 5--10\,$\us$ maxima because most of its work is concurrent; Java's produced a
+single 2.7\,ms stop on \emph{promote} and none on the shapes where it ran with a small heap; node's
+\emph{chase} shows 12 samples above 1\,ms with a 96.1\,ms maximum.  extC's samples are every sub-step of
+the mutator thread, which is a stricter population: a run-time that hid its work would report fewer and
+smaller samples, and this design does not hide it.
+
+\subsection{How often the fast path is available}
+\label{sec:eval-census}
+
+\tab\ref{tab:census} classifies every program under \code{tests/} by the tier mark in its generated C.
+Of 1{,}602 programs, 1{,}010 compile on their own (the rest are negative tests or multi-file modules,
+excluded by definition), and 731 of those --- 72.4\% --- emit no reclamation code: 277 are T2, two are
+T1, and the rest are T0 by construction.  The distribution is the practical answer to \emph{who pays}:
+in this corpus almost three programs in four pay nothing at run time, and the ones that do are exactly
+the ones whose allocation pattern needs a collector.  The corpus is the compiler's own test suite, so
+72.4\% is a share inside that suite, not an estimate for user code; \S\ref{sec:eval-realapp} is the
+single check outside it.
+
+\input{tables/census}
+
+\subsection{A real application outside the corpus}
+\label{sec:eval-realapp}
+
+The census classifies programs that exist in order to test the compiler.  It cannot answer whether the
+tier decision holds for code written before the decision existed, for a purpose of its own.
+
+The application is a gomoku engine: 4{,}460 lines in nine modules, a fixed-depth alpha--beta search over
+a transposition table of 524{,}288 slots, evaluation and pattern tables, and no allocation in the search
+loop.  Its sources predate this paper and nothing in them was written to demonstrate a memory bound.  We
+build them unchanged, one unit, and feed the engine 300 positions from a recorded game database in a
+single process with a budget of 60{,}000 nodes per move, pinned to one core.  Three interleaved runs
+(\tab\ref{tab:realapp}): 8.13--8.19\,s of wall clock, 15.3--15.5\,MiB of peak RSS, about 6{,}430 minor
+faults and no major fault, byte-identical output in all three.  The 300 searches visit 5{,}981{,}318
+nodes --- 19{,}938 on average, 79 of them capped by the budget --- about 735{,}000 nodes per second.
+
+\input{tables/realapp}
+
+The informative part is the absence of a run-time rather than the time.  With
+\code{EXTC\_RC\_PAUSE=1} and \code{EXTC\_RC\_STATS=1} the reclamation code reports every step above the
+slow-step threshold and prints a statistics line at exit; both streams are empty for this program.  The
+generated C for the whole engine is 1{,}982{,}769 bytes and contains no occurrence of the reclamation
+prefix: the engine is in T0, everything it keeps alive is a static table, and the 15.3\,MiB above are
+those tables.  That is the fast path of the design demonstrated on code nobody wrote for it --- one
+application, evidence in one direction, which is what the tier decision promises: a program whose
+allocation pattern does not need a collector pays nothing.
+
+\subsection{Correctness evidence}
+\label{sec:eval-correctness}
+
+The property claims of \S\ref{sec:formal} are also exercised by tests: 57 programs in the concurrency
+suite, of which 29 run under ThreadSanitizer with a deliberate canary race that must be reported or the
+gate fails as passed; 407 programs under AddressSanitizer with a leak check in full scope (146 in the
+quick scope), every failure classified either as a known trap case or as a new one; and a fuzz corpus
+whose accepted set is a reviewed diff.  The Lean development is rebuilt from a clean tree by one script,
+which also checks that no module contains \code{sorry} and that only the two standard axioms are used.

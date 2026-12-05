@@ -1,0 +1,74 @@
+\section{Related Work}
+\label{sec:related}
+
+\paragraph{Reference counting and cycles.}
+Counting and tracing are the two poles of the trade-off \cite{collins1960,jones2011handbook}.  Counting
+is the oldest automatic reclamation and the closest to this design's barrier, but its classical costs
+are a write barrier on every store and cycles that no count can collect \cite{bacon2004unified}.
+Cycle collection has been attacked with trial deletion and concurrent variants \cite{bacon2001concurrent},
+with deferred and hybrid counting \cite{blackburn2003ulterior}, and with reuse-based optimisations in a
+functional setting \cite{reinking2021perceus}.  extC keeps a counting mode but makes it the compiler's
+choice: the default omits counting altogether, and the shapes where counting pays --- a reference stored
+into a long-lived slot and dropped later --- are covered by a budgeted sweep whose trigger is memory
+pressure rather than a decrement to zero.
+
+\paragraph{Tracing collectors and bounded pause.}
+Tracing through roots can move objects and can schedule work on other threads, and real-time variants
+bound the work per mutator step \cite{bacon2003realtime,blackburn2008immix}.  The difference here is not
+that the pause is finite but that the \emph{set of steps} is fixed at compile time and does not depend on
+the heap: extC has no separate collector thread, so all collector work is charged to the mutator, and
+the price is exactly the work the theorem counts.  On the shapes measured, that price is 3--43\% of the
+wall clock; a concurrent collector would move most of it elsewhere, and that is a trade this design
+makes deliberately, because work that is not on the mutator thread cannot be bounded by the same
+theorem.
+
+\paragraph{Regions, ownership, lifetimes.}
+Region inference \cite{tofte1997region,gay2001regions} infers where values live and inserts let-regions;
+Cyclone adds explicit region annotations to C \cite{grossman2002cyclone}; Rust encodes ownership in the
+type system with lifetimes and borrows \cite{jung2018rustbelt}.  extC shares the goal --- a value's
+lifetime is a compile-time fact --- and differs in the interface: there are no region or lifetime
+annotations to write, because depth is a property of the lexical structure, and the run-time for a unit
+that needs no collection is not emitted at all.  Ownership appears only where the language crosses a
+thread boundary, which is the subject of \S\ref{sec:thm-conc}.
+
+\paragraph{Counting as a compiler decision.}
+Perceus \cite{reinking2021perceus} and the reference-counting design of Nim \cite{nim2021arc} keep a
+count but elide updates where a static analysis proves them unnecessary.  extC inverts the default: the
+count is not emitted unless the unit is proven acyclic, and the analysis decides the tier.  The
+consequence is that a unit can pay nothing at all, which is the shape of the census result.
+
+\paragraph{Escape analysis and placement.}
+Escape analysis has been used to remove synchronization and to stack-allocate
+\cite{choi1999escape,whaley1999rinard}; partial escape analysis and scalar replacement are the scalar
+version of the same question \cite{stadler2014partial}.  extC uses the analysis for placement into
+regions of different lifetime, and for the acyclicity and idleness judgements that pick the tier, which
+is a coarser use than scalar replacement and a cheaper one.
+
+\paragraph{Structured concurrency.}
+Structured concurrency \cite{smith2018structured} and its counterparts in Java \cite{jep453}, Kotlin
+\cite{kotlin2018coroutines} and Swift \cite{swift2021concurrency} fix the shape of a task tree; actors
+\cite{agha1986actors,armstrong2003reliable} and Pony's reference capabilities
+\cite{clebsch2013pony} answer the data-race question by construction.  extC's rules are a lexical
+discipline in that family: a mutable object has one owner, what is shared is read-only, what moves is a
+whole value or a channel message.
+
+\paragraph{Build-time evaluation.}
+Staged computation \cite{taha2000metaml}, partial evaluation \cite{jones1993partial}, Template Haskell
+\cite{sheard2002template}, C++ templates \cite{iso2020cpp} and Zig's \code{comptime} \cite{zig2023comptime}
+all evaluate part of a program earlier.  extC's instance differs in the implementation strategy rather
+than the interface: the evaluator is the same emitter producing native code, so evaluation is native and
+the boundary is bytes.
+
+\paragraph{Analytic models and verification.}
+The roofline \cite{williams2009roofline} is used here as a policy model with contract parameters instead
+of hardware walls.  The safety core is machine-checked in Lean~4 \cite{demoura2021lean4}, in the same
+spirit as verified allocators and verified compilers, with the honest difference that the \emph{analysis}
+is assumed sound and only its consequences are checked.
+
+\paragraph{What is new here.}
+Not any one ingredient: compile-time placement, counting, tracing, regions and analytic models all
+exist.  The claim is the combination and the contract it produces: a per-unit decision among
+\emph{no run-time}, counting and budgeted sweeping; a peak-memory and per-step-work bound stated in the
+constants of the emitted text and checked by the build itself; a roofline that turns the two bounds
+into one feasibility inequality; and an evaluation that reads the design in the regime where its
+constant binds, including the places where it does not.
