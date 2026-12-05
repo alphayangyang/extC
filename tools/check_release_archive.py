@@ -111,11 +111,12 @@ REQUIRED = (
 # The research layer must stay in the repository, not move out to shrink the archive.
 KEEP_DIRS = (("paper/", 40), ("prototype/", 30))
 
-# Byte and file band for the exclusion. The mechanism leaves out roughly 3 MB of
-# records; a vanished .gitattributes rule reads as zero, a runaway rule as millions.
+# Byte and file band for the exclusion. The mechanism leaves out roughly 4.5 MB of
+# records (the research layer carries the paper sources and PDFs); a vanished
+# .gitattributes rule reads as zero, a runaway rule as millions.
 EXCLUDED_MIN_FILES = 100
 EXCLUDED_MIN_BYTES = 2_000_000
-EXCLUDED_MAX_BYTES = 4_000_000
+EXCLUDED_MAX_BYTES = 5_000_000
 
 
 def git(*args):
