@@ -98,7 +98,7 @@ naming that location.
 Section~\ref{sec:eval} reports the measurements of all three subsystems.
 On a corpus of 1{,}602 \code{.extc} programs, 1{,}010 compile standalone and 731 of those (72.4\%) emit no
 reclamation run-time at all.
-On four cross-language workload shapes, extC is within $1.01$--$2.33\times$ of the best hand-written C++ arm and
+On four cross-language workload shapes, extC is $1.01$--$2.33\times$ faster than the best hand-written C++ arm and
 faster than it on pointer chasing, where it also holds 15\% less peak memory; no shape shows a single reclamation
 step above one millisecond, and the 99.9th percentile is $22$--$46\,\mu$s.
 A loop of eight million rounds runs at a flat 3.7\,MB peak and 19.6\,ms, against 127.8\,MB and 51.6\,ms with

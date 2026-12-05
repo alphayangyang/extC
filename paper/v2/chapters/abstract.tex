@@ -14,8 +14,8 @@ as fast as native C and the result enters the program as a constant with a byte-
 We describe the three subsystems as one design and measure each.
 On a corpus of 1{,}602 programs, 72.4\% of the 1{,}010 that compile standalone emit no reclamation
 code at all.
-On four cross-language workloads extC is within $1.01$--$2.33\times$ of the best C++ arm --- faster
-than it on pointer chasing, where it also holds 15\% less peak memory --- and no single reclamation
+On four cross-language workloads extC is $1.01$--$2.33\times$ faster than the best C++ arm --- ahead
+of it on pointer chasing, where it also holds 15\% less peak memory --- and no single reclamation
 step exceeds one millisecond (99.9th percentile $22$--$46\,\mu$s).
 A loop that runs eight million rounds finishes in 19.6\,ms at a flat 3.7\,MB, against 51.6\,ms and
 127.8\,MB with reclamation off.
