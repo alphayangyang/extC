@@ -8,12 +8,14 @@ Lean" and "held by a gate" are exactly what a reader of a systems paper should b
 \subsection{Safety of the region machine}
 \label{sec:appendix:safe}
 
-\thm\ref{thm:safe} is proved in \S\ref{sec:thm-safe} from four invariants: the root table of a region
+\thm\ref{thm:safe} is proved in \S\ref{sec:thm-safe} from five invariants: the root table of a region
 covers every live slot reachable from outside it (I1), every live slot that holds a reference points
-at a live slot (I2), no live slot points at released storage (I3), and the shade set over-approximates
-the reachable set at the moment marking began (I4).  The four release layers are the four ways a slot
-can become free, and the proof is a case split over them, which is why it is worth naming the Lean
-counterpart of each case:
+at a live slot (I2), no live slot points at released storage (I3), a dead region is unreachable (I4),
+and the shade set over-approximates the reachable set at the moment marking began (I5).  I4 and I5 are
+different obligations --- one is about a region that has already died, the other about edges overwritten
+while a round is in flight --- and the proof uses each where it applies.  The four release layers are
+the four ways a slot can become free, and the proof is a case split over them, which is why it is worth
+naming the Lean counterpart of each case:
 \begin{itemize}
 \item \emph{block exit} — \code{ExtCBlock.safe\_freeBlk}, with \code{referrer\_survives\_free}
 covering the case in which a reference outlives the block that allocated the storage;

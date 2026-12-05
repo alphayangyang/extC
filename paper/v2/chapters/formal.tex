@@ -120,6 +120,9 @@ $\mathit{live}(M) = \mathit{reach}_M(\bigcup_F R(F))$.
 \item[(I3) No live reference names freed storage.]
 \item[(I4) Dead regions are unreachable.] After $\mathit{dead}(\rho)$ is set, no live slot and no
   seed names a slot of $\rho$.
+\item[(I5) Snapshot completeness.] Let a marking round start at heap state $S$. Every slot reachable in
+  $S$ is either marked by the round, or was named by a reference word that the round's shade set
+  recorded when that word was overwritten before the round completed.
 \end{description}
 
 \begin{assumption}[Escape and root soundness]
@@ -127,6 +130,12 @@ $\mathit{live}(M) = \mathit{reach}_M(\bigcup_F R(F))$.
 (i) the placement and depth rules are enforced; (ii) at every trigger point the emitted root table
 is complete in the sense of (I1); (iii) type descriptors list exactly the reference words of a layout;
 (iv) C externs never write a reference word of a region slot.
+\end{assumption}
+
+\begin{assumption}[Quota pacing]
+\label{as:quota}
+Marking is advanced by the allocation-funded quota of \S\ref{sec:thm-bounds}, not cut short by the
+$800\,\us$ deadline: the number of deadline hits does not grow with the number of rounds.
 \end{assumption}
 
 \begin{lemma}[Local release is safe]
@@ -158,10 +167,20 @@ The set freed by a trial delete is a subset of the set a full sweep of $\rho$ wi
 would free.
 \end{lemma}
 \begin{proof}
-Trial deletion marks from the same seed set with $\sigma$ removed, so its reachable set is a superset
-of the full sweep's reachable set; the freed set is the old value's reachable set minus a superset,
-hence smaller. Removing $\sigma$ from the seeds is sound because $\sigma$ holds the old value at that
-moment: including it would make the old structure its own justification.
+Work in the heap state after the store, where $\sigma$ names the stored value rather than the old one,
+and let $F$ be what a full sweep of $\rho$ in that state frees: $F = \rho \setminus
+\mathit{reach}_M(\mathit{seeds}(\rho))$. Trial deletion frees $X = \mathit{reach}_M(\text{old value})
+\setminus \mathit{reach}_M(\mathit{seeds}(\rho) \setminus \{\sigma\})$, and we must show $X \subseteq F$.
+
+Take $x \in X$. Then $x$ is not reachable from $\mathit{seeds}(\rho) \setminus \{\sigma\}$, so the only
+seed that could reach it is $\sigma$ itself. Reachability from $\sigma$ in the post-store state starts
+from the stored value. The static conditions of \S\ref{sec:design} on the overwrite make that start
+safe: the stored value is either freshly allocated or comes from a strictly older level, and there is
+no back edge into the overwritten structure, so no path from the stored value enters
+$\mathit{reach}_M(\text{old value})$. Hence $x$ is not reachable from $\mathit{seeds}(\rho)$ in the
+post-store state either, i.e.~$x \in F$. The second condition is what fails without it: a stored value
+that could reach the old structure would make $x$ live, and trial deletion would then free a reachable
+slot.
 \end{proof}
 
 \begin{lemma}[Deferred region death keeps (I4)]
@@ -193,6 +212,13 @@ every rule that frees storage: local release (Lemma~\ref{lem:local}), sweep
 (Lemma~\ref{lem:sweep}), trial delete (Lemma~\ref{lem:trial}).
 (I3) is preserved by those lemmas plus deferred death (Lemma~\ref{lem:defer}), and by the drain
 transition, which only unlinks cross-region edges of a region that is already dead.
+(I5) is preserved by the two store barriers and is what lets the marker be sound without a
+stop-the-world window: an edge can only escape the marker if it is overwritten while the round is in
+flight, and the delete barrier records exactly the overwritten edge in the shade set, while the
+insertion barrier shades the stored value so a black object never points at a white one.
+(I4) is used by the drain transition, which unlinks the cross-region edges of a region that is already
+dead, and (I5) by marking; the two are different obligations and \S\ref{sec:impl-barrier} implements
+them differently.
 Dereference is only possible through a reference stored in a live slot, and by (I2) that names a live
 slot; a load through a stale pointer copied into a register earlier is excluded by (I3), since the
 register contents came from a live slot at the time of the load.
@@ -306,63 +332,119 @@ point over the call graph, makes the argument well-founded.
 \subsection{Bounds}
 \label{sec:thm-bounds}
 
-Let $L$ be the live set at a selection point, $G$ the trigger floor, $B$ the size of one slab and
-$\kappa_M$ the measured excess over the live set per unit of retained garbage (the model of
-\S\ref{sec:roofline}; $\kappa_M \in [0.772, 1.010]$).
+Let $L$ be the live set at the start of a collection round, $B$ one slab and $s$ the back-off factor
+the trigger uses after a round that frees nothing. Three quantities of the implementation matter below:
+the \emph{trigger line}
+$T(L) = \min(\,s\cdot\max(2L, F),\; \max(2.75L, F)\,)$ with floor $F = 1$\,MiB, the \emph{round credit}
+$R(L) = \max(L, F)$, and the \emph{retained excess} $\kappa_M$ measured against the live set
+($\kappa_M \in [0.772, 1.010]$, \S\ref{sec:roofline}). The $\max(2L,F)$ in $T$ is the growth allowance
+of the trigger, the $\max(2.75L,F)$ is the ceiling the implicit wall imposes, and $s$ grows to at most
+$4$ after an empty round.
+
+The region is described by three different byte counts, and this paper keeps them apart:
+$M_{\text{managed}}$, the bytes the region has admitted; $M_{\text{committed}}$, the slab bytes resident
+(slabs are admitted whole, so this is $M_{\text{managed}}$ rounded up to slabs); and
+$M_{\text{process}}$, which is RSS and is what \S\ref{sec:eval} reports. The gap between the first two is
+$O(B)$; the gap between the last two is the C allocator's own bookkeeping and the program's stack, and
+the theorem below says nothing about it.
 
 \begin{theorem}[Bounded memory]
 \label{thm:mem}
-For a loop whose per-round allocation escapes into a bounded set of long-lived slots and whose other
-allocations die with the round, the peak of a region satisfies
-$M_{\text{peak}} \le L + G + O(B) = L(1 + \kappa_M \cdot r_{\max})$, independent of the number of
-rounds, where $r_{\max} = G/L$ is the retention ratio the trigger line allows.
+Consider a loop whose per-round allocation escapes into a bounded set of long-lived slots and whose
+other allocations die with the round. Then the peak of the managed region satisfies
+\begin{equation*}
+M_{\text{peak}} \le T(L) + D_{\text{round}} + O(B),
+\end{equation*}
+independent of the number of rounds, where $D_{\text{round}}$ is the number of mutator bytes admitted
+between the moment a round is triggered and the moment that round completes. With the implicit wall
+$D_{\text{round}} \le 8L/s_{\min} + H/512 + O(B)$, where $s_{\min} = 16$ is the smallest slot step and
+$H$ the region's resident bytes, so in the default configuration
+$M_{\text{peak}} \le 3.25\,L + F + O(B)$. With an explicit wall $M_{\max}$ the trigger line is further
+capped by $M_{\max} - L/4$, and then $M_{\text{peak}} \le M_{\max} + L/2 + O(B)$.
 \end{theorem}
 \begin{proof}[Proof sketch]
-Round-local allocations are released by local release at block exit, so they contribute at most one
-round's worth.
-A promoted value either lands in a bounded slot set (contributing to $L$) or is overwritten; an
-overwritten structure is freed by trial deletion as soon as the credit rule allows a traversal.
-The credit rule requires unvisited allocation bytes to exceed $\max(2L, G)$, so between two
-traversals the region grows by at most $G$ above its live set, and each denial postpones a free
-without stacking: the next round's overwrite makes the older structure unreachable as well, and the
-traversal eventually allowed frees the whole chain.
-With an explicit wall, the trigger line additionally satisfies
-$\mathit{thr} + R_{\max} \le M_{\max}$, so a request up to $R_{\max}$ bytes cannot overshoot the
-wall by more than one request, and $R_{\max}$ is itself bounded by the largest single request the
-program makes.
+Two quantities are bounded separately.
+First, the region cannot admit a request that crosses $T(L)$ without arming a round: admission and the
+trigger sit on the same allocation path, so the managed bytes at the moment a round starts are at most
+$T(L)$ plus the request that armed it, and a request larger than the slab budget is what the contract's
+$O(B)$ term excludes.
+Second, while a round is in flight the mutator keeps allocating, and that amount is bounded by the
+pacing of the collector, not by a wall-clock promise.
+Marking is advanced by the allocation-funded quota: every eight requested bytes fund one work unit, a
+work unit pops at most one slot, and a round pops at most $L/s_{\min}$ slots, so marking completes
+within $8L/s_{\min}$ admitted bytes.
+Sweeping is advanced by a per-allocation credit and finishes a slab per step, so the resident bytes
+turn over within $H/512$ admitted bytes.
+Together these give $D_{\text{round}}$; the retained excess follows from the same accounting, because
+every byte in the region is live, admitted during a round, or slab slack.
+Assumption~\ref{as:quota} is what keeps the first term honest: if the $800\,\us$ deadline cut marking
+short often enough, marking would not complete within the quota and $D_{\text{round}}$ would grow with
+the number of rounds. The run-time exposes the deadline hits as a counter for exactly that reason, and
+\S\ref{sec:eval} reports the counter.
+With an explicit wall the same argument applies to a trigger line capped by $M_{\max} - L/4$, which is
+why the overshoot is one round's admitted bytes rather than one request.
 \end{proof}
 
-\begin{theorem}[Bounded pause per step]
-\label{thm:pause}
-Every synchronous collector step performed on the mutator thread finishes in time bounded by
-\begin{equation*}
-\begin{aligned}
-P_{\text{step}} &\le b \cdot \tau_t + \min(C_{\text{scan}}\cdot \mathit{CHUNK},\\
-&\qquad D_{\text{seg}} + C_{\text{scan}}\cdot \mathit{CHK}) + W_s \cdot 64 \cdot \tau_s + c_0,
-\end{aligned}
-\end{equation*}
-a constant fixed by compile-time budgets, independent of the heap size, of the number of live
-objects, and of the size of the object being scanned; region destruction is $O(1)$ and its deferred
-work is charged to the bounded drain steps.
+\begin{theorem}[Bounded collector work per step]
+\label{thm:pause}\label{thm:pause-work}
+Every synchronous collector step performed on the mutator thread performs at most a constant number of
+work units, with constants fixed at compile time and independent of the heap size, of the number of live
+objects and of the size of the object being scanned:
+a mark step pops at most $\mathit{MARK\_BATCH\_MAX} = 256$ slots and, if a scan is in progress, visits
+at most $\mathit{SCAN\_CHUNK} = 8192$ bitmap words or stops at the next segment boundary after
+$40\,\us$;
+a sweep step visits at most $8\sigma$ bitmap words plus a finishing credit of at most 64 words, where
+$\sigma \in \{1,4\}$ is the pressure factor;
+region destruction is $O(1)$ and its deferred work is charged to bounded drain steps of at most
+$8$ slabs or $40\,\us$ ($50\,\us$ when the free queue is over its byte budget), and the closing queue
+holds at most $32$ regions before such a drain is forced.
 \end{theorem}
 \begin{proof}[Proof sketch]
 Each step's work item is bounded by construction.
-A mark step pops at most $b = \mathit{MARK\_BATCH\_MAX}$ objects and, if an object scan is in
-progress, visits at most $\mathit{CHUNK}$ words or stops at the next multiple of
-$\mathit{CHK}$ words after the segment deadline $D_{\text{seg}}$; a large object is therefore
-scanned across several steps with a saved cursor rather than in one.
-A sweep step visits at most $W_s$ bitmap words and frees at most $64 W_s$ slots; the finishing
-credit for a slab is clamped by a constant so that the bound does not scale with the slab size.
-A trial delete is bounded by the same mark budget because it consumes credit that the credit rule
-only grants in proportion to allocated bytes.
-Region death does constant work and appends to the closing queue; the queue is drained at
-allocation points with at most $\mathit{SLABS}$ slabs or $D_{\text{cq}}$ microseconds per step, and
-the free queue likewise.
-Summing the bounded terms gives the stated constant; in the measured configuration
-$b\cdot\tau_t \approx 4.5$\,\us, $C_{\text{scan}}\cdot\mathit{CHUNK} \approx 8$--$13$\,\us and
-$W_s\cdot 64\cdot \tau_s \approx 0.23$\,\us, i.e. a few tens of microseconds per step, which is
-what \S\ref{sec:eval} measures.
+A mark step pops at most $b = \mathit{MARK\_BATCH\_MAX}$ slots, and an object scan is a resumable
+cursor: it visits at most $\mathit{SCAN\_CHUNK}$ words per step, or stops at the next multiple of
+$\mathit{SCAN\_CHUNK}$ words once the segment deadline $D_{\text{seg}} = 40\,\us$ has passed, so a large
+object is scanned across several steps with a saved cursor rather than in one.
+A sweep step visits at most $W_s \sigma$ bitmap words and frees at most $64 W_s \sigma$ slots; the
+finishing credit for a slab is clamped by $\mathit{SWEEP\_FINISH\_MAX} = 64$, so the bound does not
+scale with the slab size.
+A trial delete is bounded by the same mark budget, because it consumes credit that the credit rule only
+grants in proportion to allocated bytes.
+Region death does constant work and appends to the closing queue; the queue is drained at allocation
+points with at most $\mathit{FREE\_BUDGET\_SLABS} = 8$ slabs or $40\,\us$ per step, and exceeding
+$32$ queued regions forces a drain, so the queue cannot grow.
+Summing the terms gives the stated constant. The calibration model of
+\S\ref{sec:roofline} maps that constant to time --- in the measured configuration
+$b\cdot\tau_t \approx 4.5\,\us$, $C_{\text{scan}}\cdot\mathit{SCAN\_CHUNK} \approx 8$--$13\,\us$ and
+$W_s\cdot 64\cdot \tau_s \approx 0.23\,\us$, i.e. a few tens of microseconds --- but the mapping is a
+model and the next paragraph separates it from the theorem.
 \end{proof}
+
+\paragraph{From work to time.}
+Theorem~\ref{thm:pause-work} bounds work, and we do not claim it proves a wall-clock bound. Three
+effects separate the two, and each is stated rather than hidden.
+(i) The quota loop that advances marking inside an allocation stops at
+$D_{\text{quota}} = 800\,\us$, so one allocation point may spend that deadline plus the segments it
+brackets; the deadline exists so that a single allocation cannot be charged with a whole marking round,
+and the run-time counts its hits for that reason.
+(ii) Page faults, preemption and the allocator's slow path are outside the collector's control.
+(iii) The calibration is a linear model, $P(b) \approx 17.49\,b + 234.5\,\text{ns} + c_0$
+(\S\ref{sec:roofline}), not a hardware guarantee.
+What the evaluation measures, and what the contract promises, is therefore a distribution rather than a
+bound: across every allocation point of the four default collection shapes no step exceeds
+$59.2\,\us$, the $99.9$th percentile stays under $46\,\us$, and a deliberately hostile configuration
+(one-megabyte objects, chunked) shows steps up to $1{,}620\,\us$ (\S\ref{sec:eval}).
+The work bound is what keeps that distribution stable as the heap grows; it is not a substitute for
+measuring it.
+
+\paragraph{The event tier is outside the pause contract.}
+The synchronous free of the event tier (Theorem~\ref{thm:tier}\,(a)) runs a whole work list to
+completion inside one count update: there is no batch cap and no deadline on that path, so dropping a
+subtree is one step proportional to the subtree. The pause contract of this section therefore covers T0
+(no collector) and T2 (budgeted steps). The census takes the event tier on $2$ of $1{,}010$ programs
+(\S\ref{sec:eval}), so the exception is narrow, but for those programs the honest statement is the
+weaker one, and the evaluation reports the tier distribution instead of folding them into the pause
+numbers.
 
 \begin{theorem}[Amortized traversal work]
 \label{thm:amortized}
@@ -405,24 +487,28 @@ because it is not a bound on the program's own memory.
 
 \begin{table*}[t]
 \centering
-\small
-\resizebox{\ifdim\width>\linewidth\linewidth\else\width\fi}{!}{\begin{tabular}{@{}llll@{}}
+\footnotesize
+\resizebox{\ifdim\width>\linewidth\linewidth\else\width\fi}{!}{\begin{tabular}{@{}lllll@{}}
 \toprule
-Claim & Paper & Lean~4 & Gate \\
+Claim & Evidence & Lean~4 & Gate or measurement & Would be overturned by \\
 \midrule
-Thm.~\ref{thm:safe} safety & proved (sketch + appendix) & \texttt{World.safe\_of\_invariants} & ASan/UBSan corpus \\
-Thm.~\ref{thm:conc} ownership & proved (sketch) & -- & TSan gate, 29 programs \\
-Thm.~\ref{thm:tier} tiers & proved (sketch) & \texttt{ExtCRegion}, \texttt{ExtCReclaim} & acyclic/forced red proofs \\
-Thm.~\ref{thm:idle} idle & proved (sketch) & \texttt{ExtCIdleMax} (exact) & idle corpus ratchet \\
-Thm.~\ref{thm:mem} memory & proved under Assumption~\ref{as:sound} & \texttt{ExtCGap}, \texttt{ExtCMemGap} & boundedness shapes \\
-Thm.~\ref{thm:pause} pause & proved by budget counting & \texttt{ExtCPrecision} (footprint per slice) & work-budget gate \\
-Thm.~\ref{thm:amortized} cost & proved (sketch) & -- & instruction-count gates \\
-Thm.~\ref{thm:progress} deferred free & proved (sketch) & -- & closing-queue driver tests \\
+Thm.~\ref{thm:safe} safety & proved (sketch + \S\ref{sec:appendix:safe}) & \texttt{World.safe\_of\_invariants} & ASan/UBSan corpus, 407 programs & a corpus program that reads a freed slot \\
+Thm.~\ref{thm:conc} ownership & proved (sketch) & -- & TSan gate, 29 programs; 57 negative checks & one TSan report on a legal program \\
+Thm.~\ref{thm:tier} tiers & proved (sketch) & \texttt{ExtCRegion}, \texttt{ExtCReclaim} & forced-tier red proofs & a forced tier that keeps a reachable slot \\
+Thm.~\ref{thm:idle} idle & proved (sketch) & \texttt{ExtCIdleMax} (exact) & idle corpus ratchet & one idle unit whose trace differs \\
+Thm.~\ref{thm:mem} memory & proved, uses Asm.~\ref{as:sound} and \ref{as:quota} & \texttt{ExtCGap}, \texttt{ExtCMemGap} (laws only) & three walls under $4\times$ garbage injection; $10^8$ rounds at constant RSS & a peak above $M_{\max} + L/2 + O(B)$ \\
+Thm.~\ref{thm:pause-work} step work & proved by counting budgets & \texttt{ExtCPrecision} (footprint per slice) & work-budget gate & one step whose work scales with the heap \\
+pause in time & model, then measured & -- & per-step distribution: max $59.2\,\us$ on the default shapes & a default-shape step above $1$\,ms \\
+Thm.~\ref{thm:amortized} cost & proved (sketch) & -- & instruction-count gates & traversal work growing faster than allocation \\
+Thm.~\ref{thm:progress} deferred free & proved (sketch) & -- & closing-queue driver tests & a queue that stops draining while the program allocates \\
 \bottomrule
 \end{tabular}}
-\caption{What backs each claim. ``Proved'' means the argument in this section; ``Lean'' means the
-machine-checked module that covers the corresponding core lemma; ``Gate'' means the automated check
-that fails if the implementation stops matching. A blank cell marks a claim discharged by a gate or a measurement rather than by a Lean module.}
+\caption{What backs each claim, and what would overturn it. ``Proved`` means the argument in this
+section; a Lean module covers the corresponding core lemma, not the whole implementation; ``Gate or
+measurement`` is the automated check or experiment that fails if the implementation stops matching. The
+row that says ``model, then measured`` is not a theorem: it is the calibrated mapping of
+\S\ref{sec:roofline} followed by the distribution of \S\ref{sec:eval}, and the paper treats it as
+such.}
 \label{tab:claims}
 \end{table*}
 
@@ -451,6 +537,7 @@ cross-check step needs the \texttt{z3} Python package, and where that package is
 reported as skipped rather than failed.
 
 \paragraph{What is only tested.}
-The distribution of pause times, the constants of the roofline model, and every number in
+The distribution of pause times, the constants of the roofline model, the completion of a marking round
+within the allocation quota (\S\ref{sec:eval} reports the deadline counter), and every number in
 \S\ref{sec:eval} are measurements, not theorems.
 Their reproduction is scripted, and the scripts are the artifact of \S\ref{sec:artifact}.

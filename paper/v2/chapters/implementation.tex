@@ -149,14 +149,23 @@ is what makes its roots visible to the join (\S\ref{sec:conc}).
 \subsection{Trigger, wall and admission}
 \label{sec:impl-trigger}
 
-Reclamation starts when retained bytes since the last collection exceed a multiple of the live set
-(\code{EXTC\_RC\_CAP\_MULT} $=2$), or when a sweep is already behind and pressure is
-\code{EXTC\_RC\_SWEEP\_PRESSURE\_MUL} times higher.
-Under an explicit wall the trigger line additionally satisfies
-$\mathit{thr} + R_{\max} \le M_{\max}$, so a request of at most $R_{\max}$ bytes always fits: an
-allocation larger than the remaining room is not accepted and the collector runs before the request.
-Admission is part of the contract of \S\ref{sec:design} and is what makes the memory bound of
-\thm\ref{thm:mem} a theorem about the program rather than a hope about the allocator.
+Reclamation starts when the bytes the region has admitted exceed a trigger line computed from the live
+set $L$ of the last completed round: $\mathit{thr} = s\cdot\max(2L, F)$ with floor
+\code{EXTC\_RC\_FLOOR} $=1$\,MiB and back-off $s$ ($\times 4$ after a round that freed nothing,
+\code{EXTC\_RC\_SCALE\_MUL}), capped by what the wall leaves after reserving room for the largest
+admitted request; the cap is $2.75\,L$ under the implicit wall ($3L$ minus the $L/4$ reservation) and
+$M_{\max} - L/4$ under an explicit one.
+The curve of \S\ref{sec:design} names the cap and the floor separately for this reason: the growth
+allowance is $2L$, the cap is what the wall permits, and the floor keeps small regions from collecting
+every few kilobytes.
+Pressure multiplies the per-step budgets and divides the round credit by
+\code{EXTC\_RC\_SWEEP\_PRESSURE\_MUL} $=4$ once admitted bytes pass $7/8$ of the wall or four times
+the trigger line.
+Admission is part of the contract of \S\ref{sec:design}: under an explicit wall the trigger line
+satisfies $\mathit{thr} + R_{\max} \le M_{\max}$, so a request of at most $R_{\max}$ bytes always fits,
+and an allocation larger than the remaining room is not accepted before the collector runs.
+That is what makes the memory bound of \thm\ref{thm:mem} a statement about the program rather than a
+hope about the allocator, with the admitted bytes of an in-flight round as its slack term.
 
 \subsection{Incremental marking}
 \label{sec:impl-mark}
@@ -199,8 +208,8 @@ Draining pops regions and returns their slabs to the allocator, at most
 \code{EXTC\_RC\_FREE\_BUDGET\_SLABS} $=8$ slabs or
 \code{EXTC\_RC\_FREE\_DEADLINE\_US} $=40$ microseconds per step, with a hard ceiling of
 \code{EXTC\_RC\_FREE\_HARD\_DEADLINE\_US} $=50$ microseconds.
-This is the mechanism that makes region death a bounded event and therefore makes the pause bound of
-\thm\ref{thm:pause} hold even for a program that allocates a region per iteration.
+This is the mechanism that makes region death a bounded event and therefore keeps the work bound of
+\thm\ref{thm:pause-work} true even for a program that allocates a region per iteration.
 
 \subsection{Instrumentation and its two audiences}
 \label{sec:impl-instr}
@@ -227,19 +236,21 @@ whose change would break an invariant are refused at compile time.}
 \toprule
 constant & value & governs & serves \\
 \midrule
-\code{MARK\_BATCH\_MAX} & 256 & objects popped per mark step & \thm\ref{thm:pause} \\
-\code{SCAN\_CHUNK} & 8{,}192 words & words per resumed large scan & \thm\ref{thm:pause} \\
-\code{SEG\_DEADLINE\_US} & 40 & scan segment deadline & \thm\ref{thm:pause} \\
-\code{SEG\_FINE\_US} & 256 & restarted scan ceiling & \thm\ref{thm:pause} \\
-\code{QUOTA\_DEADLINE\_US} & 800 & mark quota loop ceiling & \thm\ref{thm:pause} \\
-\code{SWEEP\_BUDGET} & 8 words & live bitmap words per sweep step & \thm\ref{thm:pause} \\
-\code{SWEEP\_FINISH\_MAX} & 64 & finishing credit per slab & \thm\ref{thm:pause} \\
+\code{MARK\_BATCH\_MAX} & 256 & objects popped per mark step & \thm\ref{thm:pause-work} \\
+\code{SCAN\_CHUNK} & 8{,}192 words & words per resumed large scan & \thm\ref{thm:pause-work} \\
+\code{SEG\_DEADLINE\_US} & 40 & scan segment deadline & \thm\ref{thm:pause-work} \\
+\code{SEG\_FINE\_US} & 256 & restarted scan ceiling & \thm\ref{thm:pause-work} \\
+\code{QUOTA\_DEADLINE\_US} & 800 & mark quota loop ceiling & pause in time \\
+\code{SWEEP\_BUDGET} & 8 words & live bitmap words per sweep step & \thm\ref{thm:pause-work} \\
+\code{SWEEP\_FINISH\_MAX} & 64 & finishing credit per slab & \thm\ref{thm:pause-work} \\
 \code{FREE\_BUDGET\_SLABS} & 8 & slabs returned per drain step & \thm\ref{thm:progress} \\
-\code{FREE\_DEADLINE\_US} & 40 & drain step deadline & \thm\ref{thm:pause} \\
+\code{FREE\_DEADLINE\_US} & 40 & drain step deadline & pause in time \\
 \code{CQ\_MAX\_REGIONS} & 32 & closing queue length & \thm\ref{thm:progress} \\
 \code{SLAB\_BITS} & 19 & slab size, 512\,KiB & capacity pass \\
 \code{CLS\_BUCKETS} & 32 & size classes & allocation \\
-\code{CAP\_MULT} & 2 & retained-to-live trigger & \thm\ref{thm:mem} \\
+\code{CAP\_MULT} & 2 & growth allowance of the trigger line & \thm\ref{thm:mem} \\
+\code{FLOOR} & 1\,MiB & trigger floor $F$ & \thm\ref{thm:mem} \\
+\code{SCALE\_MUL} & 4 & back-off after an empty round & \thm\ref{thm:mem} \\
 \code{SWEEP\_PRESSURE\_MUL} & 4 & pressure multiplier & \thm\ref{thm:mem} \\
 \bottomrule
 \end{tabular}

@@ -122,8 +122,8 @@ sensitive to them, so the bound can be bought without paying throughput.
 \tab\ref{tab:ablatepause} is the other side of the same experiment, and there the constants matter.
 With defaults, no shape has a single step above 1\,ms and the largest step is 50.7\,$\mu$s.
 Enlarging the scan chunk to a million words (\code{chunk1m}) gives \emph{chase} three steps above
-1\,ms and a maximum of 1{,}620\,$\mu$s -- the millisecond-scale pause that \thm\ref{thm:pause} says
-the chunk bound prevents; removing the segment deadline (\code{seg0}) raises the maximum on
+1\,ms and a maximum of 1{,}620\,$\mu$s -- the millisecond-scale pause that the chunk bound of
+\thm\ref{thm:pause-work} is there to prevent; removing the segment deadline (\code{seg0}) raises the maximum on
 \emph{promote} from 50.7 to 64.1\,$\mu$s and triples the count of steps above 50\,$\mu$s; a clock
 check every 64 words (\code{segchk64}) does the same.
 The ablation is therefore a direct experimental check of the pause theorem's \emph{mechanism}: the
@@ -156,14 +156,37 @@ which is why the ablation can remove them and measure the difference.
 
 \tab\ref{tab:bounded} runs a loop whose live set is constant for 125 thousand, one million and eight
 million rounds, and reports the peak RSS of the reclaiming and non-reclaiming builds.
-The reclaiming build is flat to within 4\%: 3{,}620\,kB, 3{,}620\,kB and 3{,}748\,kB, while its wall
-clock rises from 1.9 to 3.8 to 19.6\,ms.
-The non-reclaiming build starts at the same 1.8\,ms and ends at 51.6\,ms with 127.8\,MB resident,
-which is the line \thm\ref{thm:mem} says must not exist: the memory and the time both grow with the
-run length, because every object ever allocated is still there.
-The 64-fold growth between the first and last row is the practical content of the memory theorem.
+The reclaiming build is flat to within 4\%: 3.5, 3.5 and 3.7\,MiB, while its wall clock rises from 1.9
+to 3.8 to 19.6\,ms.
+The non-reclaiming build starts at 1.8\,ms and ends at 51.6\,ms with 124.8\,MiB resident, which is the
+line \thm\ref{thm:mem} says must not exist: the memory and the time both grow with the run length,
+because every object ever allocated is still there.
+The 35-fold growth between the first and last row is the practical content of the memory theorem.
 
 \input{tables/bounded}
+
+\paragraph{Where the wall binds.}
+\tab\ref{tab:bounded} measures the case where the bound is easiest to state: the live set is constant and
+no wall is set. To see the wall itself, the next shape keeps a $50{,}000$-node chain live
+($L = 2.4$\,MB, declared $M_{\max} = 3L$) and injects $4L$ bytes of two-node cycle garbage per round for
+a hundred rounds; the harness reports the peak of VmHWM over three interleaved repetitions.
+Three settings of \code{EXTC\_RC\_M\_MAX} give peaks of 9{,}248\,kB (default, declared wall $7.2$\,MB),
+38{,}136\,kB ($32$\,MiB) and 75{,}672\,kB ($1$\,TiB, i.e.\ the wall effectively removed).
+Two things follow from the ordering.
+First, the wall is load-bearing rather than advisory: the same program settles two orders of magnitude
+apart, and the peak tracks the setting instead of the allocation volume.
+Second, a wall far above the trigger line does \emph{not} give a bound by itself, because the run-time's
+pressure mode --- the one that multiplies the per-step budgets and divides the round credit --- is armed
+at $7/8$ of the wall: with the wall removed, the trigger still fires at $2L$ but the collector never
+speeds up, and the backlog of in-flight rounds becomes the peak.
+The contract's constant therefore lives in the regime where pressure engages, which is the implicit
+$3L$ wall or an explicit wall close to the trigger line; \S\ref{sec:limitations} lists the regime rather than
+hiding it.
+In the default setting the region stays below the declared wall and the process total is the region
+plus the few megabytes a trivial extC program occupies; in the 32\,MiB setting the region's peak is the
+wall plus about one round's admitted bytes, which is the slack term of \thm\ref{thm:mem}.
+The same run also checks Assumption~\ref{as:quota}: with \code{EXTC\_RC\_STATS} the quota deadline
+counter reads zero hits in both settings, and zero on a one-million-cycle churn shape.
 
 \subsection{Pauses}
 \label{sec:eval-pause}
@@ -201,80 +224,36 @@ stop-the-world or sampled windows, so the populations are not comparable one for
 \label{fig:pause}
 \end{figure}
 
-\subsection{Tasks, channels and scaling}
-\label{sec:eval-conc}
+\subsection{Two secondary measurements}
+\label{sec:eval-conc}\label{sec:eval-comptime}
 
-\tab\ref{tab:concurrency} is the concurrency subsystem's four microbenchmarks, each written four
-times: extC, pthreads in C, Go goroutines and Rust std threads, on four pinned cores, with the same
-checksum verified across languages.
+Two boundaries of the design were measured with the same protocol as the rest of this section, and
+both are secondary to the memory result: the tables are here for completeness, and the reading is one
+paragraph each.
+
+Concurrency (\S\ref{sec:conc}) costs a constant on the spawn path and nothing measurable on the
+parallel path.  Spawning, running and joining one task takes 11.1\,$\mu$s, against 8.4\,$\mu$s for a
+bare pthread and 10.1\,$\mu$s for Rust's scoped thread; the 2.7\,$\mu$s difference is the arena, the
+trap context and the nursery bookkeeping, and it does not grow with the task's work.  A channel
+rendezvous is 2{,}965\,ns against 2{,}349\,ns for the hand-written C prototype and 241\,ns for Go,
+and one million messages through a capacity-1{,}024 channel take 254\,ms (3.9\,M/s) against 25\,ms for
+Go: the channel allocates and signals per message where the competitors move a value through a
+preallocated ring, so it is a correct first implementation rather than a fast one, and closing that
+gap is orthogonal to the ownership rules.  The $8\times10^8$-step dependent chain scales
+1/1.96/3.91$\times$ on four pinned cores and lands within 2\% of the C arm at every task count, which
+is the claim the ownership rules have to support.
+
+Build-time evaluation (Appendix~\ref{sec:ct-eval}) is not an interpreter, and the slope says so: the
+marginal cost of one Fibonacci number is 113\,ns, against 52\,$\mu$s for \code{g++ constexpr} and
+583\,$\mu$s for Zig's \code{comptime}, because the evaluator is a native program built by the same
+compiler.  A one-million-entry, 4\,MiB table is built in 308\,ms, rebuilt from the cache in 26\,ms, and
+the resulting program starts in 3\,ms; the run-time-filled control takes 145\,ms to build and 3\,ms on
+every start, which is the trade the table makes explicit.  None of these numbers is a claim about
+reclamation.
 
 \input{tables/concurrency}
 
-\emph{Task creation.} Spawning, running and joining one task costs 11.1\,$\mu$s in extC, 8.4\,$\mu$s
-with a bare pthread, and 10.1\,$\mu$s with Rust's \code{std::thread} \code{scope}.
-Structured concurrency is therefore 33\% over a raw thread, and in the same band as the closest
-competitor; Go's 0.31\,$\mu$s is a different mechanism (a goroutine is a user-space stack, not a
-pthread) and is the price the design pays for having no scheduler of its own.
-The spawn path includes the arena, the trap context and the nursery bookkeeping, so the 2.7\,$\mu$s
-gap is the cost of the guarantees, and it is a constant, not a per-byte tax.
-
-\emph{Rendezvous.} A round trip over two unbuffered channels is 2{,}965\,ns in extC, 2{,}349\,ns in
-C with two condition variables, 5{,}085\,ns in Rust and 241\,ns in Go.
-The extC channel is a mutex, two condition variables and an eventfd, so it is a correct first
-implementation rather than a fast one: it is $1.26\times$ the hand-written C prototype and $12\times$
-Go's runtime channel.
-
-\emph{Throughput.} One million messages through a capacity-1{,}024 channel take 254\,ms in extC
-(3.9\,M messages/s), against 160\,ms for the C ring (6.2\,M/s), 52\,ms for Rust's
-\code{sync\_channel} (19.1\,M/s) and 25\,ms for Go (39.6\,M/s).
-The gap has a known cause: extC allocates, copies and frees a node per message, and signals a
-condition variable per step, while the competitors move a value through a preallocated ring.
-The design's own target was one million messages per second, and the measured margin over that target
-is $3.9\times$; the paper reports the number rather than claiming the channel is competitive, because
-the work that would close the gap (a ring with a reservation protocol) is orthogonal to the ownership
-rules this section is about.
-
-\emph{Scaling.} The CPU-bound kernel is $8 \times 10^8$ dependent multiply-add steps, split across
-tasks by a contiguous partition, with the per-task results XORed together and checked against the
-serial run.
-One task takes 332\,ms; two take 169\,ms (1.96$\times$); four take 85\,ms (3.91$\times$ on four
-pinned cores); eight take 95\,ms, i.e. no further gain because the machine only gives four cores to
-the run.
-The C, Go and Rust versions land within 2\% of extC at every task count except one: Rust's serial arm
-is 188\,ms, 1.8$\times$ faster than the others, because LLVM schedules the dependent chain better;
-the four-task Rust arm is 47\,ms and is correspondingly faster in absolute terms, while the speedup
-curve is the same shape.
-The point of the table is not that extC beats the others at arithmetic --- it does not --- but that
-the ownership rules add no measurable cost to the parallel path: the split, the spawn, the join and
-the reduction are all in the 332\,ms to 85\,ms curve, and the checksums agree.
-
-\subsection{Build-time evaluation}
-\label{sec:eval-comptime}
-
-\tab\ref{tab:comptimefib} is the experiment of \S\ref{sec:ct-eval}: $k$ Fibonacci numbers evaluated at
-build time in three languages.
-The reading that matters is the slope, not the intercept.
-At $k=10^3$ extC takes 339\,ms against g++'s 203\,ms, because extC pays 0.17\,s to compile and run
-its evaluator; at $k=10^4$ the two are 313 and 556\,ms; at $k=10^5$ they are 302\,ms and 4.8\,s; at
-$k=10^6$ they are 452\,ms and 52.2\,s.
-The marginal cost per Fibonacci number is 113\,ns for extC against 52\,$\mu$s for
-\code{g++ constexpr} and 583\,$\mu$s for Zig's \code{comptime} --- the evaluator is native code
-because it \emph{is} native code, and the crossing point with the interpreters is around $k=10^4$.
-A warm cache removes even the intercept: 272\,ms cold against 9\,ms warm, with byte-identical generated
-C, which is what makes the feature usable in an edit-build loop.
-
 \input{tables/comptimefib}
-
-\tab\ref{tab:comptimetable} is the acceptance-shaped version: a one-million-entry table, 4\,MiB of
-read-only data, produced at build time, cached, produced by the two competitor mechanisms, and
-computed at run time.
-All three build-time artifacts are 3{,}919--3{,}932\,KiB -- the same table, the same
-\code{.rodata} -- and every row prints the same checksum.
-The extC build takes 308\,ms, the cached hit 26\,ms, \code{g++ constexpr} 6.4\,s and Zig 9.2\,s, and
-the run-time-filled control takes 145\,ms to build a 16\,KiB binary and then pays 3\,ms on every
-start.
-The last row is the control that makes the claim meaningful: a constant is exactly the trade of
-start-up work for build work, and the table shows both sides of the trade in the same units.
 
 \input{tables/comptimetable}
 
@@ -292,6 +271,39 @@ four pay nothing at run time, and the ones that do are exactly the ones whose al
 needs a collector.
 
 \input{tables/census}
+
+
+\subsection{A real application outside the corpus}
+\label{sec:eval-realapp}
+
+The census of \S\ref{sec:eval-census} classifies programs that exist in order to test the compiler.
+The question it cannot answer is whether the tier decision also holds for code written before the
+decision existed, for a purpose of its own.
+
+The application is a gomoku engine: 4{,}460 lines in nine modules, a fixed-depth alpha--beta search
+over a transposition table of 524{,}288 slots, an evaluation table and pattern tables, and no
+allocation in the search loop.  Its sources predate this paper, and nothing in them was written to
+demonstrate a memory bound.  We build them unchanged, one unit, and feed the engine 300 positions
+from a recorded game database in a single process with a budget of 60{,}000 nodes per move, pinned
+to one core.  \tab\ref{tab:realapp} reports three interleaved runs: 8.13--8.19\,s of wall clock,
+15.3--15.5\,MiB of peak RSS, about 6{,}430 minor faults and no major fault, and byte-identical
+output in all three runs.  The 300 searches visit 5{,}981{,}318 nodes --- 19{,}938 on average, 79 of
+them capped by the budget --- which is about 735{,}000 nodes per second.
+
+\input{tables/realapp}
+
+The informative part is the absence of a run time rather than the time.  With
+\code{EXTC\_RC\_PAUSE=1} and \code{EXTC\_RC\_STATS=1}, reclamation code reports every step above the
+slow-step threshold and prints a statistics line at exit; both streams are empty for this program.
+The generated C for the whole engine is 1{,}982{,}769 bytes and contains no occurrence of the
+\code{extc\_rc\_} prefix at all --- no statistics stub, no disabled macro.  The engine is T0: every
+byte it allocates belongs to a static table, and the 15.3\,MiB measured above are those tables.
+
+This is one application, and it is evidence in one direction only.  It shows that the fast path is
+reachable by code that was not written to reach it, which is what the tier decision promises.  It
+does not show that the sweep tier is cheap on real code, because this application never enters that
+tier; an application outside the corpus that does is still missing and is listed as such in
+\S\ref{sec:limitations}.
 
 \subsection{Correctness evidence}
 \label{sec:eval-correct}

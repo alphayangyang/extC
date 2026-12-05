@@ -25,9 +25,11 @@ real-time collectors is that the steps are chosen at compile time and the admiss
 the language's contract rather than a tuning parameter of the runtime.
 
 \paragraph{Regions, ownership, and lifetimes.}
-Region inference \cite{tofte1997region} and region-based dialects of C
-\cite{grossman2002cyclone,gay2001regions} place objects in lexically scoped regions and free a
-region as a unit, which is what our frame arena and the wholesale release of \S\ref{sec:design} do.
+Region inference as implemented in MLKit \cite{tofte1997region} and region-based dialects of C
+\cite{grossman2002cyclone,gay2001regions} place objects in lexically scoped regions, free a region as
+a unit, and keep a collector behind the regions for the values whose region cannot be decided
+statically --- which is the same fallback ladder extC uses, with the tier chosen per unit and the
+fallback made budgeted rather than global.
 Ownership and linear type systems make deallocation explicit and checkable
 \cite{clarke1998ownership,bernardy2018linearhaskell}, Rust's borrow checker is the industrial form of
 the same idea \cite{jung2018rustbelt}, and reference capabilities with actor-local heaps show how far
@@ -39,6 +41,20 @@ must be self-contained and a binding lent to a nursery is frozen until the nurse
 (\S\ref{sec:conc}).  That weaker discipline is what allows the fallback ladder: when the static
 analysis cannot prove a free, the compiler emits the reason and the runtime finishes the job under a
 budget.
+
+\paragraph{Counting as a compiler decision.}
+The two closest designs in spirit insert reference counts by compilation rather than by a runtime
+convention: Perceus derives precise drop and reuse decisions for a lazy functional language from
+ownership of constructor fields \cite{reinking2021perceus}, and Nim's ARC/ORC does the same for an
+imperative language, with a cycle collector behind it \cite{nim2021arc}.  Both keep the count as the
+universal mechanism and optimise where it can be elided.  extC inverts the default: the compiler asks
+first whether a unit needs any reclamation code, and the common answer is no, because a scope that
+owns its storage needs no count and a static acyclicity proof needs no sweep; counting is the middle
+tier, selected for the shapes where a reference outlives the structure that owns it and no cycle
+exists, and the measured corpus puts 72.4\% of programs in the tier that emits nothing.  The price of
+inverting the default is that the escape and acyclicity analyses become load-bearing, which is why
+this paper states them as the theory (\S\ref{sec:formal}) and prices the failures with a fallback
+tier rather than with a slower default.
 
 \paragraph{Escape analysis and placement.}
 Escape analysis decides where an allocation may live \cite{choi1999escape,whaley1999rinard}, and

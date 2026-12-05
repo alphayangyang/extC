@@ -2,9 +2,10 @@
 \label{sec:limitations}
 
 A contract is useful in proportion to how clearly its boundary is drawn.  This section draws the
-boundary of each of the three claims: what the two bounds assume, what each measurement stands for,
-what the ownership rules do and do not enforce, and where build-time evaluation and the C boundary
-stop.
+boundary of the memory story: what the two bounds assume and in which regime their constants live,
+which tier the pause contract covers, what each measurement stands for, what the ownership rules do
+and do not enforce at a task boundary, and where the two optional layers, build-time evaluation and
+the C boundary, stop.
 
 \paragraph{One machine, one toolchain, seven runs.}
 Every cross-language number comes from a single 24-core laptop running Linux under WSL2 with gcc
@@ -24,12 +25,20 @@ analysis (turning it off changes which units emit a run-time, which the census o
 block-exit release, so the 1.5 to 3.5 times and 14 to 52 times of \S\ref{sec:eval-ablation} are the
 cost of the sweep and count tiers alone: a lower bound on what the whole substrate saves.
 
-\paragraph{The reservation is a contract for explicit walls.}
-\S\ref{sec:impl} reserves room for the largest single request so that the reservation inequality
-holds, and it binds when the user sets \code{EXTC\_RC\_M\_MAX}.  Under the default implicit wall of
-three times the live set, the peak is bounded by the trigger law instead, by construction: the
-implicit wall grows with the program, so a promise of the form \mth{thr + R_{\max} \le M_{\max}} is
-not what that configuration states, and the admitted request is bounded by the wall itself.
+\paragraph{The wall binds in the pressure regime.}
+\S\ref{sec:impl} reserves room for the largest single request so that the inequality
+\mth{thr + R_{\max} \le M_{\max}} holds, which requires the trigger line to sit below the wall.  The
+two configurations the paper uses both satisfy it in a different way.  With the default implicit wall
+of three times the live set the peak follows the trigger law, because the wall is computed from the
+same live set the trigger follows.  With an explicit wall set near the live set the inequality holds
+directly.  What is outside the contract is an explicit wall far above the trigger line: pressure only
+widens the collector's budget once the region passes seven eighths of the wall, so until then the
+trigger still waits for twice the live set while in-flight rounds accumulate admitted bytes, and the
+peak grows with the wall rather than with the live set.  \S\ref{sec:eval-bounded} measures all three
+points on one shape --- 9.2\,MB with the default wall, 38.1\,MB with a 32\,MiB wall, 75.7\,MB with
+the wall effectively removed --- so the constants of \thm\ref{thm:mem} are read in the regime where
+the wall is engaged, and the honest statement for a wall far above the trigger line is the shape of
+the bound, not its constant.
 
 \paragraph{Recall of the acyclicity proof is the next lever.}
 Two of the 1{,}010 corpus programs that compile satisfy the side conditions of \S\ref{sec:tiers}.  The
@@ -38,8 +47,28 @@ can hold a reference is counted, every stored value is provably fresh or strictl
 a heap graph built by a loop rarely gives.  We report the number rather than widen the conditions
 without a proof, and \S\ref{sec:conclusion} names the widening with a proof as the first lever.
 
+\paragraph{The counting tier is outside the pause contract.}
+The event tier of \S\ref{sec:tiers} frees a slot when its count reaches zero, and when the count of a
+root reaches zero the whole dead subtree is drained in one synchronous call on a work list without a
+batch cap, so that step costs time proportional to the subtree rather than a compile-time constant.
+\thm\ref{thm:pause-work} bounds the steps the budget machinery controls --- marking, sweeping, drain
+and the closing queue --- and a synchronous cascade is not one of them, which is why the pause
+contract of \S\ref{sec:contract} is stated for T0 and T2.  Two of the 1{,}010 corpus programs satisfy
+the acyclicity side conditions that select the counting tier, so the tier is measured on too few
+programs for its tail to be priced, and a budgeted cascade that resumes at the next allocation is the
+obvious next step rather than something this paper claims.
+
+\paragraph{The bound is about managed bytes.}
+\thm\ref{thm:mem} bounds the bytes a region admits, while the tables of \S\ref{sec:eval-bounded} and
+\tab\ref{tab:crosslang} report the peak RSS of the process, which also contains the C library's
+allocator bookkeeping, the text of the program and, once tasks are started, up to 256 thread stacks of
+512\,KiB.  The model absorbs this in the $O(B)$ term per region, and for a program whose region is
+small the measured peak is therefore 3.5\,MiB rather than the region itself.  The cross-language
+comparison is unaffected, because every arm reports RSS under the same accounting, and the bound to
+quote for a region is the one in \thm\ref{thm:mem}: $M_{\mathrm{managed}}$, not $M_{\mathrm{process}}$.
+
 \paragraph{The sweep's unit is capacity.}
-\thm\ref{thm:pause} charges the collector for the words it scans, and the sweep scans the occupancy
+\thm\ref{thm:pause-work} charges the collector for the words it scans, and the sweep scans the occupancy
 bitmap of a region, so a region whose live set is tiny but whose capacity is large costs what its
 capacity implies.  The elide counters of \S\ref{sec:impl} skip the fully-dead region, which is the
 common case in a design whose regions have a scope; for a sparse region of mostly live slots, a
@@ -64,6 +93,14 @@ fixture.  The tier percentages are over the 1{,}010 that compile as a unit.  The
 and Node arms were written from the same shape description and every arm is checked for
 byte-identical output, so the comparison is between designs, each implemented in its idiomatic style,
 not between two implementations of one design.
+
+The corpus is also ours, so a 72.4\% figure over it is a property of code written to test this
+compiler, not an estimate for user code.  The one application outside it that we measured
+(\S\ref{sec:eval-realapp}) is a gomoku engine of 4{,}460 lines, and it lands in T0, which supports the
+tier decision but says nothing about the cost of the sweep tier on real workloads.  An application
+outside the corpus that needs the collector remains missing, and until one exists the T2 overhead is
+priced only by the synthetic shapes of \S\ref{sec:eval-crosslang} and the ablation of
+\S\ref{sec:eval-ablation}.
 
 \paragraph{Ownership is checked, not proved.}
 The rules of \S\ref{sec:conc} are a type system over task boundaries, not a concurrency theorem about
@@ -108,8 +145,9 @@ targeting a single operating-system family.
 \paragraph{Each claim has a named discharge.}
 The Lean development of \S\ref{sec:formal-status} establishes the safety invariants of the region
 machine, the maximality of the idle criterion, the memory gap law and the precision of the store
-rule, with no \code{sorry}.  \thm\ref{thm:pause} is a statement about the emitted code, and it is
-discharged by the work-budget gate, which recomputes the bound from the emitted text and fails if a
-path of allocation lacks a budget.  The escape analysis is tested by the corpus rather than proved.
+rule, with no \code{sorry}.  \thm\ref{thm:pause-work} is a statement about the emitted code, and it
+is discharged by the work-budget gate, which recomputes the bound from the emitted text and fails if a
+path of allocation lacks a budget; the mapping from that work to microseconds is calibrated and
+measured in \S\ref{sec:eval-pause} rather than proved.  The escape analysis is tested by the corpus rather than proved.
 The gap between \emph{the checker accepts} and \emph{the theorem applies} is therefore machine checked
 at the leaves, gate-checked at the emitted code, and paper-checked in the middle.

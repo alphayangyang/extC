@@ -1,146 +1,106 @@
 \section{Introduction}
 \label{sec:intro}
 
-A managed language owes its users three answers before it can be trusted with a server:
-which objects may it free, and when; which thread may write which object; and which computations may be moved
-out of the running program altogether.
-Conventional answers are given at run time.
-A tracing collector answers the first with the program roots, which requires stack and register maps, a dedicated
-thread or a stop-the-world rendezvous, and a representation in which a pointer can be told from an integer.
-A lock or an atomic reference count answers the second with a protocol on the hot path, and a data race is whatever
-that protocol failed to cover.
-A template metaprogram or a constant-folding pass answers the third with whatever subset of the language its
-implementation happens to support.
-Each answer is a piece of machinery that inspects the program while it runs.
+A managed language owes its users two numbers before it can be trusted with a server: how much memory
+the program may use, and how long a pause may last.  Conventional implementations answer both at run
+time, with machinery that inspects the program while it runs.  A tracing collector finds the live
+objects from the roots, which needs stack and register maps, a dedicated thread or a stop-the-world
+rendezvous, and a representation in which a pointer can be told from an integer; the numbers it can
+offer are statistics over a distribution, and the tail of that distribution is what the user feels.  A
+reference counter answers the question on the hot path and moves the tail into a cascade.
 
-extC answers the three questions at compile time, and this paper describes the language as it stands once all three
-answers exist in one implementation.
-The reclamation answer is a per-unit proof: the compiler derives the root set statically from a depth-indexed escape
-analysis, places every allocation in one of five substrates whose lifetime follows from the scope that owns it, and
-emits, per translation unit, either no reclamation run-time at all, an event-counting tier, or an incremental
-mark-and-sweep tier whose every step has a bound.
-The ownership answer is a set of syntactic rules: tasks live in lexical nurseries, a mutable object has exactly one
-owner, a borrow is read-only and frozen for the life of the nursery, and the only values that cross a thread boundary
-are moved values, frozen borrows, and channels.
-The build-time answer is not an interpreter: a call marked \code{@comptime} is evaluated by compiling the program
-itself --- the same generator, the same standard library --- into a native runner and executing it before the real
-program is emitted, so the evaluator has the speed of native C and the boundary of the call is a byte-level contract.
-We report the earlier reclamation design, the concurrency model, and the build-time evaluator as one design because
-they share one premise: the compiler can answer a question that other implementations leave to a run-time component,
-and when it does, the answer can be written down as a contract and checked by the build.
+This paper describes extC, a language whose compiler answers both questions before the program runs.
+The answer is a decision made per unit of compilation: the compiler derives the root set statically
+from a depth-indexed escape analysis, places every allocation in one of five substrates whose lifetime
+follows from the scope that owns it, and emits, for each unit, either no reclamation run-time at all,
+an event-counting tier, or an incremental mark-and-sweep tier.  Because the decision is explicit in
+the emitted text, the two numbers can be written down as bounds on that text, and both of them are.
 
 \noindent\emph{From a mechanism to a contract.}
-Being able to switch the reclamation run-time off is a qualitative result; it is not yet a promise a latency-sensitive
-user can sign.
-A distribution is not a promise, because it has a tail and the tail is what the user feels.
-The design therefore states the two numbers a user needs --- an upper bound on the heap and an upper bound on the
-pause --- as contracts, and proves them: every step of reclamation work has a work bound that does not depend on the
-size of the heap or of a region; the heap obeys a trigger law that ties its peak to the live set; the destruction of a
-whole frame is deferred through an $O(1)$ queue; and the admission of an allocation reserves room for the largest
-request, so one large object cannot overrun the wall between two collections.
-Each is a property of the emitted text, and each is enforced by a gate that fails the build when the implementation
-stops keeping it.
-One of those gates is a mechanism ablation run as a contract probe: we recompile the same generated program with one
-constant changed at a time, and the build itself refuses the constants that would break a bound.
-A block larger than half a megabyte, for instance, is rejected at compile time with an \texttt{\#error} that names the
-live-page summary it would overrun --- the constants are contracts, not knobs.
+Being able to switch the reclamation run-time off is a qualitative result; it is not yet a promise a
+latency-sensitive user can sign.  A distribution is not a promise, because it has a tail.  The design
+therefore states the two numbers as contracts and proves them: every step of reclamation work has a
+work bound that does not depend on the size of the heap or of a region; the heap obeys a trigger law
+that ties its peak to the live set, through a trigger line and the bytes that one round in flight can
+admit; the destruction of a whole frame is deferred through an $O(1)$ queue; and the admission of an
+allocation reserves room for the largest request, so one large object cannot overrun the wall between
+two collections.  Each is a property of the emitted text, and each is enforced by a gate that fails
+the build when the implementation stops keeping it.  One of those gates is a mechanism ablation run as
+a contract probe: we recompile the same generated program with one constant changed at a time, and the
+build itself refuses the constants that would break a bound; a block larger than half a megabyte, for
+instance, is rejected at compile time with an \texttt{\#error} that names the live-page summary it
+would overrun.  The constants are contracts, not knobs.
 
-\noindent\emph{Ownership instead of a scheduler.}
-The concurrency this paper describes is not a thread pool with a data-race detector bolted on.
-A nursery is a lexical block: tasks spawned inside it are joined before it ends, in spawn order, and a trap in one
-task propagates to the nursery rather than ending the process from inside a thread.
-The type system then has to answer only one question --- may this value be named from two threads? --- and it answers
-it with a single owner.
-A mutable value can be lent to a nursery, but the lender cannot touch it until the nursery ends; a task's body is a
-closure over values it captured by copy and over a frozen environment, and a module-level binding cannot be captured
-by a task block at all.
-Transferable values move; a struct whose pointer fields point only into storage it owns and gives back in its drop
-hook moves as a whole, and this is what makes a container of cells transferable without cloning it.
-The only shared mutable state is an explicit \code{shared} cell with publish and snapshot: the writer swaps a pointer
-under a lock, readers hold a reference-counted snapshot, and a snapshot handle has one owner too --- it is
-\code{@noCopy}, \code{clone} is the only way to make a second owner, and the drop hook returns it at the end of the
-block.
-We measure the price of that structure: a task costs $11.1\,\mu$s against $8.4\,\mu$s for a bare pthread, and a
-CPU-bound workload scales $3.9\times$ on four cores.
+The step from bounded work to bounded time is where the paper is deliberately careful.  A step of the
+collector performs a compile-time bounded amount of work, and that is a theorem about the emitted code.
+Turning work into microseconds needs a machine model, so the paper calibrates one and reports the
+measured distribution, and it says so wherever the distinction matters.
 
-\noindent\emph{Evaluation without an interpreter.}
-A build-time evaluator is usually a second implementation of the language, and its cost is exactly the cost of
-interpreting: two orders of magnitude on arithmetic, and a set of language features the interpreter does not support.
-extC takes the other road.
-The compiler already emits C for a whole program; to evaluate a \code{@comptime} call it emits the same program in a
-runner mode, compiles it with the host C compiler, runs it under an address-space and CPU budget, and reads the
-results back through a byte-level value file.
-The evaluator is therefore native code: a million Fibonacci numbers cost 452\,ms, against 52.2\,s for
-\code{g++ constexpr} with raised limits (a factor of 115) and 58.4\,s for Zig for the first hundred thousand.
-What is left to design is the boundary, and the boundary is strict: results are values --- scalars, arrays, plain
-structs of those, no references, no non-finite floats --- files read during evaluation are listed with their digests
-in the cache key and in a manifest, wall-clock and environment reads trap unless allowed (and then the build is not
-cached), and a result larger than 256\,KiB leaves the generated C as a side file linked as a binary object, so the
-compiler never emits a megabyte of initializer text.
-The cache turns the cost into a one-time one: the same million-Fibonacci build takes 9\,ms when the key is unchanged.
+\noindent\emph{The same decision at two other boundaries.}
+Two more questions are answered by the same loop in the compiler, and the paper treats them as
+applications of the design rather than as separate contributions.  At a thread boundary the question
+is which thread may touch which object; extC answers it with lexical nurseries, one owner for mutable
+state, a read-only borrow frozen for the life of a nursery, values that move as a whole, and a
+reference-counted snapshot whose handle has one owner, so that no data-race detector is needed and the
+cost is a task at $11.1\,\mu$s against $8.4\,\mu$s for a bare pthread.  At a build-time boundary the
+question is which computation may leave the running program; extC answers it by compiling the same
+program into a native runner, so the evaluator is native rather than interpreted, and the boundary is
+a byte-level contract.  Both are measured, briefly, and both leave the memory argument intact: the
+pause contract is per arena, and the arena a task promotes into is spliced into the joiner's when the
+task ends.
 
-\noindent\emph{An auditable C boundary.}
-Every compiler of this kind has a boundary at which it stops reasoning and hands the machine to C: the memory
-allocator, the channel's eventfd, the thread entry, the terminal's ioctl.
-In the implementation this paper measures, that boundary is a first-class part of the language.
-A standard-library function may write \code{inline_c} as its whole body, which makes the C text a named, typed
-function in the module's own namespace rather than a string chosen by the emitter; the body is checked against the
-C compiler twice (as a standalone translation unit with \code{-Wall -Wextra -Werror}, by both gcc and clang),
-counted against a line budget, and listed in a manifest that must agree with the tree in both directions.
-The library currently exposes 34 such bodies and three prologues, 299 lines in all, and every platform call that
-remains in the emitted text --- \code{pthread}, \code{eventfd}, \code{epoll}, \code{mmap}, \code{ioctl} --- is a row
-on a 13-row ledger whose gate fails when a call appears that no row explains.
-The value of this is not aesthetic: it is what lets us claim that the concurrency and pause measurements below are
-measurements of code that a reviewer can read at a source location, with the sanitizer reports and trap messages
-naming that location.
+\noindent\emph{An auditable boundary to C.}
+Every compiler of this kind stops reasoning somewhere and hands the machine to C: the allocator, the
+channel's eventfd, the thread entry, the terminal's \code{ioctl}.  Here that boundary is a first-class
+part of the language.  A standard-library function may write \code{inline\_c} as its whole body, which
+makes the C text a named, typed function in the module's own namespace rather than a string chosen by
+the emitter; the body is checked twice (as a standalone translation unit with
+\code{-Wall -Wextra -Werror}, by both gcc and clang), counted against a line budget, and listed in a
+manifest that must agree with the tree in both directions.  The library exposes 34 such bodies and
+three prologues, 299 lines in all, and every platform call left in the emitted text --- \code{pthread},
+\code{eventfd}, \code{epoll}, \code{mmap}, \code{ioctl} --- is a row on a 13-row ledger whose gate
+fails when a call appears that no row explains.  The value is not aesthetic: it is what lets the pause
+measurements below be measurements of code a reviewer can read at a source location, with the
+sanitizer reports and trap messages naming that location.
 
 \noindent\emph{Results.}
-Section~\ref{sec:eval} reports the measurements of all three subsystems.
-On a corpus of 1{,}602 \code{.extc} programs, 1{,}010 compile standalone and 731 of those (72.4\%) emit no
-reclamation run-time at all.
-On four cross-language workload shapes, extC is $1.01$--$2.33\times$ faster than the best hand-written C++ arm; on
-pointer chasing it is level with the best arm while holding 15\% less peak memory, and no shape shows a single reclamation
-step above one millisecond, and the 99.9th percentile is $22$--$46\,\mu$s.
-A loop of eight million rounds runs at a flat 3.7\,MB peak and 19.6\,ms, against 127.8\,MB and 51.6\,ms with
-reclamation off: reuse in place of page faults is the accounting identity the design is built to satisfy.
-A task costs $1.33\times$ a bare pthread, a channel moves 3.9 million messages per second, and four cores give
-$3.9\times$.
-Build-time evaluation is 115 times faster than a production \code{constexpr} evaluator on a million Fibonacci
-numbers, and builds a four-megabyte constant table in 308\,ms against 6.4\,s for \code{g++} and 9.2\,s for Zig,
-with the same table in the artifact in every case.
-The core of the reclamation model is machine-checked in 13 Lean~4 modules with no \code{sorry}, cross-checked by
-seven independent SMT queries.
+Section~\ref{sec:eval} reports the measurements.  On a corpus of 1{,}602 \code{.extc} programs, 1{,}010
+compile standalone and 731 of those (72.4\%) emit no reclamation run-time at all.  On four
+cross-language workload shapes, extC is $1.01$--$2.33\times$ faster than the best hand-written C++ arm;
+on pointer chasing it is level with the best arm while holding 15\% less peak memory.  No shape shows
+a single reclamation step above one millisecond, and the 99.9th percentile is $22$--$46\,\mu$s.  A
+loop of eight million rounds runs at a flat 3.7\,MiB peak and 19.6\,ms, against 124.8\,MiB and
+51.6\,ms with reclamation off: reuse in place of page faults is the accounting identity the design is
+built to satisfy.  On one stress shape the peak tracks the declared wall across two orders of
+magnitude, which is how the memory constant is read honestly (9.2\,MB, 38.1\,MB and 75.7\,MB for the
+default, 32\,MiB and removed wall).  The core of the reclamation model is machine-checked in 13
+Lean~4 modules with no \code{sorry}, cross-checked by seven independent SMT queries; a concurrency
+comparison and a build-time-evaluation comparison appear as secondary measurements.
 
 \noindent\emph{Contributions.}
 \begin{itemize}
-\item A description of extC memory management as five substrates and a three-tier compile-time switch, with the exact
-  static conditions under which each tier is emitted, and a census of the whole tree showing that 72.4\% of the
-  programs that compile need no reclamation run-time at all.
-\item A soundness theorem for the reclamation scheme (no dangling reference) that covers deferred destruction through
-  the closing queue, the reservation made by admission, and the switch between tiers, machine-checked in Lean~4 along
-  with the idle analysis and the memory-gap law.
-\item A bounded-pause theorem: a step of marking walks at most a segment or a wall-clock deadline, a step of sweeping
-  releases at most a credit, a step of deferred destruction moves at most a fixed number of slabs, and the sum is
-  bounded by constants that do not depend on the heap or on the region.
-\item A concurrency model that needs no data-race detector: lexical nurseries, one owner for mutable state, a
-  read-only borrow frozen for the life of a nursery, transferable values, and a reference-counted snapshot with a
-  single-owner handle; a set of syntactic rules that the checker enforces, and a thread-sanitizer gate over every
-  concurrent test in the tree.
-\item A build-time evaluator that is native rather than interpreted, with a byte-level value boundary, a
-  digest-keyed cache with LRU eviction, an accounting manifest for files read, and side-file linking for results
-  larger than 256\,KiB.
-\item An auditable C boundary: \code{inline_c} bodies confined to the standard library, a dump mode, a two-way
-  manifest gate, and a platform-call ledger, with 34 bodies and 13 rows in the tree as measured.
-\item An evaluation from one frozen interleaved run (nine arms over four shapes across six languages), a mechanism
-  ablation whose constants are shown to be contracts, pause distributions with the total work share, a boundedness
-  experiment that scales the round count by $8\times$, a concurrency comparison against C, Rust and Go, a
-  build-time-evaluation comparison against \code{g++ constexpr} and Zig \code{comptime}, and code-size measurements.
+\item A description of extC memory management as five substrates and a three-tier compile-time switch,
+  with the exact static conditions under which each tier is emitted, and a census of the whole tree
+  showing that 72.4\% of the programs that compile need no reclamation run-time at all.
+\item A memory contract with a proof and an operating point: a soundness theorem (no dangling
+  reference) covering deferred destruction, admission and the tier switch; a peak-memory theorem in
+  terms of the trigger line and the bytes one round can admit; a per-step work theorem with the
+  calibrated step from work to time; the idle analysis and the memory-gap law machine-checked in
+  Lean~4; and a roofline that turns the two bounds into one feasibility inequality whose corner the
+  implementation's policy is compared against.
+\item An evaluation from one frozen interleaved run (nine arms over four shapes across six
+  languages), a mechanism ablation whose constants are shown to be contracts, pause distributions with
+  the total work share, a boundedness experiment that scales the round count by $8\times$ and a stress
+  shape that moves the memory wall, plus code-size measurements and a census; and, as secondary
+  evidence, a concurrency comparison against C, Rust and Go and a build-time-evaluation comparison
+  against \code{g++ constexpr} and Zig \code{comptime}.
 \end{itemize}
 
 \noindent\emph{Roadmap.}
-Section~\ref{sec:design} describes the design operationally --- reclamation, ownership, and evaluation --- and the C
-boundary; Section~\ref{sec:formal} states the calculus of the reclamation model and its theorems;
-Section~\ref{sec:conc} presents the concurrency model and its rules; Section~\ref{sec:comptime} the build-time
-evaluator; Section~\ref{sec:roofline} derives the roofline model; Section~\ref{sec:impl} maps the design onto the
-compiler; and Section~\ref{sec:eval} measures it. Section~\ref{sec:limitations} draws the boundary inside which the
-contracts hold and names the levers that widen it.
+Section~\ref{sec:design} describes the design operationally --- placement, the tiers, and the two
+contracts; Section~\ref{sec:formal} states the calculus of the reclamation model and its theorems;
+Section~\ref{sec:roofline} derives the memory--pause roofline; Section~\ref{sec:impl} maps the design
+onto the compiler and names the constants; Section~\ref{sec:eval} measures it.
+Section~\ref{sec:conc} summarizes the ownership rules at task boundaries and the build-time evaluator
+is in the appendix; Section~\ref{sec:limitations} draws the boundary inside which the contracts hold
+and names the levers that widen it.

@@ -61,6 +61,17 @@ produces `data/contracts.tsv` and the table of Section 6.5: the runtime's consta
 compile time, so a value that would break the capacity invariant is refused rather than silently
 producing a collector that no longer bounds its step.
 
+## A real application (`realapp/`)
+
+    GOMOKU_ENGINE=/path/to/engine bash experiments/realapp/run.sh
+
+Writes `data/realapp.tsv`, the rows of Table `tab:realapp`.  This is the one measurement the
+artifact cannot repeat from a clean checkout, because its subject is a separate project: a
+gomoku engine of 4,460 lines that predates the paper.  The script documents the protocol --- a
+60,000-node budget written into the probe, one process for 300 positions, three interleaved
+runs pinned to core 2 --- and prints the two checks behind the claim: empty stderr under
+`EXTC_RC_PAUSE=1 EXTC_RC_STATS=1`, and no occurrence of the run-time prefix in the generated C.
+
 ## Reclamation harnesses (`../figures/` and `bench/gc/v2`)
 
 The cross-language matrix, the pause harness, the mechanism ablation, the boundedness run, the census
@@ -78,6 +89,7 @@ for each table are listed in `chapters/artifact.tex`.
     data/bounded.tsv          flat-memory run at three orders of magnitude
     data/contracts.tsv        which constants the build accepts or refuses
     data/census.tsv           tier of every program under tests/
+    data/realapp.tsv          one application outside the corpus (gomoku engine)
     data/concurrency.tsv      this directory's concurrency run
     data/comptime-fib.tsv     build-time comparison, Fibonacci chain
     data/comptime-table.tsv   build-time comparison, one-million-entry table

@@ -3,7 +3,11 @@
 
 extC keeps the part of a C-like language that makes memory behaviour predictable: objects never move,
 layouts are deterministic (there is no object header, and no word of a value is ever reserved for the
-run-time), and there are no write barriers on data stores.
+run-time), and reclamation never needs to move an object or to stop the world.
+One cost is stated up front rather than hidden: the marker of the sweep tier keeps its snapshot with
+two barriers on reference stores, an insertion barrier and a deletion barrier, so a unit that runs a
+collector is not barrier-free, and a unit that runs none --- the common case, \S\ref{sec:eval} --- pays
+nothing.
 The design question is how three things that are usually run-time services fit into that shape without
 giving up the ability to state a bound: reclamation, thread ownership, and build-time evaluation.
 
@@ -15,8 +19,8 @@ reclamation rule.
 (\S\ref{sec:tiers}): no run-time at all, an event tier where reference counts free objects on the
 spot, or a sweep tier where each region is marked and swept under explicit budgets.
 (3) \emph{The run-time obeys a two-dimensional contract.} Memory is bounded by a wall that the
-collector's trigger line respects, and each synchronous step of the collector is bounded by a budget
-independent of the heap size (\S\ref{sec:contract}).
+collector's trigger line respects, and each synchronous step of the collector does a compile-time
+bounded amount of work (\S\ref{sec:contract}).
 (4) \emph{Ownership is a syntactic discipline, not a scheduler.} Tasks live in lexical nurseries, a
 mutable value has one owner, a borrow is read-only and frozen, and values cross threads by move
 (\S\ref{sec:ownership}).
@@ -154,8 +158,8 @@ Tier & When & Counting & Sweeping & Contract \\
 \midrule
 T0 & user forces \texttt{EXTC\_RECLAIM=0} & no & no & memory not bounded (control group) \\
 none & $\mathit{idle}(U)$ & no & no & region wholesale release only \\
-T1 & $\mathit{acyclic}(U)$ & yes & no & $O(1)$ free, memory $\le L + G + O(B)$ \\
-T2 & otherwise & no (default) & yes & budgeted mark--sweep \\
+T1 & $\mathit{acyclic}(U)$ & yes & no & $O(1)$ free; memory $\le T(L)+O(B)$; cascades not budgeted \\
+T2 & otherwise & no (default) & yes & budgeted mark--sweep; memory $\le T(L)+D_{\text{round}}+O(B)$ \\
 \bottomrule
 \end{tabular}}
 \caption{Tier assignment. The last two rows are the ones that emit a run-time; T0 and the idle case emit
@@ -166,18 +170,26 @@ none. \S\ref{sec:formal} gives the soundness statement for each row.}
 \subsection{The two-dimensional contract}
 \label{sec:contract}
 
-Let $L$ be the live set of a region (bytes reachable from a complete root table), $M$ the bytes the
-region has ever admitted, and $M_{\max}$ the wall.
-Two properties are promised for every program that runs in T1 or T2:
+Let $L$ be the live set of a region (bytes reachable from a complete root table), $T(L)$ the trigger
+line, $M$ the bytes the region has admitted, and $M_{\max}$ the wall.
+Two properties are promised for every program that runs in T2, and the first one also for T1:
 
 \begin{description}
-\item[Bounded memory.] $M \le L + G + O(B)$ where $G$ is the trigger floor and $B$ the size of one
-  slab, and the bound does not depend on the number of loop iterations, i.e.~it is a function of the
-  live set, not of the total allocation volume.
-\item[Bounded pause.] Every synchronous step the collector takes on the mutator thread is bounded by a
-  constant $P_{\max}$ fixed at compile time, independent of the heap size and of the size of the object
-  being scanned. Pause here means the sum of all collector time on that thread, not a stop-the-world
-  window: there is no separate collector thread to hide work in.
+\item[Bounded memory.] $M \le T(L) + D_{\text{round}} + O(B)$, where $D_{\text{round}}$ is the number of
+  bytes the program admits while one collection round is in flight and $B$ is one slab
+  (\S\ref{sec:thm-bounds}). The bound is a function of the live set, not of the number of loop
+  iterations: in the default configuration $T(L) \le \max(2.75L, F)$ with floor $F = 1$\,MiB and
+  $D_{\text{round}} \le L/2 + O(B)$, so a steady-state program settles at a peak that is a small
+  multiple of its live set.
+\item[Bounded collector work.] Every synchronous step the collector takes on the mutator thread performs
+  a compile-time bounded amount of work, independent of the heap size and of the size of the object
+  being scanned. Pause here means the sum of all collector work on that thread, not a stop-the-world
+  window: there is no separate collector thread to hide work in. A step's \emph{time} is a calibrated
+  model plus a measurement, not a theorem: the process is preemptible, page faults exist, and one
+  allocation may spend a quota deadline. \S\ref{sec:eval} reports the distribution.
+\item[The event tier.] T1 frees a dropped structure synchronously, inside one count update, so its
+  release time is proportional to the structure and is outside the pause contract. \S\ref{sec:eval}
+  reports the tier distribution.
 \end{description}
 
 The contract is maintained by four release layers, each of which removes a different class of garbage:
@@ -218,10 +230,12 @@ request, so such a program is rejected by the bound rather than silently breakin
 \toprule
 Property & Status & Mechanism or reason \\
 \midrule
-peak memory & bounded by $L+G+O(B)$ & trigger line $\ge 2L$, wall $M_{\max}$ \\
-per-step collector time & bounded & batch cap 256, segment deadline 40\,\us \\
+peak memory of a region & bounded by $T(L)+D_{\text{round}}+O(B)$ & trigger line $\le\max(2.75L,F)$, wall $M_{\max}$ \\
+per-step collector work & bounded & batch cap 256, segment deadline 40\,\us \\
+per-step collector time & model plus measurement & calibration \S\ref{sec:roofline}, distribution \S\ref{sec:eval} \\
+peak RSS of the process & measured, not bounded & allocator bookkeeping and the stack are outside the region \\
 region destruction & $O(1)$ & closing queue drained at allocation points \\
-one request larger than wall & reserved & admission: $\mathit{thr} + R_{\max} \le M_{\max}$ \\
+one request larger than the wall & outside the contract & admission: $\mathit{thr} + R_{\max} \le M_{\max}$ \\
 long-lived garbage in a region & bounded, not zero & sweep is triggered by pressure, not by time \\
 count saturation & not a leak & saturated slots stay countable-by-sweep \\
 pause of a single huge scan & bounded & object scan chunked into 512-word segments \\

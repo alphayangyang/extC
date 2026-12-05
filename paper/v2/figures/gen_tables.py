@@ -8,6 +8,7 @@ Inputs (all committed under paper/data):
   ablate-pause.tsv  mechanism ablation, step-pause distributions
   bounded.tsv       boundedness at 3 orders of magnitude of rounds
   census.tsv        tier census over every .extc program in tests/
+  realapp.tsv       one real application outside the corpus (gomoku engine)
   roofline-pareto.tsv  numbers behind the roofline plane
 
 Outputs: paper/tables/*.tex and paper/figures/*.pdf/.png
@@ -216,7 +217,7 @@ def bounded():
     head = [row("rounds", R + "multicolumn{2}{c}{reclamation on}",
                 R + "multicolumn{2}{c}{reclamation off}"),
             R + "cmidrule(lr){2-3}" + R + "cmidrule(lr){4-5}",
-            row("", "ms", "peak RSS (MB)", "ms", "peak RSS (MB)")]
+            row("", "ms", "peak RSS (MiB)", "ms", "peak RSS (MiB)")]
     cap = ("A loop whose live set does not grow, run for three orders of magnitude of rounds.",
            " Peak RSS of the reclaiming build is flat; without reclamation the same program",
            " accumulates every node it ever allocated.")
@@ -317,6 +318,19 @@ def figures():
     print("wrote figures")
 
 
+def realapp():
+    rows = load("realapp.tsv")
+    body = []
+    for r in rows:
+        body.append(row(r["run"], fnum(float(r["wall_ms"]) / 1000.0, 2), mb(r["rss_kb"]),
+                        "{:,}".format(int(r["minflt"])).replace(",", "{,}"), r["majflt"]))
+    head = [row("run", "wall (s)", "peak RSS (MiB)", "minor faults", "major faults")]
+    cap = ("One real application that nobody wrote for this paper: a gomoku engine of",
+           " 4{,}460 lines in nine modules, searching 300 positions under a 60{,}000-node",
+           " budget in a single process.  Three interleaved repeated runs; each run printed",
+           " byte-identical output.")
+    write("realapp.tex", table("tab:realapp", " ".join(cap), "@{}lrrrr@{}", head, body, size="small"))
+
 def main():
     os.makedirs(TAB, exist_ok=True)
     crosslang()
@@ -324,6 +338,7 @@ def main():
     ablation()
     bounded()
     census()
+    realapp()
     figures()
 
 if __name__ == "__main__":

@@ -46,6 +46,11 @@ sums before reporting.
 the printed checksums.
 \item \tab\ref{tab:census}: \code{paper/v2/figures/census.py} compiles every \code{.extc} under
 \code{tests/} one file at a time and reads the tier of the emitted header.
+\item \tab\ref{tab:realapp}: \code{paper/v2/experiments/realapp/run.sh}.  This is the one table whose
+subject is not in the repository: the script takes the application's source directory, builds it with
+a fixed node budget, runs it three times on one core through the measurement shim, and asserts the two
+facts the paragraph rests on --- an empty stderr under the run time's reporting variables, and no
+run-time references in the generated C.
 \item the two figures: \code{gen\_tables.py} and \code{gen\_roofline.py}, both reading only
 \code{paper/v2/data/*.tsv}.
 \end{itemize}

@@ -1,31 +1,34 @@
 A managed language owes its users three answers that are usually left to run time: how much
 memory the program may use, how long a pause may last, and which thread may touch which object.
-extC answers all three at compile time.
-Its reclamation is decided per translation unit --- most units get no reclamation run-time at all,
-the rest get one of two tiers with bounded steps --- and the two numbers a latency-sensitive user
-signs are proofs about the emitted text rather than statistics about a distribution.
-Its concurrency is structured: tasks live in lexical nurseries, a mutable object has exactly one
-owner, and the only things that cross a thread boundary are values moved by the type system,
-read-only borrows, and channels.
-Its build-time evaluation is not an interpreter: a \code{@comptime} call is evaluated by compiling the
-same program into a native runner with the same compiler and the host C compiler, so evaluation is
-as fast as native C and the result enters the program as a constant with a byte-level boundary.
+This paper makes the first two compile-time questions.  The compiler decides, unit of compilation by
+unit of compilation, how memory is reclaimed, and the numbers a latency-sensitive user signs are
+bounds on the emitted text rather than statistics about a distribution.
 
-We describe the three subsystems as one design and measure each.
-On a corpus of 1{,}602 programs, 72.4\% of the 1{,}010 that compile standalone emit no reclamation
-code at all.
-On four cross-language workloads extC is $1.01$--$2.33\times$ faster than the best C++ arm --- ahead
-of it on pointer chasing, where it also holds 15\% less peak memory --- and no single reclamation
-step exceeds one millisecond (99.9th percentile $22$--$46\,\mu$s).
-A loop that runs eight million rounds finishes in 19.6\,ms at a flat 3.7\,MB, against 51.6\,ms and
-127.8\,MB with reclamation off.
-Spawning a task costs $11.1\,\mu$s against $8.4\,\mu$s for a bare pthread, and a CPU-bound workload
-scales $3.9\times$ on four cores; a channel moves 3.9 million messages per second.
-Build-time evaluation of a million Fibonacci numbers takes 452\,ms against 52.2\,s for
-\code{g++ constexpr}, and a one-million-entry table takes 308\,ms against 6.4\,s, the same table
-landing in read-only data in all three cases.
-The same design is what makes the C boundary auditable: the standard library's inline C is a
-manifest of 34 function bodies and three prologues, each checked as its own translation unit, and
-every platform call in the emitted text is on a 13-row ledger.
-The core of the reclamation model is machine-checked in 13 Lean~4 modules with no \code{sorry},
-cross-checked by seven independent SMT queries.
+The decision has four release layers that collapse into three tiers: units that emit no reclamation
+run-time at all, an event tier that counts and never sweeps, and a sweep tier that collects without
+counting, whose marking, sweeping, draining and closing each cost a compile-time bounded amount of
+work.  What the tiers buy is a contract in two halves.  Memory: a loop with a constant live set stays
+inside \mth{T(L) + D_{\mathrm{round}} + O(B)} bytes, where \mth{T(L) = \min(s \max(2L, F), \max(2.75L,
+F))} is the trigger line and \mth{D_{\mathrm{round}}} the bytes that can arrive while a round is in
+flight --- \mth{3.25L + F + O(B)} under the default wall, and \mth{M_{\max} + L/2 + O(B)} under an
+explicit one.  Pause: every synchronous step of the collector performs at most a fixed number of
+words, pops or slabs of work, and the mapping from that work to microseconds is calibrated and
+measured rather than claimed.
+
+We implement the design and measure it.  On a corpus of 1{,}602 programs, 72.4\% of the 1{,}010 that
+compile standalone emit no reclamation code at all, so the mechanism that carries the corpus is the
+analysis, not the collector.  On four cross-language workloads extC is $1.01$--$2.33\times$ faster
+than the best C++ arm --- ahead of it on pointer chasing, where it also holds 15\% less peak memory
+--- and no single reclamation step exceeds one millisecond (99.9th percentile
+$22$--$46\,\mu$s).  A loop that runs eight million rounds finishes in 19.6\,ms at a flat 3.7\,MiB,
+against 51.6\,ms and 124.8\,MiB with reclamation off.  On one stress shape we pin the regime in
+which the memory bound is read: 9.2\,MB at the default wall, 38.1\,MB at a 32\,MiB wall and 75.7\,MB
+with the wall effectively removed.
+
+We also draw the boundary of the contract.  The counting tier's cascade is proportional to the dead
+subtree rather than bounded, so the pause contract covers the other two tiers; the bound is about
+managed bytes, not about resident set; and the constants are read in the regime where the memory wall
+is engaged.  The core of the model is machine-checked in 13 Lean~4 modules with no \code{sorry},
+cross-checked by seven independent SMT queries.  Ownership at task boundaries and evaluation during
+the build are the same discipline applied at other boundaries; they are summarized here, and the
+claims of the paper are about memory.

@@ -78,20 +78,22 @@ appear.
 
 \begin{theorem}[Memory law]
 \label{thm:memlaw}
-At a trigger, resident bytes are $M = L + \kappa_M\,H + O(B)$ with
-$\kappa_M \in [0.772, 1.010]$, hence
+At a trigger, resident bytes are $M = L + \kappa_M\,(T(L) + D_{\text{round}}) + O(B)$ with
+$\kappa_M \in [0.772, 1.010]$, hence the peak is $M_{\text{peak}} \le L\,(1 + \kappa_M\, r_{\max})$
+with the retention ratio
 \begin{equation}
-\begin{aligned}
-M_{\text{peak}} &\le L\,(1 + \kappa_M\, r_{\max}),\\
-r_{\max}(M_{\max}) &= \frac{M_{\max}/L - 1}{\kappa_M}.
-\end{aligned}
+r_{\max} = \frac{T(L) + D_{\text{round}}}{L},
 \label{eq:memlaw}
 \end{equation}
+and a wall $M_{\max}$ allows the ratio $r_{\max}(M_{\max}) = (M_{\max}/L - 1)/\kappa_M$.
 \end{theorem}
 \begin{proof}[Proof sketch]
-The retained set at a trigger is the live set plus garbage the credit rule has not yet allowed to be
-traversed; the credit rule admits $\max(2L, G)$ unvisited bytes, which is what makes $\kappa_M$ a
-constant rather than a function of history (\thm\ref{thm:mem}).
+The retained set at a trigger is the live set plus the garbage the collector has not yet traversed.
+Two terms bound it: the round is armed at the trigger line $T(L)$, so the region cannot grow past $T(L)$
+without starting one; and while a round is in flight the mutator keeps allocating, which contributes
+$D_{\text{round}}$, itself bounded by the quota and sweep pacing of \S\ref{sec:thm-bounds}.
+Dividing by $L$ gives $r_{\max}$, and $\kappa_M$ is the measured ratio between the allowance and the
+retained bytes actually observed, $0.772$--$1.010$ across the three calibrated shapes.
 The $O(B)$ term is one slab of quantization.
 \end{proof}
 
@@ -109,8 +111,9 @@ $4.71$\,\us.
 \begin{proof}[Proof sketch]
 A step pops at most $b$ objects and pays $\tau_t$ per pop for descriptor dispatch and child pushes;
 a sweep step visits at most $W_s$ bitmap words and frees at most $64 W_s$ slots at $\tau_s$ each.
-The segment restart cost is charged to $c_0$; \thm\ref{thm:pause} states the full bound including the
-segment deadline.
+The segment restart cost is charged to $c_0$; \thm\ref{thm:pause-work} states the work bound that the
+batch cap and the segment deadline make true, and this equation is the calibrated mapping from that work
+to time.
 \end{proof}
 
 \begin{theorem}[Keep-up law]
@@ -144,10 +147,10 @@ pause budget allows.
 \subsection{The feasible window}
 \label{sec:roofline-feasible}
 
-\begin{theorem}[Feasibility]
+\begin{theorem}[Feasibility, within this model]
 \label{thm:feasible}
 Given a memory budget $M_{\max}$ and a pause budget $P_{\max}$, a policy $(b, r)$ meeting both
-contracts exists if and only if
+contracts as the model states them exists if and only if
 \begin{equation}
 \begin{aligned}
 \&\lambda_{\min}(M_{\max}) \le \lambda_{\text{keep}}(b_{\max}(P_{\max}))\\
@@ -165,6 +168,15 @@ $\lambda \le \lambda(r_{\min}(b))$.
 A ratio exists in the interval exactly when the two bounds do not cross, which is eq.~\ref{eq:feasible};
 substituting eq.~\ref{eq:memlaw} turns it into the memory form.
 \end{proof}
+
+The qualification in the theorem's title is not decorative.
+The four laws it rests on are themselves model statements: the cost law assumes the per-object and
+per-byte costs are constants, the memory law carries a measured $\kappa_M$, the keep-up law carries the
+structural constant $g$, and the pause law is a calibration rather than a hardware bound.
+What the theorem therefore establishes is the shape of the feasible window inside the model --- that a
+memory budget and a pause budget can be traded against each other along the walls of
+\thm\ref{thm:cost} and \thm\ref{thm:memlaw} --- and \S\ref{sec:eval} tests the model's predictions at the
+working point rather than the theorem's hypotheses one by one.
 
 \begin{corollary}
 \label{cor:floor}
@@ -189,8 +201,7 @@ b^{\ast} &= \min\left(256, \left\lfloor \frac{P_{\max} - W_s\cdot 64\cdot\tau_s}
 r^{\ast} &= \frac{M_{\max}/L - 1}{\kappa_M},
 \end{aligned}
 \end{equation}
-with per-byte cost $\lambda^{\ast} = \lambda(r^{\ast} + 0.4)$, where $+0.4$ is the measured offset
-between the peak-round ratio and the effective ratio over a whole run.
+with per-byte cost $\lambda^{\ast} = \lambda(r^{\ast})$.
 The resulting collection tax is $\lambda^{\ast} a/(1 + \lambda^{\ast} a)$ at mutator allocation rate
 $a$, and the achieved throughput is $a_{\text{all}} = a/(1 + \lambda^{\ast} a)$.
 \end{theorem}
@@ -202,6 +213,14 @@ Both knobs sit at their walls: memory decides the retention ratio, the pause bud
 The tax formula is the serial-fraction identity: per unit of mutator work the collector adds
 $\lambda^{\ast}$ ns per allocated byte, and the mutator allocates $a$ bytes per ns.
 \end{proof}
+
+The theorem locates the corner of the model. The implementation's measured working point sits at a
+ratio $0.4$ above $r^{\ast}$, and the tables below use that measured ratio so that they describe the
+implementation rather than the model: a round is armed at the trigger line and reclaims the garbage
+admitted since the previous round, so the ratio the tax sees over a whole run is set by the trigger
+line, not by the wall. The offset is a calibration (\tab\ref{tab:calib}), not a term of
+\thm\ref{thm:optimal}, and we do not claim the implementation attains the corner of
+eq.~\ref{eq:memlaw}.
 
 \begin{proposition}[Ridge]
 \label{prop:ridge}
@@ -264,7 +283,9 @@ $\infty$ (floor) & -- & -- & $\infty$ & 0.0140 & 0.47\% \\
 \end{tabular}}
 \caption{Pareto front of tax against memory, from eqs.~\ref{eq:lambda}--\ref{eq:memlaw} at
 $L = 2.333$\,MB, $a = 0.335$\,GB/s and $b = 256$; ``typ.'' uses the measured $\kappa_M = 0.772$,
-``cons.'' the conservative $\kappa_M = 1$ that the contract assumes. Regenerated by
+``cons.'' the conservative $\kappa_M = 1$ that the contract assumes, and $r_{\text{eff}}$ adds the
+measured offset of \tab\ref{tab:calib} to the typical ratio because a run's tax is charged to the
+garbage it actually reclaimed, not to the peak-round retention. Regenerated by
 \texttt{figures/gen\_roofline.py}.}
 \label{tab:pareto}
 \end{table*}
@@ -297,6 +318,7 @@ $\tau_s$ & sweep cost per freed slot & 0.458\,ns & $\pm 10\%$ \\
 $g$ & pushes per marked object & 2.76 & uncertain, $\le 5.7$ \\
 $K$ & allocations per progress unit & 64 & compile-time constant \\
 $\rho$ & serial-fraction coefficient & 1 & by construction \\
+$r_{\text{eff}} - r_{\max}$ & measured ratio offset of a run & 0.4 & one shape set \\
 \bottomrule
 \end{tabular}}
 \caption{Calibrated constants. The $c_s$ floor and the $\tau_s$ worst case are different
@@ -305,17 +327,20 @@ when slots must actually be freed -- which is why $c_s\cdot 16 < \tau_s$.}
 \label{tab:calib}
 \end{table*}
 
-\tab\ref{tab:calib} lists every constant the model uses.
+\tab\ref{tab:calib} lists every constant the model uses, including the one measured offset that
+connects the model's corner to the implementation's observed working point.
 Equations~\ref{eq:lambda}--\ref{eq:pauselaw} reproduce the measured per-byte costs to within
 $2$--$10\%$ at the calibrated shapes, the same order as the run-to-run drift of the machine;
 model predictions are therefore quoted to two significant digits and never used to decide differences
 smaller than that.
-Two constants carry the model uncertainty: $g$ comes from a structural count on an older revision
-($\le 5.7$ at the outside, which moves $r_{\min}$ by $1.4\times$), and $\tau_t$ varies by shape
-because descriptor dispatch differs.
+Three constants carry the model uncertainty, counting the measured offset: $g$ comes from a structural
+count on an older revision ($\le 5.7$ at the outside, which moves $r_{\min}$ by $1.4\times$), $\tau_t$
+varies by shape because descriptor dispatch differs, and the ratio offset $0.4$ is one number measured
+on one shape set, so the Pareto table computed with it is a prediction for that set rather than for an
+arbitrary workload.
 
 \paragraph{Where the constants come from.}
-All six constants were measured on an instrumented build of the runtime, in which every collector
+Every constant in the table was measured on an instrumented build of the runtime, in which every collector
 step recorded the work it did; that instrumentation is not part of the runtime that ships, because a
 clock pair around a sub-microsecond operation costs more than the operation and perturbs the sample
 (\S\ref{sec:impl-instr}).  The current runtime therefore only counts events, and the model is used in
