@@ -98,8 +98,8 @@ naming that location.
 Section~\ref{sec:eval} reports the measurements of all three subsystems.
 On a corpus of 1{,}602 \code{.extc} programs, 1{,}010 compile standalone and 731 of those (72.4\%) emit no
 reclamation run-time at all.
-On four cross-language workload shapes, extC is $1.01$--$2.33\times$ faster than the best hand-written C++ arm and
-faster than it on pointer chasing, where it also holds 15\% less peak memory; no shape shows a single reclamation
+On four cross-language workload shapes, extC is $1.01$--$2.33\times$ faster than the best hand-written C++ arm; on
+pointer chasing it is level with the best arm while holding 15\% less peak memory, and no shape shows a single reclamation
 step above one millisecond, and the 99.9th percentile is $22$--$46\,\mu$s.
 A loop of eight million rounds runs at a flat 3.7\,MB peak and 19.6\,ms, against 127.8\,MB and 51.6\,ms with
 reclamation off: reuse in place of page faults is the accounting identity the design is built to satisfy.
@@ -107,7 +107,7 @@ A task costs $1.33\times$ a bare pthread, a channel moves 3.9 million messages p
 $3.9\times$.
 Build-time evaluation is 115 times faster than a production \code{constexpr} evaluator on a million Fibonacci
 numbers, and builds a four-megabyte constant table in 308\,ms against 6.4\,s for \code{g++} and 9.2\,s for Zig,
-with byte-identical artifacts.
+with the same table in the artifact in every case.
 The core of the reclamation model is machine-checked in 13 Lean~4 modules with no \code{sorry}, cross-checked by
 seven independent SMT queries.
 

@@ -22,8 +22,8 @@ A loop that runs eight million rounds finishes in 19.6\,ms at a flat 3.7\,MB, ag
 Spawning a task costs $11.1\,\mu$s against $8.4\,\mu$s for a bare pthread, and a CPU-bound workload
 scales $3.9\times$ on four cores; a channel moves 3.9 million messages per second.
 Build-time evaluation of a million Fibonacci numbers takes 452\,ms against 52.2\,s for
-\code{g++ constexpr}, and a one-million-entry table takes 308\,ms against 6.4\,s, with the same
-artifact in both cases.
+\code{g++ constexpr}, and a one-million-entry table takes 308\,ms against 6.4\,s, the same table
+landing in read-only data in all three cases.
 The same design is what makes the C boundary auditable: the standard library's inline C is a
 manifest of 34 function bodies and three prologues, each checked as its own translation unit, and
 every platform call in the emitted text is on a 13-row ledger.
