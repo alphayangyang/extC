@@ -39,9 +39,13 @@ multiplied by four, round credit divided by four --- is armed at $7/8$ of the wa
 trigger line, and it is the regime in which the memory constant of \S\ref{sec:eval-bounded} is read.
 
 \paragraph{Incremental work.}
-Marking is advanced by an allocation-funded quota: every $\texttt{MARK\_EVERY} = 64$ requested bytes
-fund one work unit, a unit pops up to $\mathit{MARK\_BATCH\_MAX} = 256$ slots, and a scan visits at most
-$\mathit{SCAN\_CHUNK} = 8192$ bitmap words or stops at the next segment boundary after $40\,\us$.
+Marking has two clocks.  Every allocation point advances a tick, and every
+$\texttt{MARK\_EVERY} = 64$ allocations fund one advance, which pops up to $\texttt{MARK\_STEP} = 8$
+objects and is bounded by $\mathit{MARK\_BATCH\_MAX} = 256$; in addition the size of the request funds a
+byte quota of one work unit per 8 requested bytes, capped at 8{,}192 units and by an $800\,\us$ deadline
+per quota loop.  The first clock makes progress scale with the number of allocations, the second with
+their size, and a scan inside a step visits at most $\mathit{SCAN\_CHUNK} = 8192$ bitmap words or stops
+at the next segment boundary after $40\,\us$.
 Sweeping walks the occupancy bitmap with a credit of $8\sigma$ words per step and a finishing credit of
 at most 64; freeing reuses slots.  Frame destruction is deferred: a closing region goes on a queue of at
 most $\mathit{CQ\_MAX} = 32$ entries and each allocation point drains at most $\mathit{SLABS}$ slabs of
