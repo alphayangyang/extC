@@ -1,0 +1,17 @@
+app_matches_A,arm,asan_errors,breaks,groupverify,grp_all_dead,grp_all_live,grp_meta_lost,grp_reused,rc,scene,scene_name,sealfail,stage
+1,0,0,0,0,,0,0,,0,0,steady,6,verify
+1,1,0,0,0,,1,0,,0,0,steady,0,verify
+1,2,0,0,0,,1,0,,0,0,steady,0,verify
+1,0,0,0,0,,0,0,,0,1,half_built,6,verify
+1,1,0,0,0,,1,0,,0,1,half_built,0,verify
+1,2,0,0,0,,1,0,,0,1,half_built,0,verify
+1,0,0,0,0,,0,0,,0,2,root_middle,6,verify
+1,1,0,0,0,,1,0,,0,2,root_middle,0,verify
+1,2,0,0,0,,1,0,,0,2,root_middle,0,verify
+1,0,0,0,0,1,,0,0,0,3,all_dead,6,verify
+1,1,0,6,0,1,,0,1,0,3,all_dead,0,verify
+1,2,0,6,0,1,,0,1,0,3,all_dead,0,verify
+1,0,0,0,0,,0,0,,0,4,break_cert,6,verify
+1,1,0,1,0,,1,0,,0,4,break_cert,0,verify
+1,2,0,1,0,,1,0,,0,4,break_cert,0,verify
+1,2,0,0,13,,,0,,0,4,guard_removed,0,inject

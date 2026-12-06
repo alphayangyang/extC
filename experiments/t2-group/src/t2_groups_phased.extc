@@ -50,6 +50,7 @@ fn emitA(id: i64, gid: i64) { io::cerr << "A " << id << " " << gid << "\n" }
 fn emitW(id: i64, slot: i64, target: i64) { io::cerr << "W " << id << " " << slot << " " << target << "\n" }
 fn emitR(root: i64, id: i64) { io::cerr << "R " << root << " " << id << "\n" }
 fn emitX(gid: i64, phase: i64) { io::cerr << "X " << gid << " " << phase << "\n" }
+fn emitS(gid: i64) { io::cerr << "S " << gid << "\n" }
 fn emitC(phase: i64) { io::cerr << "C " << phase << "\n" }
 
 fn ringAt(e: mut ref node, steps: i64) -> mut ref node {
@@ -170,6 +171,7 @@ fn main(args: slice<slice<u8>>) -> i32 {
             roots[slot] = head
             alive[slot] = true
             gidOf[slot] = gid
+            if tr { emitS(gid) }
             built = built + N
             j = j + 1
         }

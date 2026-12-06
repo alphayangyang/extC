@@ -73,6 +73,6 @@
  *                    otherwise the emitted text is unchanged.
  */
 void reclaimEmitRuntime(Arena *a, Buf *out, int noCount, int timeOn, int sweepFree, int localStore,
-                        int frameRoots, int weakOn);
+                        int frameRoots, int weakOn, int rcGroup);
 
 #endif /* EXTC_RECLAIM_H */

@@ -55,5 +55,9 @@ echo "== reuse across real marking rounds: three phased configs (short, long, co
 python3 "$here/tools/t2_reuse.py"
 
 echo
+echo "== A/B/C: metadata, skipping and the wall clock (three arms, five scenes, injected bug)"
+python3 "$here/tools/proto.py"
+
+echo
 echo "== results"
 ls -l "$here/results"

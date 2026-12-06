@@ -394,9 +394,9 @@ byte). Raw traces are committed gzipped under `results/`.
 
 | config | args | groups | rounds | rounds marked per group (min/avg/max) | profitable | object reads | net saved | share of object work |
 |---|---|---|---|---|---|---|---|---|
-| short | 8 256 10 4 8 1 60000 0 | 40 | 30 | 3 / 6.05 / 12 | 40 of 40 | 236,836 | 193,202 (81.6 pct) | 99.3 pct |
-| long | 8 256 16 1 8 1 60000 0 | 16 | 47 | 3 / 19.19 / 31 | 16 of 16 | 306,208 | 286,317 (93.5 pct) | 99.4 pct |
-| control | 8 256 10 4 8 1 60000 1 | 8 | 30 | 27 / 27 / 27 | 8 of 8 | 221,184 | 210,472 (95.2 pct) | 99.3 pct |
+| short | 8 256 10 4 8 1 60000 0 | 40 | 30 | 3 / 5.80 / 7 | 40 of 40 | 236,544 | 194,105 (82.1 pct) | 99.2 pct |
+| long | 8 256 16 1 8 1 60000 0 | 16 | 47 | 3 / 18.69 / 24 | 16 of 16 | 306,176 | 286,805 (93.7 pct) | 99.4 pct |
+| control | 8 256 10 4 8 1 60000 1 | 8 | 30 | 27 / 27 / 27 | 8 of 8 | 221,184 | 210,728 (95.3 pct) | 99.3 pct |
 
 "Share of object work" is the group members' modelled object reads divided by the modelled reads
 of every object the marker popped (4 times the sum of `pops`).
@@ -407,19 +407,27 @@ group, so the second and third rounds are pure gain. The per-group ledger is
 `results/reuse_groups.csv`; `breakeven_rounds` is 2 for almost every row (build plus boundary,
 divided by the per-round object cost it replaces).
 
-The cost split is lopsided. In the short arm the 40 builds cost 40,960 reads against 236,836
-attempted object reads, the trusted-boundary reads cost 242, and boundary stores cost 2,432; the
+The cost split is lopsided. In the short arm the 40 builds cost 40,960 reads against 236,544
+attempted object reads, the trusted-boundary reads cost 231, and boundary stores cost 1,248; the
 same ordering holds in the other arms. Build dominates, which is why lifetime (rounds marked)
 is the only variable that matters here.
+
+A seal is what starts the clock: the group is priced from the marking round after the workload
+declares it finished, so one round in the short arm that visited a group under construction is
+counted separately (252 object reads) and does not enter the payback. The same run also fixes an
+attribution bug: the diagnostic table keyed objects by address and never cleared an entry when a
+slot was reused by an allocation outside every group, which credited those objects to the old
+group. The table now clears or overwrites the address on every allocation (id 0 included), has a
+bounded probe, and counts lost probes instead of spinning; `src/t2_trace_identity.extc` is the
+regression for that case.
 
 ### 6.4 Inferred versus measured
 
 No round contains a group the replay inferred as reachable but the marker did not visit. The
-other direction has 11 entries in the short arm and 8 in the long arm: a group under
+other direction has one entry in the short arm and none in the long or control arms: a group under
 construction is reachable from a compiler temporary (`head`, `prev`), which the application graph
-does not model, so the marker visits it one round before the replay's root set names it. The
-control arm has none, because nothing is rebuilt while rounds run. Unfinished rounds are zero in
-all three arms: every `[t2rs]` is followed by its `[t2round]`.
+does not model, so the marker visits it one round before the replay's root set names it.
+Unfinished rounds are zero in all three arms: every `[t2rs]` is followed by its `[t2round]`.
 
 This is the same limitation as section 4.2, now in a live program: a certificate built from the
 application-semantic graph misses stack locals and temporaries. A runtime implementation would
@@ -440,7 +448,140 @@ skeleton is written only during construction, and garbage comes from a loop that
 object alive. A program that overwrites `next` after construction, or whose groups are mostly
 garbage from the start, would pay the build and get one or two rounds back.
 
-## 7 Limits
+## 7 A/B/C: what skipping the members is worth, in wall clock
+
+Section 6 prices a certificate on paper. This section puts one in the runtime and measures it,
+with the metadata cost and the sweep cost included.
+
+### 7.1 Three arms, one source
+
+The workload is `src/t2_groups_proto.extc`: the same shaped groups as section 6 (G rings of N
+nodes, a fixed skeleton, hot fields rewritten, groups replaced in batches), plus two calls the
+application makes by hand: `extc_rc_groupOpen(gid)` before a group's nodes are allocated and
+`extc_rc_groupSeal(gid, N)` after its ring is closed and a root names it. Sealing checks the
+membership (same region, slot starts, a closed ring along offset 0, every reference inside the
+group) and records the round from which the certificate may be used.
+
+The prototype's runtime text is only emitted when the compiler is asked for it, so an ordinary
+build carries none of it. The flag selects the arm at emission time:
+
+| arm | flag | what is compiled |
+|---|---|---|
+| A | `--rc-group=0` | the hooks exist as empty stubs; object-level marking and sweeping |
+| B | `--rc-group=1` | group metadata, address-to-group lookup on every mark push, store checks; marking still object-level |
+| C | `--rc-group=2` | the same metadata, and a sealed group is marked alive as a unit, so its members are not pushed or scanned |
+
+All three arms run the same source with the same object layout, so B−A is the cost of the
+metadata and the dispatch, and C−B is what skipping the members earns back. C does not change
+the sweep: it sets each member's mark bit and adds to `nMark`/`markedBytes`, which is exactly
+what the existing sweep, the whole-slab elision and the `live` accounting already read.
+
+### 7.2 Correctness first
+
+`tools/proto.py --only verify` runs three arms times five scenes under AddressSanitizer with the
+runtime cross-check on (`-DEXTC_RC_GROUP_VERIFY=1`): all 15 runs exit 0, leak nothing, print no
+`[groupverify]` line, and produce the same application event stream as arm A.
+
+| scene | what it exercises | A | B | C |
+|---|---|---|---|---|
+| steady | groups built and replaced in batches | live | live | live |
+| half_built | GC triggered while a group is half built, then finished and sealed | live | live | live |
+| root_middle | a root points at the middle of a ring, not its head | live | live | live |
+| all_dead | every root dropped; slots reused afterwards | collected | 6 groups broken by reuse | 6 groups broken by reuse |
+| break_cert | after sealing, a member is given a reference outside the group | object level | 1 group broken | 1 group broken |
+
+Both hazards of section 2 are handled where the write happens, so nothing is collected on a
+stale certificate: a reused address breaks the old group at the allocation that reuses it, and
+a store from a member to an outsider breaks the group before the write lands (the owner form
+looks the group up by owner, the slot form by reverse slab lookup). A broken group falls back to
+object-level marking from the next round; the prototype never repairs a certificate silently.
+The injected-bug check removes the store guard with a source patch and requires the runtime
+cross-check to report 13 unmarked targets: the guard and the cross-check are both load-bearing.
+
+### 7.3 The account
+
+`tools/proto.py --only perf --reps 5` runs each arm five times for the wall clock and once with
+the trace on for the counters. `pops` is the number of objects the marker pops, `bits` the
+per-member mark bits C writes, `meta` the prototype's static memory.
+
+| config (G N phases batch mutate trace churn) | arm | rounds | pops | lookups | hits | skips | bits | meta (B) | groups died / reused |
+|---|---|---|---|---|---|---|---|---|---|
+| short 8 256 10 4 8 0 60000 | A | 30 | 59,618 | 0 | 0 | 0 | 0 | 0 | 0 / 0 |
+| | B | 30 | 59,618 | 59,618 | 59,517 | 0 | 0 | 1,425,408 | 32 / 32 |
+| | C | 30 | 101 | 332 | 231 | 231 | 59,136 | 1,425,408 | 32 / 32 |
+| long 8 256 16 1 8 0 60000 | A | 47 | 77,028 | 0 | 0 | 0 | 0 | 0 | 0 / 0 |
+| | B | 47 | 77,028 | 77,028 | 76,981 | 0 | 0 | 1,376,256 | 8 / 8 |
+| | C | 47 | 47 | 346 | 299 | 299 | 76,544 | 1,376,256 | 8 / 8 |
+| lowreuse 8 256 8 8 8 0 60000 | A | 24 | 49,386 | 0 | 0 | 0 | 0 | 0 | 0 / 0 |
+| | B | 24 | 49,386 | 49,386 | 49,362 | 0 | 0 | 1,474,560 | 56 / 56 |
+| | C | 24 | 24 | 216 | 192 | 192 | 49,152 | 1,474,560 | 56 / 56 |
+| scanheavy 8 2048 8 1 8 0 20000 | A | 9 | 82,593 | 0 | 0 | 0 | 0 | 0 | 0 / 0 |
+| | B | 9 | 82,593 | 82,593 | 82,024 | 0 | 0 | 1,474,560 | 0 / 0 |
+| | C | 9 | 569 | 609 | 40 | 40 | 81,920 | 1,474,560 | 0 / 0 |
+
+The marking volume collapses as intended: C pops 45 to 100 times fewer objects, and the
+members it no longer pops are replaced by exactly one mark bit each per round (`bits` equals
+members times marked rounds). The dispatch is not free: B looks a group up on every push, and
+C keeps that lookup (one hit path plus its own gate) instead of the pushes.
+
+### 7.4 The wall clock
+
+Five interleaved runs per arm, one core, median; the machine is the same WSL2 box as section 1.
+
+| config | A (s) | B (s) | C (s) | B−A | C−B | C/A | RSS A/B/C (kB) |
+|---|---|---|---|---|---|---|---|
+| short | 0.0056 | 0.0132 | 0.0131 | +0.0076 | −0.0001 | 2.34 | 3,576 / 4,736 / 4,736 |
+| long | 0.0072 | 0.0180 | 0.0170 | +0.0108 | −0.0010 | 2.36 | 3,576 / 4,700 / 4,700 |
+| lowreuse | 0.0047 | 0.0117 | 0.0114 | +0.0070 | −0.0003 | 2.43 | 3,576 / 4,736 / 4,736 |
+| scanheavy | 0.0036 | 0.0105 | 0.0095 | +0.0069 | −0.0010 | 2.64 | 4,152 / 5,312 / 5,312 |
+
+The metadata and dispatch cost more than the skipped scans are worth: B is 2.3 to 2.6 times
+slower than A, and C wins back 1 to 5 percent of B, leaving C 2.3 to 2.6 times slower than the
+object-level baseline it was supposed to improve. The reason is visible in the account: a push
+now costs a random probe into a 1.4 MB table (a cache and TLB miss per object, since the
+lookups are one per popped object), while the work C removes (one pop and one four-slot scan per
+member) is the same order as the per-member bits it pays instead — about one for one.
+
+### 7.5 When a dead group's slots come back
+
+Three different moments, measured from the per-round `[grpr]` line (live = members still
+occupied, reused = member addresses no longer in the group):
+
+- group declared dead: the first round in which `live` is 0. The short, long and lowreuse arms
+  see 32, 8 and 56 groups die inside the window; scanheavy sees none.
+- slot reusable: the first round in which `reused` is not 0, which is 1 or 2 rounds after the
+  group was declared dead in every arm (`reuse_rounds_min`/`_max` in the CSV). A broken group
+  makes its slots ordinary objects in the same round it breaks.
+- slab capacity returned: never in these shapes. `rel_slabs` is 0 and `cap_bytes` stays at
+  1,572,048 B (2,096,064 B for scanheavy) for the whole run, so a group's memory is reusable by
+  the allocator but not handed back to the OS. That is the existing capacity policy, not a
+  property of the certificate.
+
+### 7.6 What this settles
+
+The certificate works, and it is not where the time goes. The prototype shows the mechanism can
+be built without changing the sweep, the barriers or the `live` accounting, and that breaking
+it early is cheap; it also shows that paying a per-object dispatch is fatal. A runtime version
+would have to make the dispatch disappear — a group-level mark (one bit, not one per member) and
+a slab-level "this slab contains group members" flag that lets the marker skip a whole slab
+without a table probe — before the skipping could pay for itself. That is the next experiment,
+not a compiler-side certificate inference.
+
+What this does not measure: wall clock on other hardware, multi-threaded regions or groups that
+span regions (the prototype supports one T2 region and one thread), and certificates a compiler
+would have to infer rather than take by hand. Absolute times are small (3.6 to 18 ms) and only
+same-run ratios are meaningful.
+
+### 7.7 Reproduce
+
+    bash experiments/t2-group/run.sh                 # every step, including this one
+    python3 experiments/t2-group/tools/proto.py --only verify
+    python3 experiments/t2-group/tools/proto.py --only perf --reps 5
+
+Raw values are `results/proto_verify.csv`, `results/proto_timing.csv` and
+`results/proto_accounting.csv`.
+
+## 8 Limits
 
 - Counts are model reads, not runtime work or time; only the `baseline` arms report wall clock
   and RSS, and only for the six micro shapes.
@@ -453,7 +594,7 @@ garbage from the start, would pay the build and get one or two rounds back.
 - One machine, one compiler, one target. The 50 us arm is timing sensitive: the number of
   completed rounds moves with machine load, which is why three repeats are reported.
 
-## 8 Files
+## 9 Files
 
 | path | role |
 |---|---|
@@ -468,5 +609,9 @@ garbage from the start, would pay the build and get one or two rounds back.
 | `tools/hidden_slots.py` | hidden reference slot bound |
 | `tools/t2_reuse.py` | three phased configs, round-aligned reuse and payback ledger |
 | `src/t2_groups_phased.extc` | eight groups, staged replacement, garbage churn in the group arena |
+| `src/t2_groups_proto.extc` | section 7: the same groups plus the hand-made open/seal calls and the five scenes |
+| `src/t2_trace_identity.extc` | regression for the address-identity bug: a reused slot must not carry an old group id |
+| `tools/proto.py` | section 7 driver: verify (three arms, five scenes, ASan, injected bug) and perf (five repeats, trace account) |
+| `results/proto_*.csv` | section 7 raw values: verification, wall clock, counters |
 | `results/t2_reuse_*.log.gz` | raw interleaved application and runtime trace per config |
 | `results/*.csv` | raw record, written by the scripts |

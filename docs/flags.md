@@ -2,7 +2,7 @@
 
 本页由编译器自身的 `--help` 生成（`tools/gen_flags.py`），因此与实现同步：`check.sh` 在本页与 `extc --help` 不一致时会失败。
 
-开关共 37 个：`--build` · `--bundle` · `--ccflag` · `--cflags` · `--check-c` · `--check-only` · `--comptime-allow` · `--comptime-cache` · `--diagnostics-json` · `--dump-c-bodies` · `--dump-effects` · `--dump-tokens` · `--help` · `--libs` · `--no-comptime-cache` · `--no-fuse` · `--no-line-map` · `--pkg-config` · `--run` · `--source-stdin` · `--symbols-json` · `--version` · `-I` · `-L` · `-O0` · `-O2` · `-O3` · `-V` · `-Wno-narrow-arith` · `-fallow-c` · `-fsyntax-only` · `-h` · `-l` · `-m` · `-march` · `-o` · `-w`
+开关共 38 个：`--build` · `--bundle` · `--ccflag` · `--cflags` · `--check-c` · `--check-only` · `--comptime-allow` · `--comptime-cache` · `--diagnostics-json` · `--dump-c-bodies` · `--dump-effects` · `--dump-tokens` · `--help` · `--libs` · `--no-comptime-cache` · `--no-fuse` · `--no-line-map` · `--pkg-config` · `--rc-group` · `--run` · `--source-stdin` · `--symbols-json` · `--version` · `-I` · `-L` · `-O0` · `-O2` · `-O3` · `-V` · `-Wno-narrow-arith` · `-fallow-c` · `-fsyntax-only` · `-h` · `-l` · `-m` · `-march` · `-o` · `-w`
 
 ```text
 extC compiler 0.0.2-alpha
@@ -54,6 +54,7 @@ options:
   --dump-tokens    lex only; print the token table
   --dump-effects   print each function's effect summary (Addr/Cont, arena rule)
   -fallow-c        allow `inline_c { }` outside the standard library (for fixtures)
+  --rc-group=N     emit the group-certificate prototype (N=0 baseline, 1 metadata, 2 skipping)
   --dump-c-bodies  print every C body and file-level C block, for the inline C gate
   --no-line-map    do not emit `#line` directives (default: emit them)
   --no-fuse        keep adjacent element loops separate

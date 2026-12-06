@@ -1,4 +1,4 @@
-config,groups,profitable_groups,unprofitable_groups,rounds,open_rounds,avg_rounds_marked,max_rounds_marked,total_build,total_object,total_quotient,total_boundary,total_net,object_work_share,total_runtime_work,inferred_only_gids,measured_only_gids
-short,40,40,0,30,0,6.05,12,40960,236836,242,2432,193202,0.9932,59612,0,11
-long,16,16,0,47,0,19.19,31,16384,306208,307,3200,286317,0.9938,77028,0,8
-control,8,8,0,30,0,27.0,27,8192,221184,216,2304,210472,0.9927,55704,0,0
+config,groups,profitable_groups,unprofitable_groups,rounds,open_rounds,avg_rounds_marked,max_rounds_marked,total_build,total_object,total_quotient,total_boundary,total_net,object_work_share,total_runtime_work,inferred_only_gids,measured_only_gids,eligible_rounds_total,ineligible_rounds_total,ineligible_object_reads
+short,40,40,0,30,0,5.8,7,40960,236544,231,1248,194105,0.992,59612,0,1,231,1,252
+long,16,16,0,47,0,18.69,24,16384,306176,299,2688,286805,0.9937,77028,0,0,299,0,0
+control,8,8,0,30,0,27.0,27,8192,221184,216,2048,210728,0.9927,55704,0,0,216,0,0

@@ -27,7 +27,7 @@ int main(void) {
     int weakOn = getenv("EXTC_RC_WEAK") != NULL;
     reclaimEmitRuntime(&a, &out, noCount, getenv("EXTC_RC_TIME") != NULL,
                        getenv("EXTC_RC_SWEEPFREE") != NULL, getenv("EXTC_RC_LOCALSTORE") != 0 ? 1 : 0,
-                       frameRoots, weakOn);
+                       frameRoots, weakOn, -1);
     fputs(bufCstr(&out), stdout);
     return 0;
 }

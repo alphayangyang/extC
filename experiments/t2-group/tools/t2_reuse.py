@@ -69,6 +69,9 @@ class Graph:
         self.group_dead_round = {}
         self.group_entry = {}
         self.hot_stores = collections.Counter()
+        self.seal_round = {}
+        self.cur_round = -1
+        self.round_open = False
 
     def alloc(self, oid, gid):
         self.gid_of[oid] = gid
@@ -78,7 +81,8 @@ class Graph:
         self.slot[oid][slot] = target if target >= 0 else None
         if slot >= 2:
             gid = self.gid_of.get(oid, 0)
-            if gid:
+            cert = self.seal_round.get(gid)
+            if gid and cert is not None and self.cur_round >= cert:
                 self.hot_stores[gid] += 1
 
     def reachable_gids(self):
@@ -108,6 +112,7 @@ def parse(text):
     groups_measured = collections.defaultdict(dict)
     phase = -1
     checkpoints = 0
+    last_completed = 0
     for line in text.splitlines():
         if line.startswith("G "):
             _, gid, ph = line.split()
@@ -127,6 +132,12 @@ def parse(text):
             g.group_dead[int(gid)] = int(ph)
             g.group_dead_round[int(gid)] = max(rounds) if rounds else 0
             phase = int(ph)
+        elif line.startswith("S "):
+            _, gid = line.split()
+            gid = int(gid)
+            # A certificate built while a round is open becomes usable in the next
+            # round: the marker never switches half way through one round.
+            g.seal_round[gid] = (g.cur_round + 1) if g.round_open else (last_completed + 1)
         elif line.startswith("C "):
             _, ph = line.split()
             phase = int(ph)
@@ -142,11 +153,16 @@ def parse(text):
                        "inferred": g.reachable_gids(), "measured": {},
                        "roots": {k: v for k, v in g.roots.items() if v is not None}}
                 rounds[rnd] = cur
+                g.cur_round = rnd
+                g.round_open = True
                 continue
             m = RE_ROUND.search(line)
             if m and cur is not None:
                 cur["pops"] = int(m.group(3))
                 cur["work"] = int(m.group(2))
+                g.cur_round = int(m.group(1))
+                g.round_open = False
+                last_completed = max(last_completed, int(m.group(1)))
                 continue
             m = RE_GRP.search(line)
             if m:
@@ -177,15 +193,21 @@ def price(name, g, rounds, groups_measured, open_rounds):
         visits = groups_measured.get(gid, {})
         marked_rounds = sorted(r for r, n in visits.items() if n > 0)
         total_visits = sum(visits[r] for r in marked_rounds)
+        # Rounds before the certificate exists (the marker saw the group while it was
+        # still being built) are paid at object level and must not be booked as savings.
+        cert = g.seal_round.get(gid)
+        eligible = [r for r in marked_rounds if cert is not None and r >= cert]
+        ineligible = [r for r in marked_rounds if r not in eligible]
         nodes = sum(1 for oid, gg in g.gid_of.items() if gg == gid)
         build = READS_PER_OBJECT * nodes
-        object_reads = READS_PER_OBJECT * total_visits
-        quotient = len(marked_rounds)
+        object_reads = READS_PER_OBJECT * sum(visits[r] for r in eligible)
+        ineligible_reads = READS_PER_OBJECT * sum(visits[r] for r in ineligible)
+        quotient = len(eligible)
         stores = g.hot_stores.get(gid, 0)
         boundary = READS_PER_STORE * stores
         net = object_reads - quotient - build - boundary
-        avg = object_reads / len(marked_rounds) if marked_rounds else 0.0
-        breakeven = math.ceil((build + boundary) / (avg - quotient / max(1, len(marked_rounds)))) if marked_rounds and avg > 1 else 0
+        avg = object_reads / len(eligible) if eligible else 0.0
+        breakeven = math.ceil((build + boundary) / (avg - quotient / max(1, len(eligible)))) if eligible and avg > 1 else 0
         rows.append({
             "config": name, "gid": gid, "region": region_of.get(gid, 0), "nodes": nodes,
             "born_phase": g.group_phase.get(gid, -1),
@@ -194,8 +216,12 @@ def price(name, g, rounds, groups_measured, open_rounds):
             "first_round": marked_rounds[0] if marked_rounds else -1,
             "last_round": marked_rounds[-1] if marked_rounds else -1,
             "rounds_marked": len(marked_rounds),
+            "eligible_rounds": len(eligible),
+            "ineligible_marked_rounds": len(ineligible),
+            "cert_from_round": cert if cert is not None else -1,
             "objects_visited": total_visits,
             "build_reads": build, "object_reads": object_reads,
+            "ineligible_object_reads": ineligible_reads,
             "quotient_reads": quotient, "boundary_stores": stores,
             "boundary_reads": boundary, "net_units": net,
             "breakeven_rounds": breakeven,
@@ -287,15 +313,19 @@ def main():
             "total_runtime_work": sum(r["work"] for r in rounds.values()),
             "inferred_only_gids": inf_only,
             "measured_only_gids": meas_only,
+            "eligible_rounds_total": sum(r["eligible_rounds"] for r in rows),
+            "ineligible_rounds_total": sum(r["ineligible_marked_rounds"] for r in rows),
+            "ineligible_object_reads": sum(r["ineligible_object_reads"] for r in rows),
         })
         print("[reuse] %-8s rounds=%d groups=%d profitable=%d share=%.3f inferred-only=%d measured-only=%d"
               % (name, len(rounds), len(rows), len(profitable),
                  summary_rows[-1]["object_work_share"], inf_only, meas_only))
     write_csv(os.path.join(RESULTS, "reuse_groups.csv"), group_rows, [
         "config", "gid", "region", "nodes", "born_phase", "died_phase", "died_round", "first_round",
-        "last_round", "rounds_marked", "objects_visited", "build_reads",
-        "object_reads", "quotient_reads", "boundary_stores", "boundary_reads",
-        "net_units", "breakeven_rounds"])
+        "last_round", "rounds_marked", "eligible_rounds", "ineligible_marked_rounds",
+        "cert_from_round", "objects_visited", "build_reads",
+        "object_reads", "ineligible_object_reads", "quotient_reads", "boundary_stores",
+        "boundary_reads", "net_units", "breakeven_rounds"])
     write_csv(os.path.join(RESULTS, "reuse_rounds.csv"), round_rows, [
         "config", "region", "round", "phase", "checkpoints", "alloc", "pops", "inferred_gids",
         "measured_gids", "inferred_only", "measured_only", "objects_marked", "unfinished"])
@@ -303,7 +333,8 @@ def main():
         "config", "groups", "profitable_groups", "unprofitable_groups", "rounds",
         "open_rounds", "avg_rounds_marked", "max_rounds_marked", "total_build",
         "total_object", "total_quotient", "total_boundary", "total_net",
-        "object_work_share", "total_runtime_work", "inferred_only_gids", "measured_only_gids"])
+        "object_work_share", "total_runtime_work", "inferred_only_gids", "measured_only_gids",
+        "eligible_rounds_total", "ineligible_rounds_total", "ineligible_object_reads"])
     if not opts.keep:
         shutil.rmtree(BUILD, ignore_errors=True)
 

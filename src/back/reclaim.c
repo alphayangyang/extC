@@ -64,16 +64,18 @@ static int rtSectionOn(const char *line, int timeOn, int chainOn, int weakOn) {
  * @param timeOn    value of EXTC_RC_TIME.
  * @param sweepFree value of EXTC_RC_SWEEP_FREE.
  * @param weakOn    value of EXTC_RC_WEAK.
+ * @param groupOn   whether the group-runtime text is in this emission (EXTC_RC_GROUP).
  * @param[out] val  receives the truth value of the condition when it resolves.
  * @return 1 if the condition resolves, 0 if it is left to the preprocessor.
  */
-static int rtCfgIf(const char *p, int noCount, int timeOn, int sweepFree, int weakOn, int *val) {
-    static const char *const suffixes[4] = { "NOCOUNT", "TIME", "SWEEP_FREE", "WEAK" };
-    const int vals[4] = { noCount, timeOn, sweepFree, weakOn };
+static int rtCfgIf(const char *p, int noCount, int timeOn, int sweepFree, int weakOn, int groupOn,
+                   int *val) {
+    static const char *const suffixes[5] = { "NOCOUNT", "TIME", "SWEEP_FREE", "WEAK", "GROUP" };
+    const int vals[5] = { noCount, timeOn, sweepFree, weakOn, groupOn };
     while (*p == ' ') p++;
     int neg = 0;
     if (*p == '!') { neg = 1; p++; while (*p == ' ') p++; }
-    for (int k = 0; k < 4; k++) {
+    for (int k = 0; k < 5; k++) {
         /* The macro name is built from prefix + suffix instead of one whole literal: these are
          * macros the generated file defines, not switches of the compiler itself (a whole literal
          * would be taken for a new switch by the static scan of the switch table). */
@@ -109,6 +111,9 @@ static const char *const RECLAIM_RT[] = {
 #include "rt/32-extent.inc"
 #include "rt/33-hugefree.inc"
 #include "rt/40-pause.inc"
+"#if EXTC_RC_GROUP\n",
+#include "rt/45-group-types.inc"
+"#endif\n",
 #include "rt/41-budget.inc"
 #include "rt/50-xregion.inc"
 #include "rt/51-closing.inc"
@@ -118,6 +123,9 @@ static const char *const RECLAIM_RT[] = {
 #include "rt/55-nocount.inc"
 #include "rt/56-shade-cache.inc"
 #include "rt/57-xentry.inc"
+"#if EXTC_RC_GROUP\n",
+#include "rt/46-group-impl.inc"
+"#endif\n",
 #include "rt/58-chain.inc"
 #include "rt/59-tlsdepth.inc"
 #include "rt/60-mark.inc"
@@ -164,9 +172,13 @@ static void rtTextBug(size_t lineNo, const char *what) {
  *                   chain, so callers pass 0.
  * @param weakOn     weak references: 1 = emit the [rt:weak] section and define EXTC_RC_WEAK. A unit
  *                   that takes none emits exactly the text it did before (the fields are guarded too).
+ * @param rcGroup    group-certificate prototype: -1 = off (no group text at all, so an ordinary unit
+ *                   emits exactly the bytes it always did), 0/1/2 = emit the prototype and define
+ *                   EXTC_RC_GROUP with EXTC_RC_GROUP_MODE 0 (object-level baseline), 1 (group metadata
+ *                   and dispatch, no skipping) or 2 (the certificate skips the members).
  */
 void reclaimEmitRuntime(Arena *a, Buf *out, int noCount, int timeOn, int sweepFree,
-                        int localStore, int frameRoots, int weakOn) {
+                        int localStore, int frameRoots, int weakOn, int rcGroup) {
     (void)a;
     /* Define the macros first: which branch of #if EXTC_RC_NOCOUNT / #if EXTC_RC_TIME below is
      * taken is decided by them. EXTC_RC_NOCOUNT is normally 1 — counting entry points compile to
@@ -177,6 +189,15 @@ void reclaimEmitRuntime(Arena *a, Buf *out, int noCount, int timeOn, int sweepFr
     /* Written only when the unit takes a weak reference: undefined, every #if above resolves to 0,
      * and a program without a handle emits exactly the text it always did. */
     if (weakOn) bufPuts(out, "#define EXTC_RC_WEAK 1\n");
+    /* The prototype's text is dropped whole unless asked for: the switches of a unit must not
+     * pay for a measurement only a controlled workload runs. */
+    const int groupOn = rcGroup >= 0;
+    if (groupOn) {
+        bufPuts(out, "#define EXTC_RC_GROUP 1\n");
+        bufPuts(out, rcGroup == 2 ? "#define EXTC_RC_GROUP_MODE 2\n"
+               : rcGroup == 1 ? "#define EXTC_RC_GROUP_MODE 1\n"
+                              : "#define EXTC_RC_GROUP_MODE 0\n");
+    }
     enum { RT_CFG_MAX_DEPTH = 16 };   /* #if nesting the tables below can track */
     int skipSec = 0;        /* drop the current section whole */
     int sup = 0;            /* inside a dropped #if layer: emit the current branch */
@@ -205,7 +226,7 @@ void reclaimEmitRuntime(Arena *a, Buf *out, int noCount, int timeOn, int sweepFr
             int known = -1;
             int v = 0;
             if (strncmp(line, "#ifdef", 6) != 0 && strncmp(line, "#ifndef", 7) != 0)
-                known = rtCfgIf(line + 3, noCount, timeOn, sweepFree, weakOn, &v);
+                known = rtCfgIf(line + 3, noCount, timeOn, sweepFree, weakOn, groupOn, &v);
             resolvable[depth] = known;
             skipped[depth] = known == 1 && !v;
             if (skipped[depth]) sup++;

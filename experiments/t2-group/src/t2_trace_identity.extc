@@ -1,0 +1,77 @@
+/* experiments/t2-group/src/t2_trace_identity.extc --- 诊断表身份复用的回归。
+ *
+ * 第三轮的按地址查组号表在释放后不清旧 id：一段曾在组里的环被回收，地址又被一个
+ * 不在组里的环复用时，标记器会把新对象算进旧组。复现顺序是确定的：
+ *   1) 在 gid=7 下建一个两结点环，再从根上放掉它；
+ *   2) 用不同尺寸类（junk）把分配量推过触发线，让这个环被标死并清扫掉；
+ *   3) 同尺寸类再建一个两结点环（拿到同一批槽）并挂到根上；
+ *   4) 再用 junk 推一轮，让标记器访问这个地址。
+ * 修复后最后一轮不应出现 gid=7 的 [t2grp] 行；未修复时会出现 objects=2。
+ */
+use std::io
+
+struct ring2 {
+    next: ?mut ref ring2
+    prev: ?mut ref ring2
+    id: i64
+}
+
+struct junk {
+    v: [6]i64
+}
+
+extern!("extc-runtime") fn extc_rc_trGidSet(g: i64) -> i64
+
+fn makeRing(first: i64) -> mut ref ring2 {
+    var a = new ring2
+    var b = new ring2
+    (*a).id = first
+    (*b).id = first + 1
+    (*a).next = b
+    (*a).prev = b
+    (*b).next = a
+    (*b).prev = a
+    return a
+}
+
+fn main(args: slice<slice<u8>>) -> i32 {
+    var roots: [4]?mut ref ring2
+    var keep: ?mut ref junk = null
+    var j: i64 = 0
+    var s: i64 = 0
+    var old: i64 = extc_rc_trGidSet(7)
+    roots[0] = makeRing(100)
+    old = extc_rc_trGidSet(0)
+    /* 第一段 churn：开一轮，此时 A 仍可达。 */
+    while j < 40000 {
+        var x = new junk
+        keep = x
+        (*x).v[0] = j
+        s = s + (*x).v[0] % 3
+        j = j + 1
+    }
+    /* 放掉 A，第二段 churn 完成一轮标记加清扫，把 A 的槽还回尺寸类。 */
+    roots[0] = null
+    while j < 120000 {
+        var x2 = new junk
+        keep = x2
+        (*x2).v[0] = j
+        s = s + (*x2).v[0] % 3
+        j = j + 1
+    }
+    /* 同尺寸类：freelist 弹出刚释放的槽。 */
+    roots[1] = makeRing(200)
+    /* 第三段 churn：再开一轮，标记器访问 B 的地址。 */
+    while j < 200000 {
+        var x3 = new junk
+        keep = x3
+        (*x3).v[0] = j
+        s = s + (*x3).v[0] % 3
+        j = j + 1
+    }
+    var ok: i64 = 0
+    var e: ?mut ref ring2 = roots[1]
+    if e != null { ok = (*e).id }
+    io::cout << "identity " << ok << " " << s << "\n"
+    return 0
+}

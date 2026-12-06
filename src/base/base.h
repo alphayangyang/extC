@@ -224,6 +224,10 @@ typedef struct {
      * only in the library exists so user code cannot hide C in an extC program; the compiler
      * fixtures need the diagnostics exercised, and this is their door. */
     bool allowC;
+    /* Group-certificate prototype (experiments, off by default): -1 = the prototype's runtime text
+     * is not emitted at all, 0/1/2 = emit it in baseline / metadata / skipping mode. Not a language
+     * feature; the experiments live under experiments/t2-group. */
+    int rcGroup;
     /* Value-level comptime: on the second emission the entry body becomes a runner that
      * evaluates every recorded site and writes its bytes out. The product is emitted with
      * this false, so a program that never calls a `@comptime` function pays nothing. */

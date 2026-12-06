@@ -1792,6 +1792,7 @@ static void usage(const char *argv0) {
         "  --dump-tokens    lex only; print the token table\n"
         "  --dump-effects   print each function's effect summary (Addr/Cont, arena rule)\n"
         "  -fallow-c        allow `inline_c { }` outside the standard library (for fixtures)\n"
+        "  --rc-group=N     emit the group-certificate prototype (N=0 baseline, 1 metadata, 2 skipping)\n"
         "  --dump-c-bodies  print every C body and file-level C block, for the inline C gate\n"
         "  --no-line-map    do not emit `#line` directives (default: emit them)\n"
         "  --no-fuse        keep adjacent element loops separate\n"
@@ -2219,6 +2220,7 @@ int main(int argc, char **argv) {
     bool dumpTokens = false;
     bool dumpCBodies = false;        /* `--dump-c-bodies`: print the C bodies and stop */
     bool allowC = false;             /* `-fallow-c`: let a test fixture write a C body */
+    int rcGroup = -1;                /* `--rc-group=N`: emit the group-certificate prototype */
     bool doRun = false;
     /* `--build`: compile and link, but do not execute. A package manager needs exactly
      * this -- the same flag handling as `--run` (including each module's `<module>.link`)
@@ -2363,6 +2365,13 @@ int main(int argc, char **argv) {
             symbolsJson = true;
         } else if (strcmp(argv[i], "--check-only") == 0) {
             checkOnly = true;
+        } else if (strncmp(argv[i], "--rc-group=", 11) == 0) {
+            const char *v = argv[i] + 11;
+            if (!(v[0] >= '0' && v[0] <= '2' && v[1] == '\0')) {
+                fprintf(stderr, "extc: `--rc-group` takes 0, 1 or 2\n");
+                return 2;
+            }
+            rcGroup = v[0] - '0';
         } else if (strcmp(argv[i], "-fallow-c") == 0) {
             allowC = true;
         } else if (strcmp(argv[i], "--dump-c-bodies") == 0) {
@@ -2546,6 +2555,7 @@ int main(int argc, char **argv) {
     ctx.warnOwnedView = warnOwnedView;
     ctx.noNarrowArith = noNarrowArith;
     ctx.allowC = allowC;
+    ctx.rcGroup = rcGroup;
 
     Vec toks;
     vecInit(&toks, &arena, sizeof(Token));
