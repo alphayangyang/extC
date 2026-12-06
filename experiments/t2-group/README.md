@@ -15,8 +15,9 @@ The experiment asks two questions about the sweep tier (T2):
    allocation-byte quota is delivered, where does the deadline leave a gap, and how are frees
    split between per-slot and word-at-a-time paths?
 
-A third question, whether a real extC program can export a complete object graph, is answered in
-section 4.2: the workload can export its application-semantic graph, and the differences from
+A third question, how many real marking rounds one hand-built certificate is reused for, is
+answered in section 6. A fourth, whether a real extC program can export a complete object graph,
+is answered in section 4.2: the workload can export its application-semantic graph, and the differences from
 the graph the collector actually sees are listed there. The group certificate is hand-written
 and checked by the replay validator; it is not proved by the compiler and not discharged by
 Lean. The replay counts are model reads, not runtime speedups.
@@ -338,7 +339,108 @@ Evidence would justify a prototype only if a real T2 program with many-object gr
 first. Nothing in the corpus is such a program, so the recommendation is to keep this as a
 measurement and not start the analysis pass.
 
-## 6 Limits
+## 6 Reuse in real T2 rounds
+
+Section 4 priced certificates on a replay of application checkpoints. This section asks a
+narrower and harder question: in a program that actually runs the sweep tier, how many real
+marking rounds can one hand-built certificate be amortised over, and does the build ever pay for
+itself?
+
+### 6.1 Workload and alignment
+
+`src/t2_groups_phased.extc` is a variant of the ring-group program. It keeps eight groups of
+256 objects, replaces one or four groups per phase, rewrites the hot slots of every surviving
+group, and then allocates a batch of garbage. `mode=0` replaces groups in stages; `mode=1`
+builds all eight in phase 0 and clears every entry in the last phase, so it is the
+all-groups-die-together control.
+
+The workload is compiled with `-DEXTC_RC_TRACE=1` and writes application events to stderr, the
+same unbuffered stream the runtime uses, so one line order carries both:
+
+| event | meaning |
+|---|---|
+| `G gid phase` / `X gid phase` / `C phase` | group born, entry removed, checkpoint passed |
+| `A id gid`, `W id slot target`, `R slot id` | allocation, slot store (0/1 skeleton, 2/3 hot), root slot write |
+| `[t2rs] region round alloc live thr new` | a real marking round starts |
+| `[t2round]` / `[t2round2]` | the same round ends; `pops` is the marker's object pops |
+| `[t2grp] region round gid objects registered open` | objects of this group the marker actually visited, deduplicated per round |
+| `[t2open] n= ...` | a round that is still open at the end of the process |
+
+`tools/t2_reuse.py` replays the application graph at every `[t2rs]`, walks roots through the four
+slots to infer which groups are reachable at that instant, and records that set next to the
+groups in the round's `[t2grp]` lines. At each round start it also snapshots the phase and the
+number of checkpoints already passed, so "application checkpoint", "round start" and "objects the
+marker visited" stay three separate columns (`reuse_rounds.csv`).
+
+The churn loop keeps its most recent node in a `main`-scope variable. Without that, the compiler
+gives the churn loop its own arena, the rounds fire in that second region, and the group objects
+are filtered out of the root scan because they belong to the first region (measured: nine of ten
+owned roots had a different `slab->region` than the collecting region). Keeping one churn node
+makes both allocations share the group arena, which is what lets a real round visit the groups.
+
+### 6.2 Prices
+
+The cost unit is the round-2 read model: one object-level mark reads the four slots of every
+visited object (4 reads per object per round); one certificate build walks the group once (4
+reads per member); a trusted certificate costs one root-slot read per marked round; a hot store
+is charged the two store-barrier reads that maintaining a boundary index would cost. Group
+objects are priced only in rounds where the marker actually visited them, so a group that is live
+but never marked pays nothing and saves nothing.
+
+### 6.3 Results
+
+Three configurations, one run each, deterministic (a second run reproduces every CSV byte for
+byte). Raw traces are committed gzipped under `results/`.
+
+| config | args | groups | rounds | rounds marked per group (min/avg/max) | profitable | object reads | net saved | share of object work |
+|---|---|---|---|---|---|---|---|---|
+| short | 8 256 10 4 8 1 60000 0 | 40 | 30 | 3 / 6.05 / 12 | 40 of 40 | 236,836 | 193,202 (81.6 pct) | 99.3 pct |
+| long | 8 256 16 1 8 1 60000 0 | 16 | 47 | 3 / 19.19 / 31 | 16 of 16 | 306,208 | 286,317 (93.5 pct) | 99.4 pct |
+| control | 8 256 10 4 8 1 60000 1 | 8 | 30 | 27 / 27 / 27 | 8 of 8 | 221,184 | 210,472 (95.2 pct) | 99.3 pct |
+
+"Share of object work" is the group members' modelled object reads divided by the modelled reads
+of every object the marker popped (4 times the sum of `pops`).
+
+Every group pays back, in every configuration, including the short-lived one: the cheapest group
+is marked in three rounds, and a build costs exactly one full object-level mark of the same
+group, so the second and third rounds are pure gain. The per-group ledger is
+`results/reuse_groups.csv`; `breakeven_rounds` is 2 for almost every row (build plus boundary,
+divided by the per-round object cost it replaces).
+
+The cost split is lopsided. In the short arm the 40 builds cost 40,960 reads against 236,836
+attempted object reads, the trusted-boundary reads cost 242, and boundary stores cost 2,432; the
+same ordering holds in the other arms. Build dominates, which is why lifetime (rounds marked)
+is the only variable that matters here.
+
+### 6.4 Inferred versus measured
+
+No round contains a group the replay inferred as reachable but the marker did not visit. The
+other direction has 11 entries in the short arm and 8 in the long arm: a group under
+construction is reachable from a compiler temporary (`head`, `prev`), which the application graph
+does not model, so the marker visits it one round before the replay's root set names it. The
+control arm has none, because nothing is rebuilt while rounds run. Unfinished rounds are zero in
+all three arms: every `[t2rs]` is followed by its `[t2round]`.
+
+This is the same limitation as section 4.2, now in a live program: a certificate built from the
+application-semantic graph misses stack locals and temporaries. A runtime implementation would
+have to seed the round from the same static root table the collector uses, not from the
+application's view.
+
+### 6.5 What this measures and what it does not
+
+It measures reuse: a certificate is built once and then trusted for as many rounds as its group
+is marked. In this workload that is 3 to 31 rounds, and at the round-2 prices every group
+recovers its build cost. It does not measure a speedup, a wall-clock pause, or the actual
+classification cost of a hot store; the boundary charge is the round-2 placeholder, not a
+runtime counter. It also does not show that a compiler can build these certificates: the
+workload is written so that the skeleton never changes, and the certificate is still hand-made.
+
+The workload's regularity is the load-bearing assumption. Groups are fixed-size rings, their
+skeleton is written only during construction, and garbage comes from a loop that keeps one
+object alive. A program that overwrites `next` after construction, or whose groups are mostly
+garbage from the start, would pay the build and get one or two rounds back.
+
+## 7 Limits
 
 - Counts are model reads, not runtime work or time; only the `baseline` arms report wall clock
   and RSS, and only for the six micro shapes.
@@ -351,7 +453,7 @@ measurement and not start the analysis pass.
 - One machine, one compiler, one target. The 50 us arm is timing sensitive: the number of
   completed rounds moves with machine load, which is why three repeats are reported.
 
-## 7 Files
+## 8 Files
 
 | path | role |
 |---|---|
@@ -364,4 +466,7 @@ measurement and not start the analysis pass.
 | `tools/replay.py` | replay validator, eight shapes, the counterexample self-test |
 | `tools/real_trace.py` | builds the T2 program, replays its stream three ways, negative controls |
 | `tools/hidden_slots.py` | hidden reference slot bound |
+| `tools/t2_reuse.py` | three phased configs, round-aligned reuse and payback ledger |
+| `src/t2_groups_phased.extc` | eight groups, staged replacement, garbage churn in the group arena |
+| `results/t2_reuse_*.log.gz` | raw interleaved application and runtime trace per config |
 | `results/*.csv` | raw record, written by the scripts |

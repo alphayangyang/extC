@@ -138,6 +138,7 @@
     "        if (!(s->occ[wi] & bit)) continue;   /* a free slot is not an object */ \\\n",
     "        if (!_force) { s->mark[wi] |= bit; s->nMark++; }   /* the shader counted a forced entry when it queued it: count the bit once */ \\\n",
     "        marked++; \\\n",
+    "        EXTC_RC_TR_VISIT(o); \\\n",
     "        r->markedBytes += (int64_t)s->ss; \\\n",
     "        const ExtcRcType *t = extc_rc_typeOf(s, i); \\\n",
     "        if (t == EXTC_RC_CONSERVATIVE) {           /* fallback: treat every word in the slot as a candidate pointer */ \\\n",

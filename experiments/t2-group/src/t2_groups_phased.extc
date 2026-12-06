@@ -1,0 +1,217 @@
+/* experiments/t2-group/src/t2_groups_phased.extc --- 分组证书的复用次数实验。
+ *
+ * 与 t2_groups.extc 的区别：组不整批重建。G 个槽位各自持有一个组；每个阶段替换
+ * batch 个槽位（旧组最后一次入口消失、新组成立），其余组继续存活并继续被标记。
+ * mode=1 是"整批一起死亡"的对照组：只在第 0 阶段建全部组，最后一阶段统一清空。
+ *
+ * 事件流（trace=1，写 stderr，与运行期 [t2rs]/[t2grp] 同一流且无缓冲，按行序对齐）：
+ *   G <gid> <phase>            组开始构造
+ *   A <id> <gid>               即将分配一个成员；id = gid*N + i
+ *   W <id> <slot> <target>     即将写引用；slot 0=next 1=prev（骨架） 2/3=hot
+ *   R <root> <id|-1>           即将更新组入口；root 是槽位号
+ *   X <gid> <phase>            组入口即将消失
+ *   C <phase>                  阶段检查点
+ *   TG ...                     汇总行
+ *
+ * 参数：argv[1]=G(8) argv[2]=N(256) argv[3]=phases(12) argv[4]=batch(1)
+ *       argv[5]=mutate(8) argv[6]=trace(1) argv[7]=churn(60000) argv[8]=mode(0)
+ */
+use std::io
+
+extern!("extc-runtime") fn extc_rc_trGidSet(g: i64) -> i64
+
+struct node {
+    next: ?mut ref node
+    prev: ?mut ref node
+    hot0: ?mut ref node
+    hot1: ?mut ref node
+    id: i64
+    gid: i64
+}
+
+fn parseN(args: slice<slice<u8>>, idx: i64, dflt: i64) -> i64 {
+    if args.len <= idx { return dflt }
+    var s: slice<u8> = args[idx]
+    var v: i64 = 0
+    var i: i64 = 0
+    while i < s.len {
+        var ch: u8 = s[i]
+        if ch < u8(48) { break }
+        if ch > u8(57) { break }
+        v = v * 10 + i64(ch) - 48
+        i = i + 1
+    }
+    if v > 0 { return v }
+    return dflt
+}
+
+fn emitG(gid: i64, phase: i64) { io::cerr << "G " << gid << " " << phase << "\n" }
+fn emitA(id: i64, gid: i64) { io::cerr << "A " << id << " " << gid << "\n" }
+fn emitW(id: i64, slot: i64, target: i64) { io::cerr << "W " << id << " " << slot << " " << target << "\n" }
+fn emitR(root: i64, id: i64) { io::cerr << "R " << root << " " << id << "\n" }
+fn emitX(gid: i64, phase: i64) { io::cerr << "X " << gid << " " << phase << "\n" }
+fn emitC(phase: i64) { io::cerr << "C " << phase << "\n" }
+
+fn ringAt(e: mut ref node, steps: i64) -> mut ref node {
+    var p: mut ref node = e
+    var k: i64 = 0
+    while k < steps {
+        var q: ?mut ref node = (*p).next
+        if q == null { return p }
+        p = q
+        k = k + 1
+    }
+    return p
+}
+
+fn main(args: slice<slice<u8>>) -> i32 {
+    var G: i64 = parseN(args, 1, 8)
+    var N: i64 = parseN(args, 2, 256)
+    var phases: i64 = parseN(args, 3, 12)
+    var batch: i64 = parseN(args, 4, 1)
+    var mutate: i64 = parseN(args, 5, 8)
+    var trace: i64 = parseN(args, 6, 1)
+    var churn: i64 = parseN(args, 7, 60000)
+    var mode: i64 = parseN(args, 8, 0)
+    var cap: i64 = 4096
+    if N > cap { cap = N }
+    if G > 16 { G = 16 }
+    var tr: bool = trace == 1
+    var roots: [16]?mut ref node
+    var keep: ?mut ref node = null
+    var alive: [16]bool
+    var gidOf: [16]i64
+    var g: i64 = 0
+    while g < G {
+        roots[g] = null
+        alive[g] = false
+        gidOf[g] = 0
+        g = g + 1
+    }
+    var sum: i64 = 0
+    var built: i64 = 0
+    var ph: i64 = 0
+    while ph < phases {
+        /* 决定本阶段要替换的槽位。mode=1 只在第 0 阶段建全部组，最后一阶段统一清空。 */
+        var start: i64 = (ph * batch) % G
+        var j: i64 = 0
+        var lastPhase: bool = ph == phases - 1
+        if mode == 1 {
+            if ph == 0 {
+                start = 0
+                j = 0
+                while j < G { j = j + 1 }
+                batch = G
+            } else if lastPhase {
+                while j < G {
+                    if alive[j] {
+                        var deadGid: i64 = gidOf[j]
+                        if tr { emitX(deadGid, ph) }
+                        if tr { emitR(j, -1) }
+                        roots[j] = null
+                        alive[j] = false
+                    }
+                    j = j + 1
+                }
+                batch = 0
+            } else {
+                batch = 0
+            }
+        }
+        /* 清旧组并建新组 */
+        j = 0
+        while j < batch && j < G {
+            var slot: i64 = (start + j) % G
+            if alive[slot] {
+                var deadGid: i64 = gidOf[slot]
+                if tr { emitX(deadGid, ph) }
+                if tr { emitR(slot, -1) }
+                roots[slot] = null
+                alive[slot] = false
+            }
+            var gid: i64 = ph * G + slot + 1
+            if tr { emitG(gid, ph) }
+            var base: i64 = gid * N
+            var old: i64 = extc_rc_trGidSet(gid)
+            if tr { emitA(base, gid) }
+            var head = new node
+            old = extc_rc_trGidSet(0)
+            (*head).id = base
+            (*head).gid = gid
+            (*head).next = null
+            (*head).prev = null
+            (*head).hot0 = null
+            (*head).hot1 = null
+            var prev: mut ref node = head
+            var i: i64 = 1
+            while i < N {
+                old = extc_rc_trGidSet(gid)
+                if tr { emitA(base + i, gid) }
+                var p = new node
+                old = extc_rc_trGidSet(0)
+                (*p).id = base + i
+                (*p).gid = gid
+                (*p).next = null
+                (*p).prev = null
+                (*p).hot0 = null
+                (*p).hot1 = null
+                if tr { emitW((*prev).id, 0, base + i) }
+                (*prev).next = p
+                if tr { emitW((*p).id, 1, (*prev).id) }
+                (*p).prev = prev
+                prev = p
+                i = i + 1
+            }
+            if tr { emitW((*prev).id, 0, base) }
+            (*prev).next = head
+            if tr { emitW(base, 1, (*prev).id) }
+            (*head).prev = prev
+            if tr { emitR(slot, base) }
+            roots[slot] = head
+            alive[slot] = true
+            gidOf[slot] = gid
+            built = built + N
+            j = j + 1
+        }
+        /* 所有存活的组继续改写热点槽：证书覆盖的正是这类写。 */
+        g = 0
+        while g < G {
+            if alive[g] {
+                var e: ?mut ref node = roots[g]
+                if e != null {
+                    var at: mut ref node = ringAt(e, (ph * 7 + g * 3) % N)
+                    var k: i64 = 0
+                    if mutate < 1 { mutate = 1 }
+                    while k < mutate {
+                        var target: mut ref node = ringAt(at, (k * 13 + 5) % N)
+                        if tr { emitW((*at).id, 2, (*target).id) }
+                        (*at).hot0 = target
+                        if tr { emitW((*at).id, 3, (*target).id) }
+                        (*at).hot1 = target
+                        at = ringAt(at, 1)
+                        k = k + 1
+                    }
+                    sum = sum + (*at).id % 97
+                }
+            }
+            g = g + 1
+        }
+        if tr { emitC(ph) }
+        /* churn：逐个替换 keep 持有的对象，把分配量推过触发线。keep 在 main 里，因此这些分配与组对象同一 arena；除最后一个外都不可达，不参与标记。 */
+        var q: i64 = 0
+        while q < churn {
+            var x = new node
+            (*x).id = -1
+            (*x).gid = 0
+            (*x).next = null
+            (*x).prev = null
+            (*x).hot0 = null
+            (*x).hot1 = null
+            keep = x
+            q = q + 1
+        }
+        ph = ph + 1
+    }
+    io::cerr << "TG groups=" << G << " nodes=" << N << " phases=" << phases << " batch=" << batch  << " mode=" << mode << " built=" << built << " sum=" << sum << "\n"
+    return 0
+}

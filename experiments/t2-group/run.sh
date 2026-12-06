@@ -51,5 +51,9 @@ echo "== a real T2 program: hand-written group certificate over its event stream
 python3 "$here/tools/real_trace.py"
 
 echo
+echo "== reuse across real marking rounds: three phased configs (short, long, control)"
+python3 "$here/tools/t2_reuse.py"
+
+echo
 echo "== results"
 ls -l "$here/results"
