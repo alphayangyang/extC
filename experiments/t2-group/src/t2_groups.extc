@@ -1,0 +1,173 @@
+/* experiments/t2-group/src/t2_groups.extc --- 研究实验用的可证明分组形状。
+ *
+ * 目的：给"手工分组证书"准备一份真实执行的事件流。每个组是一圈成员，构造时写死骨架
+ * （next/prev 成环），之后只改写 hot0/hot1 两个组内指针；整组的最后入口被清掉时整组死亡。
+ * 形状因此总是走 T2：环让"无环"判定不成立，回收只能靠 sweep。
+ *
+ * 事件流（只有 trace=1 时输出，写到 stdout，一行一条）：
+ *   A <id> <group> <bytes>            分配；id 按 (epoch*G+g)*cap+i 给出，地址复用不会重号
+ *   W <id> <slot> <target|-1>         引用写；slot 0=next 1=prev 2=hot0 3=hot1
+ *   R <root> <id|-1>                  根更新；root 0..G-1 是各组入口
+ *   C <tag>                           检查点：1 构造开始 2 构造结束 3 改写结束 4 入口已清
+ *                                     5 改写过程中的中间检查点（每 mutate/8 次一个）
+ * 骨架写只发生在构造阶段（C build 之前）；hot 写在其后，只指向本组已可达成员。
+ *
+ * 参数：argv[1]=groups（默认 8） argv[2]=nodes/组（默认 512） argv[3]=epochs（默认 12）
+ *       argv[4]=mutate/组/轮（默认 8） argv[5]=trace（默认 0） argv[6]=bulk epochs（默认 0）
+ * 判据（本实验）：走 T2（生成 C 有 extc_rc_，EXTC_RC_TRACE=1 时 [t2round] 行数 >= 1）；
+ * trace 跑完后立刻接一段不导出的 bulk 段，用同一形状把分配量推过触发线。
+ */
+use std::io
+
+fn parseN(args: slice<slice<u8>>, idx: i64, dflt: i64) -> i64 {
+    if args.len <= idx { return dflt }
+    var s: slice<u8> = args[idx]
+    var v: i64 = 0
+    var i: i64 = 0
+    while i < s.len {
+        var ch: u8 = s[i]
+        if ch < u8(48) { break }
+        if ch > u8(57) { break }
+        v = v * 10 + i64(ch) - 48
+        i = i + 1
+    }
+    if v > 0 { return v }
+    return dflt
+}
+
+struct node {
+    next: ?mut ref node
+    prev: ?mut ref node
+    hot0: ?mut ref node
+    hot1: ?mut ref node
+    id: i64
+    gid: i64
+}
+
+fn emitA(id: i64, gid: i64) {
+    io::cout << "A " << id << " " << gid << " " << 48 << "\n"
+}
+
+fn emitW(id: i64, slot: i64, target: i64) {
+    io::cout << "W " << id << " " << slot << " " << target << "\n"
+}
+
+fn emitR(root: i64, id: i64) {
+    io::cout << "R " << root << " " << id << "\n"
+}
+
+fn emitC(tag: i64) {
+    io::cout << "C " << tag << "\n"
+}
+
+fn ringAt(e: mut ref node, steps: i64) -> mut ref node {
+    var p: mut ref node = e
+    var k: i64 = 0
+    while k < steps {
+        var q: ?mut ref node = (*p).next
+        if q == null { return p }
+        p = q
+        k = k + 1
+    }
+    return p
+}
+
+fn main(args: slice<slice<u8>>) -> i32 {
+    var G: i64 = parseN(args, 1, 8)
+    var N: i64 = parseN(args, 2, 512)
+    var epochs: i64 = parseN(args, 3, 12)
+    var mutate: i64 = parseN(args, 4, 8)
+    var trace: i64 = parseN(args, 5, 0)
+    var bulk: i64 = parseN(args, 6, 0)
+    var cap: i64 = 4096
+    if N > cap { cap = N }
+    var roots: [16]?mut ref node
+    var g: i64 = 0
+    while g < G {
+        roots[g] = null
+        g = g + 1
+    }
+    var sum: i64 = 0
+    var made: i64 = 0
+    var ep: i64 = 0
+    var total: i64 = epochs + bulk
+    while ep < total {
+        var tr: bool = ep < epochs && trace == 1
+        if tr { emitC(1) }
+        g = 0
+        while g < G {
+            var gid: i64 = ep * G + g
+            var base: i64 = gid * cap
+            var head = new node
+            (*head).id = base
+            (*head).gid = gid
+            (*head).next = null
+            (*head).prev = null
+            (*head).hot0 = null
+            (*head).hot1 = null
+            if tr { emitA(base, gid) }
+            var prev: mut ref node = head
+            var i: i64 = 1
+            while i < N {
+                var p = new node
+                (*p).id = base + i
+                (*p).gid = gid
+                (*p).next = null
+                (*p).prev = null
+                (*p).hot0 = null
+                (*p).hot1 = null
+                if tr { emitA(base + i, gid) }
+                (*prev).next = p
+                if tr { emitW((*prev).id, 0, base + i) }
+                (*p).prev = prev
+                if tr { emitW((*p).id, 1, (*prev).id) }
+                prev = p
+                i = i + 1
+            }
+            (*prev).next = head
+            if tr { emitW((*prev).id, 0, base) }
+            (*head).prev = prev
+            if tr { emitW(base, 1, (*prev).id) }
+            roots[g] = head
+            if tr { emitR(g, base) }
+            made = made + N
+            g = g + 1
+        }
+        if tr { emitC(2) }
+        g = 0
+        while g < G {
+            var e: ?mut ref node = roots[g]
+            if e != null {
+                var steps: i64 = (g * 7 + 3) % N
+                var at: mut ref node = ringAt(e, steps)
+                var k: i64 = 0
+                var step: i64 = mutate / 8
+                if step < 1 { step = 1 }
+                while k < mutate {
+                    if tr { if k > 0 { if k % step == 0 { emitC(5) } } }
+                    var target: mut ref node = ringAt(at, (k * 13 + 5) % N)
+                    (*at).hot0 = target
+                    if tr { emitW((*at).id, 2, (*target).id) }
+                    (*at).hot1 = ringAt(target, (k * 7 + 1) % N)
+                    var t2: mut ref node = ringAt(target, (k * 7 + 1) % N)
+                    if tr { emitW((*at).id, 3, (*t2).id) }
+                    at = ringAt(at, 1)
+                    k = k + 1
+                }
+                sum = sum + (*at).id % 97
+            }
+            g = g + 1
+        }
+        if tr { emitC(3) }
+        g = 0
+        while g < G {
+            roots[g] = null
+            if tr { emitR(g, -1) }
+            g = g + 1
+        }
+        if tr { emitC(4) }
+        ep = ep + 1
+    }
+    io::cout << "TG groups=" << G << " nodes=" << N << " allocs=" << made << " sum=" << sum << "\n"
+    return 0
+}

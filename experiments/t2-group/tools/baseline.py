@@ -7,6 +7,12 @@ per-round [t2round]/[t2round2] lines, and once without it for the wall clock and
 shape whose generated C has no extc_rc_ call, or whose trace shows no completed round, is
 recorded as not applicable (tier != T2) rather than as a zero.
 
+The occupancy ledger behind mgt_peak/mgt_cur/round_adm exists only in the diagnostic build
+(-DEXTC_RC_TRACE=1) and counts issued slot bytes (payload plus the slot stride), not slab
+free capacity, allocator metadata or malloc headers. round_adm is the bytes admitted inside
+a round and adm_diff checks it against m_alloc + s_alloc, which are counted independently.
+A non-zero exit status or a missing workload checksum line aborts instead of being recorded.
+
 Usage: python3 experiments/t2-group/tools/baseline.py [--deadline-us N] [--out DIR] [--only NAME]
 The deadline override rebuilds with -DEXTC_RC_QUOTA_DEADLINE_US=N; it is the control arm for
 the byte-quota clock and is only meaningful for shapes that allocate while marking is in flight.
@@ -41,8 +47,22 @@ SHAPES = [
      "mark in flight while an 8 MiB dense array is allocated (quota clock armed)"),
 ]
 
+# name -> [(label, regex, stream)]; the shapes print their own checksum line, which is the
+# arbiter that the run did the work rather than exiting early.
+EXPECT = {
+    "g4_stress": [("checksum", r"^G4S live=50000 rounds=40 garb=\d+ dropped=40 sum=\d+$", "stdout"),
+                  ("round marker", r"^R ", "stderr")],
+    "pc_cycle_churn": [("checksum", r"^C n=200000 made=200000 dropped=200000$", "stdout")],
+    "pd_pointer_dense": [("checksum", r"^PD n=20 made=20 s=\d+$", "stdout")],
+    "pd_bigobj": [("checksum", r"^D n=20 made=20 s=0$", "stdout")],
+    "rel_overwrite": [("checksum", r"^\d+$", "stdout")],
+    "t2_pressure": [("checksum", r"^T2P live=200000 rounds=20 made=20 s=\d+$", "stdout")],
+}
+
 ROUND_RE = re.compile(r"^\[t2round\] (.*)$")
 ROUND2_RE = re.compile(r"^\[t2round2\] (.*)$")
+OPEN_RE = re.compile(r"^\[t2open\] (.*)$")
+MGT_RE = re.compile(r"^\[t2mgt\] (.*)$")
 KV_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)=([-0-9.]+)")
 
 SUMMARY_KEYS = ["pause", "step", "sweepelide", "work", "return", "freequeue",
@@ -133,13 +153,32 @@ def main():
                     rec.update(extra)
                     rounds.append(rec)
                     pending = None
-        name_ok = name in (p.stdout + p.stderr)
+        opens = [kv(x) for x in OPEN_RE.findall(p.stderr)]
+        mgts = [kv(x) for x in MGT_RE.findall(p.stderr)]
+        for label, pat, where in EXPECT.get(name, []):
+            text = p.stdout if where == "stdout" else p.stderr
+            if not re.search(pat, text, re.M):
+                raise SystemExit("%s: expected %s on %s, got:\n%s" % (name, label, where, text[-2000:]))
+        if p.returncode != 0:
+            raise SystemExit("%s: exit %d\n%s" % (name, p.returncode, p.stderr[-2000:]))
+        if pt.returncode != 0:
+            raise SystemExit("%s: timed run exit %d\n%s" % (name, pt.returncode, pt.stderr[-2000:]))
         summary = {
             "shape": name, "note": note, "src": src, "argv": " ".join(argv),
             "rc_refs": rc_refs, "c_bytes": cbytes, "wall_s": round(wall, 3), "rss_kb": rss,
             "rounds": len(rounds), "tier": "T2" if rounds else "not T2",
-            "stdout_ok": name_ok,
+            "stdout_ok": True,
+            "open_round": 1 if opens else 0,
         }
+        if opens:
+            o = opens[0]
+            for k in ("n", "phase", "alloc", "work", "free_bytes", "mgt_cur", "mgt_peak", "round_adm"):
+                if k in o:
+                    summary["open_" + k] = o[k]
+        if mgts:
+            g = mgts[-1]
+            for k in ("cur", "peak", "cum_alloc_peak"):
+                summary["mgt_exit_" + k] = g[k]
         for k in SUMMARY_KEYS:
             v = r.get(k)
             if v is not None:
@@ -153,9 +192,15 @@ def main():
         # Totals over the completed rounds.  The [work] line in summary.csv is the last
         # round's snapshot, so the sums carry a t_ prefix to keep the two apart.
         for key in ("since", "work", "pops", "words", "seg", "q_req", "q_used",
-                    "q_dl", "allocs", "freed", "bulk", "elide"):
+                    "q_dl", "allocs", "freed", "bulk", "elide", "q_over", "q_gap",
+                    "q_gap_n", "q_pend", "q_dl_gap", "round_adm", "freed_total",
+                    "freed_slot", "freed_word", "freed_bulk"):
             summary["t_" + key] = sum(int(rr.get(key, 0)) for rr in rounds)
         if rounds:
+            # peak occupancy and the round-admission cross-check are maxima, not sums
+            summary["mgt_peak_max"] = max(int(rr.get("mgt_peak", 0)) for rr in rounds)
+            summary["adm_diff_worst"] = max(abs(int(rr.get("adm_diff", 0))) for rr in rounds)
+            summary["cum_alloc_peak_final"] = int(rounds[-1].get("cum_alloc_peak", 0))
             summary["since_per_round"] = summary["t_since"] // len(rounds)
             if summary["t_allocs"]:
                 summary["work_per_alloc"] = round(summary["t_work"] / summary["t_allocs"], 2)

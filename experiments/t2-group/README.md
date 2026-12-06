@@ -1,32 +1,34 @@
 # T2 group-tracing experiment
 
-Status: one-off research experiment, not a gate. Bundle at HEAD `da7d30a0` (extC 0.0.2-alpha,
-linux/x86_64). Everything below was produced by the scripts in this directory; the CSVs under
-`results/` are the raw record and are not edited by hand.
+Status: one-off research experiment, not a gate. The tree is extC 0.0.2-alpha on
+linux/x86_64, and every number below was produced by the scripts in this directory; the CSVs
+under `results/` are the raw record and are not edited by hand. The event streams under
+`results/traces/` are regenerable (about 2.6 MB) and are not committed.
 
 The experiment asks two questions about the sweep tier (T2):
 
-1. If reclamation keeps groups of objects together and enumerates only the slots that cross a
-   group boundary, how many object and slot visits does marking actually save, and what does the
-   extra bookkeeping cost?
-2. How much of the allocation-byte quota that T2 requests is actually delivered per round, and
-   where does the discrepancy come from?
+1. If a group of objects is proved, once and by hand, to keep its internal rewrites from
+   changing what is reachable through its entry, how much collection work does looking only at
+   the group boundary save in a program that actually runs T2, and what does the certificate
+   itself cost to build and check?
+2. What does the runtime deliver per round: how much memory is really occupied, how much of the
+   allocation-byte quota is delivered, where does the deadline leave a gap, and how are frees
+   split between per-slot and word-at-a-time paths?
 
-A third question, whether a real extC program exports enough information to replay, is answered
-in section 4.3: it does not, and the missing pieces are listed there.
-
-The group certificate is hand-written and checked by the replay validator. It is **not** proved by
-the compiler and **not** discharged by Lean. The replay counts are model reads, not runtime
-speedups, and the retained-byte ratio at a checkpoint is not an online peak.
+A third question, whether a real extC program can export a complete object graph, is answered in
+section 4.2: the workload can export its application-semantic graph, and the differences from
+the graph the collector actually sees are listed there. The group certificate is hand-written
+and checked by the replay validator; it is not proved by the compiler and not discharged by
+Lean. The replay counts are model reads, not runtime speedups.
 
 ## 1 Environment and reproduction
 
-    HEAD                da7d30a0
+    HEAD                the commit that adds this experiment (see git log)
     extc --version      extc 0.0.2-alpha
     target              linux/x86_64
     host compiler       cc = gcc 15.2 (-std=c11 -O2 -fwrapv -pthread)
     build               make -j8            (must be quiet)
-    stdlib              $EXTC_STD or <extc>/../stdlib
+    stdlib              EXTC_STD or <extc>/../stdlib
 
 One-off commands:
 
@@ -34,345 +36,332 @@ One-off commands:
     cc -std=c11 -O2 -fwrapv -pthread -o X X.c
     cc -std=c11 -O2 -fwrapv -pthread -DEXTC_RC_TRACE=1 -o X-trace X.c
 
-Run everything:
+Run everything (the script stops on the first failed check):
 
-    python3 experiments/t2-group/run.sh
+    bash experiments/t2-group/run.sh
 
 Individual tools:
 
     python3 experiments/t2-group/tools/scenarios.py
-    python3 experiments/t2-group/tools/baseline.py
-    python3 experiments/t2-group/tools/baseline.py --deadline-us 50
+    python3 experiments/t2-group/tools/replay.py --selftest-bug
     python3 experiments/t2-group/tools/replay.py
     python3 experiments/t2-group/tools/hidden_slots.py
+    python3 experiments/t2-group/tools/baseline.py
+    python3 experiments/t2-group/tools/baseline.py --deadline-us 50
+    python3 experiments/t2-group/tools/rerun_bigobj.py --shape pd_bigobj --reps 3
+    python3 experiments/t2-group/tools/real_trace.py
 
-The replay seed is `20261206` (fixed in `replay.py`); the replay is otherwise deterministic.
+The replay seed is `20261206` (fixed in `replay.py`); everything else is deterministic, and the
+wall clocks are medians of three repeats where the script takes repeats. Absolute times drift
+between sessions; only ratios within one run are claimed.
 
-## 2 Step 1: what the real T2 runtime actually does
+## 2 The replay validator: one bug, two counterexamples, one fixed rule
 
-### 2.1 Which existing programs are T2
+### 2.1 What was wrong
 
-`tools/scenarios.py` writes `results/scenarios.csv`. A program is applicable only if the
-emitted C contains the reclamation runtime and a run completes at least one round. Everything else
-is marked not applicable; it is not a zero.
+The previous validator started a single search from all declared entries of a group at once and
+then asked whether the union covered the group. It also required, through the check added late
+in the first round, that every declared entry have an incoming edge at the moment of the
+checkpoint. Both are wrong:
 
-| program | rc refs | rounds | verdict |
-|---|---|---|---|
-| bench/app/log.extc | 0 | - | not applicable: T0, no reclamation runtime |
-| bench/app/route.extc | 0 | - | not applicable: T0 |
-| bench/app/session.extc | 0 | - | not applicable: T0 |
-| bench/containers/m2_churn.extc | 0 | - | not applicable: T0 |
-| bench/containers/h3_churn.extc | 0 | - | not applicable: T0 |
-| examples/fenwick.extc | 0 | - | not applicable: T0 |
-| examples/gomoku-board.extc | 0 | - | not applicable: T0 |
-| examples/newSlice.extc | 0 | - | not applicable: T0 |
-| tests/reclaim-acyclic/acyclic_heapref.extc | 1811 | 0 | not applicable: T2 runtime, no round |
-| tests/lambda/rc_closures.extc | 1786 | 0 | not applicable: T2 runtime, no round |
-| tests/gc-p0/src/leak_copy_rc_churn.extc | 1790 | 1 | applicable (positive control, a test) |
+- A union search cannot tell that two entries reach different halves of the group. A group with
+  two one-byte islands is accepted at beta = 1 even though the live part is one island.
+- An entry that nobody currently reaches is legal. Requiring an incoming edge rejects exactly
+  the case the certificate should allow (an entry whose weaker sibling is the only rooted one).
 
-No application-shaped program in the repository completes a T2 round. The application benchmarks
-emit no reclamation runtime at all, which is the tier decision doing its job; the two tests that do
-emit it never cross the round condition. The six shapes used below are therefore the gc-p0 micro
-shapes plus one shape written for this experiment. They are **microbenchmarks**, not applications.
+### 2.2 The counterexamples
 
-### 2.2 The six shapes
+`shape_counterexample` and `shape_entry_switch` in `tools/replay.py` encode the two failures.
+The self-test runs the old and the new validator on the same stream:
 
-| shape | source | argv | note |
-|---|---|---|---|
-| g4_stress | tests/gc-p0/src/g4_stress.extc | 50000 40 200000 | 4L unreachable 2-cycles per round over a live chain |
-| pc_cycle_churn | tests/gc-p0/src/pc_cycle_churn.extc | 200000 | one fresh 2-cycle per iteration, root dropped |
-| pd_pointer_dense | tests/gc-p0/src/pd_pointer_dense.extc | 20 | 1M non-null ref slots, 8 MiB object |
-| pd_bigobj | tests/gc-p0/src/pd_bigobj.extc | 20 | 8 MiB payload, 1M optional ref slots |
-| rel_overwrite | tests/gc-p0/src/rel_overwrite.extc | 500000 | old value dies at the store |
-| t2_pressure | experiments/t2-group/src/t2_pressure.extc | 200000 20 | marking in flight while an 8 MiB dense array is allocated |
+    python3 experiments/t2-group/tools/replay.py --selftest-bug
+    counterexample   old_accepts=1 new_accepts=0 fallback=1 exact_match=1 live=2 bytes
+    entry_switch     old_accepts=1 new_accepts=0 fallback=1 exact_match=1 live=500 bytes
+    selftest ok: the old validator accepts both counterexamples, the fixed one rejects them
 
-`t2_pressure` exists because none of the gc-p0 shapes arms the byte-quota clock: their large
-allocations happen before marking starts or after it finished. It keeps a long live chain, allocates
-a new 8 MiB `[1048576]?mut ref leaf` per round, and drops the previous one from a second root,
-so the eight-megabyte allocation lands while a round is in flight.
+The first shape is the one that matters: a rooted 1-byte core points at a 1-byte entry `a`, a
+dead object from another group points at a 999-byte entry `b`, and `a` cannot reach `b`. The old
+validator accepted beta = 1 and kept the whole 1,001 bytes; the live set is 2 bytes. The fixed
+validator reports
 
-### 2.3 Counters, where they are updated, and what is missing
+    g0: from entry 1 reachable bytes 1 < 1/1 of group bytes 1000
+    g1: entry 0 reaches only 1 of 2 group objects and misses exit source(s) 1000
 
-All per-round counters are behind `#if EXTC_RC_TRACE` (default 0) in
-`src/back/rt/41-budget.inc`, `60-mark.inc` and `62-sweep.inc`. A build without
-`-DEXTC_RC_TRACE=1` contains none of them, so the traced binaries are the same code as the
-default runtime plus the counters.
+and falls back to exact, which returns 2 objects and 2 bytes.
 
-| field | meaning | updated in |
+### 2.3 The fixed rule
+
+`verify_group` now proves the certificate per declared entry rather than over their union:
+
+1. Every root target and every non-null cross-group entry target must be a declared entry (the
+   old root check is kept).
+2. For each declared entry, search only along group-internal edges. The entry must be a member,
+   every non-empty exit slot of the group must be reachable, and the reachable bytes must be at
+   least beta times the group bytes.
+3. The incoming-edge requirement is gone: an entry nobody reaches at this instant is allowed.
+
+One consequence is visible in the shape table: `second_entry_dead` used to pass at both beta
+values and now fails at both (`from entry 5 reachable bytes 500 < 1/1 of group bytes 1000`),
+which is the conservative answer.
+
+### 2.4 Shapes
+
+| shape | checkpoints | note |
 |---|---|---|
-| since | bytes allocated since the previous round start | round snapshot in `extc_rc_begin` (41-budget.inc) |
-| m_alloc, s_alloc | bytes allocated while marking / while sweeping | differences taken at `extc_rc_finish` and round end |
-| work | accumulated collector work: pops + scanned words + segment words | `extc_rc_markAdvance` (60-mark.inc) |
-| pops, words, seg | the three components of work | same site |
-| q_calls, q_req, q_used | quota charges, units requested, units actually completed | the byte-quota loop in `extc_rc_alloc` (41-budget.inc) |
-| q_dl | deadline stops in this round | deadline counter diff (41-budget.inc) |
-| sweep_words, freed | words scanned and per-slot frees during sweeping | `extc_rc_sweepStep` (62-sweep.inc) |
-| bulk | slots released by whole-slab bulk reset | `extc_rc_seBulkSlots` diff at round end |
-| elide | slabs whose sweep was elided | `sweepElide` (62-sweep.inc) |
-| rel_slabs | slabs whose capacity was returned to the OS | `extc_rc_slabRel` diff |
-| fq_drained | deferred frees drained in this round | `extc_rc_fqDrained` diff |
-| allocs, peak | allocation calls and max managed bytes | `extc_rc_alloc` (41-budget.inc) |
+| skeleton_mut | 7 | fixed skeleton, mutator writes, 2 groups |
+| dead_inside | 1 | dead object inside the group, beta decides |
+| unreachable_exit | 1 | an exit source the entry cannot reach |
+| second_entry_dead | 1 | weaker entry only; now rejected at both beta |
+| root_holds_member | 1 | a root names a non-entry member; rejected |
+| parallel_slots | 3 | two entries, one then the other cleared |
+| counterexample | 1 | the union-search counterexample |
+| entry_switch | 2 | both entries rooted, then only the weaker one |
 
-The two release paths are separated: `freed` is per-slot sweep work, `bulk` is a whole slab
-reset that never visits a slot, and `rel_slabs` is storage handed back to the OS. All six shapes
-return zero slabs, so slot reuse is the only release path this experiment observes.
+`results/replay.csv` carries, per checkpoint, live and retained objects and bytes, group and
+root reads, boundary reads, verification reads, exact reads, maintenance events and the number
+of verify calls. Verification reads are counted per call and the one-time build cost is reported
+separately, so the amortisation below uses measured calls rather than an estimate.
 
-Not observable, and therefore not claimed: object identities or edges (the runtime has no object
-graph, so there is nothing to export), per-round wall-clock pause inside a round (only the
-process-wide `[pause]` line), free-list reuse counts, and the split of a round's bytes into
-slab classes. `q_dl` is a per-round difference, but the underlying counter is global.
+## 3 Step 2: what the runtime actually delivers per round
 
-### 2.4 Per-round accounting, totals and the quota gap
+### 3.1 Two different peaks
 
-Totals over every completed round (`results/rounds.csv`; work in runtime units, bytes in
-decimal bytes):
+The previous round reported `peak` as the maximum of `allocBytes`, which is cumulative
+allocation and not occupancy. The instrument now keeps both:
 
-| shape | rounds | allocs | work | work/alloc | since/round | q_req | q_used | q_dl | freed | bulk | elide | peak managed |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| g4_stress | 159 | 34,058 | 7,944,481 | 233.26 | 1,207,719 | 93,123 | 7,943,209 | 0 | 7,951,138 | 3,471,606 | 316 | 192,032,496 |
-| pc_cycle_churn | 9 | 36 | 9 | 0.25 | 1,048,562 | 0 | 0 | 0 | 393,210 | 393,012 | 18 | 9,437,136 |
-| pd_pointer_dense | 13 | 574,082 | 44,163,009 | 76.93 | 38,526,886 | 569,718 | 44,162,985 | 0 | 18,874,386 | 18,519,124 | 618 | 501,846,656 |
-| pd_bigobj | 18 | 1,168 | 18,876,816 | 16161.66 | 8,855,672 | 18,875,397 | 18,876,798 | 0 | 1,170 | 0 | 0 | 167,791,728 |
-| rel_overwrite | 7 | 42 | 7 | 0.17 | 1,048,594 | 0 | 0 | 0 | 458,752 | 458,528 | 14 | 7,340,240 |
-| t2_pressure | 10 | 560,686 | 41,290,759 | 73.64 | 47,804,857 | 1,605,623 | 41,290,705 | 1 | 16,777,232 | 16,440,017 | 538 | 479,649,536 |
+- `cum_alloc_peak`: the old quantity, cumulative bytes handed out.
+- `mgt_peak` / `mgt_cur`: the occupancy ledger, updated at every slot issue and release, over
+  every region. It counts the drawn slot bytes: payload plus slot stride. It does not count slab
+  free capacity, allocator metadata, malloc headers or the stack, and a huge slot contributes its
+  payload because the stride is the payload size.
 
-Process level (`results/summary.csv`, default arm, one representative run): wall clock and RSS are
-g4 0.117 s / 5,688 kB, pc 0.003 s / 3,820 kB, pointer_dense 0.248 s / 111,584 kB,
-bigobj 0.027 s / 27,024 kB, rel 0.004 s / 4,004 kB, pressure 0.265 s / 183,332 kB. The same table carries the totals above in
-`t_*` columns (`t_work`, `t_since`, `t_q_req`, `t_q_used`, `t_q_dl`, ...), because the per-round
-`work` column of the summary is only the last round's snapshot.
+The difference is not academic. In the second round of `pd_bigobj` the cumulative peak is
+33,557,552 bytes while occupancy peaks at 25,168,896 bytes.
 
-The `since/round` column is the byte budget the round actually admitted, not the trigger line:
-it is what the mutator allocated between two round starts. `peak managed` is the maximum of
-`allocBytes`, not RSS.
+### 3.2 Admission cross-check
 
-Two per-round rows, chosen because they show the two failure modes of the quota:
+`round_adm` accumulates the bytes issued inside a round; `m_alloc + s_alloc` is counted
+independently by the round boundaries. `adm_diff = round_adm - (m_alloc + s_alloc)` is zero on
+every round of every shape in both arms, so the ledger and the round accounting agree.
 
-    t2_pressure n=6  since=77,514,768  m=10,047,984  s=12,096
-                     work=6,475,772  pops=3,330,044  seg=3,145,728
-                     q_req=1,152,288  q_used=6,475,766  q_dl=1
-                     freed=3,145,731  bulk=3,078,688  peak=188,649,552
-    pd_bigobj  n=1  since=8,388,608  work=1,048,706  seg=1,048,576
-                     q_req=1,048,640  q_used=1,048,705  q_dl=0
+### 3.3 How frees split
 
-The first row requested 1.15M quota units and completed 6.48M units of work, 5.6x the request,
-while also stopping on the deadline once. The second row requested and completed about 1.05M units.
-The quota is charged per allocation and each charge may overshoot by one advance, but a round has
-many allocation points, so the overshoots add up: the charge is a funding schedule, not a bound on
-the round.
+`freed_total` is now split into the three paths that exist in the runtime:
 
-One advance is itself bounded: `EXTC_RC_SCAN_CHUNK` is 8192 words and
-`EXTC_RC_MARK_STEP_POP_MAX` is 1024 pops, so a single step cannot walk an endless segment. What is
-unbounded is the number of steps a round runs: every allocation while marking opens a fresh quota
-loop, and the loop stops only when its own charge is used up or marking has no work left.
+- `freed_slot`: per-slot immediate release. Zero in every T2 shape here, because drops go to the
+  deferred queue and the queue drains word-at-a-time.
+- `freed_word`: word-at-a-time release inside the sweep and in the deferred drain.
+- `freed_bulk`: slots released by whole-slab bulk reset (the elision path, `seBulkSlots` delta).
 
-Across the whole run the ratio `q_used / q_req` is 85x for g4_stress, 77.5x for pointer_dense,
-1.0x for bigobj, and 25.7x for t2_pressure. The unconditional statement "the quota bounds per-round
-work" is false; the true statement is "each charge bounds at most its own loop, and every allocation
-while marking funds another loop".
+Capacity returned to the OS is reported separately as `cap_delta` (negative means returned).
+`freed_total = freed_slot + freed_word + freed_bulk` holds on every round observed.
 
-### 2.5 A lower deadline does not buy a smaller step
+### 3.4 The quota, at assist granularity
 
-Default `QUOTA_DEADLINE_US` is 800; the control arm is
-`-DEXTC_RC_QUOTA_DEADLINE_US=50` (`results/*-dl50.csv`).
+For each allocation assist the diagnostic build records the requested units, the units actually
+completed, whether marking work was still outstanding on return, why the loop stopped, and the
+gap or overshoot. Aggregated per round: `q_over` (units beyond the request), `q_gap` (requested
+units not delivered while work remained), `q_gap_n` (assists with such a gap), `q_pend` (assists
+returning with work outstanding), `q_dl_gap` (deadline hit while work remained),
+`q_debt_worst` (largest single gap). The unit is the runtime markWork: pops, scanned words and
+segment words. Not counted: descriptor field scans inside one pop, seed and root scanning,
+sweep, return and drain, and clock reads.
 
-| shape | rounds 800/50 | work 800/50 | q_dl 800/50 | RSS kB 800/50 |
-|---|---|---|---|---|
-| g4_stress | 159/159 | 7,944,481/7,944,481 | 0/0 | 5,688/5,496 |
-| pc_cycle_churn | 9/9 | 9/9 | 0/0 | 4,012/3,820 |
-| pd_pointer_dense | 13/13 | 44,163,009/44,162,801 | 0/0 | 111,576/111,516 |
-| pd_bigobj | 18/9 | 18,876,816/9,438,347 | 0/9 | 27,088/35,296 |
-| rel_overwrite | 7/7 | 7/7 | 0/0 | 4,008/4,008 |
-| t2_pressure | 10/10 | 41,290,759/41,291,498 | 1/1 | 183,324/183,252 |
+| shape | rounds | work | q_req | q_used | q_over | q_gap | gap_n | pend | dl_gap | mgt_peak B | rss kB |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| g4_stress | 159 | 7,944,481 | 93,123 | 7,943,209 | 7,850,086 | 0 | 0 | 30,882 | 0 | 2,885,976 | 5,688 |
+| pc_cycle_churn | 9 | 9 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1,048,584 | 3,820 |
+| pd_pointer_dense | 13 | 44,162,851 | 569,707 | 44,162,827 | 43,593,120 | 0 | 0 | 569,694 | 0 | 100,307,040 | 111,644 |
+| pd_bigobj | 18 | 18,876,814 | 18,875,397 | 18,876,796 | 8,424,448 | 0 | 0 | 1,029 | 0 | 25,168,896 | 27,084 |
+| rel_overwrite | 7 | 7 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1,048,592 | 4,012 |
+| t2_pressure | 10 | 41,290,730 | 1,605,559 | 41,290,676 | 40,683,930 | 998,813 | 1 | 556,205 | 1 | 167,161,680 | 183,268 |
 
-For bigobj the tighter deadline halves the number of completed rounds and each of the nine rounds
-still performs the same 1.05M units. The deadline is installed only for a charge of at least 4096
-units (an allocation of at least 32 KiB), which here is the single eight-megabyte allocation; the
-million small leaf allocations that follow each open their own quota loop with no clock, so marking
-continues and the round's work is unchanged. Total work halves only because fewer rounds finish
-within the 20 iterations; RSS rises from 27 to 35 MB because the same garbage is collected less
-often. The tighter deadline made memory worse, not better. The other five shapes never arm the
-clock (their charges stay below 4096 units, so the table is not installed) and are unchanged.
+The quota is neither an upper bound nor a lower bound at assist granularity. It is overshot
+whenever the remaining work exceeds the request (up to 85 times in `pd_pointer_dense`, which is
+why the deadline exists), and it is undershot when the deadline fires: in `t2_pressure` one
+assist leaves 998,813 of roughly one million requested units undone while work is still
+outstanding.
 
-The g4_stress run also prints a warning that its declared memory wall is unreachable
-(`memory wall unreachable: M_max=360144 floor=1048576`), so its peak is governed by the
-floor, not by the declared wall.
+### 3.5 pd_bigobj under both clocks, three repeats
 
-## 3 Step 2: snapshot/event replay
+`tools/rerun_bigobj.py` builds two binaries from the same emitted C: the diagnostic one defines
+`EXTC_RC_TRACE=1` and supplies the counters, the plain one does not and supplies the wall clock
+and RSS. Medians of three repeats:
 
-### 3.1 Input representation
+| arm | rounds | work | q_gap | q_dl_gap | wall s | rss kB | mgt_peak B |
+|---|---|---|---|---|---|---|---|
+| default 800 us | 18 | 18,876,813 | 0 | 0 | 0.0192 | 27,084 | 25,168,896 |
+| 50 us | 10 | 10,487,050 | 9,789,355 | 10 | 0.0153 | 35,292 | 33,558,400 |
 
-`tools/replay.py` consumes a list of events over objects, groups and slots:
+Every raw value is in `results/rerun_pd_bigobj.csv`. The 50 us arm changes nothing for the other
+five shapes because the deadline clock is only armed when the assist requests at least 4,096
+units (an allocation of at least 32 KiB); `pd_bigobj` and `t2_pressure` are the only shapes with
+such allocations.
 
-    {"t":"group", "gid":g, "entries":[ids...]}       assign objects to a group and name its entries
-    {"t":"alloc", "obj":i, "bytes":n, "gid":g}       new object in a group
-    {"t":"slot",  "slot":"src:k", "target":dst}      write reference slot k of src (dst may be null)
-    {"t":"root",  "name":r, "obj":i}                 root points at i
-    {"t":"checkpoint","name":...}                    pin roots, then compare the two markings
+Two conclusions from the previous round need correction:
 
-Slot ids are `owner:index`, so two slots pointing at the same object remain distinct, a cleared
-slot overwrites the old target, and parallel edges are counted separately. `root` and
-`checkpoint` both exist in the same stream, which is what makes a root change visible without
-a rebuild.
+- The occupancy peak is what the wall is compared against, and it is 24.0 MiB by default and
+  32.0 MiB at the 50 us clock (+33 percent), while the process RSS moves 27.1 to 35.3 MiB.
+- The tighter clock does not shrink the step; it truncates the quota. About 94 percent of the
+  requested units stay undone in every round (9.79 M of 10.49 M over ten rounds), the backlog is
+  carried into the next allocation point, fewer rounds complete, and the peak grows. A smaller
+  deadline buys latency at the cost of memory, not less work per step.
 
-Marking rules compared at every checkpoint: object-level exact tracing over all roots and slots;
-group marking that reads only the root values and each group's *boundary slots* (the out-edges
-whose target is in another group); and, optionally, a per-checkpoint SCC computation used only as
-a reference, never as an online policy (its maintenance would have to be charged).
+## 4 Step 3: a real T2 program with a hand-written certificate
 
-### 3.2 The group certificate
+### 4.1 The workload
 
-For group `g` with entries `E` and reachable internal bytes `R`, and with `beta = bn/bd`:
+`src/t2_groups.extc` is the controlled program. Each epoch builds `G` ring groups of `N` nodes;
+construction writes the skeleton (`next` and `prev`, forming a ring), then the program rewrites
+`hot0` and `hot1` to members of the same group, then clears every entry so whole groups die at
+once. A ring defeats the acyclicity test, so the unit runs the sweep tier; with the bulk phase
+the same process also crosses the trigger line many times, which is how the program is confirmed
+to be T2 from the outside:
 
-* **C1** every root target inside `g` and every actual target of a cross-group in-edge is in `E`;
-* **C1b** every entry in `E` is actually reached by a root or a live cross-group in-edge
-  (C1 alone lets a stale entry inflate `R` and break the byte bound; this is the one condition that
-  the six mandatory shapes added to the design);
-* **C2** from `E`, following only intra-group edges, every source of a non-null cross-group out-edge is
-  reachable;
-* **C3** `bn * R >= bd * group_bytes`, i.e. `R >= beta * group_bytes`.
+    ./build/extc -w --no-line-map -o t2_groups.c src/t2_groups.extc
+    cc -std=c11 -O2 -fwrapv -pthread -DEXTC_RC_TRACE=1 -o t2_groups t2_groups.c
+    EXTC_RC_STATS=1 EXTC_RC_PAUSE=1 ./t2_groups 8 256 3 64 1 200
 
-If the certificate holds, the group is retained whole and marking only reads boundary slots and roots.
-If any condition fails, the replay falls back to exact tracing for that checkpoint. All three
-conditions are checked by the validator; the marking path itself reads only roots and boundary
-slots. The certificate is hand-written per shape, not inferred by a compiler.
+The traced prefix is three epochs, followed by 200 untraced bulk epochs. Each trace
+configuration reports 20 or 67 completed rounds (the larger groups cross the trigger more
+often), and the checksum line is checked by the driver.
 
-### 3.3 The six mandatory shapes (seed 20261206)
+### 4.2 The event stream
 
-`results/replay.csv`; reads are counted slot visits, bytes are payload bytes at the checkpoint.
-`root` = root-slot reads, `bnd` = boundary-slot reads, `ver` = certificate verification reads,
-`ex` = object-level reads, `mnt` = boundary-index maintenance events on the write path. Grouped
-marking reads `root + bnd` slots; on a rejection the replay also pays the exact trace.
+Events go to stdout, one record per line:
 
-| shape | checkpoints | live/retained | fallback | root+bnd | ver | ex | mnt | note |
+    A <id> <group> <bytes>      allocation; the id is (epoch*G+g)*cap+i, unique forever
+    W <id> <slot> <target>      reference write; slot 0=next 1=prev 2=hot0 3=hot1
+    R <root> <id|-1>            root update; roots 0..G-1 are the entries
+    C <tag>                     checkpoint: 1 build start, 2 build end, 3 mutation end,
+                                4 entries cleared, 5 mid-mutation (seven per group per epoch)
+
+Stable ids are assigned at construction, so an address reused by a later allocation never reuses
+an id. Groups are assigned by construction instance. The stream captures allocations, reference
+writes, and the root slot updates the program performs through its `roots` array.
+
+What it does not capture: stack locals that hold references during a loop (`at`, `target`,
+`prev`), any pin or temporary the runtime adds, implicit edges the emitter may add, and the
+difference between a dead object and a freed slot. It is therefore an application-semantic graph
+and not the collector graph. The gap is bounded in practice because the program holds no other
+references: every local it uses points at a node of the group being mutated or built, so the
+collector sees a superset of the recorded roots during the mutation window and the same set at
+the checkpoints. The conclusion below is stated in that scope.
+
+### 4.3 The certificate
+
+Statement, per group: the entry reaches every member at every instant; no slot points outside
+the group; slot 0 and slot 1 are never written after construction; slots 2 and 3 are written
+only with members of the same group. Therefore every internal rewrite preserves reachability
+from the entry, and the group can be treated as one node whose liveness equals the liveness of
+its entry.
+
+The verifier checks exactly those conditions on the stream, event by event. A skeleton write
+after construction, a cross-group target, or a root naming a non-entry member revokes the
+certificate and the replay falls back to exact for the rest of the trace. The two negative
+controls in `tools/real_trace.py` inject each violation and both are caught (the driver fails if
+they are not):
+
+    skeleton_write   skeleton write after construction: object 0 slot 0
+    member_root      root 9 targets a non-entry member 3
+
+### 4.4 Three replays of the same stream
+
+- exact: mark from the roots, read all four slots of every live object; after construction each
+  store costs the deletion and insertion barriers, counted as two slot reads.
+- certify once: after one build walk over each group (four reads per member), a checkpoint reads
+  only the root slots and counts each live group as one unit. Internal stores cost nothing.
+- verify per checkpoint: the certificate is re-established at every checkpoint by walking the
+  group again, which models a trace where the certificate cannot be assumed to survive between
+  checkpoints.
+
+### 4.5 Results
+
+Two group sizes and two mutation densities; 177 checkpoints each; three group builds (one per
+epoch) covering 24 group certificates. Reads, all model counts:
+
+| config | events | T2 rounds | exact | ideal cert | certify once | verify each | saving once | saving each |
 |---|---|---|---|---|---|---|---|---|
-| skeleton_mut | 7 | 30,000/30,000 | 0 | 1+1 | 250 | 249 | 1 | 100 small groups + 50 larger groups, 240 intra-group churns |
-| dead_inside beta=1 | 1 | 900/900 | 1 | 1+0 | 9 | 8 | 0 | 10% dead bytes, tight bound rejected |
-| dead_inside beta=0.9 | 1 | 900/1,000 | 0 | 1+0 | 9 | 8 | 0 | passes only with the looser bound |
-| unreachable_exit | 1 | 900/900 | 2 | 1+1 | 109 | 8 | 1 | dead source of a group exit; both betas rejected |
-| second_entry_dead | 1 | 1,000/1,000 | 0 | 2+0 | 11 | 9 | 0 | second root only reaches a corner; no saving |
-| root_holds_member | 1 | 1,000/1,000 | 2 | 2+0 | 2 | 9 | 0 | root points inside the group but not at an entry; rejected by C1 |
-| parallel_slots | 3 | 700/700 | 0 | 1+2 -> 1+1 | 8/7 | 7 | 2/3/5 | two slots to one target; one cleared, then swapped |
+| n256 d64 | 21,733 | 20 | 1,432,944 | 2,784 | 27,360 | 1,451,376 | 98.1 pct | -1.3 pct |
+| n256 d256 | 30,949 | 20 | 1,451,376 | 2,784 | 27,360 | 1,451,376 | 98.1 pct | 0.0 pct |
+| n768 d64 | 58,597 | 67 | 4,283,760 | 2,784 | 76,512 | 4,351,344 | 98.2 pct | -1.6 pct |
+| n768 d256 | 67,813 | 67 | 4,302,192 | 2,784 | 76,512 | 4,351,344 | 98.2 pct | -1.1 pct |
 
-Reading the table: in `skeleton_mut` marking drops from 249 object reads to two slot reads (one root,
-one boundary), and the 240 intra-group writes append no boundary event at all; the single
-maintenance event is the initial exit edge. The certificate verification, however, costs 250 reads
-at every checkpoint, i.e. exactly the object-level cost. The saving only materializes if verification
-is incremental or amortized; a whole-group re-check per checkpoint cancels it. The same effect
-appears in `unreachable_exit`, where verifying the large group costs 109 reads and then falls back,
-so the checkpoint pays both the certificate and the exact trace. `parallel_slots` shows the boundary
-index doing real work: each boundary write appends one event, and clearing one of two parallel slots
-shrinks the boundary read count from 2 to 1 without losing the target.
+The ideal column is what a certificate that is simply trusted costs: root slots plus one unit
+per live group, no build and no verification. The measured column adds the build (24,576 reads
+for 2,048 objects, 73,728 for 6,144, that is exactly one full object-level mark) and the root
+reads at all 177 checkpoints.
 
-Shapes with no improvement, or with a regression: `dead_inside` at beta=1 rejects and falls back
-(the 10% dead bytes are inside the group, so C3 fails by construction); `unreachable_exit` rejects at
-both betas because a dead object still owns an exit slot, which is exactly the fallback the design
-promises; `second_entry_dead` passes but has no net saving (the second entry only widens the reachable
-set, and verification costs more than the marking it saves); `root_holds_member` rejects, which is the C1 condition doing its job.
+Where the rest of the work is, for n768 d64: internal stores 3,072, which exact would charge
+6,144 barrier reads; exact reads 4,283,760 total; certificate once 76,512. Per group lifetime
+the build is amortised over 59 checkpoints, so it costs about 139 reads per checkpoint against a
+certificate cost of 16 and an exact mark of 24,584.
 
-No checkpoint in these shapes has zero live bytes, so the retained-without-live case does not arise
-in the replay. It is covered exhaustively in the hidden-slot experiment, including the all-dead
-states.
+The per-checkpoint variant never wins here: re-walking a group costs the same as marking it,
+and the only gain would be the barrier reads it avoids, which do not cover the repeated walk.
+Certificates pay only when they are built once and then trusted for a while.
 
-### 3.4 Hidden-reference-slot bound
+### 4.6 When a group dies
 
-`tools/hidden_slots.py` models a core of `L0 = k*s` bytes covered by `k` slots, each slot
-controlling `s` bytes, with an allowance `delta = (alpha-1)*L0 + B` bytes of garbage at one
-checkpoint. The policy caches `m = min(k, floor(delta/s))` payloads without reading them and reads the
-other `k-m`; it then checks every one of the `2^k` states for k = 0..14 (`results/hidden_slots.csv`,
-60 rows, 0 failures): all live payloads are retained, garbage never exceeds `delta`, and the observation
-count equals `k - min(k, floor(delta/s))`.
+At the last mutation checkpoint each configuration has 2,048 or 6,144 live objects in 8 groups.
+Clearing the entries makes all of them garbage at once. Object-level tracing then frees 2,048 or
+6,144 objects; the certified view frees 9 units (8 groups plus the entry removal) and needs one
+sweep pass over the groups, not per-object visits.
 
-| alpha | B | s | delta range | m range | observations range |
-|---|---|---|---|---|---|
-| 1.10 | 0 | 64 | 0 .. 89.6 | 0 .. 1 | 0 .. 13 |
-| 1.25 | 0 | 64 | 0 .. 224.0 | 0 .. 3 | 0 .. 11 |
-| 1.10 | 1024 | 64 | 1024 .. 1113.6 | 0 .. 14 | 0 .. 0 |
-| 1.50 | 0 | 32 | 0 .. 224.0 | 0 .. 7 | 0 .. 7 |
+### 4.7 What this does and does not prove
 
-The third row is a warning, not a success: an absolute allowance `B` dominates a small core, so the
-policy retains every payload and reads nothing. The byte bound still holds, but the retention bound
-`beta` becomes vacuous for small cores. A per-core allowance should replace the absolute `B`.
+It proves the certificate is sound on this trace, that it is cheap when amortised, and that the
+two violations are caught. It does not prove that a compiler can infer the certificate, and it
+does not measure the cost the runtime would pay to classify every store so the boundary index
+could be maintained: the replay charges zero for internal stores because the program semantics
+already guarantee they stay internal.
 
-The counter model - one slot read per observation - is used only for this small experiment and is
-not converted into runtime units anywhere.
+## 5 Verdict: is compiler-side certificate inference worth it
 
-## 4 Step 3: comparison, limits, and what would be worth implementing
+The economics on this shape are excellent and the reason is structural: 8 large groups, one
+frozen skeleton, 177 checkpoints, no boundary crossings. The break-even is the build cost,
+roughly one object-level mark per group, so a certificate pays as soon as it is reused for more
+than one or two full marks. That is not the common case in the repository: the census has 277
+T2 programs out of 1,010 single-file programs, almost all of them tests over micro-shapes, and
+the only application-shaped program measured (gomoku, 4,460 lines) is T0 and never runs a
+collector at all.
 
-### 4.1 Marking work, exact versus grouped
+For a compiler to turn this into a pass it would need four pieces that do not exist: a
+skeleton-frozen analysis (which fields of a group may be written after construction), automatic
+group formation (which objects live and die together and cannot escape), a maintained boundary
+index with a per-store classification cost, and a revocation story for the first store that
+breaks the frozen set. The last one is the hard one: today the replay can revoke the whole
+certificate on the first violation and fall back to exact, which is only acceptable because the
+trace is offline.
 
-| shape | exact/checkpoint | grouped marking (root+bnd) | verification | total | fallback |
-|---|---|---|---|---|---|
-| skeleton_mut | 249 | 2 | 250 | 252 (38 if verification is amortized over 7 checkpoints) | 0 |
-| dead_inside beta=0.9 | 8 | 1 | 9 | 10 | 0 |
-| parallel_slots (two slots) | 7 | 3 | 8 | 11 | 0 |
-| parallel_slots (one cleared) | 7 | 2 | 7 | 9 | 0 |
-| unreachable_exit | 8 | 2 | 109 | 8 + 109, then exact | 2 |
-| second_entry_dead | 9 | 2 | 11 | 13 | 0 |
-| root_holds_member | 9 | 2 | 2 | 9 + 2, then exact | 2 |
+Evidence would justify a prototype only if a real T2 program with many-object groups were found
+first. Nothing in the corpus is such a program, so the recommendation is to keep this as a
+measurement and not start the analysis pass.
 
-Grouped marking only wins if the certificate is not re-derived per checkpoint. Read per checkpoint,
-the grouping as designed has no net win; amortized over the seven `skeleton_mut` checkpoints it does
-(2 + 36 = 38 reads versus 249), which is the incremental-certificate argument in section 4.4.
+## 6 Limits
 
-### 4.2 What the costs are made of
+- Counts are model reads, not runtime work or time; only the `baseline` arms report wall clock
+  and RSS, and only for the six micro shapes.
+- The certificate is hand-written and its soundness is checked by an event validator, not by Lean
+  and not by the compiler.
+- The graph is application-semantic (section 4.2); stack locals, pins and temporaries are not in
+  it.
+- The T2 program is written for this experiment and its regularity is what makes the certificate
+  easy; a real application would probably break the frozen skeleton within a few statements.
+- One machine, one compiler, one target. The 50 us arm is timing sensitive: the number of
+  completed rounds moves with machine load, which is why three repeats are reported.
 
-* **Certificate verification** is the dominant cost. A whole-group check touches the group's edges
-  and entry list, which is the same order as tracing the group. It must be incremental (dirty
-  groups only) or paid at group construction, not per round.
-* **Boundary maintenance** is cheap when it is rare: 240 intra-group writes in `skeleton_mut` append
-  no boundary event (the single event is the initial exit edge), while `parallel_slots` appends one
-  per boundary write (2, 3, then 5 events). The design should make the write path append-only and
-  let the collector drain the log.
-* **Fallback** throws away the group's benefit for the whole checkpoint. Shapes with a single dead
-  byte inside a group, or a dead object owning an exit slot, fall back by construction; the beta=0.9
-  arm buys retention with the right to keep up to 10% garbage, which is the intended trade.
-* **The runtime quota does not bound a round**: one step is bounded (8192 words, 1024 pops), but
-  every allocation while marking opens a new quota loop, and the deadline is installed only for
-  charges of at least 4096 units. A tighter deadline therefore reduced the number of completed
-  rounds without reducing the work in a round, and it raised peak memory (bigobj 27 -> 35 MB).
+## 7 Files
 
-### 4.3 Why there is no real T2 trace
-
-The runtime exports aggregates, not events. It has no object identity, no edge or slot writes, no
-root set, and no group id; all four are needed for a replay input, and none exists in the emitted
-code. A real trace would require instrumenting the generated store sites (each `*p = v` where the
-target is a managed reference) and a pass that assigns objects to groups, which is the compiler
-change this experiment is trying to evaluate. The replay therefore runs on synthetic event streams
-only, and the synthetic streams are not labelled as extC workloads. The real side of this report is
-the baseline in section 2; the replay side is a model checked against an oracle.
-
-### 4.4 Verdict
-
-What cost the gain, in order: whole-group certificate verification, then fallback on any dead byte
-inside a group, then the coarse deadline granularity that makes "bounded work per step" a property
-of the advance call rather than of the round.
-
-The shape worth taking into the compiler is a **stable partition with rare cross-group edges**: a
-long-lived container of many small cyclic records (for example a doubly linked LRU cache, whose
-next/prev pointers are exactly intra-group edges) where the group is built once and the boundary
-slots change rarely. For that shape the marking saving is real (249 -> 2 slot reads in `skeleton_mut`) and the
-boundary log stays empty; the missing piece is an incremental certificate - a dirty-group bitmap
-plus a boundary-slot log in the object header or the group descriptor - so that verification costs
-proportional to the changes, not to the group.
-
-No such shape exists in the repository today: the application benchmarks are T0, the acyclic test is
-T2-capable but never collects, and the only application with real allocation pressure (the gomoku
-engine) is T0. The next experiment should add one real program with per-node cycles and long-lived
-groups before claiming any end-to-end benefit.
-
-## 5 Files
-
-| path | purpose |
+| path | role |
 |---|---|
-| src/t2_pressure.extc | shape that arms the quota clock |
-| tools/scenarios.py | existing-program probe (T0 / T2-no-round / applicable) |
-| tools/baseline.py | per-round and process-level T2 baseline, both deadline arms |
-| tools/replay.py | snapshot/event replay, certificate validator, six shapes |
-| tools/hidden_slots.py | exhaustive hidden-slot retention bound |
-| results/rounds.csv, summary.csv | default 800 us arm |
-| results/rounds-dl50.csv, summary-dl50.csv | 50 us control arm |
-| results/replay.csv | per-checkpoint replay readings |
-| results/hidden_slots.csv | 60 exhaustive rows |
-| results/scenarios.csv | existing-program probe |
-| run.sh | runs every tool in order |
+| `run.sh` | runs everything, fails on the first failed check |
+| `src/t2_pressure.extc` | shape that drives an 8 MiB allocation while marking is in flight |
+| `src/t2_groups.extc` | the T2 ring-group program that exports the event stream |
+| `tools/scenarios.py` | which existing programs run T2 |
+| `tools/baseline.py` | six shapes, both quota clocks, per-round and summary CSVs |
+| `tools/rerun_bigobj.py` | three repeats of pd_bigobj under both clocks, counters and timings split |
+| `tools/replay.py` | replay validator, eight shapes, the counterexample self-test |
+| `tools/real_trace.py` | builds the T2 program, replays its stream three ways, negative controls |
+| `tools/hidden_slots.py` | hidden reference slot bound |
+| `results/*.csv` | raw record, written by the scripts |

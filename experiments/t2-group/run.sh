@@ -31,12 +31,24 @@ echo "== T2 baseline, 50 us deadline control arm"
 python3 "$here/tools/baseline.py" --deadline-us 50
 
 echo
-echo "== snapshot/event replay (six shapes, certificate validator)"
+echo "== replay validator: the two counterexamples the fix must catch"
+python3 "$here/tools/replay.py" --selftest-bug
+
+echo
+echo "== snapshot/event replay (eight shapes, certificate validator)"
 python3 "$here/tools/replay.py"
 
 echo
 echo "== hidden reference slots (exhaustive, k = 0..14)"
 python3 "$here/tools/hidden_slots.py"
+
+echo
+echo "== pd_bigobj under both quota clocks, three repeats per arm"
+python3 "$here/tools/rerun_bigobj.py" --shape pd_bigobj --reps 3
+
+echo
+echo "== a real T2 program: hand-written group certificate over its event stream"
+python3 "$here/tools/real_trace.py"
 
 echo
 echo "== results"
