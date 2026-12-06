@@ -1,0 +1,12 @@
+program,note,rc_refs,collects,verdict,detail
+bench/app/log.extc,app benchmark: structured log line builder,0,-1,not applicable,T0: no reclamation runtime in the emitted C
+bench/app/route.extc,app benchmark: request router,0,-1,not applicable,T0: no reclamation runtime in the emitted C
+bench/app/session.extc,app benchmark: session store,0,-1,not applicable,T0: no reclamation runtime in the emitted C
+bench/containers/m2_churn.extc,container benchmark: map churn,0,-1,not applicable,T0: no reclamation runtime in the emitted C
+bench/containers/h3_churn.extc,container benchmark: hash churn,0,-1,not applicable,T0: no reclamation runtime in the emitted C
+examples/fenwick.extc,example: Fenwick tree over a heap array,0,-1,not applicable,T0: no reclamation runtime in the emitted C
+examples/gomoku-board.extc,example: gomoku board evaluation,0,-1,not applicable,T0: no reclamation runtime in the emitted C
+examples/newSlice.extc,example: heap slice growth,0,-1,not applicable,T0: no reclamation runtime in the emitted C
+tests/reclaim-acyclic/acyclic_heapref.extc,test: acyclic heap references,1811,0,not applicable,"T2 runtime emitted, no round completed (no pressure)"
+tests/lambda/rc_closures.extc,test: closures over counted environments,1786,0,not applicable,"T2 runtime emitted, no round completed (no pressure)"
+tests/gc-p0/src/leak_copy_rc_churn.extc,test: counted churn (positive control),1790,1,applicable,T2 with completed rounds

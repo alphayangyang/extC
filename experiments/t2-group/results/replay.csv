@@ -1,0 +1,29 @@
+beta,boundary_entries,boundary_reads,checkpoint,exact_reads,fallback,groups_marked,live_bytes,live_objects,maintenance_events,no_live_retained,rejected,retained_bytes,retained_objects,root_reads,shape,verify_reads
+1/1,1,1,build,249,0,2,30000,150,1,0,,30000,150,1,skeleton_mut,250
+9/10,1,1,build,249,0,2,30000,150,1,0,,30000,150,1,skeleton_mut,250
+1/1,1,1,churn0,249,0,2,30000,150,1,0,,30000,150,1,skeleton_mut,250
+9/10,1,1,churn0,249,0,2,30000,150,1,0,,30000,150,1,skeleton_mut,250
+1/1,1,1,churn1,249,0,2,30000,150,1,0,,30000,150,1,skeleton_mut,250
+9/10,1,1,churn1,249,0,2,30000,150,1,0,,30000,150,1,skeleton_mut,250
+1/1,1,1,churn2,249,0,2,30000,150,1,0,,30000,150,1,skeleton_mut,250
+9/10,1,1,churn2,249,0,2,30000,150,1,0,,30000,150,1,skeleton_mut,250
+1/1,1,1,churn3,249,0,2,30000,150,1,0,,30000,150,1,skeleton_mut,250
+9/10,1,1,churn3,249,0,2,30000,150,1,0,,30000,150,1,skeleton_mut,250
+1/1,1,1,churn4,249,0,2,30000,150,1,0,,30000,150,1,skeleton_mut,250
+9/10,1,1,churn4,249,0,2,30000,150,1,0,,30000,150,1,skeleton_mut,250
+1/1,1,1,churn5,249,0,2,30000,150,1,0,,30000,150,1,skeleton_mut,250
+9/10,1,1,churn5,249,0,2,30000,150,1,0,,30000,150,1,skeleton_mut,250
+1/1,0,0,tight,8,1,1,900,9,0,0,g0: reachable bytes 900 < 1/1 of group bytes 1000,900,9,1,dead_inside,9
+9/10,0,0,tight,8,0,1,900,9,0,0,,1000,10,1,dead_inside,9
+1/1,1,1,dead-exit,8,1,2,900,9,1,0,g0: exit source 9 (slot 9:1) is unreachable from entries,900,9,1,unreachable_exit,109
+9/10,1,1,dead-exit,8,1,2,900,9,1,0,g0: exit source 9 (slot 9:1) is unreachable from entries,900,9,1,unreachable_exit,109
+1/1,0,0,corner,9,0,1,1000,10,0,0,,1000,10,2,second_entry_dead,11
+9/10,0,0,corner,9,0,1,1000,10,0,0,,1000,10,2,second_entry_dead,11
+1/1,0,0,bad-entry,9,1,1,1000,10,0,0,g0: root target 5 is not an entry,1000,10,2,root_holds_member,2
+9/10,0,0,bad-entry,9,1,1,1000,10,0,0,g0: root target 5 is not an entry,1000,10,2,root_holds_member,2
+1/1,2,2,two-slots,7,0,2,700,7,2,0,,700,7,1,parallel_slots,8
+9/10,2,2,two-slots,7,0,2,700,7,2,0,,700,7,1,parallel_slots,8
+1/1,1,1,one-cleared,7,0,2,700,7,3,0,,700,7,1,parallel_slots,7
+9/10,1,1,one-cleared,7,0,2,700,7,3,0,,700,7,1,parallel_slots,7
+1/1,1,1,swapped,7,0,2,700,7,5,0,,700,7,1,parallel_slots,7
+9/10,1,1,swapped,7,0,2,700,7,5,0,,700,7,1,parallel_slots,7
