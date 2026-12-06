@@ -150,6 +150,15 @@ def main():
                     "steps", "rel_slabs", "live_mb", "drained", "forced", "bytes", "n_rounds"]:
             if key in r and key not in summary:
                 summary[key] = r[key]
+        # Totals over the completed rounds.  The [work] line in summary.csv is the last
+        # round's snapshot, so the sums carry a t_ prefix to keep the two apart.
+        for key in ("since", "work", "pops", "words", "seg", "q_req", "q_used",
+                    "q_dl", "allocs", "freed", "bulk", "elide"):
+            summary["t_" + key] = sum(int(rr.get(key, 0)) for rr in rounds)
+        if rounds:
+            summary["since_per_round"] = summary["t_since"] // len(rounds)
+            if summary["t_allocs"]:
+                summary["work_per_alloc"] = round(summary["t_work"] / summary["t_allocs"], 2)
         for rr in rounds:
             rec = {"shape": name, "argv": " ".join(argv)}
             rec.update(rr)

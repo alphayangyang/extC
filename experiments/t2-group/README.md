@@ -136,9 +136,11 @@ decimal bytes):
 | rel_overwrite | 7 | 42 | 7 | 0.17 | 1,048,594 | 0 | 0 | 0 | 458,752 | 458,528 | 14 | 7,340,240 |
 | t2_pressure | 10 | 560,686 | 41,290,759 | 73.64 | 47,804,857 | 1,605,623 | 41,290,705 | 1 | 16,777,232 | 16,440,017 | 538 | 479,649,536 |
 
-Process level (`results/summary.csv`): wall clock and RSS are g4 0.112 s / 5,688 kB, pc 0.003 s / 4,012 kB, pointer_dense 0.244 s / 111,576 kB, bigobj 0.024 s / 27,088 kB, rel 0.003 s / 4,008 kB, pressure 0.263 s / 183,324 kB.113 s / 5,688 kB,
-pc 0.003 s / 3,820 kB, pointer_dense 0.238 s / 111,636 kB, bigobj 0.027 s / 27,084 kB,
-rel 0.003 s / 4,008 kB, pressure 0.265 s / 183,332 kB.
+Process level (`results/summary.csv`, default arm, one representative run): wall clock and RSS are
+g4 0.117 s / 5,688 kB, pc 0.003 s / 3,820 kB, pointer_dense 0.248 s / 111,584 kB,
+bigobj 0.027 s / 27,024 kB, rel 0.004 s / 4,004 kB, pressure 0.265 s / 183,332 kB. The same table carries the totals above in
+`t_*` columns (`t_work`, `t_since`, `t_q_req`, `t_q_used`, `t_q_dl`, ...), because the per-round
+`work` column of the summary is only the last round's snapshot.
 
 The `since/round` column is the byte budget the round actually admitted, not the trigger line:
 it is what the mutator allocated between two round starts. `peak managed` is the maximum of
