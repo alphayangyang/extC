@@ -1,0 +1,345 @@
+/* experiments/t2-group/src/t2_groups_slab.extc --- 第五轮 A/B/C 原型 workload。
+ *
+ * 与 t2_groups_proto.extc 同形（G 个槽位各持一个环组，每个阶段替换 batch 个），区别是成员
+ * 是 248 字节的大对象：容器里 2048 个成员正好装进一块 512 KiB 的 slab，因此“专用 slab”与
+ * “连续槽段”在这个形状下是同一个东西，B/C 的布局代价可以直接测。
+ *
+ * 三档 A/B/C 用同一份生成 C，只靠编译器开关 --rc-group=0/3/4 切换：A 对象级基线，B 独立
+ * 容器但仍逐对象标记，C 容器加每组每轮一个轮次号。事件流写 stderr，与运行期的 [t2rs]/
+ * [grp3]/[t2round] 同一流、无缓冲、按行序对齐，交叉核对由 tools/proto2.py 做。
+ *
+ * 场景（argv[9]）：
+ *   0 分阶段替换（计时与复用账的默认形状）
+ *   1 组只建一半就挂根、用 churn 触发一轮 T2，然后建完并封证
+ *   2 根直接指向环中段成员
+ *   3 组只建一次、跨多轮存活（每阶段只改写热点槽）
+ *   4 所有组失去最后入口，检查槽与容器能否复用
+ *   5 封证后清空入口的 next/prev（破坏固定骨架的负例）
+ *   6 封证后把组外对象写进成员热点槽（破坏证书的负例）
+ *   7 封证后把热点槽改写成组内成员（合法正例）
+ */
+use std::io
+
+extern!("extc-runtime") fn extc_rc_trGidSet(g: i64) -> i64
+extern!("extc-runtime") fn extc_rc_groupOpen(gid: i64) -> void
+extern!("extc-runtime") fn extc_rc_groupPause() -> void
+extern!("extc-runtime") fn extc_rc_groupResume(gid: i64) -> void
+extern!("extc-runtime") fn extc_rc_groupSeal(gid: i64, count: i64) -> i64
+extern!("extc-runtime") fn extc_rc_groupLive(gid: i64) -> i64
+extern!("extc-runtime") fn extc_rc_groupReused(gid: i64) -> i64
+extern!("extc-runtime") fn extc_rc_groupMarked(gid: i64) -> i64
+
+/* 248 字节：四个引用字段 + 两个 i64 + 25 个 i64 的填充。2048 个成员 = 507,904 字节，
+ * 一块 slab 的容量是 512 KiB，所以一个组恰好占一块（这也是本轮“专用 slab”的分配粒度）。 */
+struct bignode {
+    next: ?mut ref bignode
+    prev: ?mut ref bignode
+    hot0: ?mut ref bignode
+    hot1: ?mut ref bignode
+    id: i64
+    gid: i64
+    pad: [25]i64
+}
+
+fn parseN(args: slice<slice<u8>>, idx: i64, dflt: i64) -> i64 {
+    if args.len <= idx { return dflt }
+    var s: slice<u8> = args[idx]
+    var v: i64 = 0
+    var i: i64 = 0
+    var seen: bool = false
+    while i < s.len {
+        var ch: u8 = s[i]
+        if ch < u8(48) { break }
+        if ch > u8(57) { break }
+        v = v * 10 + i64(ch) - 48
+        seen = true
+        i = i + 1
+    }
+    if seen { return v }
+    return dflt
+}
+
+fn emitG(gid: i64, phase: i64) { io::cerr << "G " << gid << " " << phase << "\n" }
+fn emitA(id: i64, gid: i64) { io::cerr << "A " << id << " " << gid << "\n" }
+fn emitW(id: i64, slot: i64, target: i64) { io::cerr << "W " << id << " " << slot << " " << target << "\n" }
+fn emitR(root: i64, id: i64) { io::cerr << "R " << root << " " << id << "\n" }
+fn emitX(gid: i64, phase: i64) { io::cerr << "X " << gid << " " << phase << "\n" }
+fn emitS(gid: i64) { io::cerr << "S " << gid << "\n" }
+fn emitC(phase: i64) { io::cerr << "C " << phase << "\n" }
+fn emitGS(gid: i64, live: i64, reused: i64) { io::cerr << "GS " << gid << " live=" << live << " reused=" << reused << "\n" }
+
+fn ringAt(e: mut ref bignode, steps: i64) -> mut ref bignode {
+    var p: mut ref bignode = e
+    var k: i64 = 0
+    while k < steps {
+        var q: ?mut ref bignode = (*p).next
+        if q == null { return p }
+        p = q
+        k = k + 1
+    }
+    return p
+}
+
+fn makeNode(id: i64, gid: i64) -> mut ref bignode {
+    var p = new bignode
+    (*p).id = id
+    (*p).gid = gid
+    (*p).next = null
+    (*p).prev = null
+    (*p).hot0 = null
+    (*p).hot1 = null
+    return p
+}
+
+/* 对象级可达数：从每个活根沿 next 走一圈（环是闭合的），独立于运行期的组判定。 */
+fn reachCount(roots: [16]?mut ref bignode, alive: [16]bool, G: i64, N: i64) -> i64 {
+    var total: i64 = 0
+    var g: i64 = 0
+    while g < G {
+        if alive[g] {
+            var e: ?mut ref bignode = roots[g]
+            if e != null {
+                var p: mut ref bignode = e
+                var k: i64 = 0
+                while k < N {
+                    var q: ?mut ref bignode = (*p).next
+                    if q == null { break }
+                    p = q
+                    k = k + 1
+                }
+                total = total + k
+                if k < N {
+                    io::cerr << "SHORT " << g << " " << k << "\n"
+                }
+            }
+        }
+        g = g + 1
+    }
+    return total
+}
+
+fn main(args: slice<slice<u8>>) -> i32 {
+    var G: i64 = parseN(args, 1, 8)
+    var N: i64 = parseN(args, 2, 2048)
+    var phases: i64 = parseN(args, 3, 10)
+    var batch: i64 = parseN(args, 4, 1)
+    var mutate: i64 = parseN(args, 5, 4)
+    var trace: i64 = parseN(args, 6, 1)
+    var churn: i64 = parseN(args, 7, 60000)
+    var scene: i64 = parseN(args, 8, 0)
+    if N < 4 { N = 4 }
+    if scene >= 5 { phases = 1 }
+    if G > 16 { G = 16 }
+    var tr: bool = trace == 1
+    var roots: [16]?mut ref bignode
+    var keep: ?mut ref bignode = null
+    var alive: [16]bool
+    var gidOf: [16]i64
+    var sealFail: i64 = 0
+    var sum: i64 = 0
+    var built: i64 = 0
+    var g: i64 = 0
+    while g < G {
+        roots[g] = null
+        alive[g] = false
+        gidOf[g] = 0
+        g = g + 1
+    }
+    var ph: i64 = 0
+    while ph < phases {
+        var start: i64 = (ph * batch) % G
+        var b: i64 = batch
+        if scene == 3 { b = 0 }
+        if ph == 0 && scene != 0 && scene != 4 { b = G }
+        var j: i64 = 0
+        while j < b && j < G {
+            var slot: i64 = (start + j) % G
+            if alive[slot] {
+                if tr { emitX(gidOf[slot], ph) }
+                if tr { emitR(slot, -1) }
+                roots[slot] = null
+                alive[slot] = false
+            }
+            var gid: i64 = ph * G + slot + 1
+            if tr { emitG(gid, ph) }
+            var base: i64 = gid * N
+            var old: i64 = extc_rc_trGidSet(gid)
+            extc_rc_groupOpen(gid)
+            if tr { emitA(base, gid) }
+            var head = makeNode(base, gid)
+            old = extc_rc_trGidSet(0)
+            var prev: mut ref bignode = head
+            var i: i64 = 1
+            var half: i64 = N
+            if scene == 1 && ph == 0 { half = N / 2 }
+            if half < 2 { half = 2 }
+            while i < half {
+                old = extc_rc_trGidSet(gid)
+                if tr { emitA(base + i, gid) }
+                var p = makeNode(base + i, gid)
+                old = extc_rc_trGidSet(0)
+                if tr { emitW((*prev).id, 0, base + i) }
+                (*prev).next = p
+                if tr { emitW((*p).id, 1, (*prev).id) }
+                (*p).prev = prev
+                prev = p
+                i = i + 1
+            }
+            if scene == 1 && ph == 0 {
+                if tr { emitR(slot, base) }
+                roots[slot] = head
+                extc_rc_groupPause()
+                var qh: i64 = 0
+                while qh < churn {
+                    var xh = makeNode(-1, 0)
+                    keep = xh
+                    qh = qh + 1
+                }
+                extc_rc_groupResume(gid)
+            }
+            while i < N {
+                old = extc_rc_trGidSet(gid)
+                if tr { emitA(base + i, gid) }
+                var p = makeNode(base + i, gid)
+                old = extc_rc_trGidSet(0)
+                if tr { emitW((*prev).id, 0, base + i) }
+                (*prev).next = p
+                if tr { emitW((*p).id, 1, (*prev).id) }
+                (*p).prev = prev
+                prev = p
+                i = i + 1
+            }
+            if tr { emitW((*prev).id, 0, base) }
+            (*prev).next = head
+            if tr { emitW(base, 1, (*prev).id) }
+            (*head).prev = prev
+            if tr { emitR(slot, base) }
+            roots[slot] = head
+            if scene == 2 { roots[slot] = ringAt(head, N / 2) }
+            alive[slot] = true
+            gidOf[slot] = gid
+            var ok: i64 = extc_rc_groupSeal(gid, N)
+            if ok != 1 {
+                sealFail = sealFail + 1
+                io::cerr << "SEALFAIL " << gid << "\n"
+            }
+            if tr { emitS(gid) }
+            built = built + N
+            j = j + 1
+        }
+        /* 活着各组改写热点槽（组内引用，封证后合法）。 */
+        g = 0
+        while g < G {
+            if alive[g] {
+                var e: ?mut ref bignode = roots[g]
+                if e != null {
+                    var at: mut ref bignode = ringAt(e, (ph * 7 + g * 3) % N)
+                    var k: i64 = 0
+                    if mutate < 1 { mutate = 1 }
+                    while k < mutate {
+                        var target: mut ref bignode = ringAt(at, (k * 13 + 5) % N)
+                        if tr { emitW((*at).id, 2, (*target).id) }
+                        (*at).hot0 = target
+                        if tr { emitW((*at).id, 3, (*target).id) }
+                        (*at).hot1 = target
+                        at = ringAt(at, 1)
+                        k = k + 1
+                    }
+                    sum = sum + (*at).id % 97
+                }
+            }
+            g = g + 1
+        }
+        /* 场景 5/6/7 只在第 0 阶段、第一组封证之后动作。 */
+        if ph == 0 && scene >= 5 {
+            var b0: ?mut ref bignode = roots[0]
+            if b0 != null {
+                var h0: mut ref bignode = b0
+                if scene == 5 {
+                    if tr { io::cerr << "W " << (*h0).id << " 0 -1\n" }
+                    (*h0).next = null
+                    if tr { io::cerr << "W " << (*h0).id << " 1 -1\n" }
+                    (*h0).prev = null
+                }
+                if scene == 6 {
+                    var junk = makeNode(-2, 0)
+                    keep = junk
+                    var at2: mut ref bignode = ringAt(h0, 1)
+                    var kk2: ?mut ref bignode = keep
+                    if tr { io::cerr << "W " << (*at2).id << " 2 999999\n" }
+                    (*at2).hot0 = kk2
+                }
+                if scene == 7 {
+                    var at3: mut ref bignode = ringAt(h0, 1)
+                    var t7: mut ref bignode = ringAt(at3, 5)
+                    if tr { io::cerr << "W " << (*at3).id << " 2 " << (*t7).id << "\n" }
+                    (*at3).hot0 = t7
+                }
+            }
+        }
+        if tr { emitC(ph) }
+        var q: i64 = 0
+        while q < churn {
+            var x = makeNode(-1, 0)
+            keep = x
+            q = q + 1
+        }
+        ph = ph + 1
+    }
+    if scene == 4 {
+        g = 0
+        while g < G {
+            if alive[g] {
+                if tr { emitX(gidOf[g], phases) }
+                if tr { emitR(g, -1) }
+                roots[g] = null
+                alive[g] = false
+            }
+            g = g + 1
+        }
+        var qd: i64 = 0
+        while qd < churn {
+            var xd = makeNode(-1, 0)
+            keep = xd
+            qd = qd + 1
+        }
+        g = 0
+        while g < G {
+            if gidOf[g] > 0 {
+                var lv0: i64 = extc_rc_groupLive(gidOf[g])
+                var ru0: i64 = extc_rc_groupReused(gidOf[g])
+                emitGS(gidOf[g], lv0, ru0)
+            }
+            g = g + 1
+        }
+        var q3: i64 = 0
+        while q3 < churn {
+            var x3 = makeNode(-1, 0)
+            keep = x3
+            q3 = q3 + 1
+        }
+        g = 0
+        while g < G {
+            if gidOf[g] > 0 {
+                var lv1: i64 = extc_rc_groupLive(gidOf[g])
+                var ru1: i64 = extc_rc_groupReused(gidOf[g])
+                emitGS(gidOf[g], lv1, ru1)
+            }
+            g = g + 1
+        }
+    }
+    var reach: i64 = reachCount(roots, alive, G, N)
+    g = 0
+    while g < G {
+        if gidOf[g] > 0 {
+            var lv: i64 = extc_rc_groupLive(gidOf[g])
+            var ru: i64 = extc_rc_groupReused(gidOf[g])
+            var mk: i64 = extc_rc_groupMarked(gidOf[g])
+            io::cerr << "GR " << gidOf[g] << " live=" << lv << " reused=" << ru << " marked=" << mk << "\n"
+        }
+        g = g + 1
+    }
+    io::cerr << "EXP reach=" << reach << "\n"
+    io::cerr << "PG scene=" << scene << " groups=" << G << " nodes=" << N << " phases=" << phases << " batch=" << batch << " built=" << built << " sealfail=" << sealFail << " sum=" << sum << "\n"
+    return 0
+}

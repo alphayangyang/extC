@@ -1792,7 +1792,8 @@ static void usage(const char *argv0) {
         "  --dump-tokens    lex only; print the token table\n"
         "  --dump-effects   print each function's effect summary (Addr/Cont, arena rule)\n"
         "  -fallow-c        allow `inline_c { }` outside the standard library (for fixtures)\n"
-        "  --rc-group=N     emit the group-certificate prototype (N=0 baseline, 1 metadata, 2 skipping)\n"
+        "  --rc-group=N     emit the group-certificate prototype (N=0 baseline, 1 metadata,\n"
+        "                   2 skipping, 3 container, 4 container plus a per-group round number)\n"
         "  --dump-c-bodies  print every C body and file-level C block, for the inline C gate\n"
         "  --no-line-map    do not emit `#line` directives (default: emit them)\n"
         "  --no-fuse        keep adjacent element loops separate\n"
@@ -2367,8 +2368,8 @@ int main(int argc, char **argv) {
             checkOnly = true;
         } else if (strncmp(argv[i], "--rc-group=", 11) == 0) {
             const char *v = argv[i] + 11;
-            if (!(v[0] >= '0' && v[0] <= '2' && v[1] == '\0')) {
-                fprintf(stderr, "extc: `--rc-group` takes 0, 1 or 2\n");
+            if (!(v[0] >= '0' && v[0] <= '4' && v[1] == '\0')) {
+                fprintf(stderr, "extc: `--rc-group` takes 0, 1, 2, 3 or 4\n");
                 return 2;
             }
             rcGroup = v[0] - '0';

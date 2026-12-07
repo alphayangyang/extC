@@ -581,7 +581,198 @@ same-run ratios are meaningful.
 Raw values are `results/proto_verify.csv`, `results/proto_timing.csv` and
 `results/proto_accounting.csv`.
 
-## 8 Limits
+## 8 A/B/C with dedicated slabs: group-level marking
+
+The fourth round showed that skipping a certified group's members saves only 1–10% of the
+wall clock, because the per-object address-to-group lookup costs more than the scan it
+removes. This round removes that lookup: each certified group gets its own slabs, so a
+member's slab header names its group directly, and the third arm marks a whole group with
+one round number instead of one bit per member.
+
+### 8.1 Three arms, one container
+
+| arm | compiler flag | layout | marking |
+|-----|---------------|--------|---------|
+| A | `--rc-group=0` | the ordinary T2 layout | per object |
+| B | `--rc-group=3` | dedicated slab container per group | per object |
+| C | `--rc-group=4` | the same container and seal path as B | one round number per group per round |
+
+All three arms build the generated C from the same workload and the same object layout
+(`src/t2_groups_slab.extc`, a 248-byte node with four reference fields). The switch only
+changes the emitted runtime text, and with no flag the text is byte-identical to the
+frozen baseline (`tools/emitted_identity.py --check --set core` stays green).
+
+We chose a **dedicated slab** over a contiguous run inside a shared slab. A container slab
+is allocated by `extc_rc_slabNew`, linked into the region's slab list but never pushed
+onto a size-class chain, so an ordinary allocation can never land in it. Group ownership is
+one field (`int32_t gidx`, 1 + group index, 0 for a normal slab) plus one link
+(`gnext`), which costs 8 bytes per slab header and O(1) per query. The allocation
+granularity is therefore a whole 512 KiB slab: a group's members are carved from the bump
+cursor of its own slabs, and a group that does not fill its last slab leaves the tail
+unused. A contiguous run inside a shared slab would waste less, but it needs a
+slab-side range table, a range check per lookup, and a per-slot unregister on release.
+
+### 8.2 What each arm does
+
+**Allocation (B, C).** While a group is open, `extc_rc_alloc` hands the request to
+`extc_rc_groupAllocMember` before it looks at any size class. That function takes the next
+slot from the group's last slab, or allocates a new slab, stamps `gidx`, and repeats the
+tail of the ordinary allocator: zero the slot, set occupancy, set the mark bit when a round
+is in flight, record the type index, bump `bytes`, and update the trace counters. Members of
+an open group are not recorded in the address-to-group hash table.
+
+**Seal (B, C).** `extc_rc_groupSeal` checks the container instead of a hash table: every
+member must sit at a slot start in a slab owned by this group and in the same region, the
+type must have at least one pointer field with offset 0, every non-null reference must point
+into the same container, and following offset 0 exactly `count` times must close the cycle.
+The seal is the one place where the whole group is walked synchronously: `n` slot checks
+plus `n * nptr` reference checks on the mutator's path, once per group.
+
+**Marking (B).** Unchanged from A: every popped object is looked up by address, scanned, and
+its mark bit is set.
+
+**Marking (C).** When the marker pops an object, it reads the slab the object sits in (that
+pointer is already in hand — no extra lookup), and on a change of slab asks the container
+whether this group is certified for this round: sealed, not broken, same region, and sealed
+before this round started. The first time a group answers yes in a round it records
+`markRound = round` and adds the container's live bytes to the marked set once; every pop
+from that group is then skipped. The counters show no per-member work: for the long
+configuration, 6,004 rounds with 8 groups give 48,032 group hits (8 groups × 6,004 rounds)
+and 54,036 pops total, against 12,386,252 pops in A and B.
+
+**Sweeping (B).** Word-by-word as in A, so a container slab with live members is scanned in
+full. This is why B's sweep-word count is *higher* than A's on the long configuration
+(1,789,192 against 402,268).
+
+**Sweeping (C).** At a slab boundary the sweep asks the container: a certified group whose
+`markRound` equals the current round is held as a whole block (mark bits cleared, cursor
+advanced, `skip_sweep` counted); a certified group that was not marked this round is reset
+as a whole block if its cross-region bitmap is quiet (the same rule as the whole-slab reset),
+otherwise it waits one round; an empty container slab is unlinked and returned to its size
+class, and the group records `releaseRound`. A group sealed in the round currently being
+swept falls back to word-by-word. Every member walk in C is therefore either the one-off seal
+or a whole-block decision; nothing walks members per allocation, per mark pop, or per word.
+
+**Write protection (B, C).** Once sealed, a reference field of a member may only be written
+with a non-null member of the same group. Writing null or an outside pointer traps before the
+write lands:
+
+```
+trap: reclaim: cannot clear a reference of a sealed group: the certificate keeps the whole group alive
+trap: reclaim: cannot point a sealed group at an object outside it
+```
+
+Because the check happens before the write, no in-flight mark or sweep needs a rollback
+path. Hot reference fields inside the group stay writable (scene 7).
+
+### 8.3 Correctness
+
+`python3 tools/proto2.py verify` builds all three arms with AddressSanitizer, runs the eight
+scenes, rebuilds the object graph from the workload's event stream in Python, and compares the
+per-group live count the runtime reports against the object-level reachable set. Over-retention
+and under-retention both fail the driver. Scenes 5 and 6 must trap in B and C and must be
+accepted in A. LeakSanitizer is reported separately (no report on any arm).
+
+| scene | shape | A | B | C |
+|-------|-------|---|---|---|
+| 0 | groups replaced in phases | ok | ok | ok |
+| 1 | GC while a group is half built | ok | ok | ok |
+| 2 | root points at the middle of a ring | ok | ok | ok |
+| 3 | groups live across many rounds | ok | ok | ok |
+| 4 | every entry gone, then churn | ok | ok | ok |
+| 5 | sealed group, entry's next and prev cleared | accepted | traps | traps |
+| 6 | sealed group, member points outside | accepted | traps | traps |
+| 7 | sealed group, hot field rewritten inside | ok | ok | ok |
+
+Two injected counter-proofs make the driver red: removing the write protection makes scenes 5
+and 6 exit 0 in B and C (caught on four arm-scene runs), and inverting the sweep's round
+comparison makes C drop a live group (caught as `gid 1 live 0 vs reach 512`).
+
+Scene 5 in A leaves only the entry of the broken group reachable (the other three groups are
+untouched, which is why the reported reachable count is 1,536 = 3 × 512); in C the same write
+traps, so the group stays whole.
+
+### 8.4 Time and memory
+
+Seven interleaved repeats per arm, timing build without diagnostics, medians in
+`results/proto2_perf_summary.csv`; raw runs in `results/proto2_perf.csv`. Peak RSS comes
+from `/usr/bin/time -f %M` so the wrapper's pages are not counted.
+
+| config | groups × members | A ms | B ms | C ms | B/A | C/A | C/B |
+|--------|------------------|------|------|------|-----|-----|-----|
+| long | 8 × 256 | 413.0 | 506.8 | 375.3 | 1.227 | 0.909 | 0.741 |
+| scanheavy | 4 × 2048 | 310.0 | 364.7 | 224.4 | 1.177 | 0.724 | 0.615 |
+| short | 4 × 64 | 528.1 | 681.3 | 664.3 | 1.290 | 1.258 | 0.975 |
+| big | 2 × 2048 | 613.7 | 715.7 | 459.6 | 1.166 | 0.749 | 0.642 |
+
+Peak RSS (median, kB): long 3,632 / 3,636 / 3,768; scanheavy 6,320 / 6,324 / 6,456;
+short 3,632 / 4,212 / 4,344; big 4,208 / 4,596 / 4,728.
+
+**A→B costs 17–29% of the wall clock.** Part of it is the container itself (a 512 KiB
+reservation per group, the extra slab header fields, and about 1.55 MB of static metadata);
+the larger part is the sweep, whose word count grows 4.4× on the long configuration because
+per-member mark bits force container slabs to be scanned word by word.
+
+**B→C returns 26–38%** on long, scanheavy and big: mark pops fall by 229× on the long
+configuration (12,386,252 → 54,036), sweep words fall 4–7×, and the whole group is decided in
+one place per round. On the short configuration it returns only 2%, so the container is still
+2% slower than C.
+
+**C against A:** 9% faster on long, 28% faster on scanheavy, 25% faster on big, and 26%
+slower on short. It reserves 3.7 MB more capacity on long (8 × 512 KiB), 2.6 MB more on short,
+0.5 MB more on big, and nothing more on scanheavy; RSS moves by 136 kB, 136 kB, 712 kB and
+520 kB respectively.
+
+**Only large, long-lived groups win.** Marking rounds per group, measured from
+`[grp3] mark_rounds`: long 6,004 each, scanheavy 1,465/1,464, big 5,911 each, short
+5,900/5,970/6,017/4,531/3,020/1,510 — the groups are long-lived in every configuration; what
+differs is the group size (64 members in short, 256–2,048 elsewhere) and the number of
+container slabs wasted. At 64 members the saved per-member work no longer covers the
+per-group-per-round bookkeeping and the coarser slab. The crossover measured here sits between
+64 and 256 members.
+
+### 8.5 Space, work per allocation, reuse
+
+`python3 tools/proto2.py acc` reruns every configuration with `-DEXTC_RC_TRACE=1` (the
+instrumented build; timing never uses it) and writes `results/proto2_accounting.csv` and
+`results/proto2_groups.csv`.
+
+| config | arm | rounds | pops | sweep words | epoch marks | skip_sweep | capacity (B) | container (B) |
+|--------|-----|--------|------|-------------|-------------|------------|--------------|---------------|
+| long | A | 6,004 | 12,386,252 | 402,268 | 0 | 0 | 1,571,328 | 0 |
+| long | B | 6,004 | 12,386,252 | 1,789,192 | 0 | 0 | 5,237,760 | 4,194,304 |
+| long | C | 6,004 | 54,036 | 252,168 | 48,032 | 48,032 | 5,237,760 | 4,194,304 |
+| short | A | 8,920 | 1,880,604 | 645,960 | 0 | 0 | 1,571,328 | 0 |
+| short | B | 8,920 | 1,880,604 | 1,197,158 | 0 | 0 | 4,190,208 | 2,097,152 |
+| short | C | 8,920 | 35,868 | 334,758 | 26,948 | 26,948 | 4,190,208 | 2,097,152 |
+
+Per allocation, the largest single collector step measured by the pause clock in one
+instrumented run is: long 41.5 / 99.0 / 30.3 µs, scanheavy 50.3 / 22.5 / 27.2, short
+37.0 / 66.9 / 93.7, big 57.2 / 61.9 / 70.6 (A / B / C). These are single maxima, not
+distributions, so they are reported as such and not compared across arms: one sample says
+little about a tail. C's seal is the only synchronous member walk
+it adds: 2,048 slot checks plus 8,192 reference checks for long (8 groups × 256) and 4,096
+plus 16,384 for big, spent once when the group is sealed.
+
+Slot reuse after the last entry disappears, measured on the release configuration (groups
+lost their entries after 1,162 completed rounds): both groups recorded `release_round=1,163`,
+so the container is returned one round later. In the short configuration 4 of 6 groups are
+still live at exit with 2 slabs dropped; nothing is released until the last member dies.
+
+### 8.6 Verdict
+
+Group-level marking pays only when the group is large and long-lived: at 256–2,048 members
+with thousands of marking rounds, C beats A by 9–28% and beats B by 26–38%, at the price of
+0.5–3.7 MB more reserved capacity and 136–712 kB more resident memory. At 64 members the
+per-group bookkeeping and the 512 KiB granularity cost more than the saved member scans, and C
+is 26% slower than A. The dominant remaining cost in the winning configurations is the
+container's coarse sweep path in B, which C removes by deciding whole slabs; a hybrid that
+keeps the address-to-group lookup but allocates each group one slab would land between A and
+B, and is not implemented here. Automatic certificate inference is still not justified: the
+runtime only now shows a net win, and only for groups a compiler would have to prove large,
+closed, and long-lived.
+
+## 9 Limits
 
 - Counts are model reads, not runtime work or time; only the `baseline` arms report wall clock
   and RSS, and only for the six micro shapes.
@@ -594,7 +785,7 @@ Raw values are `results/proto_verify.csv`, `results/proto_timing.csv` and
 - One machine, one compiler, one target. The 50 us arm is timing sensitive: the number of
   completed rounds moves with machine load, which is why three repeats are reported.
 
-## 9 Files
+## 10 Files
 
 | path | role |
 |---|---|
@@ -612,6 +803,9 @@ Raw values are `results/proto_verify.csv`, `results/proto_timing.csv` and
 | `src/t2_groups_proto.extc` | section 7: the same groups plus the hand-made open/seal calls and the five scenes |
 | `src/t2_trace_identity.extc` | regression for the address-identity bug: a reused slot must not carry an old group id |
 | `tools/proto.py` | section 7 driver: verify (three arms, five scenes, ASan, injected bug) and perf (five repeats, trace account) |
+| `src/t2_groups_slab.extc` | section 8 workload: 248-byte nodes, groups sealed into dedicated slabs, eight scenes |
+| `tools/proto2.py` | section 8 driver: verify (eight scenes, object-level cross-check), inject, perf (seven interleaved repeats), acc (trace build) |
 | `results/proto_*.csv` | section 7 raw values: verification, wall clock, counters |
+| `results/proto2_*.csv` | section 8 raw values: verification, wall clock and RSS, per-arm accounting, per-group marking rounds |
 | `results/t2_reuse_*.log.gz` | raw interleaved application and runtime trace per config |
 | `results/*.csv` | raw record, written by the scripts |

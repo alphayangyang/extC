@@ -54,7 +54,8 @@ options:
   --dump-tokens    lex only; print the token table
   --dump-effects   print each function's effect summary (Addr/Cont, arena rule)
   -fallow-c        allow `inline_c { }` outside the standard library (for fixtures)
-  --rc-group=N     emit the group-certificate prototype (N=0 baseline, 1 metadata, 2 skipping)
+  --rc-group=N     emit the group-certificate prototype (N=0 baseline, 1 metadata,
+                   2 skipping, 3 container, 4 container plus a per-group round number)
   --dump-c-bodies  print every C body and file-level C block, for the inline C gate
   --no-line-map    do not emit `#line` directives (default: emit them)
   --no-fuse        keep adjacent element loops separate

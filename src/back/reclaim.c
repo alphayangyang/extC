@@ -125,6 +125,7 @@ static const char *const RECLAIM_RT[] = {
 #include "rt/57-xentry.inc"
 "#if EXTC_RC_GROUP\n",
 #include "rt/46-group-impl.inc"
+#include "rt/47-group-container.inc"
 "#endif\n",
 #include "rt/58-chain.inc"
 #include "rt/59-tlsdepth.inc"
@@ -173,9 +174,11 @@ static void rtTextBug(size_t lineNo, const char *what) {
  * @param weakOn     weak references: 1 = emit the [rt:weak] section and define EXTC_RC_WEAK. A unit
  *                   that takes none emits exactly the text it did before (the fields are guarded too).
  * @param rcGroup    group-certificate prototype: -1 = off (no group text at all, so an ordinary unit
- *                   emits exactly the bytes it always did), 0/1/2 = emit the prototype and define
- *                   EXTC_RC_GROUP with EXTC_RC_GROUP_MODE 0 (object-level baseline), 1 (group metadata
- *                   and dispatch, no skipping) or 2 (the certificate skips the members).
+ *                   emits exactly the bytes it always did), 0/1/2/3/4 = emit the prototype and
+ *                   define EXTC_RC_GROUP with EXTC_RC_GROUP_MODE 0 (object-level baseline), 1 (group
+ *                   metadata and dispatch, no skipping), 2 (the certificate skips the members), 3 (the
+ *                   group owns private slabs but is still marked per object) or 4 (private slabs plus
+ *                   one round number per group).
  */
 void reclaimEmitRuntime(Arena *a, Buf *out, int noCount, int timeOn, int sweepFree,
                         int localStore, int frameRoots, int weakOn, int rcGroup) {
@@ -194,7 +197,9 @@ void reclaimEmitRuntime(Arena *a, Buf *out, int noCount, int timeOn, int sweepFr
     const int groupOn = rcGroup >= 0;
     if (groupOn) {
         bufPuts(out, "#define EXTC_RC_GROUP 1\n");
-        bufPuts(out, rcGroup == 2 ? "#define EXTC_RC_GROUP_MODE 2\n"
+        bufPuts(out, rcGroup == 4 ? "#define EXTC_RC_GROUP_MODE 4\n"
+               : rcGroup == 3 ? "#define EXTC_RC_GROUP_MODE 3\n"
+               : rcGroup == 2 ? "#define EXTC_RC_GROUP_MODE 2\n"
                : rcGroup == 1 ? "#define EXTC_RC_GROUP_MODE 1\n"
                               : "#define EXTC_RC_GROUP_MODE 0\n");
     }

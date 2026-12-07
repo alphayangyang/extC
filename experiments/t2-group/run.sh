@@ -59,5 +59,22 @@ echo "== A/B/C: metadata, skipping and the wall clock (three arms, five scenes, 
 python3 "$here/tools/proto.py"
 
 echo
+echo "== dedicated-slab container: correctness over eight scenes, three arms"
+python3 "$here/tools/proto2.py" verify
+
+echo
+echo "== dedicated-slab container: injected counter-proofs (must turn red, then restore)"
+python3 "$here/tools/proto2.py" inject strict
+python3 "$here/tools/proto2.py" inject slabstart
+
+echo
+echo "== dedicated-slab container: A/B/C wall clock, seven interleaved repeats"
+python3 "$here/tools/proto2.py" perf --reps 7
+
+echo
+echo "== dedicated-slab container: accounting (trace build, separate from timing)"
+python3 "$here/tools/proto2.py" acc
+
+echo
 echo "== results"
 ls -l "$here/results"
