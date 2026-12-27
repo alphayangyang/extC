@@ -1,0 +1,90 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 940 408" role="img">
+<title>GC v2 · peak resident memory (MiB)</title>
+<rect width="940" height="408" rx="14" fill="#101b2c"/>
+<g font-family="system-ui, sans-serif" fill="#f2f7ff">
+<text x="24" y="38" font-size="23" fill="#f2f7ff" text-anchor="start">GC v2 · peak resident memory</text>
+<text x="915" y="37" font-size="15" fill="#adc3dd" text-anchor="end">MiB   /   lower is better</text>
+<text x="24" y="117" font-size="17" fill="#61e6cd" text-anchor="start">extC</text>
+<text x="24" y="162" font-size="17" fill="#deebff" text-anchor="start">C++</text>
+<text x="24" y="207" font-size="17" fill="#deebff" text-anchor="start">Rust</text>
+<text x="24" y="252" font-size="17" fill="#deebff" text-anchor="start">Go</text>
+<text x="24" y="297" font-size="17" fill="#deebff" text-anchor="start">Java</text>
+<text x="24" y="342" font-size="17" fill="#deebff" text-anchor="start">Node.js</text>
+<text x="202" y="76" font-size="16" fill="#adc3dd" text-anchor="start">promote</text>
+<text x="202" y="117" font-size="17" fill="#f2f7ff" text-anchor="start">5.23</text>
+<rect x="202" y="125" width="160.000" height="5" rx="2" fill="#263954"/>
+<rect x="202" y="125" width="1.762" height="5" rx="2" fill="#40d8bc"/>
+<text x="202" y="162" font-size="17" fill="#f2f7ff" text-anchor="start">5.25</text>
+<rect x="202" y="170" width="160.000" height="5" rx="2" fill="#263954"/>
+<rect x="202" y="170" width="1.771" height="5" rx="2" fill="#7da7dc"/>
+<text x="202" y="207" font-size="17" fill="#f2f7ff" text-anchor="start">3.46</text>
+<rect x="202" y="215" width="160.000" height="5" rx="2" fill="#263954"/>
+<rect x="202" y="215" width="1.168" height="5" rx="2" fill="#7da7dc"/>
+<text x="202" y="252" font-size="17" fill="#f2f7ff" text-anchor="start">7.77</text>
+<rect x="202" y="260" width="160.000" height="5" rx="2" fill="#263954"/>
+<rect x="202" y="260" width="2.619" height="5" rx="2" fill="#7da7dc"/>
+<text x="202" y="297" font-size="17" fill="#f2f7ff" text-anchor="start">474.69</text>
+<rect x="202" y="305" width="160.000" height="5" rx="2" fill="#263954"/>
+<rect x="202" y="305" width="160.000" height="5" rx="2" fill="#7da7dc"/>
+<text x="202" y="342" font-size="17" fill="#f2f7ff" text-anchor="start">172.36</text>
+<rect x="202" y="350" width="160.000" height="5" rx="2" fill="#263954"/>
+<rect x="202" y="350" width="58.097" height="5" rx="2" fill="#7da7dc"/>
+<text x="383" y="76" font-size="16" fill="#adc3dd" text-anchor="start">sizeratio</text>
+<text x="383" y="117" font-size="17" fill="#f2f7ff" text-anchor="start">2.61</text>
+<rect x="383" y="125" width="160.000" height="5" rx="2" fill="#263954"/>
+<rect x="383" y="125" width="0.523" height="5" rx="2" fill="#40d8bc"/>
+<text x="383" y="162" font-size="17" fill="#f2f7ff" text-anchor="start">4.01</text>
+<rect x="383" y="170" width="160.000" height="5" rx="2" fill="#263954"/>
+<rect x="383" y="170" width="0.805" height="5" rx="2" fill="#7da7dc"/>
+<text x="383" y="207" font-size="17" fill="#f2f7ff" text-anchor="start">2.32</text>
+<rect x="383" y="215" width="160.000" height="5" rx="2" fill="#263954"/>
+<rect x="383" y="215" width="0.465" height="5" rx="2" fill="#7da7dc"/>
+<text x="383" y="252" font-size="17" fill="#f2f7ff" text-anchor="start">8.88</text>
+<rect x="383" y="260" width="160.000" height="5" rx="2" fill="#263954"/>
+<rect x="383" y="260" width="1.780" height="5" rx="2" fill="#7da7dc"/>
+<text x="383" y="297" font-size="17" fill="#f2f7ff" text-anchor="start">797.57</text>
+<rect x="383" y="305" width="160.000" height="5" rx="2" fill="#263954"/>
+<rect x="383" y="305" width="160.000" height="5" rx="2" fill="#7da7dc"/>
+<text x="383" y="342" font-size="17" fill="#f2f7ff" text-anchor="start">121.71</text>
+<rect x="383" y="350" width="160.000" height="5" rx="2" fill="#263954"/>
+<rect x="383" y="350" width="24.417" height="5" rx="2" fill="#7da7dc"/>
+<text x="564" y="76" font-size="16" fill="#adc3dd" text-anchor="start">chase</text>
+<text x="564" y="117" font-size="17" fill="#f2f7ff" text-anchor="start">61.34</text>
+<rect x="564" y="125" width="160.000" height="5" rx="2" fill="#263954"/>
+<rect x="564" y="125" width="17.222" height="5" rx="2" fill="#40d8bc"/>
+<text x="564" y="162" font-size="17" fill="#f2f7ff" text-anchor="start">75.68</text>
+<rect x="564" y="170" width="160.000" height="5" rx="2" fill="#263954"/>
+<rect x="564" y="170" width="21.249" height="5" rx="2" fill="#7da7dc"/>
+<text x="564" y="207" font-size="17" fill="#f2f7ff" text-anchor="start">89.99</text>
+<rect x="564" y="215" width="160.000" height="5" rx="2" fill="#263954"/>
+<rect x="564" y="215" width="25.268" height="5" rx="2" fill="#7da7dc"/>
+<text x="564" y="252" font-size="17" fill="#f2f7ff" text-anchor="start">64.77</text>
+<rect x="564" y="260" width="160.000" height="5" rx="2" fill="#263954"/>
+<rect x="564" y="260" width="18.186" height="5" rx="2" fill="#7da7dc"/>
+<text x="564" y="297" font-size="17" fill="#f2f7ff" text-anchor="start">404.80</text>
+<rect x="564" y="305" width="160.000" height="5" rx="2" fill="#263954"/>
+<rect x="564" y="305" width="113.659" height="5" rx="2" fill="#7da7dc"/>
+<text x="564" y="342" font-size="17" fill="#f2f7ff" text-anchor="start">569.85</text>
+<rect x="564" y="350" width="160.000" height="5" rx="2" fill="#263954"/>
+<rect x="564" y="350" width="160.000" height="5" rx="2" fill="#7da7dc"/>
+<text x="745" y="76" font-size="16" fill="#adc3dd" text-anchor="start">cycleratio</text>
+<text x="745" y="117" font-size="17" fill="#f2f7ff" text-anchor="start">2.60</text>
+<rect x="745" y="125" width="160.000" height="5" rx="2" fill="#263954"/>
+<rect x="745" y="125" width="0.866" height="5" rx="2" fill="#40d8bc"/>
+<text x="745" y="162" font-size="17" fill="#f2f7ff" text-anchor="start">4.01</text>
+<rect x="745" y="170" width="160.000" height="5" rx="2" fill="#263954"/>
+<rect x="745" y="170" width="1.337" height="5" rx="2" fill="#7da7dc"/>
+<text x="745" y="207" font-size="17" fill="#f2f7ff" text-anchor="start">2.20</text>
+<rect x="745" y="215" width="160.000" height="5" rx="2" fill="#263954"/>
+<rect x="745" y="215" width="0.734" height="5" rx="2" fill="#7da7dc"/>
+<text x="745" y="252" font-size="17" fill="#f2f7ff" text-anchor="start">8.73</text>
+<rect x="745" y="260" width="160.000" height="5" rx="2" fill="#263954"/>
+<rect x="745" y="260" width="2.910" height="5" rx="2" fill="#7da7dc"/>
+<text x="745" y="297" font-size="17" fill="#f2f7ff" text-anchor="start">480.18</text>
+<rect x="745" y="305" width="160.000" height="5" rx="2" fill="#263954"/>
+<rect x="745" y="305" width="160.000" height="5" rx="2" fill="#7da7dc"/>
+<text x="745" y="342" font-size="17" fill="#f2f7ff" text-anchor="start">120.07</text>
+<rect x="745" y="350" width="160.000" height="5" rx="2" fill="#263954"/>
+<rect x="745" y="350" width="40.007" height="5" rx="2" fill="#7da7dc"/>
+<text x="24" y="391" font-size="14" fill="#adc3dd" text-anchor="start">Each column has its own linear scale. Compare bars within a column.</text>
+</g></svg>
