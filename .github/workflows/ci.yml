@@ -1,0 +1,63 @@
+name: ci
+
+on: [push, pull_request, workflow_dispatch]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  compiler:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            cc: gcc
+          - os: ubuntu-24.04
+            cc: gcc
+          - os: ubuntu-24.04
+            cc: clang
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    env:
+      CC: ${{ matrix.cc }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build compiler and check both backends
+        run: |
+          "$CC" --version
+          python3 --version
+          make -j4
+          make check
+      - name: Verify a local installation
+        run: |
+          make install PREFIX="$RUNNER_TEMP/prefix"
+          bash .github/scripts/verify-install.sh "$RUNNER_TEMP/prefix"
+
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 25
+    env:
+      CC: clang
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          make -j4
+          make test
+          python3 tests/run.py --optimized
+          make install PREFIX="$RUNNER_TEMP/prefix"
+          bash .github/scripts/verify-install.sh "$RUNNER_TEMP/prefix"
+
+  windows:
+    uses: ./.github/workflows/windows.yml

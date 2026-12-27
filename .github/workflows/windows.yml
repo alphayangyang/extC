@@ -1,0 +1,65 @@
+name: Native Windows
+
+on:
+  workflow_call:
+    inputs:
+      upload:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  mingw:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    env:
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          install: mingw-w64-ucrt-x86_64-gcc
+      - name: Use native UCRT64 GCC with Windows Python
+        shell: msys2 {0}
+        run: cygpath -w /ucrt64/bin >> "$GITHUB_PATH"
+      - name: Extract tracked sources with original line endings
+        run: |
+          git archive --format=tar -o source.tar HEAD
+          mkdir candidate
+          tar -xf source.tar -C candidate
+      - name: Build and verify the installed compiler
+        working-directory: candidate
+        run: python tools/windows.py --package
+      - run: python tests/run.py
+        working-directory: candidate
+      - run: python tests/run.py --optimized
+        working-directory: candidate
+      - name: Exercise synchronous GC release
+        working-directory: candidate
+        run: |
+          $value = ./build/extc.exe --run --ccflag -DEXTC_RC_FREE_DEFER=0 tests/runtime/gc_churn.extc
+          if ($LASTEXITCODE -ne 0 -or "$value" -ne '199999') { throw 'GC churn failed' }
+      - name: Record revision and hashes
+        if: inputs.upload
+        working-directory: candidate/dist
+        run: |
+          [IO.File]::WriteAllText("$PWD/REVISION", "$env:GITHUB_SHA`n")
+          $lines = Get-FileHash -Algorithm SHA256 -Path *.zip, REVISION | ForEach-Object {
+            "$($_.Hash.ToLower())  $(Split-Path -Leaf $_.Path)"
+          }
+          [IO.File]::WriteAllText("$PWD/SHA256SUMS", ($lines -join "`n") + "`n")
+      - uses: actions/upload-artifact@v4
+        if: inputs.upload
+        with:
+          name: extC-windows-x86_64-${{ github.sha }}
+          path: candidate/dist/
+          if-no-files-found: error
+          compression-level: 0
