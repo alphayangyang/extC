@@ -1,0 +1,23 @@
+use std::data::vector
+fn build() -> vector<i32> {
+    var v: vector<i32> = vector<i32>::withCap(0)
+    v.push(7)
+    v.push(8)
+    return v
+}
+
+fn churn() {
+    var k: i32 = 0
+    while k < 8 {
+        var w: vector<i32> = vector<i32>::withCap(500)
+        w.push(k)
+        k = k + 1
+    }
+}
+
+fn main() {
+    var keep: vector<i32> = build()
+    var s: slice<i32> = keep.view()
+    churn()
+    println("拿到的 = ", s)
+}

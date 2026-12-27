@@ -1,0 +1,42 @@
+use std::io
+
+fn rangeSum() -> i64 {
+    var sum: i64 = 0
+    for i in 0..5 { if i == 2 { continue }  sum = sum + i64(i) }
+    return sum
+}
+
+fn cstyleSum() -> i64 {
+    var sum: i64 = 0
+    for (var i: i32 = 0; i < 5; i = i + 1) { if i == 2 { continue }  sum = sum + i64(i) }
+    return sum
+}
+
+fn foreachSum() -> i64 {
+    var xs: [5]i32 = [0, 1, 2, 3, 4]
+    var sum: i64 = 0
+    for x in xs { if x == 2 { continue }  sum = sum + i64(x) }
+    return sum
+}
+
+fn nestedHits() -> i64 {
+    var hits: i64 = 0
+    for i in 0..3 {
+        for j in 0..3 { if j == 1 { continue }  hits = hits + 1 }
+    }
+    return hits
+}
+
+fn skipFirst() -> i64 {
+    var sum: i64 = 0
+    for i in 0..5 {
+        { if i == 0 { continue } }
+        sum = sum + i64(i)
+    }
+    return sum
+}
+
+fn main() -> i32 {
+    io::cout << "range=" << rangeSum() << " cstyle=" << cstyleSum() << " foreach=" << foreachSum() << " nested=" << nestedHits() << " skipFirst=" << skipFirst() << "\n"
+    return 0
+}

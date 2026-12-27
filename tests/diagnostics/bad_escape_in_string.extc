@@ -1,0 +1,5 @@
+use std::io
+fn main() -> i32 {
+    io::cout << "\u64"
+    return 0
+}

@@ -1,0 +1,18 @@
+struct node { v:i64 next:?mut ref node }
+struct world { current:?mut ref node }
+fn churn(w:mut ref world, n:i64) {
+    var i:i64=0
+    while i<n {
+        var p=new node
+        p.v=i
+        p.next=p
+        w.current=p
+        i=i+1
+    }
+}
+fn main() {
+    var w:world
+    churn(ref w, 200000)
+    var q=w.current
+    if q!=null {println(q.v)}
+}

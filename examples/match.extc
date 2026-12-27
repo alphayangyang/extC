@@ -1,0 +1,12 @@
+fn status(code: i32) -> slice<u8> {
+    return match code {
+        200 => "OK",
+        404 => "Not found",
+        _ => "Unknown"
+    }
+}
+
+fn main() {
+    println(status(404))
+    println(status(418))
+}

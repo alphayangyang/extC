@@ -1,0 +1,5 @@
+type percent = u8 where n => n <= 100
+fn main() {
+    let amount: percent = 101
+    println(amount)
+}

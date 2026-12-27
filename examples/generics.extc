@@ -1,0 +1,12 @@
+fn indexOf<T>(items: slice<T>, key: T) -> i64 {
+    for i in 0..items.len {
+        if items[i] == key { return i }
+    }
+    return -1
+}
+
+fn main() {
+    let data: [3]i32 = [10, 20, 30]
+    println(indexOf<i32>(data[..], 20))
+    println(indexOf<u8>("extC", 'C'))
+}

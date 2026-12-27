@@ -1,0 +1,29 @@
+use std::io
+use std::text::string
+use std::data::hashMap
+
+fn main() -> i32 {
+    var a: string = string::withCap(8)
+    a.append("hello")
+    var b: string = string::withCap(8)
+    b.append(" world")
+    let c = a.concat(b)
+    a.append(b.snapshot())
+    io::cout << "c=" << c.snapshot() << "|a=" << a.snapshot()
+    io::cout << "|eq=" << (a == c) << "|lt=" << (c < a)
+    io::cout << "|find=" << (c.find("world") ?? -1) << "|miss=" << (c.find("zzz") ?? -1)
+    io::cout << "|sw=" << c.startsWith("hello") << "|ew=" << c.endsWith("world")
+    io::cout << "|at=" << i64(c.at(1) ?? u8(63)) << "|sub=" << c.sub(6, 11)
+    let cb = a.concat("!!!")
+    io::cout << "|cb=" << cb.snapshot()
+
+    var m: hashMap<string, i32> = hashMap<string, i32>::withCap(8)
+    var k1: string = string::withCap(4)
+    k1.append("k1")
+    m.put(take k1, i32(10))
+    var k2: string = string::withCap(4)
+    k2.append("k2")
+    m.put(clone k2, i32(20))
+    io::cout << "|hn=" << m.len() << "|hv=" << i64(m.get(k2) ?? i32(-1)) << "\n"
+    return 0
+}

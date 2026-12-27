@@ -1,0 +1,26 @@
+type maybe<T> = | nothing | just(T)
+
+fn unwrapOr(m: maybe<i64>, fallback: i64) -> i64 {
+    match m {
+        nothing => { return fallback }
+        just(v) => { return v }
+    }
+}
+
+fn describe(m: maybe<slice<u8>>) -> i64 {
+    match m {
+        nothing => { return 0 }
+        just(s) => { return s.len }
+    }
+}
+
+fn main() -> i32 {
+    let a = maybe<i64>::just(42)
+    let b = maybe<i64>::nothing
+    println("a = ", unwrapOr(a, -1))
+    println("b = ", unwrapOr(b, -1))
+    let c = maybe<slice<u8>>::just("hi")
+    println("c = ", describe(c))
+    println("打印 = ", a, " ", b)
+    return 0
+}

@@ -1,0 +1,21 @@
+use std::io
+use std::data::vector
+
+struct inner {
+    v: vector<i64>
+    tag: i64
+}
+
+struct holder {
+    i: inner
+    k: i64
+}
+
+fn main() -> i32 {
+    var o = holder { i: inner { v: vector<i64>::withCap(1), tag: 5 }, k: 9 }
+    o.i.v.push(1)
+    o.i.v.push(2)
+    var b = move o
+    println(b.i.v.len() * 100 + b.i.tag * 10 + b.k)
+    return 0
+}

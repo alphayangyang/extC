@@ -1,0 +1,3 @@
+struct node { value: i64  next: ?ref node }
+fn f(p: ?ref node) -> i64 { return p.value }
+fn main() {}

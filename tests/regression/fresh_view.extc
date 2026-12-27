@@ -1,0 +1,10 @@
+use std::text::string
+use std::fs
+
+fn main() {
+    var p = string::withCap(128)
+    p.append("VERSION")
+    var file = fs::openRead(p.view())!
+    file.close()
+    println(p.view())
+}

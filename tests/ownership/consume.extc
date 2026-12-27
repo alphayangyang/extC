@@ -1,0 +1,14 @@
+use std::text::string
+
+fn configPath() -> ?string {
+    return some(string::from("settings/default.extc"))
+}
+
+fn main() {
+    var path = string::withCap(128)
+    match move configPath() {
+        some(p) => { path = move p }
+        none => {}
+    }
+    println(path.view())
+}

@@ -1,0 +1,30 @@
+struct node {
+    value: i64
+    next: ?ref node
+}
+
+fn setValue(cell: mut ref node, v: i64) {
+    (*cell).value = v
+}
+
+fn clearNext(cell: mut ref node) {
+    (*cell).next = null
+}
+
+fn appendFresh(a: mut ref node, v: i64) {
+    var fresh = new node
+    fresh.value = v
+    (*a).next = fresh
+}
+
+fn main() {
+    var head = new node
+    setValue(head, 10)
+    appendFresh(head, 99)
+    var c: ?ref node = (*head).next
+    if c != null { println("next.value = ", (*c).value) }
+
+    clearNext(head)
+    var d: ?ref node = (*head).next
+    if d == null { println("清空之后 head.next 是空的 = ", true) }
+}

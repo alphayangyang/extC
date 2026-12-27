@@ -1,0 +1,18 @@
+struct pt { x: i64  y: i64
+    fn +(self: ref pt, o: pt) -> pt { return pt { x: self.x + o.x, y: self.y + o.y } }
+}
+
+fn sum<T>(xs: slice<T>) -> T {
+    var s: T = xs[0]
+    var i: i64 = 1
+    while i < xs.len { s = s + xs[i]  i = i + 1 }
+    return s
+}
+
+fn main() -> i32 {
+    var a: [3]i64 = [10, 20, 12]
+    var ps: [2]pt = [ pt { x: 3, y: 4 }, pt { x: 4, y: 3 } ]
+    var r: pt = sum(ps[..])
+    println("sum = ", sum(a[..]), " · 点加起来 = ", r.x, ",", r.y)
+    return 0
+}

@@ -1,0 +1,7 @@
+use std::text::utf8
+
+fn main() {
+    let text: utf8 = "A嗨😃"
+    println(text.byteLen(), " bytes, ", text.count(), " scalars")
+    println(text.sub(1, 4)!.bytes())
+}

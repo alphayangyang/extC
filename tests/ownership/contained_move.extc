@@ -1,0 +1,16 @@
+@noCopy
+struct counter {
+    n: i64
+}
+
+struct box {
+    c: counter
+    tag: i64
+}
+
+fn main() -> i32 {
+    var a = box { c: counter { n: 3 }, tag: 7 }
+    var b = move a
+    println(b.tag + b.c.n)
+    return 0
+}

@@ -1,0 +1,12 @@
+@comptime fn make(n: i64) -> [4]i32 {
+    var a: [4]i32
+    var i: i64 = 0
+    while i < 4 { a[i] = i32(n + i); i = i + 1 }
+    return a
+}
+
+fn main() -> i32 {
+    let a: [4]i32 = make(10)
+    println(a[0] + a[3])
+    return 0
+}

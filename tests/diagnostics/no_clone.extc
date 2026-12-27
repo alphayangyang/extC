@@ -1,0 +1,4 @@
+@value
+struct bad { @private x: i64 }
+
+fn main() -> i32 { return 0 }

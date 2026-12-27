@@ -1,0 +1,11 @@
+struct counter { value: i64 }
+
+fn increment(c: mut ref counter) {
+    c.value += 1
+}
+
+fn main() {
+    var visits: counter
+    increment(ref visits)
+    println(visits.value)
+}

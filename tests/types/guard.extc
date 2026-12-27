@@ -1,0 +1,10 @@
+type positive = i32 where n => n > 0
+
+fn guard(x: i32) -> positive {
+    if x > 0 { return positive(x) }
+    return 1
+}
+
+fn main() {
+    println(guard(-1), " ", guard(42))
+}

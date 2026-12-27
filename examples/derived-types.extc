@@ -1,0 +1,13 @@
+type color = u32
+type userId = u32
+impl color { use |, &, == }
+
+fn paint(tint: color, who: userId) {
+    println(f"#{who} color={u32(tint)}")
+}
+
+fn main() {
+    let red: color = 0xff0000
+    let blue: color = 0x0000ff
+    paint(red | blue, 7)
+}

@@ -1,0 +1,9 @@
+fn first(data: slice<u8>) -> ?u8 {
+    if data.len == 0 { return none }
+    return some(data[0])
+}
+
+fn main() {
+    println(first("A") ?? 0)
+    println(first("") ?? 0)
+}

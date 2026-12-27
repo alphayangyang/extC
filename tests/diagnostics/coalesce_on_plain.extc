@@ -1,0 +1,4 @@
+fn main() {
+    var n: i64 = 5
+    println(n ?? 1)
+}

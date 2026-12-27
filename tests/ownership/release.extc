@@ -1,0 +1,18 @@
+struct item {
+    n: i32
+    @release fn done(self: mut ref item) { println(self.n) }
+}
+type pair = | both(item, item) | empty
+fn make() -> pair { return pair.both(item { n: 1 }, item { n: 2 }) }
+
+fn main() {
+    var dst = item { n: 3 }
+    match move make() {
+        both(a, b) => {
+            dst = move a
+            println(b.n)
+        }
+        empty => {}
+    }
+    println(9)
+}

@@ -1,0 +1,34 @@
+fn main() -> i32 {
+
+    let a: i32 = 1
+    let a: i32 = a + 1
+    let a: i32 = a * 10
+    println("a = ", a)
+
+    var x: i32 = 7
+    var r = ref x
+    let x: i32 = 99
+    println("新 x = ", x)
+    println("老 x（透过 r）= ", *r)
+    *r = 100
+    println("写穿之后 = ", *r)
+    println("新 x 没被动 = ", x)
+
+    let v: i32 = 1
+    let v: slice<u8> = "现在是一段字节了"
+    println("v = ", v)
+
+    println("addOne(5) = ", addOne(5))
+
+    let double: i32 = 7
+    println("double = ", double)
+    println("double(21) = ", double(21))
+    return 0
+}
+
+fn addOne(n: i32) -> i32 {
+    let n: i32 = n + 1
+    return n
+}
+
+fn double(n: i32) -> i32 { return n * 2 }

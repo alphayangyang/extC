@@ -1,0 +1,4 @@
+fn main() {
+    var o: ?i64 = some(1)
+    println(o ?? "不是数字")
+}

@@ -1,0 +1,4 @@
+type width = u32
+type height = u32
+fn measure(x: width) -> height { return x }
+fn main() { println(measure(1)) }

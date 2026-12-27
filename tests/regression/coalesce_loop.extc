@@ -1,0 +1,14 @@
+var count: i64 = 0
+fn nextValue() -> ?bool {
+    count += 1
+    if count == 4 { return none }
+    return some(true)
+}
+
+fn main() {
+    while nextValue() ?? false {
+        println(count)
+        if count > 4 { break }
+    }
+    println(count)
+}

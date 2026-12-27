@@ -1,0 +1,11 @@
+use std::io
+
+fn note(t: slice<u8>) -> slice<u8> {
+    io::cout << "<" << t << ">"
+    return ""
+}
+
+fn main() -> i32 {
+    io::cout << "x" << note("f") << note("g") << "\n"
+    return 0
+}

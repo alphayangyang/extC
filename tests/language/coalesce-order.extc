@@ -1,0 +1,11 @@
+fn g() -> i64 { println("  g() 跑了")  return 1 }
+fn h() -> ?i64 { println("  h() 跑了")  return some(2) }
+
+fn main() {
+
+    println("同一语句两个 ?? = ", h() ?? 0, " 和 ", h() ?? -1)
+
+    var t = h() ?? 0
+    var r = g() + t
+    println("拆行之后 = ", r)
+}

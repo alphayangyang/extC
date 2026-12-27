@@ -1,0 +1,9 @@
+struct point {
+    x: i32
+}
+
+fn main() -> i32 {
+    let p: point = {}
+    println(p.z)
+    return 0
+}

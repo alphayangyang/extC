@@ -1,0 +1,10 @@
+use std::data::vector
+
+fn main() {
+    var items = vector<i32>::withCap(4)
+    items.push(42)
+    // Transfer the storage and leave a usable empty vector behind.
+    var previous = take items
+    items.push(7)
+    println(previous.get(0) ?? -1, " ", items.get(0) ?? -1)
+}

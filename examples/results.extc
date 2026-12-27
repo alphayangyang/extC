@@ -1,0 +1,13 @@
+type issue = | empty
+
+fn average(total: i64, count: i64) -> result<i64, issue> {
+    if count == 0 { return failure(issue.empty) }
+    return success(total / count)
+}
+
+fn main() {
+    match average(42, 2) {
+        success(value) => { println(value) }
+        failure(reason) => { println("empty input") }
+    }
+}

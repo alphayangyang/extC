@@ -1,0 +1,7 @@
+@comptime fn sq(n: i64) -> i64 { return n * n }
+@comptime let LIMIT: i64 = sq(7)
+
+fn main() -> i32 {
+    println(LIMIT)
+    return 0
+}

@@ -1,0 +1,10 @@
+fn sum(values: slice<i64>) -> i64 {
+    var total: i64 = 0
+    for x in values { total += x }
+    return total
+}
+
+fn main() {
+    let data: [5]i64 = [1, 2, 3, 4, 5]
+    println(sum(data[1..4]))
+}

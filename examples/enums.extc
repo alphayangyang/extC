@@ -1,0 +1,13 @@
+type light = | red | amber | green
+
+fn action(signal: light) -> slice<u8> {
+    return match signal {
+        red => "stop",
+        amber => "wait",
+        green => "go"
+    }
+}
+
+fn main() {
+    println(action(light.green))
+}

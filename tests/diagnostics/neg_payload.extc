@@ -1,0 +1,8 @@
+type e = | a(slice<u8>) | b
+
+@comptime fn mk(n: i64) -> e { if n > 0 { return e.a("only used by the runner") } return e.b }
+
+fn main() -> i32 {
+    println(1)
+    return 0
+}

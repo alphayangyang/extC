@@ -1,0 +1,8 @@
+use std::data::vector
+
+fn main() {
+    var squares = vector<i64>::withCap(2)
+    for i in 0..5 { squares.push(i * i) }
+    println(squares.pop() ?? -1)
+    println(squares.len())
+}

@@ -1,0 +1,112 @@
+use std::io
+use std::text::string
+
+fn mk(s: mut ref string, bits: i64, len: i64) {
+    s.clear()
+    var i: i64 = 0
+    while i < len {
+        if ((bits >> i) & 1) == 1 { s.push(u8(98)) } else { s.push(u8(97)) }
+        i = i + 1
+    }
+}
+
+fn naive(h: slice<u8>, nd: slice<u8>) -> i64 {
+    let m = h.len
+    let n = nd.len
+    if n == 0 { return 0 }
+    if n > m { return -1 }
+    var i: i64 = 0
+    while i + n <= m {
+        var j: i64 = 0
+        var ok: i64 = 1
+        while j < n {
+            if h[i + j] != nd[j] { ok = 0 }
+            j = j + 1
+        }
+        if ok == 1 { return i }
+        i = i + 1
+    }
+    return -1
+}
+
+fn checkOne(h: ref string, nd: ref string, want: i64) -> i64 {
+    let got = h.find(nd.snapshot()) ?? -1
+    if got != want { return 1 }
+    if got != naive(h.snapshot(), nd.snapshot()) { return 1 }
+    return 0
+}
+
+fn mkLit(s: mut ref string, text: slice<u8>) { s.clear()  s.append(text) }
+
+fn main() -> i32 {
+    var hay: string = string::withCap(64)
+    var nd:  string = string::withCap(64)
+    var bad: i64 = 0
+    var checked: i64 = 0
+    var nl: i64 = 1
+    while nl <= 4 {
+        var nb: i64 = 0
+        while nb < (i64(1) << nl) {
+            mk(ref nd, nb, nl)
+            var hl: i64 = 0
+            while hl <= 10 {
+                var hb: i64 = 0
+                while hb < (i64(1) << hl) {
+                    mk(ref hay, hb, hl)
+                    let got  = hay.find(nd.snapshot()) ?? -1
+                    let want = naive(hay.snapshot(), nd.snapshot())
+                    if got != want { bad = bad + 1 }
+                    checked = checked + 1
+                    hb = hb + 1
+                }
+                hl = hl + 1
+            }
+            nb = nb + 1
+        }
+        nl = nl + 1
+    }
+
+    var big: string = string::withCap(1024)
+    var i: i64 = 0
+    while i < 100000 {
+        big.push(u8(97))
+        i = i + 1
+    }
+    var p1: string = string::withCap(16)
+    p1.append("aaaaab")
+    if (big.find(p1.snapshot()) ?? -1) != -1 { bad = bad + 1 }
+    big.push(u8(98))
+    if (big.find(p1.snapshot()) ?? -1) != 99995 { bad = bad + 1 }
+    var cyc: string = string::withCap(1024)
+    var j: i64 = 0
+    while j < 4096 {
+        cyc.append("ab")
+        j = j + 1
+    }
+    var p2: string = string::withCap(16)
+    p2.append("abababab")
+    if (cyc.find(p2.snapshot()) ?? -1) != 0 { bad = bad + 1 }
+    var p3: string = string::withCap(16)
+    p3.append("ba")
+    if (cyc.find(p3.snapshot()) ?? -1) != 1 { bad = bad + 1 }
+
+    var s4: string = string::withCap(16)
+    var q:  string = string::withCap(16)
+    var edge: i64 = 0
+    mkLit(ref s4, "aaaa")
+    mkLit(ref q, "")           ; edge = edge + checkOne(ref s4, ref q, 0)
+    mkLit(ref q, "aaaaa")      ; edge = edge + checkOne(ref s4, ref q, -1)
+    mkLit(ref q, "aa")         ; edge = edge + checkOne(ref s4, ref q, 0)
+    mkLit(ref q, "a")          ; edge = edge + checkOne(ref s4, ref q, 0)
+    mkLit(ref s4, "xyzzy")
+    mkLit(ref q, "zy")         ; edge = edge + checkOne(ref s4, ref q, 3)
+    mkLit(ref q, "xy")         ; edge = edge + checkOne(ref s4, ref q, 0)
+    mkLit(ref q, "qq")         ; edge = edge + checkOne(ref s4, ref q, -1)
+    mkLit(ref s4, "ababab")
+    mkLit(ref q, "abab")       ; edge = edge + checkOne(ref s4, ref q, 0)
+    mkLit(ref q, "ba")         ; edge = edge + checkOne(ref s4, ref q, 1)
+    mkLit(ref q, "abababab")   ; edge = edge + checkOne(ref s4, ref q, -1)
+
+    io::cout << "checked=" << checked << "|edge=" << edge << "|bad=" << bad << "\n"
+    return 0
+}

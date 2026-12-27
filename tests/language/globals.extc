@@ -1,0 +1,46 @@
+const BOARD_SIZE: i64 = 225
+const NEG: i32 = -1
+let version: slice<u8> = "extC 0.1"
+
+var gomokuGames: i64
+var lastWinner: i32 = -1
+
+type color = | empty | black | white
+
+let defaultColor: color = color.empty
+
+struct pt { x: i64  y: i64 }
+let origin: pt = pt { x: 0, y: 0 }
+let scaled: pt = pt { x: 225, y: -1 }
+let half: pt = pt { x: 7 }
+
+struct seg { a: pt  b: pt }
+let unitSeg: seg = seg { a: pt { x: 0, y: 0 }, b: pt { x: 1, y: 1 } }
+struct cfg { name: slice<u8>  n: i64 }
+let config: cfg = cfg { name: "extc", n: 3 }
+
+fn recordWin(winner: color) {
+    gomokuGames = gomokuGames + 1
+    if winner == color.black {
+        lastWinner = 1
+    }
+}
+
+fn main() -> i32 {
+    println("棋盘格数 = ", BOARD_SIZE)
+    println("版本     = ", version)
+    println("负数常量 = ", NEG)
+
+    println("一开始   = ", gomokuGames, " 局，赢家 ", lastWinner)
+    recordWin(color.black)
+    recordWin(color.white)
+    println("两局之后 = ", gomokuGames, " 局，赢家 ", lastWinner)
+    println("默认颜色 = ", defaultColor)
+    println("原点     = ", origin.x, ",", origin.y)
+    println("缩放后   = ", scaled.x, ",", scaled.y)
+    println("省略字段 = ", half.x, ",", half.y)
+    println("嵌套     = ", unitSeg.b.x, ",", unitSeg.b.y)
+    println("字符串字段 = ", config.name, " n=", config.n)
+
+    return 0
+}

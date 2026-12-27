@@ -1,0 +1,28 @@
+use std::io
+
+var g: i32 = 0
+fn mk() -> [2]i32 { g = g + 1  return [g, 0] }
+
+fn scanWhileEqual(xs: slice<u8>) -> i64 {
+    var i: i64 = 0
+    while xs[i..i + 1] == xs[0..1] {
+        i = i + 1
+        if i > 100 { break }
+    }
+    return i
+}
+
+fn main() -> i32 {
+    var a: [2]i32 = [1, 0]
+    var rounds: i64 = 0
+    while a == mk() { rounds = rounds + 1  if rounds > 100 { break } }
+
+    var iter: i32 = 0
+    var n: i64 = 0
+    while iter < 3 { iter = iter + 1  n = n + 1 }
+
+    var bytes: [4]u8 = [7, 7, 7, 9]
+    var scaned: i64 = scanWhileEqual(bytes[..])
+    io::cout << "rounds=" << rounds << " iter=" << n << " scaned=" << scaned << "\n"
+    return 0
+}

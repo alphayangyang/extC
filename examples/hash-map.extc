@@ -1,0 +1,8 @@
+use std::data::hashMap
+
+fn main() {
+    var scores = hashMap<i64, i64>::withCap(8)
+    scores.put(3, 42)
+    println(scores.get(3) ?? -1)
+    println(scores.get(5) ?? -1)
+}

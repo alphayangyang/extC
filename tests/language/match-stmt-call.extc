@@ -1,0 +1,33 @@
+use std::io
+
+type step = | x1 | x2
+
+var calls: i64 = 0
+
+fn nextStep() -> step {
+    let n: i64 = calls
+    calls = calls + 1
+    if n % 3 == 2 { return step.x1 }
+    return step.x2
+}
+
+var someCalls: i64 = 0
+fn nextSome() -> ?i64 {
+    someCalls = someCalls + 1
+    return some(42)
+}
+
+fn main() -> i32 {
+    var seen: [3]i64
+    var i: i64 = 0
+    while i < 3 {
+        match nextStep() {
+            x1 => { seen[i] = 1 }
+            x2 => { seen[i] = 2 }
+        }
+        i = i + 1
+    }
+    let payload: i64 = match nextSome() { some(v) => v, none => -1 }
+    io::cout << "calls=" << calls << " seen=" << seen[0] << "," << seen[1] << "," << seen[2] << " payload=" << payload << "\n"
+    return 0
+}

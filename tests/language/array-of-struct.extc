@@ -1,0 +1,50 @@
+struct point {
+    x: i32
+    y: i32
+
+    fn ==(self: ref point, other: point) -> bool {
+        return self.x == other.x && self.y == other.y
+    }
+}
+
+struct stone {
+    at: point
+    color: i32
+
+    fn ==(self: ref stone, other: stone) -> bool {
+        return self.at == other.at && self.color == other.color
+    }
+}
+
+fn main() -> i32 {
+
+    var ps: [2]point = [{ x: 1, y: 2 }, { x: 3, y: 4 }]
+    println(ps[0] == ps[1])
+    println(ps[0] == point { x: 1, y: 2 })
+
+    let same: [2]point = [{ x: 1, y: 2 }, { x: 3, y: 4 }]
+    println(ps == same)
+
+    var stones: [2]stone = [{ at: point { x: 0, y: 0 }, color: 1 },
+                            { at: point { x: 7, y: 7 }, color: 2 }]
+    println(stones[0].at.x)
+    println(stones[1].color)
+    println(stones[0] == stones[1])
+
+    var grid: [2][2]stone = [
+        [{ at: { x: 0, y: 0 }, color: 0 }, { at: { x: 1, y: 0 }, color: 0 }],
+        [{ at: { x: 0, y: 1 }, color: 1 }, { at: { x: 1, y: 1 }, color: 0 }],
+    ]
+    println(grid[0][0].at.y)
+    println(grid[1][0].at.y)
+    println(grid[1][0] == stones[0])
+    println(grid[1][0] == stone { at: point { x: 0, y: 1 }, color: 1 })
+    println(grid[0][0] == stone { at: point { x: 0, y: 0 }, color: 0 })
+
+    var copy = ps
+    copy[0].x = 99
+    println(ps[0].x)
+    println(copy[0].x)
+
+    return 0
+}

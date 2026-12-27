@@ -1,0 +1,47 @@
+type shape = | circle(f64) | rect(f64, f64) | dot
+
+fn area(s: shape) -> f64 {
+    match s {
+        circle(r)    => { return 3.14159 * r * r }
+        rect(w, h)   => { return w * h }
+        dot          => { return 0.0 }
+    }
+}
+
+type maybeName = | nothing | named(slice<u8>)
+
+fn lenOf(m: maybeName) -> i64 {
+    match m {
+        nothing    => { return 0 }
+        named(s)   => { return s.len }
+    }
+}
+
+type move = | place(i32, i32, i32) | undo | resign
+
+fn show(m: move) -> slice<u8> {
+    match m {
+        place(x, y, p) => { return "落子" }
+        undo           => { return "悔棋" }
+        resign         => { return "认输" }
+    }
+}
+
+fn main() -> i32 {
+    let a = shape.circle(2.0)
+    let b = shape.rect(3.0, 4.0)
+    let c = shape.dot
+    println("圆面积   = ", area(a))
+    println("矩形面积 = ", area(b))
+    println("点面积   = ", area(c))
+
+    println("打印     = ", a, " ", b, " ", c)
+
+    let n = maybeName.named("奶昔")
+    println("名字长度 = ", lenOf(n))
+    println("空       = ", lenOf(maybeName.nothing))
+
+    println("命令     = ", show(move.place(7, 7, 1)), " ", show(move.undo))
+
+    return 0
+}

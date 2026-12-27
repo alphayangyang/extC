@@ -1,0 +1,21 @@
+struct leaf { v:i64 }
+struct pair { left:?mut ref leaf right:?mut ref leaf }
+fn main() {
+    var keep=new pair
+    var i:i64=0
+    while i<20000 {
+        var p=new pair
+        var q=new leaf
+        q.v=i
+        p.left=q
+        p.right=q
+        p.left=q
+        if i%2==0 {p.left=null}
+        keep=p
+        i=i+1
+    }
+    var last=keep.right
+    keep=new pair
+    if last!=null {println(last.v)}
+    last=null
+}

@@ -1,0 +1,14 @@
+use std::io
+
+struct w<T> {
+    v: T
+    fn ==(self: ref w<T>, o: T) -> bool { return self.v == o }
+    fn ==(self: ref w<T>, o: u8) -> bool { return o == u8(255) }
+}
+
+fn main() -> i32 {
+    var a: w<i32> = { v: 5 }
+    var b: w<i64> = { v: 5 }
+    io::cout << "i32eq=" << (a == 5) << " u8eq=" << (a == u8(5)) << " i64eq=" << (b == 5) << "\n"
+    return 0
+}

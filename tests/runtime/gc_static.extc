@@ -1,0 +1,29 @@
+struct node { v:i64 next:?mut ref node }
+struct label { txt:slice<u8> }
+var data:[4]u8
+var s:slice<u8> = "start"
+var a=label{txt:"extC"}
+let tags:[2]slice<u8> = ["abc","xyz"]
+fn change(){
+    let tmp=tags[1]
+    a.txt=tmp
+    s=a.txt
+    s=s[1..]
+}
+fn main(){
+    var first=new node
+    first.v=42
+    var current=first
+    var i:i64=0
+    while i<2000 {
+        var p=new node
+        p.next=p
+        current=p
+        change()
+        i+=1
+    }
+    println(s,a.txt,first.v,current.v)
+    data[0]=97
+    s=data[0..1]
+    println(s)
+}

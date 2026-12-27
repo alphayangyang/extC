@@ -1,0 +1,7 @@
+use std::text::string
+
+fn main() {
+    var path = string::from("examples")
+    path.append("/strings.extc")
+    println(path.view())
+}

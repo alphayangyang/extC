@@ -1,0 +1,9 @@
+type gameError = | outOfRange | occupied
+
+fn f(e: gameError) -> i32 {
+    match e {
+        outOfRange => { return 1 }
+    }
+    return 0
+}
+fn main() -> i32 { return f(gameError.occupied) }

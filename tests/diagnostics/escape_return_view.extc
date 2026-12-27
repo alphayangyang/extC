@@ -1,0 +1,5 @@
+fn bad() -> slice<i32> {
+    var a: [8]i32 = [1, 2, 3, 4, 5, 6, 7, 8]
+    return a[..]
+}
+fn main() -> i32 { return 0 }

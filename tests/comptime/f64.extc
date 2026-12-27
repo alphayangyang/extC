@@ -1,0 +1,6 @@
+@comptime fn half(x: f64) -> f64 { return x / 2.0 }
+
+fn main() -> i32 {
+    println(half(5.0))
+    return 0
+}

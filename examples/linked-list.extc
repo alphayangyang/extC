@@ -1,0 +1,18 @@
+struct node {
+    value: i64
+    next: ?mut ref node
+}
+
+fn main() {
+    var head: ?mut ref node = null
+    for i in 0..3 {
+        var item = new node
+        item.value = i
+        item.next = head
+        head = item
+    }
+    while head != null {
+        println(head.value)
+        head = head.next
+    }
+}

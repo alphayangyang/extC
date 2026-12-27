@@ -1,0 +1,14 @@
+use std::io
+
+fn isLower(c: u8) -> bool { return c >= 'a' && c <= 'z' }
+
+fn main() -> i32 {
+    io::cout << "A=" << i64('A') << " 换行=" << i64('\n') << " 引号=" << i64('\'') << "\n"
+    io::cout << "反斜杠=" << i64('\\') << " 十六进制=" << i64('\x41') << "\n"
+    io::cout << "小写=" << isLower('z') << " 列="
+
+    var col: [1]u8
+    col[0] = u8('A' + 2)
+    io::cout << col[..] << "\n"
+    return 0
+}

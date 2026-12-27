@@ -1,0 +1,36 @@
+struct node {
+    value: i64
+    next: ?ref node
+}
+
+fn build(n: i64) -> mut ref node {
+    var head: mut ref node = new node
+    head.value = 0
+    var cur: mut ref node = head
+    var i: i64 = 1
+    while i <= n {
+        var cell: mut ref node = new node
+        cell.value = i
+        cur.next = cell
+        cur = cell
+        i = i + 1
+    }
+    return head
+}
+
+fn sumList(head: ?ref node) -> i64 {
+    var t: i64 = 0
+    var c: ?ref node = head
+    while c != null {
+        t = t + c.value
+        c = c.next
+    }
+    return t
+}
+
+fn main() {
+    var list: mut ref node = build(4)
+    println("求和 = ", sumList(list))
+    var list2: mut ref node = build(10)
+    println("再来一条 = ", sumList(list2))
+}

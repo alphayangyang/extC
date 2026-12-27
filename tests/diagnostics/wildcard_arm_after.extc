@@ -1,0 +1,9 @@
+type color = | red | green
+
+fn main() -> i32 {
+    let c: color = color.red
+    match c {
+        _ => { return 0 }
+        red => { return 1 }
+    }
+}

@@ -1,0 +1,6 @@
+use std::data::vector
+fn main() {
+    var a = vector<i32>::withCap(1)
+    var b = move a
+    println(a.len(), b.len())
+}

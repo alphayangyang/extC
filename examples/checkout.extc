@@ -1,0 +1,101 @@
+// 一张购物单，两版价格。所有金额都用分表示。
+
+
+type issue = | unknownProduct | badQuantity
+
+struct order {
+    sku: i64
+    quantity: i64
+    coupon: ?i64    // 整行抵扣额
+}
+
+struct receipt {
+    accepted: i64
+    unknown: i64
+    invalid: i64
+    total: i64
+}
+
+// 缺少优惠券是正常情况。商品或数量有误时，调用者需要知道原因。
+fn subtotal(row: order, book: ref snapshot<i64>) -> result<i64, issue> {
+    if row.sku < 0 || row.sku >= book.len() {
+        return failure(issue.unknownProduct)
+    }
+    if row.quantity < 1 || row.quantity > 99 {
+        return failure(issue.badQuantity)
+    }
+    return success(book.at(row.sku) * row.quantity)
+}
+
+fn charge(row: order, book: ref snapshot<i64>) -> result<i64, issue> {
+    let gross = subtotal(row, book)?
+    let discount = row.coupon ?? 0
+    if discount <= 0 { return success(gross) }
+    if discount >= gross { return success(0) }
+    return success(gross - discount)
+}
+
+// 每个任务接收一份快照，只读借用同一张购物单，独立累加自己的小票。
+fn checkout(rows: slice<order>, take book: snapshot<i64>) -> receipt {
+    var bill = receipt { accepted: 0, unknown: 0, invalid: 0, total: 0 }
+    for row in rows {
+        let amount = match charge(row, ref book) {
+            success(value) => value,
+            failure(reason) => {
+                match reason {
+                    unknownProduct => { bill.unknown += 1 }
+                    badQuantity => { bill.invalid += 1 }
+                }
+                continue
+            }
+        }
+        bill.accepted += 1
+        bill.total += amount
+    }
+    return bill
+}
+
+// 只改调用者交给这个过程的一段价格，按整数百分比向下取整。
+fn applyDiscount(prices: mut slice<i64>, percent: i64) {
+    for i in 0..prices.len {
+        prices[i] = prices[i] * (100 - percent) / 100
+    }
+}
+
+fn main() {
+    let cart: [5]order = [
+        order { sku: 0, quantity: 2, coupon: none },
+        order { sku: 9, quantity: 1, coupon: none },
+        order { sku: 2, quantity: 3, coupon: some(50) },
+        order { sku: 1, quantity: 0, coupon: none },
+        order { sku: 3, quantity: 1, coupon: some(500) }
+    ]
+    var prices = new i64[4]
+    prices[0] = 300
+    prices[1] = 400
+    prices[2] = 200
+    prices[3] = 100
+
+    var catalog = shared<i64>::new()
+    catalog.publish(prices)
+    var regular = catalog.snapshot()
+
+    nursery {
+        // 留一份原价供活动结束时恢复，另一份交给原价结算任务。
+        let before = spawn checkout(cart[..], clone regular)
+        let food = spawn applyDiscount(prices[0..2], 10)
+        let books = spawn applyDiscount(prices[2..4], 20)
+        food.join()
+        books.join()
+        catalog.publish(prices)
+
+        let offer = checkout(cart[..], catalog.snapshot())
+        let original = before.join()
+        println("accepted=", offer.accepted, " unknown=", offer.unknown, " invalid=", offer.invalid)
+        println("regular=", original.total, " offer=", offer.total, " saved=", original.total - offer.total)
+    }
+
+    // 恢复时交还旧版本的持有权。单独读取一个价格只需短读。
+    catalog.adopt(take regular)
+    println("restored=", catalog.read(0), " generation=", catalog.generation())
+}

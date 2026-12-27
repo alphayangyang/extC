@@ -1,0 +1,5 @@
+fn main() -> i32 {
+    var n: i32 = 5
+    var m: i32 = *n
+    return m
+}

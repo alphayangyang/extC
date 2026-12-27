@@ -1,0 +1,7 @@
+@comptime fn sq(n: i64) -> i64 { return n * n }
+
+fn main() -> i32 {
+    let f: fn(i64) -> i64 = sq
+    println(f(3))
+    return 0
+}

@@ -1,0 +1,10 @@
+use std::mem
+
+fn main() {
+    var block: [6]u8 = [97,98,99,100,101,102]
+    if mem::copy(block[2..], block[0..4]) != 4 || block[..] != "ababcd" { trap("shift right") }
+    if mem::copy(block[..], block[2..]) != 4 || block[..] != "abcdcd" { trap("shift left") }
+    if mem::copy(block[1..], block[..]) != -1 || block[..] != "abcdcd" { trap("too short") }
+    if mem::copy(block[..], block[..]) != 6 || mem::copy(block[..0], "") != 0 { trap("empty or identical") }
+    println("ok")
+}

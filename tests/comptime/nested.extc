@@ -1,0 +1,6 @@
+@comptime fn double(n: i64) -> i64 { return n + n }
+
+fn main() -> i32 {
+    println(double(double(5)))
+    return 0
+}

@@ -1,0 +1,7 @@
+@comptime fn nothing() { }
+
+fn main() -> i32 {
+    nothing()
+    println(1)
+    return 0
+}

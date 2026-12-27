@@ -1,0 +1,11 @@
+struct boxT<T> {
+    v: T
+    fn pick(self: ref boxT<T>) -> T {
+        var local: T = self.v
+        return local
+    }
+}
+fn main() {
+    var b: boxT<slice<u8>> = { v: "abc" }
+    println(b.pick())
+}

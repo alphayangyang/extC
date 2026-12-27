@@ -1,0 +1,9 @@
+type score = i64
+impl score { use +, -, ==, <, <=, >, >= }
+
+fn negate(x: score) -> score { return -x }
+
+fn main() {
+    let x: score = +7
+    println(negate(x), " ", +x, " ", -(-x), " ", x - x)
+}

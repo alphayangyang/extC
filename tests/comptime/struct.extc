@@ -1,0 +1,15 @@
+struct pair { a: i32, b: i64 }
+
+@comptime fn mk(n: i64) -> pair {
+    var p: pair
+    p.a = i32(n)
+    p.b = n * 1000
+    return p
+}
+
+fn main() -> i32 {
+    let p: pair = mk(7)
+    println(p.a)
+    println(p.b)
+    return 0
+}
