@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="512" height="512" viewBox="0 0 512 512">
+<path fill-rule="nonzero" fill="rgb(5%, 8%, 13%)" fill-opacity="1" d="M 116 0 L 396 0 C 475 0 512 37 512 116 L 512 396 C 512 475 475 512 396 512 L 116 512 C 37 512 0 475 0 396 L 0 116 C 0 37 37 0 116 0 "/>
+<path fill="none" stroke-width="42" stroke-linecap="round" stroke-linejoin="round" stroke="rgb(23%, 89%, 62%)" stroke-opacity="1" stroke-miterlimit="10" d="M 120 112 C 82 112 79 129 79 163 L 79 215 C 79 238 71 252 46 256 C 71 260 79 274 79 297 L 79 349 C 79 383 82 400 120 400 "/>
+<path fill="none" stroke-width="42" stroke-linecap="round" stroke-linejoin="round" stroke="rgb(23%, 89%, 62%)" stroke-opacity="1" stroke-miterlimit="10" d="M 120 112 C 82 112 79 129 79 163 L 79 215 C 79 238 71 252 46 256 C 71 260 79 274 79 297 L 79 349 C 79 383 82 400 120 400 " transform="matrix(-1, 0, 0, 1, 512, 0)"/>
+<path fill="none" stroke-width="48" stroke-linecap="round" stroke-linejoin="round" stroke="rgb(97%, 99%, 100%)" stroke-opacity="1" stroke-miterlimit="10" d="M 314 194 C 259 142 190 186 190 256 C 190 326 259 370 314 318 "/>
+</svg>

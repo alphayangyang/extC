@@ -1,0 +1,183 @@
+// All coordinates use a 512-unit grid. Only literal, NUL-terminated paths
+// are passed to the filename APIs. Cairo owns the surfaces and contexts.
+use std::dl
+
+struct cairo {
+    svg_surface_create: fn(?ref u8, f64, f64) -> ?ref void effects Addr=0 Cont=0
+    image_surface_create: fn(i32, i32, i32) -> ?ref void effects Addr=0 Cont=0
+    surface_write_to_png: fn(?ref void, ?ref u8) -> i32 effects Addr=0 Cont=0
+    surface_finish: fn(?ref void) -> void effects Addr=0 Cont=0
+    surface_status: fn(?ref void) -> i32 effects Addr=0 Cont=0
+    surface_destroy: fn(?ref void) -> void effects Addr=0 Cont=0
+    create: fn(?ref void) -> ?ref void effects Addr=0 Cont=0
+    destroy: fn(?ref void) -> void effects Addr=0 Cont=0
+    status: fn(?ref void) -> i32 effects Addr=0 Cont=0
+    move_to: fn(?ref void, f64, f64) -> void effects Addr=0 Cont=0
+    line_to: fn(?ref void, f64, f64) -> void effects Addr=0 Cont=0
+    curve_to: fn(?ref void, f64, f64, f64, f64, f64, f64) -> void effects Addr=0 Cont=0
+    close_path: fn(?ref void) -> void effects Addr=0 Cont=0
+    stroke: fn(?ref void) -> void effects Addr=0 Cont=0
+    fill: fn(?ref void) -> void effects Addr=0 Cont=0
+    set_source_rgb: fn(?ref void, f64, f64, f64) -> void effects Addr=0 Cont=0
+    set_line_width: fn(?ref void, f64) -> void effects Addr=0 Cont=0
+    set_line_join: fn(?ref void, i32) -> void effects Addr=0 Cont=0
+    set_line_cap: fn(?ref void, i32) -> void effects Addr=0 Cont=0
+    save: fn(?ref void) -> void effects Addr=0 Cont=0
+    restore: fn(?ref void) -> void effects Addr=0 Cont=0
+    translate: fn(?ref void, f64, f64) -> void effects Addr=0 Cont=0
+    scale: fn(?ref void, f64, f64) -> void effects Addr=0 Cont=0
+}
+
+fn load(lib: ref void) -> cairo {
+    return cairo {
+        svg_surface_create: fn(?ref u8, f64, f64) -> ?ref void(dl::sym(lib, "cairo_svg_surface_create")!),
+        image_surface_create: fn(i32, i32, i32) -> ?ref void(dl::sym(lib, "cairo_image_surface_create")!),
+        surface_write_to_png: fn(?ref void, ?ref u8) -> i32(dl::sym(lib, "cairo_surface_write_to_png")!),
+        surface_finish: fn(?ref void) -> void(dl::sym(lib, "cairo_surface_finish")!),
+        surface_status: fn(?ref void) -> i32(dl::sym(lib, "cairo_surface_status")!),
+        surface_destroy: fn(?ref void) -> void(dl::sym(lib, "cairo_surface_destroy")!),
+        create: fn(?ref void) -> ?ref void(dl::sym(lib, "cairo_create")!),
+        destroy: fn(?ref void) -> void(dl::sym(lib, "cairo_destroy")!),
+        status: fn(?ref void) -> i32(dl::sym(lib, "cairo_status")!),
+        move_to: fn(?ref void, f64, f64) -> void(dl::sym(lib, "cairo_move_to")!),
+        line_to: fn(?ref void, f64, f64) -> void(dl::sym(lib, "cairo_line_to")!),
+        curve_to: fn(?ref void, f64, f64, f64, f64, f64, f64) -> void(dl::sym(lib, "cairo_curve_to")!),
+        close_path: fn(?ref void) -> void(dl::sym(lib, "cairo_close_path")!),
+        stroke: fn(?ref void) -> void(dl::sym(lib, "cairo_stroke")!),
+        fill: fn(?ref void) -> void(dl::sym(lib, "cairo_fill")!),
+        set_source_rgb: fn(?ref void, f64, f64, f64) -> void(dl::sym(lib, "cairo_set_source_rgb")!),
+        set_line_width: fn(?ref void, f64) -> void(dl::sym(lib, "cairo_set_line_width")!),
+        set_line_join: fn(?ref void, i32) -> void(dl::sym(lib, "cairo_set_line_join")!),
+        set_line_cap: fn(?ref void, i32) -> void(dl::sym(lib, "cairo_set_line_cap")!),
+        save: fn(?ref void) -> void(dl::sym(lib, "cairo_save")!),
+        restore: fn(?ref void) -> void(dl::sym(lib, "cairo_restore")!),
+        translate: fn(?ref void, f64, f64) -> void(dl::sym(lib, "cairo_translate")!),
+        scale: fn(?ref void, f64, f64) -> void(dl::sym(lib, "cairo_scale")!)
+    }
+}
+
+fn tile(c: ref cairo, r: ref void) {
+    c.move_to(r, 116, 0)
+    c.line_to(r, 396, 0)
+    c.curve_to(r, 475, 0, 512, 37, 512, 116)
+    c.line_to(r, 512, 396)
+    c.curve_to(r, 512, 475, 475, 512, 396, 512)
+    c.line_to(r, 116, 512)
+    c.curve_to(r, 37, 512, 0, 475, 0, 396)
+    c.line_to(r, 0, 116)
+    c.curve_to(r, 0, 37, 37, 0, 116, 0)
+    c.fill(r)
+}
+
+// Reflect this single spine for the right brace.
+fn brace(c: ref cairo, r: ref void) {
+    c.move_to(r, 120, 112)
+    c.curve_to(r, 82, 112, 79, 129, 79, 163)
+    c.line_to(r, 79, 215)
+    c.curve_to(r, 79, 238, 71, 252, 46, 256)
+    c.curve_to(r, 71, 260, 79, 274, 79, 297)
+    c.line_to(r, 79, 349)
+    c.curve_to(r, 79, 383, 82, 400, 120, 400)
+    c.stroke(r)
+}
+
+fn letters(c: ref cairo, r: ref void) {
+    c.set_line_width(r, 19)
+    // e
+    c.move_to(r, 110, 258)
+    c.line_to(r, 167, 258)
+    c.curve_to(r, 167, 213, 108, 214, 108, 263)
+    c.curve_to(r, 108, 299, 141, 307, 163, 288)
+    c.stroke(r)
+    // x
+    c.move_to(r, 192, 232)
+    c.line_to(r, 239, 295)
+    c.move_to(r, 239, 232)
+    c.line_to(r, 192, 295)
+    c.stroke(r)
+    // t
+    c.move_to(r, 280, 207)
+    c.line_to(r, 280, 276)
+    c.curve_to(r, 280, 295, 289, 301, 306, 295)
+    c.move_to(r, 265, 232)
+    c.line_to(r, 304, 232)
+    c.stroke(r)
+    // C
+    c.set_line_width(r, 22)
+    c.move_to(r, 402, 213)
+    c.curve_to(r, 374, 184, 333, 203, 333, 250)
+    c.curve_to(r, 333, 297, 374, 316, 402, 287)
+    c.stroke(r)
+}
+
+fn draw(c: ref cairo, r: ref void, light: bool, clear: bool, icon: bool) {
+    if !clear {
+        if light { c.set_source_rgb(r, 0.94, 0.97, 0.96) }
+        else { c.set_source_rgb(r, 0.05, 0.08, 0.13) }
+        tile(c, r)
+    }
+    c.set_line_cap(r, 1)
+    c.set_line_join(r, 1)
+    if light { c.set_source_rgb(r, 0.0, 0.51, 0.34) }
+    else { c.set_source_rgb(r, 0.23, 0.89, 0.62) }
+    if icon { c.set_line_width(r, 42) }
+    else { c.set_line_width(r, 23) }
+    brace(c, r)
+    c.save(r)
+    c.translate(r, 512, 0)
+    c.scale(r, -1, 1)
+    brace(c, r)
+    c.restore(r)
+    if !icon {
+        c.set_line_width(r, 12)
+        c.move_to(r, 201, 353)
+        c.line_to(r, 311, 353)
+        c.stroke(r)
+    }
+    if light { c.set_source_rgb(r, 0.05, 0.08, 0.13) }
+    else { c.set_source_rgb(r, 0.97, 0.99, 1.0) }
+    if icon {
+        c.set_line_width(r, 48)
+        c.move_to(r, 314, 194)
+        c.curve_to(r, 259, 142, 190, 186, 190, 256)
+        c.curve_to(r, 190, 326, 259, 370, 314, 318)
+        c.stroke(r)
+    } else {
+        c.translate(r, 15.36, 0)
+        c.scale(r, 0.94, 1)
+        letters(c, r)
+    }
+}
+
+fn render(c: ref cairo, path: slice<u8>, svg: bool, light: bool, clear: bool, icon: bool) {
+    var s: ?ref void = null
+    if svg { s = c.svg_surface_create(path.data, 512, 512) }
+    else if icon { s = c.image_surface_create(0, 64, 64) }
+    else { s = c.image_surface_create(0, 512, 512) }
+    if s == null { trap("no Cairo surface") }
+    var r: ?ref void = c.create(s)
+    if r == null { trap("no Cairo context") }
+    if icon && !svg { c.scale(r, 0.125, 0.125) }
+    draw(c, r, light, clear, icon)
+    if c.status(r) != 0 { trap("drawing failed") }
+    c.destroy(r)
+    if !svg {
+        if c.surface_write_to_png(s, path.data) != 0 { trap("PNG write failed") }
+    }
+    c.surface_finish(s)
+    if c.surface_status(s) != 0 { trap("surface write failed") }
+    c.surface_destroy(s)
+}
+
+fn main() {
+    let lib = dl::open("libcairo.so.2")!
+    var c = load(lib)
+    render(ref c, "assets/logo.svg", true, false, true, false)
+    render(ref c, "assets/logo-dark.svg", true, false, false, false)
+    render(ref c, "assets/logo-light.svg", true, true, false, false)
+    render(ref c, "assets/icon.svg", true, false, false, true)
+    render(ref c, "assets/logo.png", false, false, false, false)
+    render(ref c, "assets/logo-light.png", false, true, false, false)
+    render(ref c, "assets/icon.png", false, false, false, true)
+    dl::close(lib)
+}
