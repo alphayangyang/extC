@@ -1,0 +1,1362 @@
+/* std/io.extc -- a plain library, written in extC, with no privileged access.
+ *
+ * The C boundary takes `s.data` and `s.len` separately. Reader and writer
+ * state, text handling and buffering are implemented in this module.
+ *
+ * ================================================================ two input styles
+ *
+ * Everyone needs "read a line" and "read an integer", but the two use cases do
+ * not want the same shape, so both live here:
+ *
+ *   | style | use | why |
+ *   |---|---|---|
+ *   | **contest**: space separated numbers | `nextInt` / `nextToken` | no line to split first |
+ *   | **protocol**: one command per line | `nextLine` | the line is the unit of the protocol |
+ *
+ * Both are built on the same `reader`, so they can be mixed: `nextInt` skips
+ * leading whitespace, which consumes the end of the line as well.
+ *
+ * ================================================================ why `reader` exists
+ *
+ * NOTE: **reading a byte at a time is a trap**: every single byte enters the kernel,
+ * which is why block reads are the shape used here.
+ *
+ * `readerOf(fd)` allocates a 64 KiB block in the caller's arena.
+ * `readerOn(fd, storage)` borrows a nonempty writable slice. Both keep the
+ * unread suffix between calls. The backing storage must outlive the reader.
+ *
+ * ================================================================ three failures, kept apart
+ *
+ * Three failures with three different causes should not be squeezed into one
+ * return value: what the compiler cannot prove must stay visible in the syntax.
+ *
+ *   | case | return |
+ *   |---|---|
+ *   | **hit EOF** | `success(0)` -- not an error |
+ *   | **line longer than `out`** | `failure(lineTooLong)` -- data not read in full |
+ *   | **`read(2)` failed** | `failure(readFailed)` -- the previous read may be bad |
+ *
+ * The old `readLine` treated the last two **both as EOF**
+ * (`if got <= 0 { return n }`), so a read error looked like "the file ended",
+ * and an over-long line was **silently split into two "lines"**. Data corruption
+ * that cannot be seen is exactly what these three results are there to prevent.
+ */
+/* ⚠️ The privileged layer is imported under a name that **cannot collide**: this file's
+ * own module is `std::io`, whose short name is `io` too. A qualified call through that
+ * name resolves to *this* file, and the generated C calls `io$exit` from `io$exit` --
+ * unbounded recursion with no diagnostic. `sysio` is what `std::fs` uses for the same
+ * reason. */
+use std::sys::io as sysio
+use std::mem
+
+/* 门面：`std::io` 的公开面仍是"流 + 格式化 + 诊断"三组，实现分别在 `std/io.extc`、
+ * `std/io/fmt.extc`、`std/io/err.extc`。用户只写 `use std::io`。 */
+
+/* A read failed, and **why** it failed: an enum, not a magic value.
+ * NOTE: the payload is what lets an error message say how many bytes were read
+ * (`lineTooLong(i64)`) or which fd failed (`readFailed(i32)`); a message like
+ * `failed(5)` tells the user nothing. */
+type ioError = | readFailed(i32) | lineTooLong(i64) | writeFailed(i32) | notATerminal(i32)
+               | closed(i32)        /* 用了一个已经关掉的句柄 —— 那是程序 bug，但**看得见** ✓ */
+               | destFull(i64)      /* `readAll`：目标缓冲满了，而文件还有数据 ⇒ 不静默截断 ✗ */
+               | atEof              /* 控制台对象：没有输入可读了（行读取仍用 0，与此区分）*/
+               | notANumber         /* 控制台对象：下一个字节不是数字的开头（也不是空白）*/
+               | outOfRange(i64)    /* 读进比目标类型宽的整数 ⇒ 报出来，不截断 */
+
+/* Block size: **64KB**, the buffer `readerOf` and `writerOf` allocate. A buffered read or
+ * write moves at most this many bytes per syscall, which keeps the syscall count low in
+ * protocol code that reads a few lines at a time. */
+const BLK: i64 = 65536
+
+/* The largest `i64`, used by the overflow check in `nextInt`.
+ * NOTE: it is written out by hand because there is **no built-in** for it;
+ * `9223372036854775807` = 2^63 - 1. */
+const I64_MAX: i64 = 9223372036854775807
+
+/* The fds for standard input and output. `std::sys::io` declares them too; they
+ * are exported again here so that **`use std::io` alone is enough** for a user. */
+const STDIN_FD: i32  = 0
+const STDOUT_FD: i32 = 1
+
+/* Flush the `println` side. This is **required** when mixing it with the direct
+ * fd writes below, or the output comes out in the wrong order -- the most
+ * annoying failure in an interactive program. */
+fn flushOut() { flush() }
+
+
+
+/* Buffered together with println and cout. Only writeBytesRaw bypasses it. */
+fn writeBytes(buf: slice<u8>) -> i64 {
+    /* 走同一个缓冲：控制台输出只有一个出口，顺序才不需要人操心 ✓ */
+    if buf.len > 0 { extc_cout_put(buf.data, buf.len) }
+    return buf.len
+}
+fn writeBytesRaw(buf: slice<u8>) -> i64 {
+    flush()
+    return sysio::write(sysio::STDOUT, buf.data, buf.len)
+}
+
+/* ================================================================ writer */
+
+/* Writer state lives in the library. len counts bytes still owed to the
+ * descriptor, including the suffix retained after a failed flush. */
+@noCopy
+struct writer {
+    fd:  i32
+    @private buf: mut slice<u8>
+    len: i64
+
+    /** @brief Finish all short writes. On error only the unsent suffix
+     * remains queued. A later flush resumes with its first byte. */
+    fn flush(self: mut ref writer) -> result<i64, ioError> {
+        if self.fd == sysio::STDOUT || self.fd == sysio::STDERR { flush() }
+        if self.len == 0 { return success(0) }
+        let sent = sysio::writeSpan(self.fd, self.buf[..self.len])
+        if sent < self.len {
+            let left = self.len - sent
+            if sent > 0 { copyInto<u8>(self.buf, self.buf[sent..self.len], left) }
+            self.len = left
+            return failure(ioError.writeFailed(self.fd))
+        }
+        self.len = 0
+        return success(sent)
+    }
+
+    /** @brief Queue data, flushing as needed, and return the number accepted.
+     * If an intermediate flush fails, a prefix may have been accepted.
+     * Do not replay the whole input blindly. */
+    @inline
+    fn write(self: mut ref writer, data: slice<u8>) -> result<i64, ioError> {
+        if self.buf.len == 0 {
+            if data.len == 0 { return success(0) }
+            if self.fd == sysio::STDOUT || self.fd == sysio::STDERR { flush() }
+            let sent = sysio::writeSpan(self.fd, data)
+            if sent != data.len { return failure(ioError.writeFailed(self.fd)) }
+            return success(sent)
+        }
+        var done: i64 = 0
+        while done < data.len {
+            if self.len >= self.buf.len { self.flush()? }
+            var n = self.buf.len - self.len
+            if data.len - done < n { n = data.len - done }
+            copyInto<u8>(self.buf[self.len..], data[done..], n)
+            self.len += n
+            done += n
+        }
+        return success(done)
+    }
+}
+
+/** @brief Buffer writes in caller-supplied storage. Reserve the storage for
+ * this writer until its last flush. An empty buffer selects direct writes. */
+@inline
+fn writerOn(fd: i32, storage: mut slice<u8>) -> writer {
+    return { fd: fd, buf: storage, len: 0 }
+}
+
+/** @brief Build a writer with a 64 KiB buffer in the caller's arena. */
+fn writerOf(fd: i32) -> writer {
+    return writerOn(fd, new u8[BLK])
+}
+
+/* One read from an fd; returns the number of bytes read (0 = EOF, negative =
+ * error).
+ * NOTE: this is the bare primitive layer, so the caller inspects the return
+ * value; use `reader` for a shape that is easier to use. */
+fn readSome(fd: i32, buf: mut slice<u8>) -> i64 {
+    return sysio::read(fd, buf.data, buf.len)
+}
+
+/* Would a read on `fd` return without blocking?
+ *
+ * `timeoutMs < 0` waits forever and `0` polls once. This is **readiness**, not data: a
+ * `true` answer still needs a `read` (which may return 0 at EOF). A hang-up counts as
+ * ready, so an ended pipe is reported here rather than hidden behind a blocking read. */
+fn waitReadable(fd: i32, timeoutMs: i32) -> bool {
+    return sysio::extc_os_waitReadable(fd, timeoutMs) != i32(0)
+}
+
+/* ================================================================ reader */
+
+/* 解析器共享实现，每个 reader 和两个流分别持有自己的读游标。
+ * 辅助函数借用状态，读取后直接更新调用者的 len 和 pos。
+ *
+ * 为什么要有它：`reader` 把状态挂在结构体上，而两个流的缓冲在**模块全局**
+ * （含引用的 `mut slice<u8>` 不能当全局 ✗）⇒ 每读一个数都得搭一次桥
+ * （建 reader + 读完写回 len/pos ✗ 实测 20M 次约 100ms ✓）
+ * ⇒ 把状态**显式**传进来：`fd + buf + len + pos`（都是 `mut ref` ✓）于是流直接把自己的
+ * 全局传进来，**没有桥** ✓ 而 `reader::nextInt` 也调它 ⇒ 只有一份解析实现 ✓
+ *
+ * `got` 是"到底读到数字没有"的回执 ⇒ 流不必再问 `eof()` 去消"`0` 与 EOF 同形"的歧义 ✓
+ */
+@inline
+@private fn fillState(fd: i32, buf: mut slice<u8>, len: mut ref i64, pos: mut ref i64) -> result<i64, ioError> {
+    let n = sysio::read(fd, buf.data, buf.len)
+    if n < 0 { return failure(ioError.readFailed(fd)) }
+    *len = n
+    *pos = 0
+    return success(n)
+}
+
+/* Read the next integer, reporting whether a number was found at all.
+ * Stream extraction and reader.nextInt search for a signed run of digits.
+ * stdin.nextInt checks that the next token starts with one instead. */
+@inline
+fn nextI64State(fd: i32, buf: mut slice<u8>, len: mut ref i64, pos: mut ref i64,
+                got: mut ref bool) -> result<i64, ioError> {
+    return scanInteger(fd, buf, len, pos, got, false)
+}
+
+/* A run of up to 19 digits and its terminator usually fit in one block.
+ * 10^19 - 1 fits in u64. Defer wider runs and values needing the extra
+ * negative magnitude to the signed scanner before converting to i64. */
+@inline
+@private
+fn scanInteger(fd: i32, buf: mut slice<u8>, len: mut ref i64, pos: mut ref i64,
+               got: mut ref bool, strict: bool) -> result<i64, ioError> {
+    var p = *pos
+    let end = *len
+    while p < end && isSpaceByte(i64(buf[p])) { p += 1 }
+    if p >= end {
+        *pos = p
+        return nextI64StateSlow(fd, buf, len, pos, got, strict)
+    }
+    let neg = buf[p] == u8(45)
+    var q = p
+    if neg { q += 1 }
+    let first = q
+    var v: u64 = 0
+    while q < end {
+        let c = i64(buf[q])
+        if c < 48 || c > 57 { break }
+        if q - first == 19 {
+            *pos = p
+            return nextI64StateSlow(fd, buf, len, pos, got, strict)
+        }
+        v = v * 10 + u64(c - 48)
+        q += 1
+    }
+    if q == first || q == end || v > u64(I64_MAX) ||
+        (buf[q] == u8(13) && q + 1 == end) {
+        *pos = p
+        return nextI64StateSlow(fd, buf, len, pos, got, strict)
+    }
+    /* Consume one delimiter. CRLF counts as one, even across blocks. */
+    if buf[q] == u8(13) && buf[q + 1] == u8(10) { q += 1 }
+    *pos = q + 1
+    *got = true
+    if neg { return success(0 - i64(v)) }
+    return success(i64(v))
+}
+
+/* Parse across blocks and handle the full signed range. Accumulate on the
+ * negative side, where both -9223372036854775808 and -9223372036854775807
+ * fit. A minus sign belongs only to digits immediately following it. */
+@private
+fn nextI64StateSlow(fd: i32, buf: mut slice<u8>, len: mut ref i64, pos: mut ref i64,
+                     got: mut ref bool, strict: bool) -> result<i64, ioError> {
+    var neg = false
+    var v: i64 = 0
+    var digits: i64 = 0
+    *got = false
+    while true {
+        if *pos >= *len {
+            let n = fillState(fd, buf, len, pos)?
+            if n == 0 { break }
+        }
+        let b = i64(buf[*pos])
+        if b >= 48 && b <= 57 {
+            *pos += 1
+            let d = b - 48
+            if v < -922337203685477580 ||
+                (v == -922337203685477580 && (d > 8 || (!neg && d == 8))) {
+                return failure(ioError.lineTooLong(digits + 1))
+            }
+            v = v * 10 - d
+            digits += 1
+            continue
+        }
+        if digits == 0 {
+            if strict && (neg || (b != 45 && !isSpaceByte(b))) {
+                return failure(ioError.notANumber)
+            }
+            neg = b == 45
+            *pos += 1
+            continue
+        }
+        *pos += 1
+        if b == 13 {
+            if *pos >= *len { fillState(fd, buf, len, pos)? }
+            if *pos < *len && buf[*pos] == u8(10) { *pos += 1 }
+        }
+        break
+    }
+    if strict && neg && digits == 0 { return failure(ioError.notANumber) }
+    *got = digits != 0
+    if !neg { v = 0 - v }
+    return success(v)
+}
+
+@noCopy struct reader {
+    fd:    i32
+    chunk: mut slice<u8>
+    len:   i64              /* valid bytes in chunk */
+    pos:   i64              /* how far the reader has consumed */
+
+    /* Bytes not consumed yet. */
+    fn avail(self: ref reader) -> i64 { return self.len - self.pos }
+
+    /* Are bytes still buffered? (Does not touch the fd.) */
+    fn buffered(self: ref reader) -> bool { return self.pos < self.len }
+
+    /* Remember this reader's state as the console's save point: the next `readLine` from stdin
+     * continues where this reader stopped. A reader over a **file** uses the file module's own
+     * save point, so this one is about the shared stdin stream. */
+    fn save(self: ref reader) { inLen = self.len  inPos = self.pos }
+
+    /* Refill: one `read(2)` fills a whole block. Returns the bytes read, **0 =
+     * EOF**.
+     * NOTE: this enters the kernel once to get a whole block rather than once
+     * per byte, which is where the speed comes from. */
+    fn fill(self: mut ref reader) -> result<i64, ioError> {
+        let n = sysio::read(self.fd, self.chunk.data, self.chunk.len)
+        if n < 0 { return failure(ioError.readFailed(self.fd)) }
+        self.len = n
+        self.pos = 0
+        return success(n)
+    }
+
+    /** @brief Read a prefix of the pending bytes, refilling at most once.
+     * An empty destination never touches the descriptor. A nonempty one gets
+     * zero bytes only at EOF. Keep the remainder for all other reader methods. */
+    fn readSome(self: mut ref reader, out: mut slice<u8>) -> result<i64, ioError> {
+        if out.len == 0 { return success(0) }
+        if self.pos >= self.len {
+            let got = self.fill()?
+            if got == 0 { return success(0) }
+        }
+        var n = self.avail()
+        if n > out.len { n = out.len }
+        copyInto<u8>(out, self.chunk[self.pos..self.len], n)
+        self.pos = self.pos + n
+        return success(n)
+    }
+
+    /* The next byte. A return value **< 0 means EOF**, which is not an error:
+     * errors take the `failure` path. */
+    fn nextByte(self: mut ref reader) -> result<i64, ioError> {
+        if self.pos >= self.len {
+            let n = self.fill()?
+            if n == 0 { return success(-1) }
+        }
+        let b = i64(self.chunk[self.pos])
+        self.pos = self.pos + 1
+        return success(b)
+    }
+
+    /* Is the input finished? The buffered bytes are drained before the fd is
+     * consulted, so the answer is always exact.
+     * NOTE: the only valid test is "the fd really has no more data"; looking at
+     * `avail() == 0` alone is not enough, because an empty buffer does not mean
+     * the file ended -- which is half of why the old `readLine` turned one
+     * over-long line into two. */
+    fn eof(self: mut ref reader) -> result<bool, ioError> {
+        if self.pos < self.len { return success(false) }
+        if self.chunk.len == 0 { return success(true) }
+        let n = self.fill()?
+        return success(n == 0)
+    }
+
+    /* ---------------------------------------------------------------- lines */
+
+    /** @brief Read through LF and drop a trailing CR, including at EOF.
+     * A blank line and EOF both return 0. Use eof() before reading to
+     * distinguish them. A line longer than out gives lineTooLong. */
+    fn nextLine(self: mut ref reader, out: mut slice<u8>) -> result<i64, ioError> {
+        return readFixedLine(self, out, true)
+    }
+
+    /** @brief Read through LF, preserving every other byte including CR. */
+    fn nextLineRaw(self: mut ref reader, out: mut slice<u8>) -> result<i64, ioError> {
+        return readFixedLine(self, out, false)
+    }
+
+    /* ---------------------------------------------------------------- whitespace and words */
+
+    /* Skip whitespace (space, tab, CR, LF, VT, FF); returns how many bytes were
+     * skipped.
+     * NOTE: hand-written loop, as in `nextInt`: a non-whitespace byte is **not**
+     * consumed. The old version read the byte and then decremented `pos` to put
+     * it back; here the position simply does not advance, which is the same
+     * thing in one step less. */
+    fn skipSpace(self: mut ref reader) -> result<i64, ioError> {
+        var n: i64 = 0
+        while true {
+            if self.pos >= self.len {
+                let got = self.fill()?
+                if got == 0 { return success(n) }
+            }
+            while self.pos < self.len {
+                if !isSpaceByte(i64(self.chunk[self.pos])) { return success(n) }
+                self.pos = self.pos + 1
+                n = n + 1
+            }
+        }
+        return success(n)
+    }
+
+    /* Read one word (**a run of non-whitespace**) into `out`; returns its
+     * length, 0 = EOF came first.
+     * Leading whitespace is skipped, so calls can be chained back to back.
+     * NOTE: hand-written loop, as in `nextInt`: the leading whitespace is eaten
+     * in this loop instead of by calling `skipSpace`, and the whitespace that
+     * ends the word is **not** consumed (the old version pushed it back with
+     * `pos - 1`). */
+    fn nextToken(self: mut ref reader, out: mut slice<u8>) -> result<i64, ioError> {
+        var n: i64 = 0
+        var started: bool = false
+        while true {
+            if self.pos >= self.len {
+                let got = self.fill()?
+                if got == 0 { return success(n) }
+            }
+            while self.pos < self.len {
+                let b = i64(self.chunk[self.pos])
+                if !started {
+                    if isSpaceByte(b) { self.pos = self.pos + 1  continue }
+                    started = true
+                }
+                if isSpaceByte(b) { return success(n) }          /* word ends: space unconsumed */
+                if n >= out.len { return failure(ioError.lineTooLong(n + 1)) }
+                out[n] = u8(b)
+                n = n + 1
+                self.pos = self.pos + 1
+            }
+        }
+        return success(n)
+    }
+
+    /* ---------------------------------------------------------------- integers */
+
+    /** @brief Scan to the next decimal integer. A directly preceding minus
+     * is its sign. Consume one delimiter, treating CRLF as a single delimiter.
+     * EOF with no digits returns success(0). Overflow reports lineTooLong
+     * at the first digit that cannot be represented. */
+    @inline
+    fn nextInt(self: mut ref reader) -> result<i64, ioError> {
+        /* 一份实现：解析在 `nextI64State`（显式状态版 ✓），这里只是把 reader 的字段递过去 ✓ */
+        var g: bool = false
+        return nextI64State(self.fd, self.chunk, ref self.len, ref self.pos, ref g)
+    }
+}
+
+/* Scan only as far as the destination can accept. The first extra byte
+ * is consumed on overflow, as in the byte-at-a-time reader. A final CR is
+ * allowed one byte past the limit in the trimmed specialization. */
+@private
+@inline
+fn readFixedLine(r: mut ref reader, out: mut slice<u8>, trim: bool) -> result<i64, ioError> {
+    var n: i64 = 0
+    while true {
+        if r.pos >= r.len {
+            let got = r.fill()?
+            if got == 0 { break }
+        }
+        var count = r.avail()
+        if count > out.len - n { count = out.len - n }
+        if let some(k) = mem::find(r.chunk[r.pos..r.pos + count], "\n") { count = k }
+        if count > 0 {
+            copyInto<u8>(out[n..], r.chunk[r.pos..r.pos + count], count)
+            n += count
+            r.pos += count
+        }
+        if r.pos == r.len { continue }
+        let next = r.chunk[r.pos]
+        r.pos += 1
+        if next == u8(10) { break }
+        if trim && next == u8(13) {
+            /* Exactly full before the CR. Do not drop an earlier CR, and
+             * do not consume the byte after this one unless it is LF. */
+            let atEnd = r.eof()?
+            if atEnd { return success(n) }
+            if r.chunk[r.pos] == u8(10) { r.pos += 1  return success(n) }
+        }
+        return failure(ioError.lineTooLong(n + 1))
+    }
+    if trim && n > 0 && out[n - 1] == u8(13) { n -= 1 }
+    return success(n)
+}
+
+/** @brief Borrow storage for read-ahead. Even a single byte is sufficient.
+ * A zero-byte read cannot distinguish EOF from an empty buffer, so reject
+ * empty storage once at construction, before touching the descriptor. */
+@inline
+fn readerOn(fd: i32, storage: mut slice<u8>) -> ?reader {
+    if storage.len == 0 { return none }
+    return some(reader { fd: fd, chunk: storage, len: 0, pos: 0 })
+}
+
+/** @brief Allocate the default read-ahead buffer in the caller's arena. */
+fn readerOf(fd: i32) -> reader {
+    var c: mut slice<u8> = new u8[BLK]
+    return { fd: fd, chunk: c, len: 0, pos: 0 }
+}
+
+/* ================================================================ helpers */
+
+/* Is this a whitespace byte? The set is **lexical**, not the locale-dependent
+ * one `isspace` uses. */
+/* ⚠️ 它在**解析热循环里逐字节**被调用 ⇒ 必须内联（不标就是一次函数调用 ✗
+ * 实测：20M 个数 × 2~3 次 = 上千万次调用，正是输入那条路剩下的主要成本 ✓）*/
+@inline
+@private fn isSpaceByte(b: i64) -> bool {
+    if b == 32 { return true }      /* space */
+    if b == 9  { return true }      /* \t    */
+    if b == 10 { return true }      /* \n    */
+    if b == 13 { return true }      /* \r    */
+    if b == 11 { return true }      /* \v    */
+    if b == 12 { return true }      /* \f    */
+    return false
+}
+
+/* ================================================================ console streams
+ *
+ * `cout << x` / `cin >> x`: what `print` and `nextInt` do, in a shape that **chains**,
+ * which is the whole reason the operators are there.
+ *
+ * Why not variadic: `print(a, b, c)` takes an unbounded argument list, and extC has
+ * neither variadics nor an overload set wide enough to express one. `<<` looks at **one**
+ * operand at a time, so it needs neither -- one overload per type is all it takes, which
+ * is what overloading by the right operand's exact type buys.
+ *
+ * The shape of a stream handle:
+ *   - It carries an `fd` and nothing else, so an `<<` can return a **new** handle
+ *     (`{ fd: self.fd }`) instead of `self`: in `-> out` the `self` is a reference, and a
+ *     reference is not a value, so it cannot be returned by value. A handle this thin
+ *     makes the copy harmless, and `cout << a << b` chains because every step hands the
+ *     next one an equivalent handle.
+ *   - Buffering is C's stdio (`flush()` is `fflush(NULL)`), so what is buffered leaves at
+ *     exit by itself and keeps its order with `println`. A buffer of our own would need
+ *     "flush before the program ends" to be remembered -- the classic way output goes
+ *     missing.
+ *
+ * NOTE: what `<<` writes today is the console, formatted by the same builtin printing
+ * `println` uses, so the two agree character for character. A formatting layer of our own
+ * is the next step, and it is also what the builtins' retirement waits for; the `fd` is
+ * already in the handle so that a stream over any fd can be spelled then.
+ *
+ * NOTE: the `fd` is written as a bare `1` rather than as `STDOUT_FD`, because a global's
+ * initializer cannot name **another global**: C does not treat `const int` as a constant
+ * expression, so a static initializer may not refer to it (`pt { x: BOARD_SIZE }` is
+ * refused for the same reason). `1` is what `STDOUT_FD` holds.
+ */
+struct ostream { fd: i32
+    /* 与 stdout 和内建打印共用标准库的控制台缓冲。 */
+    @inline
+    /* `i64` 的最小值要单独照顾：`fmtI64Fast` 里的 `0 - v` 在 `2^63` 上溢出，
+     * 而带检查的算术会当场抓住它（换 C 会安静地打出错的数）。那个函数从
+     * **负数一侧**取位，永不取绝对值 —— 与 `std::text::string::fromI64` 同一招。 */
+    fn <<(self: ref ostream, v: i64) -> ostream {
+        pairsReady()
+        let st = fmtI64Fast(v)
+        let n = 24 - st
+        extc_cout_put(fmt.text[st..24].data, n)
+        return { fd: self.fd }
+    }
+    @inline
+    /* `i32`：没有隐式转换，所以 `io::cout << 7` 这种字面量必须有自己的重载
+     * （从前它报 "does not define `<<`" —— 数字字面量默认是 i32）。 */
+    fn <<(self: ref ostream, v: i32) -> ostream {
+      return self << i64(v)
+    }
+    /* 其余整数宽度同理：位宽比 `i64` 窄的都无损加宽过去，一个字面量/窄变量都能直接打。 */
+    @inline
+    fn <<(self: ref ostream, v: i8) -> ostream { return self << i64(v) }
+    @inline
+    fn <<(self: ref ostream, v: i16) -> ostream { return self << i64(v) }
+    @inline
+    fn <<(self: ref ostream, v: u8) -> ostream { return self << i64(v) }
+    @inline
+    fn <<(self: ref ostream, v: u16) -> ostream { return self << i64(v) }
+    @inline
+    fn <<(self: ref ostream, v: u32) -> ostream { return self << i64(v) }
+    @inline
+    /* `u64` 单独一条：加宽到 `i64` 会丢上界（`2^64-1` 变负数），所以有自己的格式化路径。 */
+    fn <<(self: ref ostream, v: u64) -> ostream {
+        pairsReady()
+        let st = fmtU64Fast(v)
+        let n = 24 - st
+        extc_cout_put(fmt.text[st..24].data, n)
+        return { fd: self.fd }
+    }
+    @inline
+    fn <<(self: ref ostream, v: f32) -> ostream { return self << f64(v) }
+    fn <<(self: ref ostream, v: f64) -> ostream {
+        /* 用 %g 格式化后追加到同一缓冲。 */
+        extc_cout_f64(v)
+        return { fd: self.fd }
+    }
+    @inline
+    fn <<(self: ref ostream, v: bool) -> ostream {
+        if v { extc_cout_put("true".data, 4) } else { extc_cout_put("false".data, 5) }
+        return { fd: self.fd }
+    }
+    @inline
+    fn <<(self: ref ostream, v: slice<u8>) -> ostream {
+        if v.len > 0 { extc_cout_put(v.data, v.len) }
+        return { fd: self.fd }
+    }
+    /* 同 `fs::outStream`：可变视图与只读视图是两种类型 ⇒ 两份 ✓ */
+    @inline
+    fn <<(self: ref ostream, v: mut slice<u8>) -> ostream {
+        if v.len > 0 { extc_cout_put(v.data, v.len) }
+        return { fd: self.fd }
+    }
+    /* `f"{s:>8}"` / `{s:<8}` / `{s:^8}` / `{s:*^8}`：宽度按**字节**算。
+     * **三个名字而不是重载**：普通方法**不能重载**（只有 `<<` 这类运算符由运算符解析处理）
+     * —— 这条决定了 v2 的形状：选哪个名字要看槽的**静态类型**，而解析器不看类型
+     * ⇒ 类型定向那一步只能放在检查器（见手册 §6 的 v2 说明）。 */
+    @inline
+    fn padText(self: ref ostream, v: slice<u8>, width: i64, fill: u8, align: i64) -> ostream {
+        padText(v, width, fill, align)
+        return { fd: self.fd }
+    }
+    /* 整数：零填充时**符号在前**（`-5` 宽 4 ⇒ `-005`，不是 `0-5`）*/
+    @inline
+    fn padInt(self: ref ostream, v: i64, width: i64, fill: u8, align: i64) -> ostream {
+        pairsReady()
+        let st = fmtI64Fast(v)
+        let n = 24 - st
+        if fill == u8(48) && align == RIGHT && width > n {
+            if fmt.text[st] == u8(45) {
+                extc_cout_put(fmt.text[st..st + 1].data, 1)
+                fillBytes(width - n, fill)
+                extc_cout_put(fmt.text[st + 1..24].data, n - 1)
+            } else {
+                fillBytes(width - n, fill)
+                extc_cout_put(fmt.text[st..24].data, n)
+            }
+        } else {
+            padText(fmt.text[st..24], width, fill, align)
+        }
+        return { fd: self.fd }
+    }
+    /* 无符号整数：同一条零填充口径，只是没有符号位要先打出去。 */
+    @inline
+    fn padUInt(self: ref ostream, v: u64, width: i64, fill: u8, align: i64) -> ostream {
+        pairsReady()
+        let st = fmtU64Fast(v)
+        let n = 24 - st
+        if fill == u8(48) && align == RIGHT && width > n {
+            fillBytes(width - n, fill)
+            extc_cout_put(fmt.text[st..24].data, n)
+        } else {
+            padText(fmt.text[st..24], width, fill, align)
+        }
+        return { fd: self.fd }
+    }
+    /* 浮点：`{:.2f}` / `{:8.2f}`（`prec` 必须 >= 0）*/
+    @inline
+    fn padF(self: ref ostream, v: f64, width: i64, prec: i64, fill: u8, align: i64) -> ostream {
+        var text: [117]u8
+        let n: i64 = fmtF(v, prec, text[..])
+        padText(text[0..n], width, fill, align)
+        return { fd: self.fd }
+    }
+}
+
+let cout: ostream = ostream { fd: 1 }
+
+/* A newline as a value: `cout << x << endl`. A string literal does the same
+ * (`cout << x << "\n"`); this name reads better at the end of a chain and cannot be
+ * mistyped as an escape. */
+let endl: slice<u8> = "\n"
+
+/* ================================================================ console input
+ *
+ * The input side cannot be a thin handle: a token may end in the middle of a block that
+ * was read, so the reader's position has to outlive one `>>`. It lives in the globals
+ * below, and `in` itself stays as thin as `out` so that chaining works -- `cin >> x >> y`
+ * hands an equivalent handle to the second `>>`, and both steps touch the same buffer.
+ *
+ * NOTE: the buffer is a **fixed-size global array**, not `new u8[BLK]`. A global is
+ * initialized at compile time, and a `mut slice<u8>` contains a reference, so no global
+ * of that type can exist at all ("nothing to borrow from"). An array has no reference in
+ * it, and `inBuf[..]` produces the view when the reader is built.
+ *
+ */
+var inBuf: [BLK]u8
+var inLen: i64 = 0
+var inPos: i64 = 0
+var inFailed: bool = false
+
+/* The reader over the console buffer, carrying the state in and back out. Saving it
+ * after every operation is what lets a local `reader` be enough -- the parsing itself is
+ * `reader`'s, not a second copy of it. */
+fn inSync() -> reader { return { fd: 0, chunk: inBuf[..], len: inLen, pos: inPos } }
+struct istream { fd: i32
+    /* 热路径：**每个数只调一次 `nextInt`** ✓（先 `skipSpace` 再 `eof` 会变成三次调用 ✗）
+     * `0` 与"啥也没读到"在 `nextInt` 的返回里**同形**（EOF 用 `success(0)` 说 ✓）⇒
+     * **只有结果为 0 时**才回头看 `eof()` 把歧义消掉 ✓ 常见数据里永远不走那一支 ✓ */
+    @inline
+    fn >>(self: ref istream, v: mut ref i64) -> istream {
+        var g: bool = false
+        match nextI64State(i32(0), inBuf[..], ref inLen, ref inPos, ref g) {   /* 0 = stdin ✓ */
+            success(n) => { if g { *v = n } else { inFailed = true } }
+            failure(e) => { inFailed = true }
+        }
+        return { fd: self.fd }
+    }
+
+    /* 一行 / 一个字节不跳空白（空行与那个 `\n` 都是真内容 ✓）⇒ 仍要先问 `eof` ✓ */
+    @inline
+    fn >>(self: ref istream, v: mut slice<u8>) -> istream {
+        var r: reader = inSync()
+        match r.eof() {
+            success(atEnd) => {
+                if atEnd { inFailed = true }
+                else {
+                    match r.nextLine(v) {
+                        success(n) => { }
+                        failure(e) => { inFailed = true }
+                    }
+                }
+            }
+            failure(e) => { inFailed = true }
+        }
+        r.save()
+        return { fd: self.fd }
+    }
+
+    @inline
+    fn >>(self: ref istream, v: mut ref u8) -> istream {
+        var r: reader = inSync()
+        match r.eof() {
+            success(atEnd) => {
+                if atEnd { inFailed = true }
+                else {
+                    match r.nextByte() {
+                        success(b) => { *v = u8(b) }
+                        failure(e) => { inFailed = true }
+                    }
+                }
+            }
+            failure(e) => { inFailed = true }
+        }
+        r.save()
+        return { fd: self.fd }
+    }
+
+    fn bad(self: ref istream) -> bool { return inFailed }
+    fn clear(self: ref istream) { inFailed = false }
+}
+
+/* 失败标志的**自由函数**形式：`inBad()` / `inClear()` 与 `cin.bad()` / `cin.clear()`
+ * 是同一个标志（两种写法都在，调用点爱用哪个用哪个 ✓）*/
+/* 每读一行都会问一次 ⇒ 内联（不标就是每行一次函数调用 ✗）*/
+@inline
+fn inBad() -> bool { return inFailed }
+@inline
+fn inClear() { inFailed = false }
+
+let cin: istream = istream { fd: 0 }
+
+
+/* std/io/err.extc -- stderr 这一半：`cerr` 与 `eprint/eprintln`。
+ *
+ * 依赖方向 `err → fmt`（数字进 stderr 也要十进制）与 `std::sys::io`（write），无反向边。
+ */
+
+/* ================================================================ stderr 流
+ *
+ * `cerr << ...` —— 诊断走 stderr，而 `print`/`println` 走 **stdout** ✓
+ * （`println` 写 stdout：`>/dev/null` 挡得住它，`2>/dev/null` 挡不住 ✓）
+ * 这个区分是必要的：`prog > out.txt` 要能拿到**程序的正常输出**，而错误/日志不该混进去 ✓
+ *
+ * 与 `cout` 同一形状（薄句柄、`<<` 按值返回）⇒ 拷贝无害、链式成立 ✓
+ * ⚠️ 每次写之前先 `flush()`：stdout 是带缓冲的，不冲就会**插队**（顺序错乱是这类程序
+ *    最难查的毛病 ✓ 与 `io::writer` 对 STDOUT/STDERR 的处理同一条规矩 ✓）
+ */
+struct errStream {
+    fn <<(self: ref errStream, v: slice<u8>) -> errStream { errWrite(v)  return { } }
+    fn <<(self: ref errStream, v: mut slice<u8>) -> errStream { errWrite(v)  return { } }
+    fn <<(self: ref errStream, v: i64) -> errStream {
+        pairsReady()
+        let st = fmtI64Fast(v)
+        errWrite(fmt.text[st..24])
+        return { }
+    }
+    fn <<(self: ref errStream, v: bool) -> errStream {
+        if v { errWrite("true") } else { errWrite("false") }
+        return { }
+    }
+    /* 与 `cout` 同一套收窄整数/浮点重载：`cerr << -42` 不该要求先写成 i64。 */
+    fn <<(self: ref errStream, v: i8)  -> errStream { return (*self) << i64(v) }
+    fn <<(self: ref errStream, v: i16) -> errStream { return (*self) << i64(v) }
+    fn <<(self: ref errStream, v: i32) -> errStream { return (*self) << i64(v) }
+    fn <<(self: ref errStream, v: u8)  -> errStream { return (*self) << i64(v) }
+    fn <<(self: ref errStream, v: u16) -> errStream { return (*self) << i64(v) }
+    fn <<(self: ref errStream, v: u32) -> errStream { return (*self) << i64(v) }
+    fn <<(self: ref errStream, v: u64) -> errStream {
+        pairsReady()
+        let st = fmtU64Fast(v)
+        errWrite(fmt.text[st..24])
+        return { }
+    }
+}
+
+let cerr: errStream = errStream { }
+
+@private fn errWrite(s: slice<u8>) {
+    if s.len == 0 { return }
+    flushCout()                                /* 先放 stdout 缓冲，见上面的 ⚠️ */
+    flush()
+    /* 返回值丢弃：stderr 写失败也没有别的地方可报（这正是"诊断通道"的处境 ✓）*/
+    sysio::writeSpan(sysio::STDERR, s)
+}
+
+/* 诊断输出的一句版：`io::eprint("x")` / `io::eprintln("x")`。
+ *
+ * 为什么是"两个名字"而不是重载 `print`：普通函数不能按参数类型重载（只有运算符能），
+ * 而诊断通道又必须与 stdout 分开 —— 名字里带 `err` 是这里唯一不歧义的做法。
+ * `eprintln` 的换行是单独的 `errWrite`：两次写、两次 flush，诊断流量小，不值得为它攒缓冲。 */
+fn eprint(s: slice<u8>) { errWrite(s) }
+fn eprintln(s: slice<u8>) {
+    errWrite(s)
+    errWrite("\n")
+}
+
+
+
+/* std/io/fmt.extc -- 把"数字/浮点怎么变成字节"从流里拆出来。
+ *
+ * 只依赖两个内建（`extc_cout_put` / `extc_cout_flush`），和 fd、缓冲、流对象都不相干
+ * ⇒ 拆出来以后 `io.extc` 只剩流本体，`std::io` 用门面把这里的名字再导出。
+ * `fmt.text` 是"刚格式化好的那个数"的暂存处（只有这一份：格式化与取用必须看同一块缓冲）。
+ */
+/* ================================================================ 格式化（一处实现）
+ *
+ * `i64` → 十进制，写进 `out`，返回长度 ✓ 三个流共用这一份（内建 `print` 写死 stdout，
+ * 文件流/stderr 流用它不了它 ✗ 所以格式化必须在库里，而且只能一份 ✓）
+ *
+ * **两位一查表**（`digitPairs` 是 "00" "01" … "99" 拼起来的常量 ✓ 每次除 100 出两位 ✓）：
+ * 这是 `strconv.AppendInt` 那一招 —— 除法次数减半，而除法正是这条路上最贵的一步 ✓
+ */
+let digitPairs: slice<u8> = "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899"
+
+/* ── 热路径版：**全程只碰定长数组** ──────────────────────────────────────────
+ *
+ * 为什么另立一份（而不是把上面那个改快）：上面那个的 `out` 是 `slice<u8>`，
+ * 而**视图下标在生成的 C 里是一次函数调用**（`slice_u8_index(..., 文件, 行号)` ✗）。
+ * 一行输出 4 个操作数、每个数字要十几次下标 ⇒ 上亿次调用，实测就是它把这条路拖到
+ * 224 ms（同为 1000 MB/s 量级但比 C 慢一档 ✗）。定长数组的下标是**内联的小检查** ✓
+ * ⇒ 热路径写进一个**全局定长数组**（单线程，够用 ✓ 可重入性写在下面 ⚠️）。
+ *
+ * ⚠️ 因此 `fmt.text` 是"刚刚格式化好的那个数"的暂存处 ⇒ **别在格式化与取用之间再格式化** ✓
+ *    （`<<` 里是连续的"格式化 + 立刻取出"，所以安全 ✓）
+ */
+struct fmtState {
+    text: [24]u8            /* 刚刚格式化好的那个数：`<<` 里"格式化 + 立刻取出"是连续的 */
+    pairs: [200]u8          /* 0..99 的两字符十进制 ASCII，首次用到时从 `digitPairs` 铺开 */
+    pairsReady: bool
+}
+
+/** @brief 格式化暂存（整个程序一份，非线程局部）。
+
+`text` 只活到"被取走"为止；`pairs` 是查表用的常量。整个程序一份 —— 但 `par` 的工作体
+不允许调用任何函数（编译期拒绝），所以工作线程碰不到它。 */
+var fmt: fmtState
+
+@inline
+fn pairsReady() {
+    if fmt.pairsReady { return }
+    var d: i64 = 0
+    var i: i64 = 0
+    while i < 200 {
+        fmt.pairs[i] = digitPairs[i]
+        i = i + 1
+    }
+    fmt.pairsReady = true
+}
+
+/* 把 `v` 写进 `fmt.text` 的**尾部往前**，返回**起点**（长度 = 24 - 起点 ✓）
+ *
+ * ⚠️ 必须**从后往前**填：两位一组的表给的是"高位在前"的一对，若按低位在前追加、
+ * 最后整体反转，**对内的顺序也会被翻** ⇒ `40` 会印成 `04` ✗（这个 bug 真发生过）。
+ * 从后往前填出来就是正序，**不需要反转** ✓ 这也是 `strconv.AppendInt` 的做法 ✓ */
+@inline
+fn fmtI64Fast(v: i64) -> i64 {
+    var end: i64 = 24
+    var neg: bool = v < 0
+    /* 取位**从负数一侧**做，绝不先取绝对值：`0 - v` 在 `v` 是 `i64` 最小值时溢出
+     * （实测：打印它会 `trap: value does not fit in the target type` —— 因为带检查的算术把它
+     * 抓住了；换成 C 会安静地打出错的数）。负数取余 `v % 100 ∈ (-100, 0]` ⇒ `0 - (v % 100)`
+     * 永远落在 `[0, 100)`，安全；`v / 100` 向零截断，循环照旧收敛。 */
+    while v >= 100 || v <= -100 {
+        var m: i64 = v % 100
+        if m < 0 { m = 0 - m }    /* m ∈ (-100, 100) ⇒ 这一步永远安全 */
+        v = v / 100                    /* 向零截断 ⇒ 循环收敛，符号不影响 */
+        end = end - 2
+        fmt.text[end]     = fmt.pairs[m * 2]
+        fmt.text[end + 1] = fmt.pairs[m * 2 + 1]
+    }
+    var r: i64 = v
+    if r < 0 { r = 0 - r }        /* |v| < 100 ⇒ 安全；`2^63` 那种大小从不出现 */
+    if r >= 10 {
+        end = end - 2
+        fmt.text[end]     = fmt.pairs[r * 2]
+        fmt.text[end + 1] = fmt.pairs[r * 2 + 1]
+    } else {
+        end = end - 1
+        fmt.text[end] = u8(48 + r)
+    }
+    if neg {
+        end = end - 1
+        fmt.text[end] = u8(45)
+    }
+    return end
+}
+
+/* ---------------------------------------------------------------- 格式化输出
+ * LEFT、RIGHT 和 CENTER 指定文本及数值的对齐方式。
+ *
+ * `f"{s:>8}"` / `f"{n:04}"` / `f"{x:.2f}"` 将来展开到下面这些原语。**宽度按字节算**，不按显示列
+ * （中文按字节计数）—— 列宽需要显示宽度表，v2 不做，如实记账。
+ * 零填充（`{:04}`）等价于 `padInt(v, w, u8(48), RIGHT)`，但**符号在前**：`-5` 宽 4 ⇒ `-005`。 */
+const LEFT: i64 = 0
+const RIGHT: i64 = 1
+const CENTER: i64 = 2
+
+@inline
+fn fillBytes(n: i64, fill: u8) -> void {
+    var pad: [64]u8
+    var i: i64 = 0
+    while i < 64 { pad[i] = fill  i = i + 1 }
+    var left: i64 = n
+    while left > 0 {
+        var k: i64 = left
+        if k > 64 { k = 64 }
+        sysio::extc_cout_put(pad[0..k].data, k)
+        left = left - k
+    }
+}
+
+/* 已经格式化好的文本按 宽度/填充/对齐 写出去。 */
+@inline
+fn padText(t: slice<u8>, width: i64, fill: u8, align: i64) -> void {
+    var n: i64 = width - t.len
+    if n <= 0 {
+        sysio::extc_cout_put(t.data, t.len)
+    } else if align == CENTER {
+        let l: i64 = n / 2
+        fillBytes(l, fill)
+        sysio::extc_cout_put(t.data, t.len)
+        fillBytes(n - l, fill)
+    } else if align == LEFT {
+        sysio::extc_cout_put(t.data, t.len)
+        fillBytes(n, fill)
+    } else {
+        fillBytes(n, fill)
+        sysio::extc_cout_put(t.data, t.len)
+    }
+}
+
+/* The fractional part of a binary64 that can round to a non-zero
+ * value at 99 places needs at most 383 binary digits. Thirteen 32-bit
+ * words suffice, including the guard digit. Smaller values round to zero.
+ * The remaining fraction after generating the digits determines carry. */
+@private
+fn pExactFraction(x: f64, out: mut slice<u8>) -> bool {
+    var words: [13]u64
+    var used: i64 = 0
+    var r = x
+    while r > 0.0 && used < 13 {
+        r *= 4294967296.0
+        let w = u64(r)
+        words[used] = w
+        r -= f64(w)
+        used += 1
+    }
+    var pos: i64 = 0
+    while pos < out.len {
+        var j = used
+        var carry: u64 = 0
+        while j > 0 {
+            j -= 1
+            let n = words[j] * 10 + carry
+            words[j] = n & 0xffffffff
+            carry = n >> 32
+        }
+        out[pos] = u8(48 + carry)
+        pos += 1
+    }
+    if words[0] < 0x80000000 { return false }
+    while pos > 0 {
+        pos -= 1
+        if out[pos] != 57 {
+            out[pos] += 1
+            return false
+        }
+        out[pos] = 48
+    }
+    return true
+}
+
+/* The half boundaries below 10^15 are exactly representable. The
+ * product may round onto one of them, never across it. Only in the
+ * ambiguous case do we have to examine the exact binary fraction. */
+@private
+@inline
+fn pFraction(x: f64, out: mut slice<u8>) -> bool {
+    if out.len == 0 { return x >= 0.5 }
+    if out.len > 15 { return pExactFraction(x, out) }
+    var scale: i64 = 1
+    var i: i64 = 0
+    while i < out.len { scale *= 10  i += 1 }
+    let scaled = x * f64(scale)
+    var digits = i64(scaled)
+    let tail = scaled - f64(digits)
+    if tail == 0.5 { return pExactFraction(x, out) }
+    if tail > 0.5 { digits += 1 }
+    let carry = digits == scale
+    while i > 0 {
+        i -= 1
+        out[i] = u8(48 + digits % 10)
+        digits /= 10
+    }
+    return carry
+}
+
+/* Round the exact finite input to 0..99 decimal places, ties away
+ * from zero. The upper bound is one sign, sixteen digits after carry,
+ * a point and 99 fractional digits. A short output slice traps. */
+@inline
+fn fmtF(v: f64, prec: i64, out: mut slice<u8>) -> i64 {
+    if v >= 1.0e15 || v <= -1.0e15 {
+        trap("io::fmtF: |value| >= 1e15 is out of range for the fixed-point formatter")
+    }
+    if v != v { trap("io::fmtF: NaN cannot be printed in fixed-point format") }
+    if prec < 0 || prec > 99 { trap("io::fmtF: expected 0..99 decimal places") }
+    var x = v
+    if v < 0.0 { x = 0.0 - v }
+    var whole = i64(x)
+    var text: [117]u8
+    if pFraction(x - f64(whole), text[18..18 + prec]) { whole += 1 }
+    var end: i64 = 17
+    if prec > 0 {
+        text[17] = 46
+        end = 18 + prec
+    }
+    var start: i64 = 17
+    while true {
+        start -= 1
+        text[start] = u8(48 + whole % 10)
+        whole /= 10
+        if whole == 0 { break }
+    }
+    if v < 0.0 { start -= 1  text[start] = 45 }
+    let n = end - start
+    if out.len < n { trap("io::fmtF: output buffer is too small") }
+    copyInto<u8>(out, text[start..end], n)
+    return n
+}
+
+/* 无符号版：`u64` 的上界 `18446744073709551615` 有 20 位，24 字节缓冲够用。
+ * 与 `fmtI64Fast` 同形（尾部往前填、两位一组），只是**没有符号**、余数不为负，
+ * 所以不需要"从负数一侧取位"那一招。与 `fmt.text` 同一个约定：格式化完立刻取用。 */
+@inline
+fn fmtU64Fast(v: u64) -> i64 {
+    var end: i64 = 24
+    while v >= u64(100) {
+        let m: u64 = v % u64(100)
+        v = v / u64(100)
+        end = end - 2
+        fmt.text[end]     = fmt.pairs[i64(m) * 2]
+        fmt.text[end + 1] = fmt.pairs[i64(m) * 2 + 1]
+    }
+    let r: i64 = i64(v)
+    if r >= 10 {
+        end = end - 2
+        fmt.text[end]     = fmt.pairs[r * 2]
+        fmt.text[end + 1] = fmt.pairs[r * 2 + 1]
+    } else {
+        end = end - 1
+        fmt.text[end] = u8(48 + r)
+    }
+    return end
+}
+
+@private fn fmtI64(v: i64, out: mut slice<u8>) -> i64 {
+    if v == 0 { out[0] = u8(48)  return 1 }
+    var u: i64 = v
+    var neg: bool = v < 0
+    if neg { u = 0 - u }
+    var tmp: [24]u8
+    var n: i64 = 0
+    while u >= 100 {
+        let r = u % 100
+        u = u / 100
+        tmp[n]     = digitPairs[r * 2]
+        tmp[n + 1] = digitPairs[r * 2 + 1]
+        n = n + 2
+    }
+    if u >= 10 {
+        tmp[n]     = digitPairs[u * 2]
+        tmp[n + 1] = digitPairs[u * 2 + 1]
+        n = n + 2
+    } else if u > 0 {
+        tmp[n] = u8(48 + u)
+        n = n + 1
+    }
+    if neg { tmp[n] = u8(45)  n = n + 1 }
+    var k: i64 = 0
+    while k < n && k < out.len {
+        out[k] = tmp[n - 1 - k]
+        k = k + 1
+    }
+    return k
+}
+
+/* 交互式输出可显式刷新当前线程的控制台缓冲。 */
+fn flushCout() { sysio::extc_cout_flush() }
+
+/* ================================================================ print / println
+ *
+ * 不用链式写法的一行输出：`io::println(s)` 就是 `io::cout << s << "\n"` 的薄包装。
+ * 走**同一个缓冲**（`extc_cout_put`）⇒ 与 `io::cout` 混用也不会有顺序问题 ✓
+ * 与 prelude 里弃置的全局 `println` 不同命名空间（这里显式写 `io::`）。
+ */
+fn print(s: slice<u8>) {
+    if s.len > 0 { sysio::extc_cout_put(s.data, s.len) }
+}
+
+fn println(s: slice<u8>) {
+    print(s)
+    sysio::extc_cout_put("\n".data, 1)
+}
+
+/* std/term.extc -- the terminal, as a program sees it.
+ *
+ * A thin layer over `std::sys::term`; user code never writes `std::sys::*` itself.
+ */
+use std::sys::term as sys
+
+/* A terminal that has been switched to **raw mode**: no line buffering (a key arrives
+ * the moment it is pressed), no echo, no signal keys -- which is what a game or a TUI
+ * needs to react to one keystroke.
+ *
+ * ⭐ It is a **resource** in the sense of decision 79: it declares `close`, so a
+ * `var t = rawTerminal(..)?` that never gets closed is reported by the compiler
+ * ("opened here and nothing in this function closes it"). Forgetting to restore the
+ * terminal is worse than forgetting to close a file -- the shell the user returns to
+ * cannot even echo what they type -- so being covered by that check is the point.
+ *
+ * The hidden settings buffer is **opaque**: the C side owns the layout, and `close`
+ * puts back exactly what was there before.
+ *
+ * ⭐ **A trap in raw mode gives the terminal back** (decision 80): `raw()` hands the
+ * settings it found to the runtime as well (`extc_raw_enter`), and the runtime's trap
+ * path calls them back through a dying hook before `exit`. That is the only code still
+ * running at that point -- this type, this frame, are already gone.
+ * `tests/io/raw-trap.extc` covers that path. */
+struct terminal {
+    fd:     i32
+    @private saved:  [128]u8         /* opaque: `struct termios` **as it was**, untouched by extC */
+    @private rawbuf: [128]u8         /* opaque: the raw settings, derived from `saved` */
+    on:     bool
+
+    /* Switch to raw mode, keeping the old settings in `saved`.
+     *
+     * ⚠️ Two buffers, and that is not tidiness: `cfmakeraw` modifies the buffer **in
+     * place**, so deriving raw settings in `saved` would leave nothing to restore --
+     * `restore()` would put *raw* back, and the terminal would stay broken.
+     * (`tests/io/raw-mode.extc` compares the bytes instead of trusting the return value.)
+     *
+     * A `failure` is the normal answer when the descriptor is not a terminal (a pipe, a
+     * file, a CI runner with no tty): `tcgetattr` returns -1 there, and that is a
+     * condition to report, not a bug to trap. */
+    fn raw(self: mut ref terminal) -> result<unit, ioError> {
+        if sys::tcgetattr(self.fd, self.saved[0..128].data) < i32(0) {
+            return failure(ioError.notATerminal(self.fd))
+        }
+        /* Copy, then modify the copy: the original has to survive until `restore`. */
+        var i: i64 = 0
+        while i < 128 {
+            self.rawbuf[i] = self.saved[i]
+            i = i + 1
+        }
+        sys::cfmakeraw(self.rawbuf[0..128].data)
+        if sys::tcsetattr(self.fd, sys::TCSANOW, self.rawbuf[0..128].data) < i32(0) {
+            return failure(ioError.notATerminal(self.fd))
+        }
+        /* Hand the settings we found to the **runtime** as well: it restores them on the
+         * trap path, where the program's own code (this type, this frame) is already
+         * gone. */
+        sys::extc_raw_enter(self.fd, self.saved[0..128].data, 128)
+        self.on = true
+        return success(unit {})
+    }
+
+    /* Put the terminal back exactly as it was. Idempotent, like `close` everywhere else:
+     * a second call is a no-op, and `close` is this method. */
+    fn restore(self: mut ref terminal) -> result<unit, ioError> {
+        if !self.on { return success(unit {}) }
+        self.on = false
+        /* **One authority** for putting the terminal back: the runtime helper, which the
+         * trap path calls too. Two implementations of "restore" would be two chances for
+         * the terminal to end up half-raw. */
+        if sys::extc_raw_leave() < i32(0) {
+            return failure(ioError.notATerminal(self.fd))
+        }
+        return success(unit {})
+    }
+
+    /* `close` is `restore`: the resource that has to be given back is the terminal
+     * itself, not the descriptor (which the program owns anyway). */
+    fn close(self: mut ref terminal) -> result<unit, ioError> {
+        return self.restore()
+    }
+}
+
+/* Take the terminal `fd` and switch it to raw mode.
+ *
+ *     var t = rawTerminal(STDIN_FD)?
+ *     ... read one byte at a time, draw ...
+ *     t.close()?                       // back to a normal shell
+ *
+ * The `terminal` value holds the saved settings, so it has to live at least as long as
+ * the raw mode does -- which is exactly what the type says. */
+fn rawTerminal(fd: i32) -> result<terminal, ioError> {
+    var t: terminal = { fd: fd, on: false }   /* 两个缓冲留零值：它们是 C 那边的布局，extC 只借字节 */
+    let u = t.raw()?
+    return success(t)
+}
+
+/* ================================================================ 控制台对象：stdin / stdout / stderr
+ *
+ * 「对某个对象做一件事」：读走 stdin.nextInt()!，写走 stdout.println(f"...")。
+ * 三个对象都是零字段的值类型，全局初始化写 { }，拷贝没有成本；真正的状态（控制台读缓冲
+ * inBuf / inLen / inPos、错误标志 inFailed）仍然住在模块全局 —— 与 cin / cout 是同一份，
+ * 所以两套写法可以混用，互相看得见。
+ *
+ * 与 std::tui 的分工：这里是行式的控制台（整块读进内存再切），逐键、光标、颜色在 std::tui。
+ * cin / cout / cerr 与自由函数 print / println 全部保留：一行里连续塞好几个值时链式写法更短。
+ */
+
+/* 控制台输入。EOF 在对象层是一个错误（ioError.atEof）：沿用 reader 的 success(0) 会让
+ * stdin.nextInt()! 把「没有输入」变成一个合法的 0，而这种错看不见（0 也是个正常数字）。
+ * 行读取仍是 success(0)：0 表示第一字节就是 EOF，与空行（0 长度但不是 EOF）在调用点
+ * 由下一次调用的结果区分，这是行式 API 的通行口径。 */
+struct stdinStream {
+    /* 读一个字节；-1 表示 EOF。 */
+    fn nextByte(self: ref stdinStream) -> result<i64, ioError> {
+        var r: reader = inSync()
+        let out = r.nextByte()
+        r.save()
+        return out
+    }
+
+    /** @brief Skip whitespace and read a decimal i64. Report atEof before
+     * a token, or notANumber if the next token does not start with digits
+     * or a minus immediately followed by digits. */
+    @inline
+    fn nextInt(self: ref stdinStream) -> result<i64, ioError> {
+        var got = false
+        let n = scanInteger(sysio::STDIN, inBuf[..], ref inLen, ref inPos, ref got, true)?
+        if !got { return failure(ioError.atEof) }
+        return success(n)
+    }
+
+    /* 与 nextInt 同一件事：读一个 i64。两个名字都在，因为「整数」在调用点是 i64 还是 i32
+     * 常常决定了写哪一个（与 cout 同时接受 i32 与 i64 同一个理由）。 */
+    @inline
+    fn nextI64(self: ref stdinStream) -> result<i64, ioError> { return self.nextInt() }
+
+    /* 读一个 i32；超出 i32 范围报 ioError.outOfRange（不静默截断，也不让 ! 变成错的值）。 */
+    fn nextI32(self: ref stdinStream) -> result<i32, ioError> {
+        let v = self.nextInt()?
+        if v < -2147483648 || v > 2147483647 { return failure(ioError.outOfRange(v)) }
+        return success(i32(v))
+    }
+
+    /* 读一行，行尾的换行（含 CRLF 里的 CR）不算内容；0 表示第一字节就是 EOF。 */
+    fn nextLine(self: ref stdinStream, out: mut slice<u8>) -> result<i64, ioError> {
+        var r: reader = inSync()
+        let n = r.nextLine(out)
+        r.save()
+        return n
+    }
+
+    /* 同一行，原样：行尾的 CR 也留在 out 里（协议要求逐字节不变时用它）。 */
+    fn nextLineRaw(self: ref stdinStream, out: mut slice<u8>) -> result<i64, ioError> {
+        var r: reader = inSync()
+        let n = r.nextLineRaw(out)
+        r.save()
+        return n
+    }
+
+    /* 读一个词（一段非空白字节）；0 = 还没读到词就 EOF。 */
+    fn nextToken(self: ref stdinStream, out: mut slice<u8>) -> result<i64, ioError> {
+        var r: reader = inSync()
+        let n = r.nextToken(out)
+        r.save()
+        return n
+    }
+
+    fn skipSpace(self: ref stdinStream) -> result<i64, ioError> {
+        var r: reader = inSync()
+        let n = r.skipSpace()
+        r.save()
+        return n
+    }
+
+    /* 输入是否已经结束（先排空缓冲，答案总是精确的）。 */
+    fn eof(self: ref stdinStream) -> result<bool, ioError> {
+        var r: reader = inSync()
+        let e = r.eof()
+        r.save()
+        return e
+    }
+
+    /* 读一段字节：先交出已经缓冲的，空了再发一次 read(2)；0 表示 EOF。 */
+    fn readSome(self: ref stdinStream, out: mut slice<u8>) -> result<i64, ioError> {
+        var r: reader = inSync()
+        let n = r.readSome(out)
+        r.save()
+        return n
+    }
+
+    /* 已经缓冲、还没取走的字节数。 */
+    fn avail(self: ref stdinStream) -> i64 { return inLen - inPos }
+    fn buffered(self: ref stdinStream) -> bool { return inPos < inLen }
+    /* 粘性失败标志：cin >> x 失败时置位，clear() 清掉（与 istream 是同一个标志）。 */
+    fn bad(self: ref stdinStream) -> bool { return inFailed }
+    fn clear(self: ref stdinStream) { inFailed = false }
+}
+
+/* 与 println 和 cout 共用缓冲。程序或任务退出时刷新。 */
+struct stdoutStream {
+    fn print(self: ref stdoutStream, s: slice<u8>) {
+        if s.len > 0 { sysio::extc_cout_put(s.data, s.len) }
+    }
+    fn println(self: ref stdoutStream, s: slice<u8>) {
+        self.print(s)
+        sysio::extc_cout_put(endl.data, 1)
+    }
+    fn newline(self: ref stdoutStream) { sysio::extc_cout_put(endl.data, 1) }
+    fn flush(self: ref stdoutStream) { flushCout() }
+}
+
+/* 诊断通道：与 stdout 分开（prog > out.txt 要拿到正常输出）。每次写之前先放 stdout 缓冲，
+ * 这是 errWrite 的规矩，这里跟着走。 */
+struct stderrStream {
+    fn print(self: ref stderrStream, s: slice<u8>) { errWrite(s) }
+    fn println(self: ref stderrStream, s: slice<u8>) { errWrite(s)  errWrite(endl) }
+    fn newline(self: ref stderrStream) { errWrite(endl) }
+}
+
+/* 名字写 stdin / stdout / stderr：C 侧发射成 io$stdin 这类带模块前缀的静态对象，
+ * 不会碰到 C 的 stdin / stdout 宏，也不会与用户的同名变量抢（方法调用按类型解析）。 */
+let stdin: stdinStream = stdinStream { }
+let stdout: stdoutStream = stdoutStream { }
+let stderr: stderrStream = stderrStream { }

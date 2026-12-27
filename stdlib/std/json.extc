@@ -1,0 +1,1284 @@
+/* std/json.extc —— JSON：**零拷贝解析** + **零分配写入**；节点是**带载荷枚举**。
+ *
+ * 为什么是枚举而不是"kind 字段 + 平铺字段"的结构体：那形状**能表示非法状态**（数字节点上也
+ * 有 `esc`/`first`/`next`），读错字段是静默给错答案；而且 56 字节 vs 40 字节（实测 sizeof：
+ * `tag + union`）。枚举版取载荷前**必须先 match 该变体**（编译器强制），漏一个变体编不过。
+ *
+ * 形状（为"最快 + 内存少"选的，`tests/json/` 里两条都量了）：
+ *   1. **解析不分配**：节点池由调用方给；池子满了**报错**，不静默截断。
+ *   2. **字符串零拷贝**：`str` 是输入上的视图；`esc` 标志说它要不要先解码。
+ *   3. **写入不分配**：`builder` 直接往调用方缓冲里拼。
+ *   4. 递归深度有上限（`MAXDEPTH`）；来自网络的消息炸不了栈（判据 `tests/json/fuzz`）。
+ *
+ * 用法：
+ *     var pool: [256]node
+ *     match parse(body, pool[..]) {
+ *         ok(root) => { ... }
+ *         err(at)  => { ... 出错字节位置 ... }
+ *     }
+ *     let c: i64 = find(body, pool[..], root, "d.content")
+ *     var scratch: [64]u8
+ *     io::cout << strOf(body, pool[..], c, scratch[..])
+ *
+ * @code
+ * use std::io
+ * use std::json
+ *
+ * fn main() -> i32 {
+ *     var pool: [16]json::node                 // 节点池由调用方给：解析不分配
+ *     let text: slice<u8> = "{\"a\": 42, \"b\": [7, 8]}"
+ *     var p: json::parsed = json::parse(text, pool[..])
+ *     if !json::isOk(p) { io::cout << "parse failed\n"  return 1 }
+ *
+ *     let root: i64 = json::rootOf(p)
+ *     let a: i64 = json::member(text, pool[..], root, "a")
+ *     let b: i64 = json::member(text, pool[..], root, "b")
+ *     let b0: i64 = json::intOf(text, pool[..], json::elem(pool[..], b, 0))
+ *     io::cout << "a=" << json::intOf(text, pool[..], a) << " b[0]=" << b0 << " b.len=" << json::countOf(pool[..], b) << "\n"
+ *     return 0
+ * }
+ * @endcode
+ */
+
+use std::num::real
+use std::num::bits
+
+const OBJ: u8 = 1
+const ARR: u8 = 2
+const STR: u8 = 3
+const NUM: u8 = 4
+const BOOL: u8 = 5
+const NUL: u8 = 6
+const MAXDEPTH: i32 = 64
+
+/* 节点。载荷是**位置式**的（语言如此），所以每个变体后面标了字段顺序。
+ * `next` 是同层链（key 链 / 元素链）：节点按深度优先写入池子，嵌套容器的子节点夹在成员之间，
+ * 所以"连续区间"这种布局根本不成立。 */
+type node = | obj(i64, i64, i64)             /* first, count, next */
+            | arr(i64, i64, i64)             /* first, count, next */
+            | text(i64, i64, bool, i64)      /* off, len, esc, next */
+            | number(f64, i64, i64, i64)     /* val, off, len, next */
+            | flag(bool, i64)                /* val, next */
+            | nul(i64)                       /* next */
+
+type parsed = | ok(i64) | err(i64)
+
+/* ---- 十六进制与 UTF-8（解析 \uXXXX 与代理对用）---- */
+
+@private
+fn pHex(c: u8) -> i32 {
+    if c >= u8(48) && c <= u8(57) { return i32(c) - 48 }
+    if c >= u8(97) && c <= u8(102) { return i32(c) - 87 }
+    if c >= u8(65) && c <= u8(70) { return i32(c) - 55 }
+    return i32(-1)
+}
+
+@private
+fn pUtf8(cp: i64, out: mut slice<u8>, o: i64) -> i64 {
+    if cp < 0x80 {
+        if o + 1 > out.len { return -1 }
+        out[o] = u8(cp)
+        return 1
+    }
+    if cp < 0x800 {
+        if o + 2 > out.len { return -1 }
+        out[o] = u8(0xc0 | (cp >> 6))
+        out[o + 1] = u8(0x80 | (cp & 0x3f))
+        return 2
+    }
+    if cp < 0x10000 {
+        if o + 3 > out.len { return -1 }
+        out[o] = u8(0xe0 | (cp >> 12))
+        out[o + 1] = u8(0x80 | ((cp >> 6) & 0x3f))
+        out[o + 2] = u8(0x80 | (cp & 0x3f))
+        return 3
+    }
+    if o + 4 > out.len { return -1 }
+    out[o] = u8(0xf0 | (cp >> 18))
+    out[o + 1] = u8(0x80 | ((cp >> 12) & 0x3f))
+    out[o + 2] = u8(0x80 | ((cp >> 6) & 0x3f))
+    out[o + 3] = u8(0x80 | (cp & 0x3f))
+    return 4
+}
+
+/* ---- 投影：把枚举读回标量（parser 与访问器共用）---- */
+
+@private
+fn pNext(nodes: slice<node>, idx: i64) -> i64 {
+    if idx < 0 || idx >= nodes.len { return -1 }
+    match nodes[idx] {
+        obj(a, b, c)     => { return c }
+        arr(a, b, c)     => { return c }
+        text(a, b, c, d) => { return d }
+        number(a, b, c, d) => { return d }
+        flag(a, b)       => { return b }
+        nul(a)           => { return a }
+    }
+}
+
+@private
+fn pFirst(nodes: slice<node>, idx: i64) -> i64 {
+    if idx < 0 || idx >= nodes.len { return -1 }
+    match nodes[idx] {
+        obj(a, b, c)     => { return a }
+        arr(a, b, c)     => { return a }
+        text(a, b, c, d) => { return -1 }
+        number(a, b, c, d) => { return -1 }
+        flag(a, b)       => { return -1 }
+        nul(a)           => { return -1 }
+    }
+}
+
+@private
+fn pCount(nodes: slice<node>, idx: i64) -> i64 {
+    if idx < 0 || idx >= nodes.len { return -1 }
+    match nodes[idx] {
+        obj(a, b, c)     => { return b }
+        arr(a, b, c)     => { return b }
+        text(a, b, c, d) => { return -1 }
+        number(a, b, c, d) => { return -1 }
+        flag(a, b)       => { return -1 }
+        nul(a)           => { return -1 }
+    }
+}
+
+@private
+fn pSetNext(nodes: mut slice<node>, idx: i64, nxt: i64) -> void {
+    if idx >= 0 && idx < nodes.len {
+    match nodes[idx] {
+        obj(a, b, c)     => { nodes[idx] = node.obj(a, b, nxt) }
+        arr(a, b, c)     => { nodes[idx] = node.arr(a, b, nxt) }
+        text(a, b, c, d) => { nodes[idx] = node.text(a, b, c, nxt) }
+        number(a, b, c, d) => { nodes[idx] = node.number(a, b, c, nxt) }
+        flag(a, b)       => { nodes[idx] = node.flag(a, nxt) }
+        nul(a)           => { nodes[idx] = node.nul(nxt) }
+    }
+    }
+}
+
+/* ---- 解析器：状态只有标量（含引用的结构体没有零值）---- */
+
+@noCopy
+struct parser {
+    pos: i64
+    used: i64
+    errAt: i64
+    @private depth: i32
+
+    @private
+    fn skipWs(self: mut ref parser, text: slice<u8>) -> void {
+        var go: bool = true
+        while go && self.pos < text.len {
+            let c: u8 = text[self.pos]
+            if c == u8(32) || c == u8(9) || c == u8(10) || c == u8(13) {
+                self.pos = self.pos + 1
+            } else {
+                go = false
+            }
+        }
+    }
+
+    @private
+    fn fail(self: mut ref parser, where: i64) -> void {
+        if self.errAt < 0 { self.errAt = where }
+    }
+
+    @private
+    fn lit(self: mut ref parser, text: slice<u8>, w: slice<u8>) -> bool {
+        if self.pos + w.len > text.len { return false }
+        var i: i64 = 0
+        while i < w.len {
+            if text[self.pos + i] != w[i] { return false }
+            i = i + 1
+        }
+        self.pos = self.pos + w.len
+        return true
+    }
+
+    @private
+    fn newStr(self: mut ref parser, text: slice<u8>, nodes: mut slice<node>) -> i64 {
+        let start: i64 = self.pos
+        self.pos = self.pos + 1
+        var esc: bool = false
+        while self.pos < text.len {
+            let c: u8 = text[self.pos]
+            if c == u8(34) {
+                let idx: i64 = self.used
+                if idx >= nodes.len {
+                    self.fail(start)
+                    return -1
+                }
+                nodes[idx] = node.text(start + 1, self.pos - start - 1, esc, -1)
+                self.used = self.used + 1
+                self.pos = self.pos + 1
+                return idx
+            }
+            if c == u8(92) {
+                esc = true
+                if self.pos + 1 >= text.len {
+                    self.fail(self.pos)
+                    return -1
+                }
+                let e: u8 = text[self.pos + 1]
+                if !(e == u8(34) || e == u8(92) || e == u8(47) || e == u8(98) ||
+                     e == u8(102) || e == u8(110) || e == u8(114) || e == u8(116) || e == u8(117)) {
+                    self.fail(self.pos)
+                    return -1
+                }
+                if e == u8(117) {
+                    if self.pos + 5 >= text.len {
+                        self.fail(self.pos)
+                        return -1
+                    }
+                    var k: i64 = 0
+                    while k < 4 {
+                        if pHex(text[self.pos + 2 + k]) < i32(0) {
+                            self.fail(self.pos)
+                            return -1
+                        }
+                        k = k + 1
+                    }
+                    self.pos = self.pos + 6
+                } else {
+                    self.pos = self.pos + 2
+                }
+            } else {
+                if c < u8(32) {
+                    self.fail(self.pos)
+                    return -1
+                }
+                self.pos = self.pos + 1
+            }
+        }
+        self.fail(start)
+        return -1
+    }
+
+    @private
+    fn newNum(self: mut ref parser, text: slice<u8>, nodes: mut slice<node>) -> i64 {
+        let start: i64 = self.pos
+        var neg: bool = false
+        if self.pos < text.len && text[self.pos] == u8(45) {
+            neg = true
+            self.pos = self.pos + 1
+        }
+        var digits: i64 = 0
+        var magnitude: u64 = 0
+        var leadZero: bool = false
+        while self.pos < text.len {
+            let c: u8 = text[self.pos]
+            if c >= u8(48) && c <= u8(57) {
+                if digits == 0 && c == u8(48) { leadZero = true }
+                magnitude = magnitude * 10 + u64(c - 48)
+                digits = digits + 1
+                self.pos = self.pos + 1
+            } else {
+                break
+            }
+        }
+        if digits == 0 {
+            self.fail(start)
+            return -1
+        }
+        if leadZero && digits > 1 {
+            self.fail(start + 1)
+            return -1
+        }
+        let wholeEnd = self.pos
+        if self.pos < text.len && text[self.pos] == u8(46) {
+            self.pos = self.pos + 1
+            var frac: i64 = 0
+            while self.pos < text.len {
+                let c: u8 = text[self.pos]
+                if c >= u8(48) && c <= u8(57) {
+                    frac = frac + 1
+                    self.pos = self.pos + 1
+                } else {
+                    break
+                }
+            }
+            if frac == 0 {
+                self.fail(self.pos)
+                return -1
+            }
+        }
+        if self.pos < text.len && (text[self.pos] == u8(101) || text[self.pos] == u8(69)) {
+            self.pos = self.pos + 1
+            if self.pos < text.len && (text[self.pos] == u8(43) || text[self.pos] == u8(45)) {
+                self.pos = self.pos + 1
+            }
+            var ed: i64 = 0
+            while self.pos < text.len {
+                let c: u8 = text[self.pos]
+                if c >= u8(48) && c <= u8(57) {
+                    ed = ed + 1
+                    self.pos = self.pos + 1
+                } else {
+                    break
+                }
+            }
+            if ed == 0 {
+                self.fail(self.pos)
+                return -1
+            }
+        }
+        let idx: i64 = self.used
+        if idx >= nodes.len {
+            self.fail(start)
+            return -1
+        }
+        /* Small integer tokens are already complete. Large numbers keep
+         * their spelling even if binary64 cannot represent a finite value. */
+        var v: f64 = 0.0
+        if digits <= 15 && wholeEnd == self.pos {
+            v = f64(magnitude)
+            if neg { v = -v }
+        } else if let some(x) = real::parse64(text[start..self.pos]) {
+            v = x
+        } else {
+            v = bits::from64(0x7ff0000000000000)
+            if neg { v = -v }
+        }
+        nodes[idx] = node.number(v, start, self.pos - start, -1)
+        self.used = self.used + 1
+        return idx
+    }
+
+    @private
+    fn value(self: mut ref parser, text: slice<u8>, nodes: mut slice<node>) -> i64 {
+        if self.depth > MAXDEPTH {
+            self.fail(self.pos)
+            return -1
+        }
+        self.skipWs(text)
+        if self.pos >= text.len {
+            self.fail(self.pos)
+            return -1
+        }
+        let c: u8 = text[self.pos]
+        if c == u8(34) { return self.newStr(text, nodes) }
+        if c == u8(123) { return self.pObject(text, nodes) }
+        if c == u8(91) { return self.pArray(text, nodes) }
+        if c == u8(116) {
+            let at: i64 = self.pos
+            if self.lit(text, "true") {
+                let idx: i64 = self.used
+                if idx >= nodes.len { self.fail(at)  return -1 }
+                nodes[idx] = node.flag(true, -1)
+                self.used = self.used + 1
+                return idx
+            }
+            self.fail(at)
+            return -1
+        }
+        if c == u8(102) {
+            let at: i64 = self.pos
+            if self.lit(text, "false") {
+                let idx: i64 = self.used
+                if idx >= nodes.len { self.fail(at)  return -1 }
+                nodes[idx] = node.flag(false, -1)
+                self.used = self.used + 1
+                return idx
+            }
+            self.fail(at)
+            return -1
+        }
+        if c == u8(110) {
+            let at: i64 = self.pos
+            if self.lit(text, "null") {
+                let idx: i64 = self.used
+                if idx >= nodes.len { self.fail(at)  return -1 }
+                nodes[idx] = node.nul(-1)
+                self.used = self.used + 1
+                return idx
+            }
+            self.fail(at)
+            return -1
+        }
+        if c == u8(45) || (c >= u8(48) && c <= u8(57)) { return self.newNum(text, nodes) }
+        self.fail(self.pos)
+        return -1
+    }
+
+    @private
+    fn pObject(self: mut ref parser, text: slice<u8>, nodes: mut slice<node>) -> i64 {
+        let at: i64 = self.pos
+        self.pos = self.pos + 1
+        let idx: i64 = self.used
+        if idx >= nodes.len { self.fail(at)  return -1 }
+        self.used = self.used + 1
+        self.depth = self.depth + i32(1)
+        var first: i64 = -1
+        var prev: i64 = -1
+        var members: i64 = 0
+        self.skipWs(text)
+        if self.pos < text.len && text[self.pos] == u8(125) {
+            self.pos = self.pos + 1
+            nodes[idx] = node.obj(-1, 0, -1)
+            self.depth = self.depth - i32(1)
+            return idx
+        }
+        while true {
+            self.skipWs(text)
+            if self.pos >= text.len || text[self.pos] != u8(34) {
+                self.fail(self.pos)
+                return -1
+            }
+            let kn: i64 = self.newStr(text, nodes)
+            if kn < 0 { return -1 }
+            if prev < 0 { first = kn } else { pSetNext(nodes, prev, kn) }
+            prev = kn
+            self.skipWs(text)
+            if self.pos >= text.len || text[self.pos] != u8(58) {
+                self.fail(self.pos)
+                return -1
+            }
+            self.pos = self.pos + 1
+            if self.value(text, nodes) < 0 { return -1 }
+            members = members + 1
+            self.skipWs(text)
+            if self.pos >= text.len {
+                self.fail(self.pos)
+                return -1
+            }
+            let d: u8 = text[self.pos]
+            if d == u8(44) {
+                self.pos = self.pos + 1
+            } else if d == u8(125) {
+                self.pos = self.pos + 1
+                break
+            } else {
+                self.fail(self.pos)
+                return -1
+            }
+        }
+        nodes[idx] = node.obj(first, members, -1)
+        self.depth = self.depth - i32(1)
+        return idx
+    }
+
+    @private
+    fn pArray(self: mut ref parser, text: slice<u8>, nodes: mut slice<node>) -> i64 {
+        let at: i64 = self.pos
+        self.pos = self.pos + 1
+        let idx: i64 = self.used
+        if idx >= nodes.len { self.fail(at)  return -1 }
+        self.used = self.used + 1
+        self.depth = self.depth + i32(1)
+        var first: i64 = -1
+        var prev: i64 = -1
+        var count: i64 = 0
+        self.skipWs(text)
+        if self.pos < text.len && text[self.pos] == u8(93) {
+            self.pos = self.pos + 1
+            nodes[idx] = node.arr(-1, 0, -1)
+            self.depth = self.depth - i32(1)
+            return idx
+        }
+        while true {
+            let vn: i64 = self.value(text, nodes)
+            if vn < 0 { return -1 }
+            if prev < 0 { first = vn } else { pSetNext(nodes, prev, vn) }
+            prev = vn
+            count = count + 1
+            self.skipWs(text)
+            if self.pos >= text.len {
+                self.fail(self.pos)
+                return -1
+            }
+            let d: u8 = text[self.pos]
+            if d == u8(44) {
+                self.pos = self.pos + 1
+            } else if d == u8(93) {
+                self.pos = self.pos + 1
+                break
+            } else {
+                self.fail(self.pos)
+                return -1
+            }
+        }
+        nodes[idx] = node.arr(first, count, -1)
+        self.depth = self.depth - i32(1)
+        return idx
+    }
+
+    fn run(self: mut ref parser, text: slice<u8>, nodes: mut slice<node>) -> parsed {
+        self.pos = 0
+        self.used = 0
+        self.errAt = -1
+        self.depth = i32(0)
+        let r: i64 = self.value(text, nodes)
+        if r < 0 { return parsed.err(self.errAt) }
+        self.skipWs(text)
+        if self.pos != text.len { return parsed.err(self.pos) }
+        return parsed.ok(r)
+    }
+}
+
+/* ---- 入口 ---- */
+
+fn parse(text: slice<u8>, nodes: mut slice<node>) -> parsed {
+    var pr: parser
+    return pr.run(text, nodes)
+}
+
+/* 投影（读 `parsed`）：想按类型分支就用 `match`，这里只是省几行。 */
+fn isOk(p: parsed) -> bool {
+    match p {
+        ok(r)  => { return true }
+        err(a) => { return false }
+    }
+}
+
+fn rootOf(p: parsed) -> i64 {
+    match p {
+        ok(r)  => { return r }
+        err(a) => { return -1 }
+    }
+}
+
+fn errAt(p: parsed) -> i64 {
+    match p {
+        ok(r)  => { return -1 }
+        err(a) => { return a }
+    }
+}
+
+/* ---- 访问器（全部零分配；越界 / 类型不符一律给"没有"）---- */
+
+fn kindOf(nodes: slice<node>, idx: i64) -> u8 {
+    if idx < 0 || idx >= nodes.len { return u8(0) }
+    match nodes[idx] {
+        obj(a, b, c)     => { return OBJ }
+        arr(a, b, c)     => { return ARR }
+        text(a, b, c, d) => { return STR }
+        number(a, b, c, d) => { return NUM }
+        flag(a, b)       => { return BOOL }
+        nul(a)           => { return NUL }
+    }
+}
+
+fn countOf(nodes: slice<node>, idx: i64) -> i64 {
+    if idx < 0 || idx >= nodes.len { return -1 }
+    match nodes[idx] {
+        obj(a, b, c)     => { return b }
+        arr(a, b, c)     => { return b }
+        text(a, b, c, d) => { return -1 }
+        number(a, b, c, d) => { return -1 }
+        flag(a, b)       => { return -1 }
+        nul(a)           => { return -1 }
+    }
+}
+
+/* 字符串/数字的**原文视图**（零拷贝：指向输入）。 */
+fn rawOf(text: slice<u8>, nodes: slice<node>, idx: i64) -> slice<u8> {
+    if idx < 0 || idx >= nodes.len { return text[0..0] }
+    match nodes[idx] {
+        obj(a, b, c)     => { return text[0..0] }
+        arr(a, b, c)     => { return text[0..0] }
+        text(off, len, e, n) => { return text[off..off + len] }
+        number(v, off, len, n) => { return text[off..off + len] }
+        flag(a, b)       => { return text[0..0] }
+        nul(a)           => { return text[0..0] }
+    }
+}
+
+fn escOf(nodes: slice<node>, idx: i64) -> bool {
+    if idx < 0 || idx >= nodes.len { return false }
+    match nodes[idx] {
+        text(off, len, e, n) => { return e }
+        obj(a, b, c)     => { return false }
+        arr(a, b, c)     => { return false }
+        number(a, b, c, d) => { return false }
+        flag(a, b)       => { return false }
+        nul(a)           => { return false }
+    }
+}
+
+/* Decode exactly one escape. The input offset points at the backslash.
+ * The decoder and streamed key comparison share surrogate validation. */
+@private
+fn pQuad(raw: slice<u8>, start: i64) -> i64 {
+    if raw.len - start < 4 { return -1 }
+    var v: i64 = 0
+    var k: i64 = 0
+    while k < 4 {
+        let h = pHex(raw[start + k])
+        if h < 0 { return -1 }
+        v = v * 16 + i64(h)
+        k += 1
+    }
+    return v
+}
+
+@private
+fn pEscape(raw: slice<u8>, offset: mut ref i64, out: mut slice<u8>) -> i64 {
+    let i = *offset
+    if raw.len - i < 2 || out.len == 0 { return -1 }
+    let e = raw[i + 1]
+    if e == 117 {
+        var cp = pQuad(raw, i + 2)
+        if cp < 0 || (cp >= 0xdc00 && cp <= 0xdfff) { return -1 }
+        var next = i + 6
+        if cp >= 0xd800 && cp <= 0xdbff {
+            if raw.len - next < 6 || raw[next] != 92 || raw[next + 1] != 117 { return -1 }
+            let lo = pQuad(raw, next + 2)
+            if lo < 0xdc00 || lo > 0xdfff { return -1 }
+            cp = 0x10000 + ((cp - 0xd800) * 0x400) + (lo - 0xdc00)
+            next += 6
+        }
+        *offset = next
+        return pUtf8(cp, out, 0)
+    }
+    if e == 110 { out[0] = 10 }
+    else if e == 116 { out[0] = 9 }
+    else if e == 114 { out[0] = 13 }
+    else if e == 98 { out[0] = 8 }
+    else if e == 102 { out[0] = 12 }
+    else if e == 34 || e == 92 || e == 47 { out[0] = e }
+    else { return -1 }
+    *offset = i + 2
+    return 1
+}
+
+/* Decode a JSON string into caller storage. Failure and an empty string
+ * have distinct lengths. Unescaped bytes are copied verbatim. */
+fn unescape(text: slice<u8>, nodes: slice<node>, idx: i64, out: mut slice<u8>) -> i64 {
+    if kindOf(nodes, idx) != STR { return -1 }
+    let raw = rawOf(text, nodes, idx)
+    var i: i64 = 0
+    var count: i64 = 0
+    while i < raw.len {
+        if count == out.len { return -1 }
+        if raw[i] == 92 {
+            let n = pEscape(raw, ref i, out[count..])
+            if n < 0 { return -1 }
+            count += n
+        } else {
+            out[count] = raw[i]
+            count += 1
+            i += 1
+        }
+    }
+    return count
+}
+
+/* An unescaped string borrows the original input. */
+fn strOf(text: slice<u8>, nodes: slice<node>, idx: i64, scratch: mut slice<u8>) -> slice<u8> {
+    if kindOf(nodes, idx) != STR { return text[0..0] }
+    if !escOf(nodes, idx) { return rawOf(text, nodes, idx) }
+    let n: i64 = unescape(text, nodes, idx, scratch)
+    if n < 0 { return text[0..0] }
+    return scratch[0..n]
+}
+
+@private
+fn pKeyEq(text: slice<u8>, nodes: slice<node>, idx: i64, key: slice<u8>) -> bool {
+    if !escOf(nodes, idx) {
+        let raw: slice<u8> = rawOf(text, nodes, idx)
+        if raw.len != key.len { return false }
+        var i: i64 = 0
+        while i < raw.len {
+            if raw[i] != key[i] { return false }
+            i = i + 1
+        }
+        return true
+    }
+    /* Compare one code point at a time. Key length has no scratch limit. */
+    var piece: [4]u8
+    let raw = rawOf(text, nodes, idx)
+    var pos: i64 = 0
+    var j: i64 = 0
+    while pos < raw.len {
+        if j == key.len { return false }
+        if raw[pos] == 92 {
+            let n = pEscape(raw, ref pos, piece[..])
+            if n < 0 || n > key.len - j { return false }
+            var k: i64 = 0
+            while k < n {
+                if piece[k] != key[j] { return false }
+                k += 1
+                j += 1
+            }
+        } else {
+            if raw[pos] != key[j] { return false }
+            pos += 1
+            j += 1
+        }
+    }
+    return j == key.len
+}
+
+fn member(text: slice<u8>, nodes: slice<node>, idx: i64, key: slice<u8>) -> i64 {
+    if kindOf(nodes, idx) != OBJ { return -1 }
+    let n: i64 = pCount(nodes, idx)
+    var k: i64 = pFirst(nodes, idx)
+    var i: i64 = 0
+    while i < n && k >= 0 {
+        if pKeyEq(text, nodes, k, key) { return k + 1 }
+        k = pNext(nodes, k)
+        i = i + 1
+    }
+    return -1
+}
+
+@private
+fn pNth(nodes: slice<node>, first: i64, i: i64) -> i64 {
+    var k: i64 = first
+    var n: i64 = i
+    while n > 0 && k >= 0 {
+        k = pNext(nodes, k)
+        n = n - 1
+    }
+    return k
+}
+
+fn keyAt(text: slice<u8>, nodes: slice<node>, idx: i64, i: i64) -> slice<u8> {
+    if kindOf(nodes, idx) != OBJ || i < 0 || i >= pCount(nodes, idx) { return text[0..0] }
+    let k: i64 = pNth(nodes, pFirst(nodes, idx), i)
+    if k < 0 { return text[0..0] }
+    return rawOf(text, nodes, k)
+}
+
+fn valueAt(nodes: slice<node>, idx: i64, i: i64) -> i64 {
+    if kindOf(nodes, idx) != OBJ || i < 0 || i >= pCount(nodes, idx) { return -1 }
+    let k: i64 = pNth(nodes, pFirst(nodes, idx), i)
+    if k < 0 { return -1 }
+    return k + 1
+}
+
+fn elem(nodes: slice<node>, idx: i64, i: i64) -> i64 {
+    if kindOf(nodes, idx) != ARR || i < 0 || i >= pCount(nodes, idx) { return -1 }
+    return pNth(nodes, pFirst(nodes, idx), i)
+}
+
+fn find(text: slice<u8>, nodes: slice<node>, root: i64, path: slice<u8>) -> i64 {
+    var cur: i64 = root
+    var i: i64 = 0
+    while i <= path.len {
+        if i == path.len { return cur }
+        var j: i64 = i
+        while j < path.len && path[j] != u8(46) {
+            j = j + 1
+        }
+        let seg: slice<u8> = path[i..j]
+        var isNum: bool = seg.len > 0
+        var num: i64 = 0
+        var k: i64 = 0
+        while k < seg.len {
+            let c: u8 = seg[k]
+            if c < u8(48) || c > u8(57) { isNum = false }
+            num = num * 10 + i64(i32(c) - 48)
+            k = k + 1
+        }
+        let kk: u8 = kindOf(nodes, cur)
+        if kk == OBJ {
+            cur = member(text, nodes, cur, seg)
+        } else if kk == ARR && isNum {
+            cur = elem(nodes, cur, num)
+        } else {
+            return -1
+        }
+        if cur < 0 { return -1 }
+        i = j + 1
+    }
+    return cur
+}
+
+fn numOf(nodes: slice<node>, idx: i64) -> f64 {
+    if kindOf(nodes, idx) != NUM { return f64(0) }
+    match nodes[idx] {
+        number(v, off, len, n) => { return v }
+        obj(a, b, c)     => { return f64(0) }
+        arr(a, b, c)     => { return f64(0) }
+        text(a, b, c, d) => { return f64(0) }
+        flag(a, b)       => { return f64(0) }
+        nul(a)           => { return f64(0) }
+    }
+}
+
+/* Only a decimal integer token is an integer. Read from the original
+ * span, including all digits that would have been rounded in a double. */
+@private
+fn pMagnitude(raw: slice<u8>, start: i64) -> ?u64 {
+    if raw.len <= start || raw.len - start > 20 { return none }
+    var v: u64 = 0
+    var i = start
+    while i < raw.len {
+        let c = raw[i]
+        if c < 48 || c > 57 { return none }
+        if v > 1844674407370955161 || (v == 1844674407370955161 && c > 53) { return none }
+        v = v * 10 + u64(c - 48)
+        i += 1
+    }
+    return some(v)
+}
+
+@private
+fn pInteger(raw: slice<u8>) -> ?i64 {
+    if raw.len > 0 && raw[0] == 45 {
+        let mag = pMagnitude(raw, 1)?
+        if mag > u64(0x8000000000000000) { return none }
+        if mag == u64(0x8000000000000000) { return some(-9223372036854775807 - 1) }
+        return some(-i64(mag))
+    }
+    let mag = pMagnitude(raw, 0)?
+    if mag > u64(0x7fffffffffffffff) { return none }
+    return some(i64(mag))
+}
+
+fn intOf(text: slice<u8>, nodes: slice<node>, idx: i64) -> i64 {
+    if kindOf(nodes, idx) != NUM { return 0 }
+    return pInteger(rawOf(text, nodes, idx)) ?? 0
+}
+
+fn boolOf(nodes: slice<node>, idx: i64) -> bool {
+    if kindOf(nodes, idx) != BOOL { return false }
+    match nodes[idx] {
+        flag(v, n)       => { return v }
+        obj(a, b, c)     => { return false }
+        arr(a, b, c)     => { return false }
+        text(a, b, c, d) => { return false }
+        number(a, b, c, d) => { return false }
+        nul(a)           => { return false }
+    }
+}
+
+/* ================================================================ 写入（零分配）
+ *
+ *     var buf: [1024]u8
+ *     var w: json::builder
+ *     w.init(buf[..])
+ *     w.beginObj()
+ *     w.key("content"); w.str("你好")
+ *     w.key("msg_seq"); w.int(3)
+ *     w.endObj()
+ *     if !w.ok() { ... 缓冲不够（`w.len()` 是已写字节数）... }
+ */
+
+const WTAGSZ: i64 = 32
+
+@noCopy
+struct builder {
+    @private buf: mut slice<u8>
+    @private n: i64
+    @private depth: i32
+    failed: bool
+    /* 刚写完一个成员名：紧跟的那个值**不再要**分隔符（否则会写出 `"k":,1`）。 */
+    @private afterKey: bool
+    /* 每层"已经写过一项了吗"：一位一层（32 层足够；超了就是 failed，不越界写）。
+     * 用位图而不是 `[32]bool`：数组字段要常量初始化，位图是标量，零值天然可用。 */
+    @private commaMask: u64
+
+    /* 工厂（与 `mem::plate::open` 同一形状）：含引用的结构体没有零值，
+     * 所以"声明 + 构造"必须一次完成。缓冲永远合法 ⇒ 调用点写 `!` 是如实的。 */
+    fn open(buf: mut slice<u8>) -> ?builder {
+        return some(builder { buf: buf, n: 0, depth: i32(0), failed: false, afterKey: false, commaMask: u64(0) })
+    }
+
+    fn ok(self: ref builder) -> bool { return !self.failed }
+    fn len(self: ref builder) -> i64 { return self.n }
+
+    @private
+    /* 一旦 `failed`，后面所有写入都是 no-op（所以下面的守卫不必 `return`）——
+     * 这样"缓冲不够"是一条单向状态，而不是每处都判一次。 */
+    fn put(self: mut ref builder, c: u8) -> void {
+        if !self.failed && self.n < self.buf.len {
+            self.buf[self.n] = c
+            self.n = self.n + 1
+        } else {
+            self.failed = true
+        }
+    }
+
+    @private
+    fn puts(self: mut ref builder, s: slice<u8>) -> void {
+        var i: i64 = 0
+        while i < s.len {
+            self.put(s[i])
+            i = i + 1
+        }
+    }
+
+    /* 写分隔逗号（值/成员之前调用） */
+    @private
+    fn sep(self: mut ref builder) -> void {
+        if self.afterKey {
+            self.afterKey = false          /* 这是成员名后面的那个值 */
+        } else if self.depth < i32(0) || self.depth > i32(WTAGSZ) {
+            self.failed = true
+        } else if self.depth > i32(0) {
+            let d: i32 = self.depth - i32(1)
+            let bit: u64 = u64(1) << u64(d)
+            if (self.commaMask & bit) != u64(0) {
+                self.put(u8(44))
+            } else {
+                self.commaMask = self.commaMask | bit
+            }
+        }
+    }
+
+    fn beginObj(self: mut ref builder) -> void {
+        self.sep()
+        self.put(u8(123))
+        if self.depth >= i32(WTAGSZ) {
+            self.failed = true
+        } else {
+            self.commaMask = self.commaMask & ~(u64(1) << u64(self.depth))
+        }
+        self.depth = self.depth + i32(1)
+    }
+
+    fn endObj(self: mut ref builder) -> void {
+        self.put(u8(125))
+        if self.depth > i32(0) { self.depth = self.depth - i32(1) }
+    }
+
+    fn beginArr(self: mut ref builder) -> void {
+        self.sep()
+        self.put(u8(91))
+        if self.depth >= i32(WTAGSZ) {
+            self.failed = true
+        } else {
+            self.commaMask = self.commaMask & ~(u64(1) << u64(self.depth))
+        }
+        self.depth = self.depth + i32(1)
+    }
+
+    fn endArr(self: mut ref builder) -> void {
+        self.put(u8(93))
+        if self.depth > i32(0) { self.depth = self.depth - i32(1) }
+    }
+
+    /* 成员名（自己带引号与转义）。 */
+    fn key(self: mut ref builder, k: slice<u8>) -> void {
+        self.sep()
+        self.pStr(k)
+        self.put(u8(58))
+        self.afterKey = true
+    }
+
+    /* 字符串值：分隔 + 写。只转义 JSON 要求的那些（`"` `\` 与控制字符），非 ASCII 原样写。 */
+    fn str(self: mut ref builder, s: slice<u8>) -> void {
+        self.sep()
+        self.pStr(s)
+    }
+
+    /* 只写（不管分隔）：`key` 复用它 —— 成员名自己已经分隔过了。 */
+    @private
+    fn pStr(self: mut ref builder, s: slice<u8>) -> void {
+        self.put(u8(34))
+        var i: i64 = 0
+        while i < s.len {
+            let c: u8 = s[i]
+            if c == u8(34) {
+                self.put(u8(92))
+                self.put(u8(34))
+            } else if c == u8(92) {
+                self.put(u8(92))
+                self.put(u8(92))
+            } else if c == u8(10) {
+                self.put(u8(92))
+                self.put(u8(110))
+            } else if c == u8(13) {
+                self.put(u8(92))
+                self.put(u8(114))
+            } else if c == u8(9) {
+                self.put(u8(92))
+                self.put(u8(116))
+            } else if c < u8(32) {
+                self.put(u8(92))
+                self.put(u8(117))
+                self.put(u8(48))
+                self.put(u8(48))
+                let hi: u8 = (c >> 4) & u8(0x0f)
+                let lo: u8 = c & u8(0x0f)
+                if hi < u8(10) { self.put(u8(48) + hi) } else { self.put(u8(87) + hi) }
+                if lo < u8(10) { self.put(u8(48) + lo) } else { self.put(u8(87) + lo) }
+            } else {
+                self.put(c)
+            }
+            i = i + 1
+        }
+        self.put(u8(34))
+    }
+
+    fn int(self: mut ref builder, v: i64) -> void {
+        var tmp: [20]u8
+        let n = fmtI64(tmp[..], v)
+        self.raw(tmp[..n])
+    }
+
+    fn uint(self: mut ref builder, v: u64) -> void {
+        var tmp: [20]u8
+        let n = fmtU64(tmp[..], v)
+        self.raw(tmp[..n])
+    }
+
+    fn boolean(self: mut ref builder, b: bool) -> void {
+        self.sep()
+        if b { self.puts("true") } else { self.puts("false") }
+    }
+
+    fn nul(self: mut ref builder) -> void {
+        self.sep()
+        self.puts("null")
+    }
+
+    /* 原样写入一段已经合法的 JSON（数字、或从解析结果里零拷贝转写的原文）。 */
+    fn raw(self: mut ref builder, s: slice<u8>) -> void {
+        self.sep()
+        self.puts(s)
+    }
+
+    /* One conversion and one separator. Non-finite values fail the
+     * builder before a partial number can be published. */
+    fn flt(self: mut ref builder, v: f64) -> void {
+        var tmp: [24]u8
+        if let some(n) = real::write64(v, tmp[..]) { self.raw(tmp[..n]) }
+        else { self.failed = true }
+    }
+
+    fn flt32(self: mut ref builder, v: f32) -> void {
+        var tmp: [24]u8
+        if let some(n) = real::write32(v, tmp[..]) { self.raw(tmp[..n]) }
+        else { self.failed = true }
+    }
+}
+
+/* std/reflect.extc —— 读取一个"类型到运行期才知道"的值。
+ *
+ * 重活都在运行期，由编译器已经发射的类型描述符驱动：下面的 JSON 编码走的就是打印器用的那张
+ * 字段/变体表。不分配、不在用户代码里递归 —— 走多深由**类型图**的深度决定。
+ *
+ * @code
+ * use std::io
+ * use std::json
+ *
+ * struct point { x: i64  y: i64 }
+ *
+ * fn main() -> i32 {
+ *     var v: any = point { x: i64(1), y: i64(-2) }
+ *     var buf: mut slice<u8> = new u8[256]
+ *     let n: i64 = json::json(ref v, buf[..])
+ *     io::cout << "json=" << buf[..n] << "\n"
+ *     return 0
+ * }
+ * @endcode
+ */
+
+use std::io
+
+extern!("extc-runtime") fn extc_any_json(v: ref any, out: mut ref u8, cap: i64) -> i64
+    effects Addr=0 Cont=0
+extern!("extc-runtime") fn extc_any_type_name(v: ref any, out: mut ref u8, cap: i64) -> i64
+    effects Addr=0 Cont=0
+
+/* JSON 里的整数由下面两个函数写：一个整数一次调用，替代运行期里的 snprintf 解析格式串
+ * （实测：93,750 行的 JSON 段 20.0 ms -> 13.3 ms，每行 213 -> 141 ns）。放在 extC 而不是
+ * 发射的 C 文本里，是因为它就是普通的逐位算术：这里有类型检查、有测试，生成文件里只剩一次调用。
+ *
+ * 返回值与 snprintf 同口径 —— **需要**的字节数（即使超过 `out.len`），写入按 `out.len` 截断：
+ * 调用方可以先用小缓冲问长度，再按答案要够大的缓冲。 */
+@private fn fmtI64(out: mut slice<u8>, v: i64) -> i64 {
+    var tmp: [24]u8
+    var n: i64 = 0
+    var x: i64 = v
+    while x != 0 {
+        var d: i64 = x % 10
+        if d < 0 { d = 0 - d }      /* C 的取余带上被除数的符号：先掰正再写 */
+        tmp[n] = u8(48 + d)
+        n = n + 1
+        x = x / 10
+    }
+    if n == 0 { tmp[n] = u8(48)  n = 1 }   /* 0 一位都不进循环 */
+    if v < 0 { tmp[n] = u8(45)  n = n + 1 }
+    var lim: i64 = n
+    if lim > out.len { lim = out.len }
+    var k: i64 = 0
+    while k < lim {
+        out[k] = tmp[n - 1 - k]
+        k = k + 1
+    }
+    return n
+}
+
+@private fn fmtU64(out: mut slice<u8>, v: u64) -> i64 {
+    var tmp: [24]u8
+    var n: i64 = 0
+    var x: u64 = v
+    while x != u64(0) {
+        tmp[n] = u8(i64(x % u64(10)) + 48)
+        n = n + 1
+        x = x / u64(10)
+    }
+    if n == 0 { tmp[n] = u8(48)  n = 1 }
+    var lim: i64 = n
+    if lim > out.len { lim = out.len }
+    var k: i64 = 0
+    while k < lim {
+        out[k] = tmp[n - 1 - k]
+        k = k + 1
+    }
+    return n
+}
+
+
+/* 把 `v` 编码成 JSON 写进 `out`，返回编码**需要**的字节数（即使超过 `out.len`）：
+ * 先用小缓冲问长度，再用够大的缓冲写一次。类型是 `ref` 的字段编码成 `null`。 */
+fn json(v: ref any, out: mut slice<u8>) -> i64 {
+    return extc_any_json(v, out.data, out.len)
+}
+
+/* 把运行期类型名（`i64`、`point`，空槽是 `<none>`）拷进 `out`。 */
+fn typeName(v: ref any, out: mut slice<u8>) -> i64 {
+    return extc_any_type_name(v, out.data, out.len)
+}
+/* ================================================================ 对象层：doc / value
+ *
+ * 自由函数把 (text, nodes, idx) 三个参数在调用点一遍遍传：读一个字段要写四个参数，
+ * 嵌套一层就再写一遍。这一层把它们绑成两个**视图值** —— 拷贝没有成本，也不分配：
+ *
+ *     var pool: [256]json::node
+ *     let d: json::doc = json::doc::parse(body, pool[..])
+ *     if !d.ok() { io::cout << f"坏 JSON，位置 {d.errAt()}"  return 1 }
+ *     let v: json::value = d.get("user.name")!      （点号路径；缺字段/越界 ⇒ none）
+ *     io::cout << f"name={v.str(scratch[..])} count={v.count()}"
+ *
+ * 自由函数全部保留：要极致控制（自己走链、自己 match 节点）时它们是唯一的路；
+ * 这两层只是给「按字段读」这种占到九成的写法一个短拼写。
+ */
+struct value {
+    text: slice<u8>
+    @private nodes: slice<node>
+    idx: i64
+
+    fn ok(self: ref value) -> bool { return self.idx >= 0 && self.idx < self.nodes.len }
+    fn kind(self: ref value) -> u8 { return kindOf(self.nodes, self.idx) }
+    fn isObject(self: ref value) -> bool { return self.kind() == OBJ }
+    fn isArray(self: ref value) -> bool { return self.kind() == ARR }
+    fn isString(self: ref value) -> bool { return self.kind() == STR }
+    fn isNumber(self: ref value) -> bool { return self.kind() == NUM }
+    fn isBool(self: ref value) -> bool { return self.kind() == BOOL }
+    fn isNull(self: ref value) -> bool { return self.kind() == NUL }
+
+    /* 元素/成员个数；不是容器 ⇒ -1。 */
+    fn count(self: ref value) -> i64 { return countOf(self.nodes, self.idx) }
+
+    /* 对象按名字取成员；不是对象或没有这个键 ⇒ none。 */
+    fn member(self: ref value, key: slice<u8>) -> ?value {
+        let i: i64 = member(self.text, self.nodes, self.idx, key)
+        if i < 0 { return none }
+        return some(value { text: self.text, nodes: self.nodes, idx: i })
+    }
+
+    /* 数组按位置取元素；不是数组或越界 ⇒ none。 */
+    fn at(self: ref value, i: i64) -> ?value {
+        let k: i64 = elem(self.nodes, self.idx, i)
+        if k < 0 { return none }
+        return some(value { text: self.text, nodes: self.nodes, idx: k })
+    }
+
+    /* 对象按位置取第 i 个成员的值；不是对象或越界 ⇒ none。 */
+    fn nth(self: ref value, i: i64) -> ?value {
+        let k: i64 = valueAt(self.nodes, self.idx, i)
+        if k < 0 { return none }
+        return some(value { text: self.text, nodes: self.nodes, idx: k })
+    }
+
+    /* 对象第 i 个成员名（原样：转义没解）。 */
+    fn keyAt(self: ref value, i: i64) -> slice<u8> { return keyAt(self.text, self.nodes, self.idx, i) }
+
+    /* 点号路径（a.b.0.c）一路取下去；缺字段/越界 ⇒ none。 */
+    fn find(self: ref value, path: slice<u8>) -> ?value {
+        let i: i64 = find(self.text, self.nodes, self.idx, path)
+        if i < 0 { return none }
+        return some(value { text: self.text, nodes: self.nodes, idx: i })
+    }
+
+    /* 字符串/数字的原文视图（零拷贝；字符串里的转义**没解**）。 */
+    fn raw(self: ref value) -> slice<u8> { return rawOf(self.text, self.nodes, self.idx) }
+
+    /* 字符串的真值：无转义 ⇒ 零拷贝；有转义 ⇒ 解码进 scratch（不够大 ⇒ 空视图）。 */
+    fn str(self: ref value, scratch: mut slice<u8>) -> slice<u8> {
+        return strOf(self.text, self.nodes, self.idx, scratch)
+    }
+
+    fn escaped(self: ref value) -> bool { return escOf(self.nodes, self.idx) }
+
+    fn equalsText(self: ref value, key: slice<u8>) -> bool {
+        return self.isString() && pKeyEq(self.text, self.nodes, self.idx, key)
+    }
+
+    fn decoded(self: ref value, out: mut slice<u8>) -> ?i64 {
+        let n = unescape(self.text, self.nodes, self.idx, out)
+        if n < 0 { return none }
+        return some(n)
+    }
+
+    fn children(self: ref value) -> cursor {
+        return cursor { text: self.text, nodes: self.nodes,
+                        object: self.isObject(), pos: pFirst(self.nodes, self.idx) }
+    }
+
+    fn integer(self: ref value) -> ?i64 {
+        if !self.isNumber() { return none }
+        return pInteger(self.raw())
+    }
+
+    fn unsigned(self: ref value) -> ?u64 {
+        if !self.isNumber() { return none }
+        return pMagnitude(self.raw(), 0)
+    }
+
+    fn int(self: ref value) -> i64 { return intOf(self.text, self.nodes, self.idx) }
+    fn num(self: ref value) -> f64 { return numOf(self.nodes, self.idx) }
+    fn truth(self: ref value) -> bool { return boolOf(self.nodes, self.idx) }
+}
+
+/* Forward iteration over the direct children only. For an object, key()
+ * observes the name paired with the next value, without advancing. */
+struct cursor {
+    @private text: slice<u8>
+    @private nodes: slice<node>
+    @private object: bool
+    @private pos: i64
+
+    fn key(self: ref cursor) -> ?value {
+        if !self.object || self.pos < 0 || self.pos >= self.nodes.len { return none }
+        return some(value { text: self.text, nodes: self.nodes, idx: self.pos })
+    }
+
+    fn next(self: mut ref cursor) -> ?value {
+        var index = self.pos
+        if index < 0 || index >= self.nodes.len { return none }
+        self.pos = pNext(self.nodes, index)
+        if self.object {
+            index += 1
+            if index >= self.nodes.len { return none }
+        }
+        return some(value { text: self.text, nodes: self.nodes, idx: index })
+    }
+}
+
+/* 一份解析结果 + 它的两片缓冲：ok()/errAt() 来自 parsed，其余方法直接读根。 */
+struct doc {
+    @private st: parsed
+    text: slice<u8>
+    @private nodes: slice<node>
+
+    /* 把「解析结果 + 两片缓冲」绑成一个值。
+     * 不在这里代跑解析：解析要写节点池（mut 视图），而本函数返回的值要**留着**这两片视图 ——
+     * 两件事分开，借用检查才说得清（先 parse 再 of，各自只看自己那一半）。 */
+    fn of(text: slice<u8>, nodes: slice<node>, st: parsed) -> doc {
+        return doc { st: st, text: text, nodes: nodes }
+    }
+
+    fn ok(self: ref doc) -> bool { return isOk(self.st) }
+    fn errAt(self: ref doc) -> i64 { return errAt(self.st) }
+    fn root(self: ref doc) -> value { return value { text: self.text, nodes: self.nodes, idx: rootOf(self.st) } }
+    fn get(self: ref doc, path: slice<u8>) -> ?value { return self.root().find(path) }
+    fn member(self: ref doc, key: slice<u8>) -> ?value { return self.root().member(key) }
+    fn at(self: ref doc, i: i64) -> ?value { return self.root().at(i) }
+    fn count(self: ref doc) -> i64 { return self.root().count() }
+}

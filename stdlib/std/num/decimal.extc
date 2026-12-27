@@ -1,0 +1,241 @@
+/** @file decimal.extc
+ * @brief 用有符号 64 位整数表示百分之一单位。其他精度可复用 parseScaled 和 writeScaled。
+ */
+use std::num::u128
+
+type decimal: i64
+
+/** @brief 以百分之一为单位构造精确值，123 对应 1.23。 */
+@inline
+fn fromRaw(value: i64) -> decimal { return decimal(value) }
+
+/** @brief 取出以百分之一为单位的整数。 */
+@inline
+fn raw(value: decimal) -> i64 { return i64(value) }
+
+@private
+@inline
+fn magnitude(x: i64) -> u64 {
+    if x < 0 { return u64(0) - u64(x) }
+    return u64(x)
+}
+
+@private
+@inline
+fn signed(mag: u64, negative: bool) -> ?i64 {
+    if negative {
+        if mag > 0x8000000000000000 { return none }
+        return some(i64(u64(0) - mag))
+    }
+    if mag > 0x7fffffffffffffff { return none }
+    return some(i64(mag))
+}
+
+@private
+@inline
+fn isDigit(c: u8) -> bool { return c >= 48 && c <= 57 }
+
+/** @brief 解析十进制有效数字和可选指数。scale 必须在 0 到 18 之间。溢出或需要舍入时返回 none。 */
+fn parseScaled(s: slice<u8>, scale: i64) -> ?i64 {
+    if scale < 0 || scale > 18 || s.len == 0 { return none }
+    var i: i64 = 0
+    let negative = s[0] == 45
+    if negative || s[0] == 43 { i = 1 }
+    var mag: u64 = 0
+    // 延后计入末尾的零，避免可约去的零使累加器提前溢出。
+    var zeros: u64 = 0
+    var fraction: u64 = 0
+    var point = false
+    var digit = false
+    while i < s.len {
+        let c = s[i]
+        if c == 69 || c == 101 { break }
+        i += 1
+        if c == 46 {
+            if point || !digit { return none }
+            point = true
+            digit = false
+            continue
+        }
+        if c == 95 {
+            if !digit { return none }
+            digit = false
+            continue
+        }
+        if !isDigit(c) { return none }
+        digit = true
+        if point { fraction += 1 }
+        if c == 48 {
+            if mag != 0 { zeros += 1 }
+            continue
+        }
+        while zeros != 0 {
+            if mag > 922337203685477580 { return none }
+            mag *= 10
+            zeros -= 1
+        }
+        if mag > 922337203685477580 { return none }
+        mag = mag * 10 + (u64(c) - 48)
+    }
+    if !digit { return none }
+    var power: u64 = 0
+    var minus = false
+    if i < s.len {
+        i += 1
+        if i == s.len { return none }
+        minus = s[i] == 45
+        if minus || s[i] == 43 { i += 1 }
+        digit = false
+        while i < s.len {
+            let c = s[i]
+            i += 1
+            if c == 95 {
+                if !digit { return none }
+                digit = false
+                continue
+            }
+            if !isDigit(c) { return none }
+            digit = true
+            // Beyond the input length plus 18, even cancelling every
+            // possible digit cannot make a nonzero result fit.
+            if power <= 1844674407370955160 {
+                power = power * 10 + (u64(c) - 48)
+            } else {
+                power = 0xffffffffffffffff
+            }
+        }
+        if !digit { return none }
+    }
+    if mag == 0 { return some(i64(0)) }
+    var up = zeros + u64(scale)
+    if minus {
+        if power > up { return none }
+        up -= power
+    } else if power > fraction {
+        if power - fraction > 18 { return none }
+        up += power - fraction
+        fraction = 0
+    } else {
+        fraction -= power
+    }
+    if up < fraction || up - fraction > 18 { return none }
+    while up > fraction {
+        if mag > 922337203685477580 { return none }
+        mag *= 10
+        up -= 1
+    }
+    return signed(mag, negative)
+}
+
+/** @brief 在百分之一的精度下精确读取整个输入，格式无效或无法精确表示时返回 none。 */
+fn parse(s: slice<u8>) -> ?decimal {
+    if let some(n) = parseScaled(s, 2) { return some(decimal(n)) }
+    return none
+}
+
+impl decimal {
+    @display
+    fn display(self: ref decimal, out: mut ref [21]u8) -> i64 {
+        return writeDecimal(*self, out[..])!
+    }
+
+    use ==, !=, <, >, <=, >=
+    @comptime fn numberLiteral(s: slice<u8>) -> ?decimal { return parse(s) }
+    @comptime fn literal(s: slice<u8>) -> ?decimal { return parse(s) }
+}
+
+/** @brief 小数位固定为 scale，范围为 0 到 18。容量不足或参数无效时返回 none 并保持 out 不变。 */
+fn writeScaled(value: i64, scale: i64, out: mut slice<u8>) -> ?i64 {
+    if scale < 0 || scale > 18 { return none }
+    var buf: [21]u8
+    var pos: i64 = 21
+    var mag = magnitude(value)
+    var i: i64 = 0
+    while i < scale {
+        pos -= 1
+        buf[pos] = u8(mag % 10 + 48)
+        mag /= 10
+        i += 1
+    }
+    if scale != 0 {
+        pos -= 1
+        buf[pos] = 46
+    }
+    while mag >= 10 {
+        pos -= 1
+        buf[pos] = u8(mag % 10 + 48)
+        mag /= 10
+    }
+    pos -= 1
+    buf[pos] = u8(mag + 48)
+    if value < 0 {
+        pos -= 1
+        buf[pos] = 45
+    }
+    let size = 21 - pos
+    if out.len < size { return none }
+    i = 0
+    while i < size {
+        out[i] = buf[pos+i]
+        i += 1
+    }
+    return some(size)
+}
+
+/** @brief 按两位小数输出并返回长度，含符号和小数点最多 21 字节。 */
+@inline
+fn writeDecimal(value: decimal, out: mut slice<u8>) -> ?i64 {
+    return writeScaled(raw(value), 2, out)
+}
+
+/** @brief 按原精度相加，有符号整数溢出时返回 none。 */
+@inline
+fn tryAdd(a: decimal, b: decimal) -> ?decimal {
+    let x = raw(a)
+    let y = raw(b)
+    let z = i64(u64(x) + u64(y))
+    if (x < 0) == (y < 0) && (z < 0) != (x < 0) { return none }
+    return some(decimal(z))
+}
+
+/** @brief 按原精度相减，有符号整数溢出时返回 none。 */
+@inline
+fn trySub(a: decimal, b: decimal) -> ?decimal {
+    let x = raw(a)
+    let y = raw(b)
+    let z = i64(u64(x) - u64(y))
+    if (x < 0) != (y < 0) && (z < 0) != (x < 0) { return none }
+    return some(decimal(z))
+}
+
+@private
+fn exact(product: u128, divisor: u64, negative: bool) -> ?decimal {
+    if divisor == 0 { return none }
+    let parts = u128::divRem(product, u128::from(divisor))
+    if parts.remainder.low() != 0 || parts.quotient.high() != 0 { return none }
+    if let some(v) = signed(parts.quotient.low(), negative) { return some(decimal(v)) }
+    return none
+}
+
+/** @brief 用双字中间值计算乘积，超出范围或需要舍入时返回 none。 */
+fn tryMul(a: decimal, b: decimal) -> ?decimal {
+    let x = raw(a)
+    let y = raw(b)
+    let product = u128::from(magnitude(x)) * u128::from(magnitude(y))
+    return exact(product, 100, (x < 0) != (y < 0))
+}
+
+/** @brief 用双字中间值计算商，除数为零、超出范围或需要舍入时返回 none。 */
+fn tryDiv(a: decimal, b: decimal) -> ?decimal {
+    let x = raw(a)
+    let y = raw(b)
+    let product = u128::from(magnitude(x)) * u128::from(100)
+    return exact(product, magnitude(y), (x < 0) != (y < 0))
+}
+
+impl decimal {
+    @inline fn +(self: ref decimal, b: decimal) -> decimal { return tryAdd(*self, b)! }
+    @inline fn -(self: ref decimal, b: decimal) -> decimal { return trySub(*self, b)! }
+    @inline fn *(self: ref decimal, b: decimal) -> decimal { return tryMul(*self, b)! }
+    @inline fn /(self: ref decimal, b: decimal) -> decimal { return tryDiv(*self, b)! }
+}

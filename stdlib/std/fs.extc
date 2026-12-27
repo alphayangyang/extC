@@ -1,0 +1,502 @@
+/* std/fs.extc -- files: the read type and the write type are two structs, and the
+ * handle belongs to the **program**.
+ *
+ * Three names are the whole reading of it: `openRead`, `openWrite` (truncates) and
+ * `openAppend`. The mode is in the name, so a call says what it does without the
+ * reader having to decode flags -- and because reading and writing are separate
+ * types, using one as the other is a **compile-time** error rather than a runtime
+ * surprise. `tests/fs-shape/` pins both directions of that.
+ *
+ * **Closing is the program's job** (decision 79). The block does *not* own the
+ * descriptor: the only place a deferred write error can be reported is `close()`,
+ * and a block exit has nowhere to report anything -- owning files there would have
+ * meant silently losing data.
+ *
+ *     let f = fs::openWrite("out.txt")?
+ *     f.put("hello")?
+ *     f.close()?                       // the checkable commit point
+ *
+ * Forgetting to close is not silent: a handle that never leaves the function and is
+ * never closed is a **compile-time error** ("opened and never closed", recognized by
+ * the `close` method this type declares). A handle handed to another function or
+ * returned is that function's business, and the check stays quiet about it.
+ *
+ * A handle used after `close()` returns `failure(closed(fd))` rather than trapping.
+ * That is the rule stated at the top of `prelude.extc`: a library that traps does not
+ * fit this language's character -- the caller decides what to do.
+ *
+ * NOTE: paths have to be NUL-terminated for the C call underneath. A string literal
+ * already is one; a slice assembled at run time has to guarantee the terminator.
+ *
+ * @code
+ * use std::io
+ * use std::fs
+ *
+ * fn main() -> i32 {
+ *     var w = fs::openWrite("example-out.txt")!     // 截断写；`openAppend` 则保留原内容
+ *     w.put("hello")!                               // 直接 write(2)，不缓冲
+ *     w.close()!
+ *
+ *     var r = fs::openRead("example-out.txt")!
+ *     var buf: [16]u8
+ *     let n = r.readAll(buf[..])!
+ *     r.close()!
+ *     io::cout << "n=" << n << " " << buf[0..n] << "\n"
+ *     return 0
+ * }
+ * @endcode
+ */
+use std::io
+use std::sys::io as sysio
+use std::sys::file as sysfile
+
+/* ---------------------------------------------------------------- 读型 */
+
+@noCopy
+struct ifstream {
+    fd:   i32
+    open: bool
+    /* 内部缓冲与位置（`>>` 的状态就在这儿 —— 句柄**自己**有身份，所以它 @noCopy ✓）*/
+    r:    io::reader
+    /* `>>` 读不到时置起（文件结束 / 读错误）。运算符必须返回流本身（`a >> b` 站在 `a` 的
+     * 位置上），所以错误不能放进返回类型 ⇒ 用**标志**，与 `std::io` 的控制台流同一形状 ✓
+     * 要 `result` 就用具名方法（`readSome` / `reader().nextInt()`）✓ 两层分工。 */
+    failed: bool
+
+    /* **构造函数**：`ifstream("input.txt")` 与 `ifstream::new("input.txt")` 是同一件事
+     * （`T(...)` 就是 `T::new(...)` 的写法）✓
+     *
+     * 打开**会失败**（文件不在、没权限、fd 用光），所以返回 `result`，调用点写 `?`：
+     *     var f = ifstream("input.txt")?
+     * 这正是 `openRead` 的形状，而它就在这里 —— 一份实现，两个名字 ✓ */
+    fn new(path: slice<u8>) -> result<ifstream, io::ioError> {
+        return openRead(path)
+    }
+
+    /* Drain read-ahead first, otherwise read directly into out. A nonempty
+     * destination gets zero bytes only at EOF. */
+    fn readSome(self: mut ref ifstream, out: mut slice<u8>) -> result<i64, io::ioError> {
+        if !self.open { return failure(io::ioError.closed(self.fd)) }
+        if self.r.buffered() { return self.r.readSome(out) }
+        if out.len == 0 { return success(0) }
+        let n = sysio::read(self.fd, out.data, out.len)
+        if n < 0 { return failure(io::ioError.readFailed(self.fd)) }
+        return success(n)
+    }
+
+    /* Read until `out` is full or the file ends, and report how much was read.
+     *
+     * A destination that fills up while the file still has data is
+     * `failure(destFull(n))`: handing back a short count would look like end of file
+     * and silently lose the rest. */
+    fn readAll(self: mut ref ifstream, out: mut slice<u8>) -> result<i64, io::ioError> {
+        if !self.open { return failure(io::ioError.closed(self.fd)) }
+        var total: i64 = 0
+        while total < out.len {
+            let n = self.readSome(out[total..])?
+            if n == 0 { return success(total) }        /* end of file */
+            total = total + n
+        }
+        /* Peek through the shared reader. The first excess byte belongs to
+         * the next read, even if the destination was empty. */
+        let end = self.r.eof()?
+        if !end { return failure(io::ioError.destFull(total)) }
+        return success(total)
+    }
+
+    /* The same cursor serves reader(), >>, readSome and readAll. Keep the
+     * handle open while borrowing its reader. Closing drops any read-ahead. */
+    fn reader(self: mut ref ifstream) -> mut ref io::reader {
+        /* ⚠️ 交出的是**内部那个** reader，不是新造一个：新造的那个看不见已经缓冲进来的
+         * 字节，两套位置会互相跳过 ✗（结构上只有一个位置 ✓）*/
+        return ref self.r
+    }
+
+    /* ---------------------------------------------------------------- 流式读取
+     *
+     * `fin >> n >> line >> b` —— 链式读，与 `cin >> x` 同一个形状 ✓
+     * 三种靠**右操作数的类型**分：`mut ref i64` 读一个整数 · `mut slice<u8>` 读一行 ·
+     * `mut ref u8` 读一个字节 ✓ 签名撞车的（按空白切词）留具名方法 `nextToken` ✓
+     *
+     * EOF 时保留目标原值，并置起 bad()。整数扫描器用 got 区分 0 和 EOF。
+     * 行与字节先问 eof()，空行和真正的字节 0 都是有效输入。 */
+    fn >>(self: mut ref ifstream, out: mut ref i64) -> mut ref ifstream {
+        if !self.open { self.failed = true  return self }
+        var got: bool = false
+        match io::nextI64State(self.fd, self.r.chunk, ref self.r.len, ref self.r.pos, ref got) {
+            success(v) => { if got { *out = v } else { self.failed = true } }
+            failure(e) => { self.failed = true }
+        }
+        return self
+    }
+
+    fn >>(self: mut ref ifstream, out: mut slice<u8>) -> mut ref ifstream {
+        if !self.open { self.failed = true  return self }
+        match self.r.eof() {
+            success(atEnd) => {
+                if atEnd { self.failed = true }
+                else {
+                    match self.r.nextLine(out) {
+                        success(n) => { }
+                        failure(e) => { self.failed = true }
+                    }
+                }
+            }
+            failure(e) => { self.failed = true }
+        }
+        return self
+    }
+
+    fn >>(self: mut ref ifstream, out: mut ref u8) -> mut ref ifstream {
+        if !self.open { self.failed = true  return self }
+        match self.r.eof() {
+            success(atEnd) => {
+                if atEnd { self.failed = true }
+                else {
+                    match self.r.nextByte() {
+                        success(v) => { *out = u8(v) }
+                        failure(e) => { self.failed = true }
+                    }
+                }
+            }
+            failure(e) => { self.failed = true }
+        }
+        return self
+    }
+
+    /* 读失败过吗（文件结束算，读错误也算）？ */
+    fn bad(self: ref ifstream) -> bool { return self.failed }
+
+    /* 清掉失败标志（不动缓冲：已经读进来的字节还在那儿）✓ */
+    fn clear(self: mut ref ifstream) { self.failed = false }
+
+    /* Close the descriptor. Idempotent: the handle remembers that it is closed, so a
+     * second call is a no-op and `close(2)` is never reached twice -- by then the
+     * number may belong to somebody else. */
+    fn close(self: mut ref ifstream) -> result<unit, io::ioError> {
+        if !self.open { return success(unit {}) }
+        let fd0 = self.fd
+        self.fd = i32(-1)
+        self.r.fd = i32(-1)
+        self.r.len = 0
+        self.r.pos = 0
+        self.open = false
+        if sysio::close(fd0) < i32(0) { return failure(io::ioError.readFailed(fd0)) }
+        return success(unit {})
+    }
+}
+
+/* ---------------------------------------------------------------- 写型 */
+
+@noCopy
+struct ofstream {
+    fd:   i32
+    open: bool
+
+    /* 构造函数 = **建/截断**（最常见的那件事）：`ofstream("out.txt")` ✓
+     * 追加是另一件事，用具名关联函数：`ofstream::append("out.txt")` ✓
+     * （一个类型只能有一个 `new`：构造函数不做重载，要不同行为就给个名字 ✓） */
+    fn new(path: slice<u8>) -> result<ofstream, io::ioError> {
+        return openWrite(path)
+    }
+
+    fn append(path: slice<u8>) -> result<ofstream, io::ioError> {
+        return openAppend(path)
+    }
+
+    /* Write all of `buf`. A short write is not an error: it is looped over, and only
+     * a real failure from `write(2)` comes back as `failure`. */
+    fn put(self: mut ref ofstream, buf: slice<u8>) -> result<i64, io::ioError> {
+        if !self.open { return failure(io::ioError.closed(self.fd)) }
+        let done = sysio::writeSpan(self.fd, buf)
+        if done != buf.len { return failure(io::ioError.writeFailed(self.fd)) }
+        return success(done)
+    }
+
+    /* The commit point. Closing is what makes the data reach the file, so this is
+     * where a deferred error has to be reported -- a block exit cannot report
+     * anything. There is no separate `commit()` on a raw descriptor: the write path
+     * goes straight to `write(2)`, and `close(2)` is the one call that still has
+     * something to say. A buffered writer (`std::io`'s `writer`) is where a half-way
+     * `flush()` belongs. */
+    fn close(self: mut ref ofstream) -> result<unit, io::ioError> {
+        if !self.open { return success(unit {}) }
+        let fd0 = self.fd
+        self.fd = i32(-1)
+        self.open = false
+        if sysio::close(fd0) < i32(0) { return failure(io::ioError.writeFailed(fd0)) }
+        return success(unit {})
+    }
+}
+
+/* ---------------------------------------------------------------- 打开 */
+
+/* Opening produces a `failure` and not a trap: a missing file, a permission, or a
+ * full descriptor table (EMFILE) are normal runtime conditions. The number the call
+ * returned travels in the error, so the caller can tell them apart. */
+fn openRead(path: slice<u8>) -> result<ifstream, io::ioError> {
+    let fd = sysfile::openAt(path.data, i64(path.len), sysio::O_RDONLY, i32(0))
+    if fd < i32(0) { return failure(io::ioError.readFailed(fd)) }
+    /* A named literal, resolved through the module context exactly the way a type
+     * annotation is (no `var f: ifstream = { .. }` needed). */
+    return success(ifstream { fd: fd, open: true, r: io::readerOf(fd), failed: false })
+}
+
+fn openWrite(path: slice<u8>) -> result<ofstream, io::ioError> {
+    let fd = sysfile::openAt(path.data, i64(path.len), sysio::O_WRONLY | sysio::O_CREAT | sysio::O_TRUNC, i32(420))
+    if fd < i32(0) { return failure(io::ioError.writeFailed(fd)) }
+    return success(ofstream { fd: fd, open: true })
+}
+
+fn openAppend(path: slice<u8>) -> result<ofstream, io::ioError> {
+    let fd = sysfile::openAt(path.data, i64(path.len), sysio::O_WRONLY | sysio::O_CREAT | sysio::O_APPEND, i32(420))
+    if fd < i32(0) { return failure(io::ioError.writeFailed(fd)) }
+    return success(ofstream { fd: fd, open: true })
+}
+
+/* ================================================================ 程序级输出流
+ *
+ * 为什么有它：**要在别的函数里写同一个文件**，不该在那个函数里再 `ofstream` 一次 ——
+ * 那是第二个 fd 写同一个文件，谁盖谁说不清 ✗ 而把流当参数一路传下去，在"日志"这种
+ * 到处都要写的东西上又太重 ✗
+ *
+ * 形状与 `std::io` 的控制台流**同一招**（这也是为什么它不需要任何新规则）：
+ *   - 缓冲与位置放在**模块全局**（`outState.buf` 是**定长数组** —— 数组没有引用，所以能当
+ *     全局 ✓；`mut slice<u8>` 就不行 ✗）
+ *   - 句柄 `outStream` 是**薄的**（状态全在那些全局里）⇒ `<<` 按值返回句柄、
+ *     链式成立、拷贝无害 ✓
+ *   - 于是 `fs::fout << ...` 在**任何函数**里都能写，而 fd 只有**一个** ✓
+ *
+ * 打开一次（在 `main` 里，失败当场 trap）：
+ *     fs::openOut("/tmp/app.log")?
+ * 之后到处：
+ *     fs::fout << "x = " << x << " · 对 = " << true << fs::nl
+ * 收尾：
+ *     fs::closeOut()?          // flush + close ✓
+ */
+struct outBuf {
+    buf: [65536]u8
+    len: i64
+    fd: i32
+    active: bool
+    failed: bool
+}
+
+/** @brief 标准输出缓冲 + 它的 fd + 粘性失败标记（整个程序一份）。
+
+缓冲写满、flush 和 close 时提交。写失败后拒绝新的输入，显式 flush 可以重试剩余部分。
+close 报告本轮的失败，重新 open 才清除失败标志。 */
+var outState: outBuf
+
+struct outStream {
+    @inline
+    fn <<(self: ref outStream, v: slice<u8>) -> outStream { outPut(v)  return { } }
+    /* ⚠️ `mut slice<u8>` 与 `slice<u8>` 在"按右操作数**精确**类型分派"眼里
+     * 是**两种类型** ⇒ 两份都要写 ✗（读出来的东西通常正是 `mut slice<u8>` ✓ 所以这份是
+     * 常用那份）—— 将来若允许"可变视图用在只读视图的位置"（安全的子类型化），这两份能合一，
+     * 但那是语言决定，不是库能糊过去的 ✓ */
+    @inline
+    fn <<(self: ref outStream, v: mut slice<u8>) -> outStream { outPut(v)  return { } }
+    @inline
+    fn <<(self: ref outStream, v: i64) -> outStream {
+        /* 热路径版：只碰定长数组（视图下标是函数调用 ✗ 见 `io::fmtI64Fast` 的注释）*/
+        io::pairsReady()
+        let st = io::fmtI64Fast(v)
+        outPut(io::fmt.text[st..24])
+        return { }
+    }
+    @inline
+    fn <<(self: ref outStream, v: bool) -> outStream {
+        if v { outPut("true") } else { outPut("false") }
+        return { }
+    }
+    fn failed(self: ref outStream) -> bool { return outState.failed }
+
+    /* ---- 对象口：与 openOut / flushOut / closeOut 是同一件事，写法按调用点选 ---- */
+    fn open(self: ref outStream, path: slice<u8>) -> result<unit, io::ioError> { return openOut(path) }
+    fn flush(self: ref outStream) -> result<unit, io::ioError> { return flushOut() }
+    fn close(self: ref outStream) -> result<unit, io::ioError> { return closeOut() }
+}
+
+/* 空结构体当句柄：常量初始化 ✓（`outStream { }` 每个字段都是常量 ✓）*/
+let fout: outStream = outStream { }
+/* 换行符用 `std::io` 的 `endl` —— **不在这里再定义一个**（一种东西一个写法 ✓）*/
+
+/* 打开（或重开）程序级输出流。旧的那个**必须先 close**（不然那个 fd 就漏了 ✓）*/
+fn openOut(path: slice<u8>) -> result<unit, io::ioError> {
+    if outState.active { return failure(io::ioError.writeFailed(outState.fd)) }   /* 已经开着 */
+    let fd = sysfile::openAt(path.data, i64(path.len), sysio::O_WRONLY | sysio::O_CREAT | sysio::O_TRUNC, i32(420))
+    if fd < i32(0) { return failure(io::ioError.writeFailed(fd)) }
+    outState.fd = fd
+    outState.active = true
+    outState.len = 0
+    outState.failed = false
+    return success(unit {})
+}
+
+/* The global storage stays put. Borrow it for one operation and keep
+ * only the pending length, exactly like the input cursor below. */
+@private
+@inline
+fn outSync() -> io::writer {
+    var w = io::writerOn(outState.fd, outState.buf[..])
+    w.len = outState.len
+    return w
+}
+
+fn flushOut() -> result<unit, io::ioError> {
+    if outState.len == 0 { return success(unit {}) }
+    var w = outSync()
+    let result = w.flush()
+    outState.len = w.len
+    if let failure(e) = result {
+        outState.failed = true
+        return failure(e)
+    }
+    return success(unit {})
+}
+
+fn closeOut() -> result<unit, io::ioError> {
+    if !outState.active { return success(unit {}) }
+    let fd = outState.fd
+    let flushed = flushOut()
+    let closed = sysio::close(fd)
+    outState.active = false
+    outState.fd = i32(-1)
+    outState.len = 0
+    if let failure(e) = flushed { return failure(e) }
+    if outState.failed { return failure(io::ioError.writeFailed(fd)) }
+    if closed < i32(0) { outState.failed = true  return failure(io::ioError.closed(fd)) }
+    return success(unit {})
+}
+
+@inline
+fn outPut(s: slice<u8>) {
+    if !outState.active || outState.failed { outState.failed = true  return }
+    /* Keep the common case on the fixed array. Rebuilding the writer for
+     * every one-byte delimiter would dominate numeric stream formatting. */
+    let offset = outState.len
+    if s.len <= 65536 - offset {
+        if s.len <= 24 {
+            var i: i64 = 0
+            while i < s.len { outState.buf[offset + i] = s[i]  i += 1 }
+        } else { copyInto<u8>(outState.buf[offset..], s, s.len) }
+        outState.len = offset + s.len
+        return
+    }
+    var w = outSync()
+    let result = w.write(s)
+    outState.len = w.len
+    if let failure(_) = result { outState.failed = true }
+}
+
+/* ================================================================ 程序级输入流
+ *
+ * `fs::fin >> x >> line >> b` —— 与 `fs::fout` 对称：**一个 fd**，任何函数里都能读 ✓
+ *
+ * 读这一侧比写多一层：**位置必须跨调用存活**（读到哪了），而 `io::reader` 里带着
+ * `mut slice<u8>` ⇒ 那个**引用**不能当全局 ✗ ⇒ 照 `std::io` 控制台流的**同一招**：
+ *   - 缓冲是**全局定长数组**（数组没有引用 ⇒ 能当全局 ✓）
+ *   - 每次 `>>` 用 `inSync()` 借出一个**本地** `reader` 指向那个数组，读完 `inSave()`
+ *     把 `len/pos` 写回去 ✓ ⇒ 解析逻辑仍然是 `reader` 的，不是第二份 ✓
+ *
+ * 读不到（文件结束 / 读错误）⇒ **目标保持原值** + `fs::fin.bad()` 为真 ✓
+ * 与 `ifstream` 那三个 `>>` 同一条语义（`eof` 先问、整数先跳空白 ✓ 理由见那边的注释）
+ */
+struct inBuf {
+    buf: [65536]u8
+    len: i64
+    pos: i64
+    fd: i32
+    active: bool
+    failed: bool
+}
+
+/** @brief 标准输入缓冲 + 它的 fd + 读位置（整个程序一份）。见 `outState` 的说明。 */
+var inState: inBuf
+
+fn inSync() -> io::reader { return { fd: inState.fd, chunk: inState.buf[..], len: inState.len, pos: inState.pos } }
+@private/*save point*/ fn inSave(r: ref io::reader) { inState.len = r.len  inState.pos = r.pos }
+
+struct inStream {
+    @inline
+    fn >>(self: ref inStream, out: mut ref i64) -> inStream {
+        if !inState.active { inState.failed = true  return { } }
+        var g: bool = false
+        match io::nextI64State(inState.fd, inState.buf[..], ref inState.len, ref inState.pos, ref g) {
+            success(n) => { if g { *out = n } else { inState.failed = true } }
+            failure(e) => { inState.failed = true }
+        }
+        return { }
+    }
+
+    fn >>(self: ref inStream, out: mut slice<u8>) -> inStream {
+        if !inState.active { inState.failed = true  return { } }
+        var r: io::reader = inSync()
+        match r.eof() {
+            success(atEnd) => {
+                if atEnd { inState.failed = true }
+                else {
+                    match r.nextLine(out) {
+                        success(n) => { }
+                        failure(e) => { inState.failed = true }
+                    }
+                }
+            }
+            failure(e) => { inState.failed = true }
+        }
+        inSave(ref r)
+        return { }
+    }
+
+    fn >>(self: ref inStream, out: mut ref u8) -> inStream {
+        if !inState.active { inState.failed = true  return { } }
+        var r: io::reader = inSync()
+        match r.eof() {
+            success(atEnd) => {
+                if atEnd { inState.failed = true }
+                else {
+                    match r.nextByte() {
+                        success(v) => { *out = u8(v) }
+                        failure(e) => { inState.failed = true }
+                    }
+                }
+            }
+            failure(e) => { inState.failed = true }
+        }
+        inSave(ref r)
+        return { }
+    }
+
+    fn bad(self: ref inStream) -> bool { return inState.failed }
+    fn clear(self: ref inStream) { inState.failed = false }
+
+    /* ---- 对象口：与 openIn / closeIn 是同一件事 ---- */
+    fn open(self: ref inStream, path: slice<u8>) -> result<unit, io::ioError> { return openIn(path) }
+    fn close(self: ref inStream) -> result<unit, io::ioError> { return closeIn() }
+}
+
+let fin: inStream = inStream { }
+
+fn openIn(path: slice<u8>) -> result<unit, io::ioError> {
+    if inState.active { return failure(io::ioError.readFailed(inState.fd)) }     /* 已经开着 */
+    let fd = sysfile::openAt(path.data, i64(path.len), sysio::O_RDONLY, i32(0))
+    if fd < i32(0) { return failure(io::ioError.readFailed(fd)) }
+    inState.fd = fd
+    inState.active = true
+    inState.len = 0
+    inState.pos = 0
+    inState.failed = false
+    return success(unit {})
+}
+
+fn closeIn() -> result<unit, io::ioError> {
+    if !inState.active { return success(unit {}) }                          /* 幂等 ✓ */
+    let c = sysio::close(inState.fd)
+    inState.active = false                                                  /* 关过就是关过：不然下一次 open 会被"已经开着"挡住 ✗ */
+    inState.fd = i32(0) - i32(1)
+    inState.len = 0
+    inState.pos = 0
+    if c < i32(0) { return failure(io::ioError.closed(i32(0) - i32(1))) }
+    return success(unit {})
+}

@@ -1,0 +1,101 @@
+/** @file rune.extc
+ * @brief 一个 Unicode 标量值。排除代理区，允许非字符码位。
+ */
+type rune = u32 where x => x <= 0x10ffff && (x < 0xd800 || x > 0xdfff)
+
+/** @brief 一次解码的标量及其占用的 UTF-8 字节数。 */
+struct decoded {
+    value: rune
+    width: i64
+}
+
+impl rune {
+    @display
+    fn display(self: ref rune, out: mut ref [4]u8) -> i64 {
+        return encode(*self, out[..])!
+    }
+
+    use ==, !=, <, >, <=, >=
+
+    /** @brief 返回 UTF-8 编码长度，范围为 1 到 4。 */
+    @inline
+    fn width(self: ref rune) -> i64 {
+        let v = u32(*self)
+        if v < 0x80 { return 1 }
+        if v < 0x800 { return 2 }
+        if v < 0x10000 { return 3 }
+        return 4
+    }
+
+    /** @brief 编译期要求完整字面量恰好编码一个标量。 */
+    @comptime
+    fn literal(s: slice<u8>) -> ?rune {
+        if let some(d) = decode(s, 0) {
+            if d.width == s.len { return some(d.value) }
+        }
+        return none
+    }
+}
+
+/** @brief 从给定字节下标解一个标量。拒绝孤立续字节、截断、过长编码和非法码位。 */
+@inline
+fn decode(s: slice<u8>, at: i64) -> ?decoded {
+    if at < 0 || at >= s.len { return none }
+    let first = u32(s[at])
+    if first < 0x80 {
+        return some(decoded{value: rune(first), width: 1})
+    }
+    if first < 0xc2 || first > 0xf4 { return none }
+    var width: i64 = 2
+    var min: u32 = 0x80
+    var code = first & 0x1f
+    if first >= 0xf0 {
+        width = 4
+        min = 0x10000
+        code = first & 7
+    } else if first >= 0xe0 {
+        width = 3
+        min = 0x800
+        code = first & 0x0f
+    }
+    /* 宽度已确定。先检查整个标量的容量，再按需读一到三个续字节。
+     * 所有路径共用最短编码与 rune 值域检查。 */
+    if width > s.len - at { return none }
+    let b = u32(s[at + 1])
+    if (b & 0xc0) != 0x80 { return none }
+    code = (code << 6) | (b & 0x3f)
+    if width >= 3 {
+        let c = u32(s[at + 2])
+        if (c & 0xc0) != 0x80 { return none }
+        code = (code << 6) | (c & 0x3f)
+    }
+    if width == 4 {
+        let d = u32(s[at + 3])
+        if (d & 0xc0) != 0x80 { return none }
+        code = (code << 6) | (d & 0x3f)
+    }
+    if code < min { return none }
+    if let some(v) = rune::tryFrom(code) {
+        return some(decoded{value: v, width: width})
+    }
+    return none
+}
+
+/** @brief 将标量按 UTF-8 写入 out 并返回长度。容量不足时返回 none 并保持 out 不变。 */
+@inline
+fn encode(value: rune, out: mut slice<u8>) -> ?i64 {
+    let n = value.width()
+    if out.len < n { return none }
+    var code = u32(value)
+    var i = n - 1
+    while i > 0 {
+        out[i] = u8(0x80 | (code & 0x3f))
+        code = code >> 6
+        i -= 1
+    }
+    if n == 1 { out[0] = u8(code) }
+    if n == 2 { out[0] = u8(0xc0 | code) }
+    if n == 3 { out[0] = u8(0xe0 | code) }
+    if n == 4 { out[0] = u8(0xf0 | code) }
+    return some(n)
+}

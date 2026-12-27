@@ -1,0 +1,558 @@
+/** @file regex.extc
+ * @brief 按字节匹配的正则表达式。字面量在构建时编译，值中只保留压缩后的确定有限自动机。
+ */
+type regex: slice<u8>
+
+@private
+struct byteSet {
+    words: [4]u64
+
+    fn add(self: mut ref byteSet, lo: i64, hi: i64) {
+        var x = lo
+        while x <= hi {
+            let i = x >> 6
+            self.words[i] = self.words[i] | (u64(1) << u64(x & 63))
+            x += 1
+        }
+    }
+
+    fn invert(self: mut ref byteSet) {
+        @comptime for i in 0..4 { self.words[i] = ~self.words[i] }
+    }
+
+    fn include(self: mut ref byteSet, set: byteSet) {
+        @comptime for i in 0..4 { self.words[i] = self.words[i] | set.words[i] }
+    }
+
+    @inline
+    fn has(self: ref byteSet, x: i64) -> bool {
+        return ((self.words[x >> 6] >> u64(x & 63)) & 1) != 0
+    }
+}
+
+@private
+fn hex(c: u8) -> i64 {
+    return match c {
+        '0'..='9' => i64(c) - 48,
+        'a'..='f' => i64(c) - 87,
+        'A'..='F' => i64(c) - 55,
+        _ => -1
+    }
+}
+
+@private
+struct reader {
+    s: slice<u8>
+    at: i64
+
+    /* 0..255 is one byte, -1 adds a whole class, -2 is a syntax error. */
+    fn unit(self: mut ref reader, dest: mut ref byteSet) -> i64 {
+        let s = self.s
+        if self.at == s.len { return -2 }
+        let c = s[self.at]
+        self.at += 1
+        if c != '\\' { return i64(c) }
+        if self.at == s.len { return -2 }
+        let e = s[self.at]
+        self.at += 1
+        match e {
+            'n' => { return 10 }
+            'r' => { return 13 }
+            't' => { return 9 }
+            'f' => { return 12 }
+            'v' => { return 11 }
+            '0' => { return 0 }
+            'x' => {
+                if s.len - self.at < 2 { return -2 }
+                let hi = hex(s[self.at])
+                let lo = hex(s[self.at + 1])
+                if lo < 0 || hi < 0 { return -2 }
+                self.at += 2
+                return hi * 16 + lo
+            }
+            'd' | 'D' | 'w' | 'W' | 's' | 'S' => {
+                var part: byteSet
+                if e == 's' || e == 'S' {
+                    part.add(9, 13)
+                    part.add(32, 32)
+                } else {
+                    part.add(48, 57)
+                    if e == 'w' || e == 'W' {
+                        part.add(65, 90)
+                        part.add(95, 95)
+                        part.add(97, 122)
+                    }
+                }
+                if e < 'a' { part.invert() }
+                dest.include(part)
+                return -1
+            }
+            _ => {
+                if (e >= 'A' && e <= 'Z') || (e >= 'a' && e <= 'z') ||
+                   (e >= '0' && e <= '9') { return -2 }
+                return i64(e)
+            }
+        }
+    }
+
+    fn bracket(self: mut ref reader, dest: mut ref byteSet) -> bool {
+        let s = self.s
+        let negate = self.at < s.len && s[self.at] == '^'
+        if negate { self.at += 1 }
+        let first = self.at
+        while self.at < s.len && s[self.at] != ']' {
+            let lo = self.unit(dest)
+            if lo == -2 { return false }
+            if self.at + 1 < s.len && s[self.at] == '-' && s[self.at + 1] != ']' {
+                self.at += 1
+                let hi = self.unit(dest)
+                if lo < 0 || hi < lo { return false }
+                dest.add(lo, hi)
+            } else if lo >= 0 { dest.add(lo, lo) }
+        }
+        if self.at == first || self.at == s.len { return false }
+        self.at += 1
+        if negate { dest.invert() }
+        return true
+    }
+}
+
+/* Thompson fragments have one open epsilon exit. Each token adds at most
+ * two nodes. The explicit group stack keeps nesting off the call stack. */
+@private const SPLIT: u8 = 0
+@private const BYTE: u8 = 1
+@private const BEGIN: u8 = 2
+@private const END: u8 = 3
+@private const ACCEPT: u8 = 4
+
+@private
+struct node {
+    kind: u8
+    next: i64
+    other: i64
+    bytes: byteSet
+}
+
+@private
+struct fragment { first: i64 last: i64 }
+
+@private
+struct frame { choices: fragment run: fragment }
+
+@private
+struct graph {
+    nodes: mut slice<node>
+    size: i64
+    start: i64
+    search: i64
+
+    fn pair(self: mut ref graph) -> fragment {
+        self.size += 2
+        return {first: self.size - 2, last: self.size - 1}
+    }
+
+    fn either(self: mut ref graph, a: fragment, b: fragment) -> fragment {
+        if a.first == 0 { return b }
+        let p = self.pair()
+        self.nodes[p.first].next = a.first
+        self.nodes[p.first].other = b.first
+        self.nodes[a.last].next = p.last
+        self.nodes[b.last].next = p.last
+        return p
+    }
+
+    fn repeat(self: mut ref graph, a: fragment, op: u8) -> fragment {
+        let p = self.pair()
+        self.nodes[p.first].next = a.first
+        if op != '+' { self.nodes[p.first].other = p.last }
+        self.nodes[a.last].next = p.last
+        if op != '?' { self.nodes[a.last].other = a.first }
+        return p
+    }
+
+    fn parse(self: mut ref graph, s: slice<u8>) -> bool {
+        var input = reader{s: s, at: 0}
+        var stack = new frame[s.len + 1]
+        var depth: i64 = 0
+        var top: frame
+        if s.len == 0 {
+            top.run = self.pair()
+            self.nodes[top.run.first].next = top.run.last
+        }
+        while input.at < s.len {
+            let c = s[input.at]
+            input.at += 1
+            var atom: fragment
+            if c == '(' {
+                stack[depth] = top
+                depth += 1
+                top = frame{}
+                continue
+            } else if c == '|' {
+                if top.run.first == 0 { return false }
+                top.choices = self.either(top.choices, top.run)
+                top.run = fragment{}
+                continue
+            } else if c == ')' {
+                if depth == 0 || top.run.first == 0 { return false }
+                atom = self.either(top.choices, top.run)
+                depth -= 1
+                top = stack[depth]
+            } else {
+                atom = self.pair()
+                var edge: node
+                edge.next = atom.last
+                edge.kind = BYTE
+                match c {
+                    '*' | '+' | '?' | ']' | '{' | '}' => { return false }
+                    '^' => { edge.kind = BEGIN }
+                    '$' => { edge.kind = END }
+                    '.' => { edge.bytes.invert() }
+                    '[' => { if !input.bracket(ref edge.bytes) { return false } }
+                    _ => {
+                        input.at -= 1
+                        let x = input.unit(ref edge.bytes)
+                        if x == -2 { return false }
+                        if x >= 0 { edge.bytes.add(x, x) }
+                    }
+                }
+                self.nodes[atom.first] = edge
+            }
+            if input.at < s.len {
+                let op = s[input.at]
+                if op == '*' || op == '+' || op == '?' {
+                    if c == '^' || c == '$' { return false }
+                    input.at += 1
+                    atom = self.repeat(atom, op)
+                }
+            }
+            if top.run.first == 0 { top.run = atom }
+            else {
+                self.nodes[top.run.last].next = atom.first
+                top.run.last = atom.last
+            }
+        }
+        if depth != 0 || top.run.first == 0 { return false }
+        let root = self.either(top.choices, top.run)
+        self.start = root.first
+        self.nodes[root.last].kind = ACCEPT
+
+        /* The second entry adds a single restart loop. Search uses the
+         * same transition table and considers all suffixes in one pass. */
+        let p = self.pair()
+        self.search = p.first
+        self.nodes[p.first].next = self.start
+        self.nodes[p.first].other = p.last
+        self.nodes[p.last].kind = BYTE
+        self.nodes[p.last].bytes.invert()
+        self.nodes[p.last].next = self.search
+        return true
+    }
+}
+
+/* Split a class only if some byte edge distinguishes its members. Using
+ * one representative per final class reduces both build work and row size. */
+@private
+struct alphabet {
+    id: [256]u8
+    representative: [256]u8
+    count: i64
+
+    fn partition(self: mut ref alphabet, g: ref graph) {
+        self.count = 1
+        var i: i64 = 2
+        while i < g.size && self.count < 256 {
+            if g.nodes[i].kind == BYTE {
+                var tags: [512]u16
+                self.count = 0
+                var x: i64 = 0
+                while x < 256 {
+                    var code = i64(self.id[x]) * 2
+                    if g.nodes[i].bytes.has(x) { code += 1 }
+                    if tags[code] == 0 {
+                        self.representative[self.count] = u8(x)
+                        self.count += 1
+                        tags[code] = u16(self.count)
+                    }
+                    self.id[x] = u8(tags[code] - 1)
+                    x += 1
+                }
+            }
+            i += 1
+        }
+    }
+}
+
+/* A subset stores consuming positions plus two flags in reserved bits
+ * 0 (accept without an end assertion) and 1 (accept at input end). */
+@private
+struct walk {
+    seen: mut slice<i64>
+    queue: mut slice<i64>
+    bits: mut slice<u64>
+    generation: i64
+    count: i64
+
+    fn reset(self: mut ref walk) {
+        self.generation += 1
+        self.count = 0
+        var i: i64 = 0
+        while i < self.bits.len {
+            self.bits[i] = 0
+            i += 1
+        }
+    }
+
+    fn push(self: mut ref walk, pos: i64) {
+        if pos == 0 || self.seen[pos] == self.generation { return }
+        self.seen[pos] = self.generation
+        self.queue[self.count] = pos
+        self.count += 1
+    }
+
+    /* In the first pass, save pending end assertions in the consumed
+     * prefix of the queue. The second pass can only change bit 1. */
+    fn close(self: mut ref walk, g: ref graph, begin: bool) {
+        var i: i64 = 0
+        var pending: i64 = 0
+        var atEnd = false
+        while true {
+            while i < self.count {
+                let p = self.queue[i]
+                i += 1
+                let edge = g.nodes[p]
+                match edge.kind {
+                    SPLIT => { self.push(edge.next) self.push(edge.other) }
+                    BEGIN => { if begin { self.push(edge.next) } }
+                    END => {
+                        if atEnd { self.push(edge.next) }
+                        else {
+                            self.queue[pending] = edge.next
+                            pending += 1
+                        }
+                    }
+                    ACCEPT => {
+                        if atEnd { self.bits[0] = self.bits[0] | 2 }
+                        else { self.bits[0] = self.bits[0] | 3 }
+                    }
+                    _ => {
+                        if !atEnd {
+                            let j = p >> 6
+                            self.bits[j] = self.bits[j] | (u64(1) << u64(p & 63))
+                        }
+                    }
+                }
+            }
+            if atEnd || pending == 0 { break }
+            atEnd = true
+            var k: i64 = 0
+            while k < pending {
+                self.push(self.queue[k])
+                k += 1
+            }
+        }
+    }
+
+    fn step(self: mut ref walk, g: ref graph, src: slice<u64>, x: i64) {
+        self.reset()
+        var i: i64 = 0
+        while i < src.len {
+            var bits = src[i]
+            if i == 0 { bits = bits & ~u64(3) }
+            while bits != 0 {
+                let p = i * 64 + bits.ctz()
+                if g.nodes[p].bytes.has(x) { self.push(g.nodes[p].next) }
+                bits = bits & (bits - 1)
+            }
+            i += 1
+        }
+        self.close(g, false)
+    }
+}
+
+/* Subset construction can grow exponentially. Bound source size, row
+ * count and build work; exhaustion has the same fallible API as syntax. */
+@private const MAX_SOURCE: i64 = 8192
+@private const MAX_ROWS: i64 = 8192
+@private const MAX_WORK: i64 = 67108864
+@private const HEADER: i64 = 258
+
+@private
+struct states {
+    words: i64
+    cols: i64
+    count: i64
+    sets: mut slice<u64>
+    steps: mut slice<u16>
+    index: mut slice<u16>
+    work: i64
+
+    fn intern(self: mut ref states, bits: slice<u64>) -> i64 {
+        var hash: u64 = 0
+        var i: i64 = 0
+        while i < self.words {
+            hash = (hash ^ bits[i]) * 11400714819323198485
+            i += 1
+        }
+        hash = hash ^ (hash >> 32)
+        var slot = i64((hash ^ (hash >> 16) ^ (hash >> 8)) & u64(self.index.len - 1))
+        self.work += self.words
+        while self.index[slot] != 0 {
+            let row = i64(self.index[slot]) - 1
+            i = 0
+            while i < self.words && self.sets[row * self.words + i] == bits[i] { i += 1 }
+            if i == self.words { return row }
+            self.work += i + 1
+            if self.work > MAX_WORK { return -1 }
+            slot = (slot + 1) & (self.index.len - 1)
+        }
+        if self.count == MAX_ROWS { return -1 }
+        if self.count * self.words == self.sets.len {
+            var sets = new u64[2 * self.sets.len]
+            var steps = new u16[2 * self.steps.len]
+            copyInto<u64>(sets, self.sets, self.sets.len)
+            copyInto<u16>(steps, self.steps, self.steps.len)
+            self.sets = sets
+            self.steps = steps
+        }
+        let id = self.count
+        self.count += 1
+        self.index[slot] = u16(self.count)
+        copyInto<u64>(self.sets[id * self.words..], bits, self.words)
+        return id
+    }
+
+    fn build(self: mut ref states, g: ref graph, a: ref alphabet) -> bool {
+        var w = walk{seen: new i64[g.size], queue: new i64[g.size], bits: new u64[self.words]}
+        /* Row zero is dead. Rows one and two are the anchored and
+         * restarting roots. A pattern like $a has an empty first
+         * subset. Keep its entry row even though all transitions die. */
+        if self.intern(w.bits) != 0 { return false }
+        w.reset()
+        w.push(g.start)
+        w.close(g, true)
+        let start = self.intern(w.bits)
+        if start < 0 { return false }
+        if start == 0 { self.count += 1 }
+        w.reset()
+        w.push(g.search)
+        w.close(g, true)
+        if self.intern(w.bits) != 2 { return false }
+
+        var row: i64 = 1
+        while row < self.count {
+            var col: i64 = 0
+            while col < self.cols {
+                let lo = row * self.words
+                w.step(g, self.sets[lo..lo + self.words], i64(a.representative[col]))
+                self.work += 1 + w.count + self.words
+                if self.work > MAX_WORK { return false }
+                let next = self.intern(w.bits)
+                if next < 0 { return false }
+                self.steps[row * self.cols + col] = u16(next)
+                col += 1
+            }
+            row += 1
+        }
+        return true
+    }
+
+    /* Class IDs, class count minus one, index width, then rows. Each
+     * row contains the two acceptance flags followed by little-endian IDs. */
+    fn freeze(self: ref states, a: ref alphabet) -> regex {
+        var width: i64 = 1
+        if self.count > 256 { width = 2 }
+        let stride = 1 + width * self.cols
+        var data = new u8[HEADER + stride * self.count]
+        copyInto<u8>(data, a.id[..], 256)
+        data[256] = u8(self.cols - 1)
+        data[257] = u8(width)
+        var row: i64 = 0
+        while row < self.count {
+            let pos = HEADER + row * stride
+            data[pos] = u8(self.sets[row * self.words] & 3)
+            var col: i64 = 0
+            while col < self.cols {
+                let id = self.steps[row * self.cols + col]
+                data[pos + 1 + col * width] = u8(id & 255)
+                if width == 2 { data[pos + 2 + col * width] = u8(id >> 8) }
+                col += 1
+            }
+            row += 1
+        }
+        return regex(data)
+    }
+}
+
+/** @brief 将模式编译成可复用的跳转表，语法错误或超过构建预算时返回 none。 */
+fn compile(pattern: slice<u8>) -> ?regex {
+    if pattern.len > MAX_SOURCE { return none }
+    var g = graph{nodes: new node[2 * pattern.len + 6], size: 2}
+    if !g.parse(pattern) { return none }
+    var a: alphabet
+    a.partition(ref g)
+    let words = (g.size + 63) >> 6
+    var d = states{words: words, cols: a.count, sets: new u64[16 * words],
+                   steps: new u16[16 * a.count], index: new u16[2 * MAX_ROWS]}
+    if !d.build(ref g, ref a) { return none }
+    return some(d.freeze(ref a))
+}
+
+/* Specialize the traversal mode and row width outside the scan loop. */
+@private
+fn scan(full: bool, search: bool, wide: bool)(table: slice<u8>, s: slice<u8>) -> i64 {
+    let columns = i64(table[256]) + 1
+    var stride = 1 + columns
+    if wide { stride += columns }
+    var at = HEADER + stride
+    if search { at += stride }
+    var best: i64 = -1
+    var i: i64 = 0
+    while i < s.len {
+        if !full && (table[at] & 1) != 0 {
+            if search { return i }
+            best = i
+        }
+        let col = i64(table[i64(s[i])])
+        var id: i64
+        if wide {
+            let pos = at + 1 + 2 * col
+            id = i64(table[pos]) | (i64(table[pos + 1]) << 8)
+        } else {
+            id = i64(table[at + 1 + col])
+        }
+        if id == 0 { return best }
+        at = HEADER + id * stride
+        i += 1
+    }
+    if (table[at] & 2) != 0 { return s.len }
+    return best
+}
+
+@private
+fn run(full: bool, search: bool)(table: slice<u8>, s: slice<u8>) -> i64 {
+    if table[257] == 1 { return scan(full, search, false)(table, s) }
+    return scan(full, search, true)(table, s)
+}
+
+impl regex {
+    @comptime
+    fn literal(s: slice<u8>) -> ?regex { return compile(s) }
+
+    /** @brief 判断模式能否匹配整个输入。 */
+    fn matches(self: ref regex, s: slice<u8>) -> bool {
+        return run(true, false)(regex::repr(*self), s) >= 0
+    }
+
+    /** @brief 判断输入中是否存在匹配，包含合法的空匹配。 */
+    fn contains(self: ref regex, s: slice<u8>) -> bool {
+        return run(false, true)(regex::repr(*self), s) >= 0
+    }
+
+    /** @brief 返回从起点匹配的最长字节数。空匹配为 some(0)，无匹配为 none。 */
+    fn longestPrefix(self: ref regex, s: slice<u8>) -> ?i64 {
+        let n = run(false, false)(regex::repr(*self), s)
+        if n < 0 { return none }
+        return some(n)
+    }
+}

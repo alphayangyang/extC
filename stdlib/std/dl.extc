@@ -1,0 +1,114 @@
+/* std/dl.extc —— `dlopen` / `dlsym` / `dlclose` 的 extC 面
+ *
+ * 这一层薄得很，因为它该薄：三个 libc 符号 + 一件 extC 侧必须自己做的事 ——
+ *
+ * **`str` 不是 NUL 结尾的**。extC 的字符串是 `{data, len}`（切片），而 C 的名字参数要一个
+ * 以 0 结尾的缓冲区。这不是"缺一个转换"，而是两边的表示本来就不同：切片的长度在值里，C 的长度
+ * 在终止符里。所以这里造一个（`cstr`），并把它记成这一层存在的第二个理由。
+ *
+ * 第三个理由在**调用方**那边，不在这个文件里：`dlsym` 回来的是 `ref void`，要当成 `fn` 用得写一次
+ * **显式转换**（`fn(i64) -> i64(raw)`）—— 那句话就是作者的签字，与 `effects` 同一类。
+ *
+ * 谁能声明这些原语：与 `std::sys::*` 同一档。 */
+use std::sys::heap as sysheap    /* 只要那一格：`extc_viewOf`（C 字符串 → 视图） */
+
+/* `void *dlopen(const char *file, int flags)`；`void *dlsym(void *h, const char *name)`；
+ * `int dlclose(void *h)`；`char *dlerror(void)`。
+ * 三条都签 `Addr=0 Cont=0`：glibc 不会留下我们给的缓冲区（名字是当场拷走的）。 */
+extern!("libc") fn dlopen(path: ref u8, flags: i32) -> ?ref void
+    effects Addr=0 Cont=0 Ret=0
+extern!("libc") fn dlsym(h: ?ref void, name: ref u8) -> ?ref void
+    effects Addr=0 Cont=0 Ret=0
+extern!("libc") fn dlclose(h: ?ref void) -> i32
+    effects Addr=0 Cont=0 Ret=0
+extern!("libc") fn dlerror() -> ?ref u8
+    effects Addr=0 Cont=0 Ret=0
+
+const RTLD_LAZY: i32 = 1
+const RTLD_NOW: i32 = 2
+const RTLD_GLOBAL: i32 = 256
+
+/* `slice<u8>` 不保证 NUL 结尾，而 C 的名字参数要一个 0 结尾的缓冲区 —— 这不是"缺一个转换"，
+ * 而是两边的表示本来就不同：切片的长度在值里，C 的长度在终止符里。
+ *
+ * 所以规矩与 `std::fs` **完全一样**（它的文件头也写着同一句话）：**调用方保证终止符**。
+ *   · 字符串**字面量**在 C 那边本来就是 0 结尾的 ⇒ `dl::open("libfoo.so")` 直接可用；
+ *   · 运行期拼出来的名字用 `cstr` 拷一份并补 0（`new` 分配在**本函数的家 arena** 里，
+ *     所以返回它合法，寿命跟着调用方的块走）。
+ *
+ * 为什么不把这件事吞进 `open` 里：那样 `open` 会返回一个"由帧内缓冲区派生"的指针，
+ * 而逃逸检查（正确地）拒绝"返回值指向本帧" —— dlopen 的句柄其实不指向那个缓冲区，但
+ * **编译器看不出来**，而它是按能证明的东西说话的。让调用方给一个活得够久的缓冲区，
+ * 这件事就不需要证明。 */
+fn cstr(s: slice<u8>) -> mut slice<u8> {
+    var n: i64 = s.len
+    var b: mut slice<u8> = new u8[n + 1]
+    var i: i64 = 0
+    while i < n {
+        b[i] = s[i]
+        i = i + 1
+    }
+    b[n] = u8(0)
+    return b
+}
+
+/* 打开一个共享对象（`path` 必须 NUL 结尾：字面量直接传，运行期拼的先用 `cstr`）。
+ * 失败返回 `null`（要问为什么就 `dlerror()`）。 */
+/* 返回 **`option`**（不是可空引用）：这样两条路都在调用方手里 ——
+ *     var h: ref void = dl::open("x.so")?     // `?`：失败就早退（**编译器强制**处理）
+ *     var h: ref void = dl::open("x.so")!     // `!`：短写法（签错了 = 带位置 trap、rc=1）
+ * 可空引用（`?ref void`）只有 `!` 一条路 —— 语言里 `?` 只认 `option`/`result`（实测的报错原文：
+ * "needs an `option<...>` or `result<...>`, found `?ref void`"）。
+ * 两条都不合适时（"库没装就不是能继续的事"）用 `trap("…")`：它不返回、印位置、退出码 1。 */
+fn open(path: slice<u8>) -> option<ref void> {
+    var p: ?ref void = dlopen(path.data, RTLD_NOW)
+    if p == null { return none }
+    return some(p)
+}
+
+/* 取一个符号。**给的是地址，不是类型** —— 把它变成可调用的值要调用方写一次显式转换：
+ *     var f: fn(i64) -> i64 = fn(i64) -> i64(raw!)
+ * 这就是作者的签字：C 的 `dlsym` 回来的是 `void *`，谁也不知道它到底是什么。
+ * （`raw!` 的 `!` 只断言"非空"：真的为 null 时它带位置 trap，不替签名背书。） */
+fn sym(h: ?ref void, name: slice<u8>) -> option<ref void> {
+    var p: ?ref void = dlsym(h, name.data)
+    if p == null { return none }
+    return some(p)
+}
+
+/* 同一个符号的**可空引用**形态。为什么两个都要有：`?` 只认 `option`/`result`，所以"失败早退"
+ * 那条路要 `sym`；而"失败了我要打一句人话（缺的是哪个符号）"那条路要自己判空 —— 判空写在
+ * 返回 `option` 的函数里会变成"把匹配出来的指针绑进局部再返回"（逃逸分析拒），写成可空引用就顺。 */
+fn symOrNull(h: ?ref void, name: slice<u8>) -> ?ref void { return dlsym(h, name.data) }
+
+fn close(h: ?ref void) -> i32 { return dlclose(h) }
+
+/* ---------------------------------------------------------------- C 字符串那一边
+
+ * 上面 `cstr` 是 extC → C（补终止符）；这里两只是反方向：C 的字符串**没有长度**，长度在终止符里，
+ * 而 extC 的视图要长度。所以先数（`p` 起、逐字节看，遇到 0 停），再要一个视图。
+
+ * 数长度的写法值得看一眼：语言里**没有指针算术**（第 4 步 ①/② 只开了"抹除"和"指针+长度→视图"
+ * 两个方向），所以每往前走一格都要重新要一个更长的视图，再看它的最后一个字节。代价是 O(n²) 的
+ * 视图构造 —— 对库返回的短字符串（版本号、错误消息）完全够，而且它把"这一格必须存在"讲清楚了。
+
+ * 上限是防线：C 那边忘了终止符的话，谁也不想读到越界。`dlerror` / `cairo_version_string` 这类
+ * 都是几十字节以内，1024 足够。 */
+const CSTR_MAX: i64 = 1024
+
+fn cstrLen(p: ref u8) -> i64 {
+    var i: i64 = 0
+    while i < CSTR_MAX {
+        var v: slice<u8> = sysheap::extc_viewOf(p, i + 1)
+        if v[i] == u8(0) { return i }
+        i = i + 1
+    }
+    return -1
+}
+
+/* C 字符串 → extC 视图（不含终止符）。`len < 0` 表示在 `CSTR_MAX` 之内没找到终止符。 */
+fn viewCStr(p: ref u8) -> slice<u8> {
+    var n: i64 = cstrLen(p)
+    if n < 0 { n = 0 }
+    return sysheap::extc_viewOf(p, n)
+}

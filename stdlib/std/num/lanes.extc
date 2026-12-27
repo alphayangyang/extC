@@ -1,0 +1,91 @@
+/** @file lanes.extc
+ * @brief 按下标升序计算定长数组。类型和长度在编译期确定，输入按值传递。
+ */
+
+/** @brief 将对应元素相加，保留元素加法的溢出语义。 */
+@inline
+fn add(T: caps.trivialCopy & caps.add, n: i64)(a: [n]T, b: [n]T) -> [n]T {
+    var out = a
+    @comptime for i in 0..n { out[i] = a[i] + b[i] }
+    return out
+}
+
+/** @brief 逐项从 a 中减去 b。 */
+@inline
+fn sub(T: caps.trivialCopy & caps.sub, n: i64)(a: [n]T, b: [n]T) -> [n]T {
+    var out = a
+    @comptime for i in 0..n { out[i] = a[i] - b[i] }
+    return out
+}
+
+/** @brief 将对应元素相乘。 */
+@inline
+fn mul(T: caps.trivialCopy & caps.mul, n: i64)(a: [n]T, b: [n]T) -> [n]T {
+    var out = a
+    @comptime for i in 0..n { out[i] = a[i] * b[i] }
+    return out
+}
+
+/** @brief 逐项用 a 除以 b，按元素类型处理零除。 */
+@inline
+fn div(T: caps.trivialCopy & caps.div, n: i64)(a: [n]T, b: [n]T) -> [n]T {
+    var out = a
+    @comptime for i in 0..n { out[i] = a[i] / b[i] }
+    return out
+}
+
+/** @brief 对应元素逐位与。 */
+@inline
+fn bitAnd(T: caps.trivialCopy & caps.bitAnd, n: i64)(a: [n]T, b: [n]T) -> [n]T {
+    var out = a
+    @comptime for i in 0..n { out[i] = a[i] & b[i] }
+    return out
+}
+
+/** @brief 对应元素逐位或。 */
+@inline
+fn bitOr(T: caps.trivialCopy & caps.bitOr, n: i64)(a: [n]T, b: [n]T) -> [n]T {
+    var out = a
+    @comptime for i in 0..n { out[i] = a[i] | b[i] }
+    return out
+}
+
+/** @brief 对应元素逐位异或。 */
+@inline
+fn bitXor(T: caps.trivialCopy & caps.bitXor, n: i64)(a: [n]T, b: [n]T) -> [n]T {
+    var out = a
+    @comptime for i in 0..n { out[i] = a[i] ^ b[i] }
+    return out
+}
+
+/** @brief 按下标升序对每个元素调用一次 op，组成同型结果数组。 */
+@inline
+fn map(T: caps.trivialCopy, n: i64)(a: [n]T, op: fn(T) -> T) -> [n]T {
+    var out = a
+    @comptime for i in 0..n { out[i] = op(a[i]) }
+    return out
+}
+
+/** @brief 按下标升序对每对元素调用一次 op，组成同型结果数组。 */
+@inline
+fn zip(T: caps.trivialCopy, n: i64)(a: [n]T, b: [n]T, op: fn(T, T) -> T) -> [n]T {
+    var out = a
+    @comptime for i in 0..n { out[i] = op(a[i], b[i]) }
+    return out
+}
+
+/** @brief 以首元素为初值从左向右累加，要求数组非空。 */
+@inline
+fn sum(T: caps.trivialCopy & caps.add, n: i64)(a: [n]T) -> T {
+    var acc = a[0]
+    @comptime for i in 1..n { acc = acc + a[i] }
+    return acc
+}
+
+/** @brief 依次计算对应元素的乘积并从左向右累加，要求数组非空。 */
+@inline
+fn dot(T: caps.trivialCopy & caps.mul & caps.add, n: i64)(a: [n]T, b: [n]T) -> T {
+    var acc = a[0] * b[0]
+    @comptime for i in 1..n { acc = acc + a[i] * b[i] }
+    return acc
+}

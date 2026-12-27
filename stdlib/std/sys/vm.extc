@@ -1,0 +1,10 @@
+/* Page protection modes are private runtime values. No OS flags cross this boundary. */
+const INACCESSIBLE: i32 = 0
+const READ_ONLY: i32 = 1
+const READ_WRITE: i32 = 2
+
+extern!("extc-vm") fn extc_plate_page() -> u64 effects Addr=0 Cont=0 Thread=0
+extern!("extc-vm") fn extc_plate_reserve(bytes: u64) -> ?ref u8 effects Addr=0 Cont=0 Thread=0
+extern!("extc-vm") fn extc_plate_commit(p: ref u8, bytes: u64) -> i32 effects Addr=0 Cont=0 Thread=0
+extern!("extc-vm") fn extc_plate_protect(p: ref u8, bytes: u64, mode: i32) -> i32 effects Addr=0 Cont=0 Thread=0
+extern!("extc-vm") fn extc_plate_release(p: ref u8, bytes: u64) -> i32 effects Addr=0 Cont=0 Thread=0

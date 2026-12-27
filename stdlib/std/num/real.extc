@@ -1,0 +1,467 @@
+/** @file real.extc
+ * @brief 按 IEEE 754 的目标精度读写十进制数。常见输入只需一次浮点舍入，长输入使用有界的本地存储。
+ */
+use std::num::bits
+
+/* Decimal order in [-324,308]. Keep 800 significant digits and a
+ * sticky bit. Every binary64 midpoint has <= 769 significant decimal
+ * digits, even after multiplying a 54-bit integer by 5^1075.
+ * 10^800 fits 2658 bits and 5^1123 fits 2608. Normalization brings
+ * both operands to the width of the larger, plus two carry bits. */
+@private
+struct natural {
+    words: [84]u32
+    n: i64
+
+    @inline
+    fn set(self: mut ref natural, v: u64) {
+        self.n = 0
+        if v != 0 {
+            self.words[0] = u32(v & 0xffffffff)
+            self.n = 1
+            if v >= 0x100000000 {
+                self.words[1] = u32(v >> 32)
+                self.n = 2
+            }
+        }
+    }
+
+    /* The caller bounds both factors and the low part by 32 bits. */
+    fn mulAdd(self: mut ref natural, factor: u64, add: u64) {
+        var carry = add
+        var j: i64 = 0
+        while j < self.n {
+            let v = u64(self.words[j]) * factor + carry
+            self.words[j] = u32(v & 0xffffffff)
+            carry = v >> 32
+            j += 1
+        }
+        if carry != 0 {
+            self.words[j] = u32(carry)
+            self.n += 1
+        }
+    }
+
+    fn timesFive(self: mut ref natural, e: i64) {
+        var k = e
+        while k >= 13 {
+            self.mulAdd(1220703125, 0)
+            k -= 13
+        }
+        if k > 0 {
+            var power: u64 = 1
+            while k > 0 {
+                power *= 5
+                k -= 1
+            }
+            self.mulAdd(power, 0)
+        }
+    }
+
+    fn shift(self: mut ref natural, k: i64) {
+        if self.n == 0 || k == 0 { return }
+        let whole = k / 32
+        let part = k % 32
+        if whole > 0 {
+            var i = self.n
+            while i > 0 {
+                i -= 1
+                self.words[i + whole] = self.words[i]
+            }
+            while i < whole {
+                self.words[i] = 0
+                i += 1
+            }
+            self.n += whole
+        }
+        if part != 0 { self.mulAdd(u64(1) << u64(part), 0) }
+    }
+
+    fn bitLen(self: ref natural) -> i64 {
+        if self.n == 0 { return 0 }
+        return (self.n - 1) * 32 + 64 - u64(self.words[self.n - 1]).clz()
+    }
+
+    fn compare(self: ref natural, other: ref natural) -> i32 {
+        if self.n < other.n { return -1 }
+        if self.n > other.n { return 1 }
+        var i = self.n
+        while i != 0 {
+            i -= 1
+            if self.words[i] < other.words[i] { return -1 }
+            if self.words[i] > other.words[i] { return 1 }
+        }
+        return 0
+    }
+
+    /* Requires self >= other. A negative limb difference wraps to a
+     * u64 with bit 63 set. All nonnegative differences fit in 32 bits. */
+    fn sub(self: mut ref natural, other: ref natural) {
+        var borrow: u64 = 0
+        var i: i64 = 0
+        while i < other.n {
+            let v = u64(self.words[i]) - u64(other.words[i]) - borrow
+            self.words[i] = u32(v & 0xffffffff)
+            borrow = v >> 63
+            i += 1
+        }
+        while borrow != 0 {
+            let v = u64(self.words[i]) - borrow
+            self.words[i] = u32(v & 0xffffffff)
+            borrow = v >> 63
+            i += 1
+        }
+        while self.n > 0 && self.words[self.n - 1] == 0 { self.n -= 1 }
+    }
+}
+
+@private
+struct token {
+    negative: bool
+    prefix: u64
+    digits: i64
+    order: i64
+    start: i64
+    end: i64
+}
+
+@private
+@inline
+fn digit(c: u8) -> bool { return c >= 48 && c <= 57 }
+
+/* One linear scan. Skip leading zeroes, count the digits behind the
+ * point, and retain a prefix for the common case. A very large exponent
+ * exceeds every possible offset from the mantissa above len+400. */
+@private
+fn scan(s: slice<u8>) -> ?token {
+    if s.len == 0 { return none }
+    var i: i64 = 0
+    var t: token
+    if s[0] == 45 { t.negative = true  i = 1 }
+    if i == s.len || !digit(s[i]) { return none }
+    if s[i] == 48 && i + 1 < s.len && digit(s[i + 1]) { return none }
+    var point: i64 = -1
+    while i < s.len {
+        let c = s[i]
+        if c == 46 && point == -1 {
+            point = i
+            if i + 1 == s.len || !digit(s[i + 1]) { return none }
+        } else if digit(c) {
+            if c != 48 || t.digits > 0 {
+                if t.digits == 0 { t.start = i }
+                if t.digits < 19 { t.prefix = t.prefix * 10 + u64(c - 48) }
+                t.digits += 1
+            }
+        } else { break }
+        i += 1
+    }
+    t.end = i
+    var power: i64 = 0
+    if i < s.len {
+        if s[i] != 69 && s[i] != 101 { return none }
+        i += 1
+        if i >= s.len { return none }
+        let minus = s[i] == 45
+        if minus || s[i] == 43 { i += 1 }
+        if i == s.len { return none }
+        while i < s.len {
+            let c = s[i]
+            if !digit(c) { return none }
+            if power <= s.len + 400 { power = power * 10 + i64(c - 48) }
+            i += 1
+        }
+        if minus { power = -power }
+    }
+    if point >= 0 { power -= t.end - point - 1 }
+    t.order = power + t.digits - 1
+    return some(t)
+}
+
+@private
+fn collect(s: slice<u8>, t: ref token, n: mut ref natural) -> bool {
+    if t.digits <= 19 { n.set(t.prefix)  return false }
+    var sticky = false
+    var count: i64 = 0
+    var factor: u64 = 1
+    var part: u64 = 0
+    var i = t.start
+    while i < t.end {
+        let c = s[i]
+        if c != 46 {
+            if count < 800 {
+                factor *= 10
+                part = part * 10 + u64(c - 48)
+                if factor == 1000000000 {
+                    n.mulAdd(factor, part)
+                    factor = 1
+                    part = 0
+                }
+            } else if c != 48 { sticky = true  break }
+            count += 1
+        }
+        i += 1
+    }
+    if factor != 1 { n.mulAdd(factor, part) }
+    return sticky
+}
+
+/* Form N/D * 2^q, normalize to [1,2), and divide for exactly as many
+ * bits as the target can retain. The final N is twice the remainder.
+ * The low bit of the chosen significand breaks an exact tie. */
+@private
+fn rounded(s: slice<u8>, t: ref token, bias: i64, width: i64) -> ?u64 {
+    var n: natural
+    var d: natural
+    let sticky = collect(s, t, ref n)
+    var kept = t.digits
+    if kept > 800 { kept = 800 }
+    let q = t.order - kept + 1
+    d.set(1)
+    if q >= 0 { n.timesFive(q) } else { d.timesFive(-q) }
+    var diff = n.bitLen() - d.bitLen()
+    if diff >= 0 { d.shift(diff) } else { n.shift(-diff) }
+    if n.compare(d) < 0 {
+        n.mulAdd(2, 0)
+        diff -= 1
+    }
+    var exp = diff + q
+    if exp > bias { return none }
+    var k = width + 1
+    let least = 1 - bias
+    if exp < least {
+        k -= least - exp
+        if k < 0 { return some(u64(0)) }
+        exp = least
+    }
+    var result: u64 = 0
+    while k > 0 {
+        result = result << 1
+        if n.compare(d) >= 0 { n.sub(d)  result += 1 }
+        n.mulAdd(2, 0)
+        k -= 1
+    }
+    let middle = n.compare(d)
+    if middle > 0 || (middle == 0 && (sticky || (result & 1) != 0)) { result += 1 }
+    if exp == bias && result == (u64(2) << u64(width)) { return none }
+    return some(result + (u64(exp - least) << u64(width)))
+}
+
+@private
+@inline
+fn scale64(power: i64) -> f64 {
+    var k = power
+    if k < 0 { k = -k }
+    var v = 1.0
+    while k >= 8 { v *= 100000000.0  k -= 8 }
+    while k > 0 { v *= 10.0  k -= 1 }
+    return v
+}
+
+/** @brief 把一个完整 JSON 数字舍入到 f64，正中取偶。无效或溢出为无穷时返回 none。 */
+fn parse64(s: slice<u8>) -> ?f64 {
+    let t = scan(s)?
+    var v: f64 = 0.0
+    if t.digits > 0 && t.order >= -324 {
+        if t.order > 308 { return none }
+        let q = t.order - t.digits + 1
+        if t.digits <= 19 && t.prefix <= 9007199254740992 && q >= -22 && q <= 22 {
+            v = f64(t.prefix)
+            if q < 0 { v /= scale64(q) } else if q > 0 { v *= scale64(q) }
+        } else { v = bits::from64(rounded(s, t, 1023, 52)?) }
+    }
+    if t.negative { return some(-v) }
+    return some(v)
+}
+
+/** @brief 直接把一个完整 JSON 数字舍入到 f32，正中取偶。无效或溢出为无穷时返回 none。 */
+fn parse32(s: slice<u8>) -> ?f32 {
+    let t = scan(s)?
+    var v: f32 = 0.0
+    if t.digits > 0 && t.order >= -46 {
+        if t.order > 38 { return none }
+        let q = t.order - t.digits + 1
+        if t.digits <= 19 && t.prefix <= 16777216 && q >= -10 && q <= 10 {
+            v = f32(t.prefix)
+            if q < 0 { v /= f32(scale64(q)) } else if q > 0 { v *= f32(scale64(q)) }
+        } else { v = bits::from32(u32(rounded(s, t, 127, 23)?)) }
+    }
+    if t.negative { return some(-v) }
+    return some(v)
+}
+
+/* Shortest significant digits which round back to the input in its
+ * original precision. Use one scale for the value and both distances
+ * to rounding boundaries. Exact powers of two have a closer predecessor
+ * except at the first normal binade. */
+@private
+struct digits {
+    bytes: [17]u8
+    n: i64
+    order: i64
+
+    fn roundUp(self: mut ref digits) {
+        while self.n > 0 && self.bytes[self.n - 1] == 57 { self.n -= 1 }
+        if self.n == 0 {
+            self.order += 1
+            self.bytes[0] = 49
+            self.n = 1
+        } else {
+            self.bytes[self.n - 1] += 1
+        }
+    }
+
+    /* The entire signed decimal fits in 24 bytes. No partial writes on
+     * insufficient capacity. Use plain notation for ordinary exponents. */
+    fn write(self: ref digits, minus: bool, out: mut slice<u8>) -> ?i64 {
+        var buf: [24]u8
+        var j: i64 = 0
+        if minus { buf[j] = 45  j += 1 }
+        var i: i64 = 0
+        if self.order >= -4 && self.order < 16 {
+            if self.order < 0 {
+                buf[j] = 48
+                buf[j + 1] = 46
+                j += 2
+                var zeros = -1 - self.order
+                while zeros > 0 {
+                    buf[j] = 48
+                    j += 1
+                    zeros -= 1
+                }
+            } else {
+                while i <= self.order {
+                    if i < self.n { buf[j] = self.bytes[i] } else { buf[j] = 48 }
+                    i += 1
+                    j += 1
+                }
+                if i < self.n { buf[j] = 46  j += 1 }
+            }
+            while i < self.n {
+                buf[j] = self.bytes[i]
+                i += 1
+                j += 1
+            }
+        } else {
+            buf[j] = self.bytes[0]
+            j += 1
+            if self.n > 1 {
+                buf[j] = 46
+                j += 1
+                i = 1
+                while i < self.n {
+                    buf[j] = self.bytes[i]
+                    i += 1
+                    j += 1
+                }
+            }
+            buf[j] = 101
+            j += 1
+            var power = self.order
+            if power < 0 { buf[j] = 45  j += 1  power = -power }
+            if power >= 100 { buf[j] = u8(48 + power / 100)  j += 1 }
+            if power >= 10 { buf[j] = u8(48 + (power / 10) % 10)  j += 1 }
+            buf[j] = u8(48 + power % 10)
+            j += 1
+        }
+        if j > out.len { return none }
+        i = 0
+        while i < j { out[i] = buf[i]  i += 1 }
+        return some(j)
+    }
+}
+
+@private
+fn shortest(m: u64, e: i64, tight: bool) -> digits {
+    var result: digits
+    let even = (m & 1) == 0
+    var n: natural
+    var d: natural
+    var lower: natural
+    var upper: natural
+    n.set(m << 2)
+    d.set(1)
+    if tight { lower.set(1) } else { lower.set(2) }
+    upper.set(2)
+    /* An upper bound on floor(log10(m * 2^e)). The added unit covers
+     * the error of approximating log10(2) on [-1074,1024]. */
+    let top = 64 - m.clz() + e
+    let order = (top * 30103 + 1) / 100000
+    result.order = order
+    let shift = e - 2 - order
+    if order > 0 {
+        d.timesFive(order)
+    } else if order < 0 {
+        n.timesFive(-order)
+        lower.timesFive(-order)
+        upper.timesFive(-order)
+    }
+    if shift > 0 {
+        n.shift(shift)
+        lower.shift(shift)
+        upper.shift(shift)
+    } else { d.shift(-shift) }
+    while n.compare(d) < 0 {
+        n.mulAdd(10, 0)
+        lower.mulAdd(10, 0)
+        upper.mulAdd(10, 0)
+        result.order -= 1
+    }
+    /* At most 9 or 17 digits are required. The remainder and complement
+     * are distances to the two possible final decimal spellings. */
+    while true {
+        var c: u8 = 48
+        while n.compare(d) >= 0 { n.sub(d)  c += 1 }
+        result.bytes[result.n] = c
+        result.n += 1
+        var distance = d
+        distance.sub(n)
+        let lo = n.compare(lower)
+        let hi = distance.compare(upper)
+        let down = lo < 0 || (lo == 0 && even)
+        let up = hi < 0 || (hi == 0 && even)
+        if down || up {
+            let side = n.compare(distance)
+            if up && (!down || side > 0 || (side == 0 && (c & 1) != 0)) { result.roundUp() }
+            return result
+        }
+        n.mulAdd(10, 0)
+        lower.mulAdd(10, 0)
+        upper.mulAdd(10, 0)
+    }
+}
+
+@private
+fn format(value: u64, bias: i64, width: i64, out: mut slice<u8>) -> ?i64 {
+    let implicit = u64(1) << u64(width)
+    let mask = u64(2 * bias + 1)
+    let top = value >> u64(width)
+    let minus = top > mask
+    let exp = i64(top & mask)
+    if exp == 2 * bias + 1 { return none }
+    var m = value & (implicit - 1)
+    var e = 1 - bias - width
+    if exp > 0 { m += implicit  e = exp - bias - width }
+    if m == 0 {
+        if minus {
+            if out.len < 2 { return none }
+            out[0] = 45
+            out[1] = 48
+            return some(i64(2))
+        }
+        if out.len == 0 { return none }
+        out[0] = 48
+        return some(i64(1))
+    }
+    let text = shortest(m, e, exp > 1 && m == implicit)
+    return text.write(minus, out)
+}
+
+/** @brief 写出能读回相同位型的最短有效数字，返回字节数。非有限值或容量不足时 out 不变。 */
+fn write64(v: f64, out: mut slice<u8>) -> ?i64 {
+    return format(bits::to64(v), 1023, 52, out)
+}
+
+/** @brief 写出能读回相同位型的最短有效数字，返回字节数。非有限值或容量不足时 out 不变。 */
+fn write32(v: f32, out: mut slice<u8>) -> ?i64 {
+    return format(u64(bits::to32(v)), 127, 23, out)
+}

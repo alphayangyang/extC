@@ -1,0 +1,85 @@
+/** @file time.extc
+ * @brief 可移植的时钟、计时器和睡眠。跨平台接口使用有符号 64 位纳秒。
+ */
+use std::sys::time as clock
+
+/** @brief 读取单调时钟。仅用同一时钟的读数之差测量时长。失败返回 -1。 */
+fn now() -> i64 { return clock::extc_time_mono_ns() }
+
+/** @brief 读取自 Unix 纪元起的墙钟纳秒。校时可能使读数变小。失败返回 -1。 */
+fn real() -> i64 { return clock::extc_time_real_ns() }
+
+/** @brief 计算从 atNs 到 deadlineNs 的剩余毫秒，向上取整，到期返回 0。无需访问时钟。 */
+fn remainingMs(deadlineNs: i64, atNs: i64) -> i64 {
+    if deadlineNs <= atNs { return 0 }
+    if atNs >= 0 || deadlineNs < 0 {
+        return 1 + (deadlineNs - atNs - 1) / 1000000
+    }
+    /* 两个端点跨过 0 时，纳秒差可能超过 i64。先拆成整毫秒与余数，
+     * 整毫秒差不超过 18446744073708，余数差在 0 到 1999998 之间。 */
+    let whole = deadlineNs / 1000000 - atNs / 1000000
+    let tail = deadlineNs % 1000000 - atNs % 1000000
+    return whole + (tail + 999999) / 1000000
+}
+
+/* 每次传给平台的秒数也能放进有符号 32 位整数。三个单位都整除这个上限。
+ * 先按输入单位分段，再换算为纳秒，确保每次乘法都可表示。 */
+@private
+@inline
+fn sleepScaled(value: i64, unit: i64) {
+    if value <= 0 { return }
+    let blockNs: i64 = 2147483647000000000
+    let block = blockNs / unit
+    var left = value
+    while left > block {
+        clock::extc_time_sleep_ns(blockNs)
+        left -= block
+    }
+    clock::extc_time_sleep_ns(left * unit)
+}
+
+/** @brief 按纳秒睡眠，非正时长直接返回。 */
+fn sleepNs(ns: i64) { sleepScaled(ns, 1) }
+
+/** @brief 按微秒睡眠，非正时长直接返回。 */
+fn sleepUs(us: i64) { sleepScaled(us, 1000) }
+
+/** @brief 按毫秒睡眠，非正时长直接返回。 */
+fn sleepMs(ms: i64) { sleepScaled(ms, 1000000) }
+
+/** @brief 单调秒表。起点或终点读取失败、终点早于起点时，各单位都返回 -1。 */
+struct timer {
+    @private t0: i64
+
+    /** @brief 取经过的纳秒数。 */
+    fn elapsedNs(self: ref timer) -> i64 {
+        if self.t0 < 0 { return -1 }
+        let end = now()
+        if end < self.t0 { return -1 }
+        return end - self.t0
+    }
+
+    /** @brief 取经过的整微秒数。 */
+    fn elapsedUs(self: ref timer) -> i64 {
+        let ns = self.elapsedNs()
+        if ns < 0 { return -1 }
+        return ns / 1000
+    }
+
+    /** @brief 取经过的整毫秒数。 */
+    fn elapsedMs(self: ref timer) -> i64 {
+        let ns = self.elapsedNs()
+        if ns < 0 { return -1 }
+        return ns / 1000000
+    }
+
+    /** @brief 取经过的秒数，保留小数部分。 */
+    fn elapsedSecs(self: ref timer) -> f64 {
+        let ns = self.elapsedNs()
+        if ns < 0 { return -1.0 }
+        return f64(ns) / 1000000000.0
+    }
+}
+
+/** @brief 记录当前单调时间并启动秒表。 */
+fn start() -> timer { return {t0: now()} }

@@ -1,0 +1,77 @@
+/* std/sys/proc.extc -- the privileged layer for the process family
+ *.
+ *
+ * One file per family: `std::sys::thread`, `std::sys::time`, `std::sys::net`,
+ * `std::sys::proc`. `sys::` marks only "this is the extern! layer"; the short name is
+ * the last path segment, so a reference reads `sysproc::exit`.
+ *
+ * ⚠️ This file is `proc` and the user-facing one is `std::proc`: the stdlib's layering
+ * pattern is `std::X` over `std::sys::X`, so the two share a last segment -- a shape in
+ * which a qualified reference can resolve to **itself** (unbounded recursion, no
+ * diagnostic:, `#56`). This pair is the standard library's own
+ * regression test for it: `std::proc::exit` wraps `std::sys::proc::exit` and declares the
+ * same name, so if the loader ever binds the qualified call back to this module,
+ * `proc::exit(7)` recurses instead of exiting and `tests/io/exit-code.extc` fails loudly ✓
+ */
+extern!("libc") fn exit(code: i32) -> void
+    effects Addr=0 Cont=0
+
+/* Duplicate this process. The parent gets the child's id (> 0), the child gets 0, a failure
+ * gets -1 -- exactly as POSIX `fork` reports it. POSIX only (Linux/macOS); a Windows layer
+ * would be its own file and its own decision.
+ *
+ * This is the primitive behind "one command, N workers": every child calls
+ * `net::extc_tcp_listen_shared` (SO_REUSEPORT) and serves on its own core, so nothing is
+ * shared between them and no sendability rule is involved -- which is why the multi-process
+ * shape needs no compiler work at all. */
+extern!("libc") fn fork() -> i32
+    effects Addr=0 Cont=0
+
+/* Reap one child: its raw status lands in `status`, the return value is the child's id
+ * (> 0), 0 when `options` asked not to wait and none was ready, -1 on error. */
+extern!("libc") fn waitpid(pid: i32, status: ref i32, options: i32) -> i32
+    effects Addr=0 Cont=0
+
+/* This process's id. */
+extern!("libc") fn getpid() -> i32
+    effects Addr=0 Cont=0
+
+/* Pin a process (`pid` 0 = this one) to a set of cores: `mask` is a CPU bitmask, 8 bytes
+ * little-endian on a 64-bit host -- the first 8 bytes of `cpu_set_t`, which is all
+ * `std::proc::pin` hands over. POSIX; on Linux this is `sched_setaffinity`. */
+extern!("libc") fn sched_setaffinity(pid: i32, cpusetsize: i64, mask: ref u8) -> i32
+    effects Addr=0 Cont=0
+
+/* Create a pipe: `fds[0]` is the read end and `fds[1]` the write end. Returns 0 or -1. */
+extern!("libc") fn pipe(fds: mut ref i32) -> i32
+    effects Addr=0 Cont=0
+
+/* Duplicate `oldfd` onto `newfd` (closing `newfd` first). Returns the new descriptor, or -1. */
+extern!("libc") fn dup2(oldfd: i32, newfd: i32) -> i32
+    effects Addr=0 Cont=0
+
+/* Replace this process with the program at `path`. `path` and every `argv` entry must be
+ * NUL-terminated, and the slot after the last argument must be NULL. Only returns on
+ * failure (-1); a successful `execv` never comes back. */
+extern!("libc") fn execv(path: ref u8, argv: ref ?ref u8) -> i32
+    effects Addr=0 Cont=0
+
+/* Send `sig` to `pid` (0 = this process, -1 = every process we may signal). */
+extern!("libc") fn kill(pid: i32, sig: i32) -> i32
+    effects Addr=0 Cont=0
+
+/* SIGPIPE policy. `ignore=1` turns a write to a dead pipe into an EPIPE return instead of
+ * a dead process; `ignore=0` restores the default. A runtime shim because `signal` takes a
+ * pointer to a function type extC cannot spell, and because `<signal.h>` cannot be included:
+ * it pulls `<unistd.h>` in, whose `read`/`write`/`execv` prototypes conflict with the
+ * types this layer spells. The signal number therefore arrives from here. */
+extern!("extc-runtime") fn extc_os_sigpipe(sig: i32, ignore: i32) -> void
+    effects Addr=0 Cont=0
+
+/* `waitpid` options and the signals this layer names. Signal numbers are the platform's:
+ * POSIX leaves the values to the implementation, and every Unix extC targets (Linux, the
+ * BSD family, macOS) numbers them as here. */
+const WNOHANG: i32 = 1
+const SIGPIPE: i32 = 13
+const SIGTERM: i32 = 15
+const SIGKILL: i32 = 9

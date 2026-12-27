@@ -1,0 +1,31 @@
+/** @file bits.extc
+ * @brief 在 IEEE 754 浮点数与等宽的无符号字之间保留位型。只接受基础标量。
+ */
+@private
+@builtin
+fn extcBits32(v: f32) -> u32 effects noeffects
+@private
+@builtin
+fn extcBits64(v: f64) -> u64 effects noeffects
+@private
+@builtin
+fn extcFloat32(v: u32) -> f32 effects noeffects
+@private
+@builtin
+fn extcFloat64(v: u64) -> f64 effects noeffects
+
+/** @brief 将 f32 的全部 32 位按 u32 读出，包括负零的符号位。 */
+@inline
+fn to32(v: f32) -> u32 { return extcBits32(v) }
+
+/** @brief 将 f64 的全部 64 位按 u64 读出，包括负零的符号位。 */
+@inline
+fn to64(v: f64) -> u64 { return extcBits64(v) }
+
+/** @brief 把给定的 32 位按 f32 解释，无数值舍入。 */
+@inline
+fn from32(v: u32) -> f32 { return extcFloat32(v) }
+
+/** @brief 把给定的 64 位按 f64 解释，无数值舍入。 */
+@inline
+fn from64(v: u64) -> f64 { return extcFloat64(v) }

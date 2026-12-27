@@ -1,0 +1,497 @@
+/* std/data/buf.extc —— 拥有连续存储的可增长缓冲区
+ *
+ * `capacity()` 是已承诺的容量，`maxCapacity()` 是整片预留能装的元素数。
+ * 长度在预留内增长时地址不变。超出上限才搬迁，`relocations()` 记录次数。
+ * 64 KiB 以内使用 16 B 起的密排槽。大缓冲区预留额外地址空间，按需写入页。
+ * `reservedBytes()` 和 `bufLive()` 统计实际预留的字节数，不代表驻留内存。
+ *
+ * `buf` 和 `vector` 都独占各自的存储。MIR 下用 `take b` 交出整片存储，
+ * 原来的 `b` 变为空缓冲区。可复制的元素可以用 `clone()` 建立独立的副本。
+ * `release()` 立即归还预留。离开作用域时 `@drop` 只清理仍由本对象持有的资源。
+ *
+ * `borrow()` 保护已有元素。守卫存活时可以原地增长和修改元素，搬迁、删除、释放会触发 trap。
+ * 普通视图保留借出时的长度，在实际搬迁或显式结束访问后失效。
+ *
+ * `std::sys::bufrt` 提供存储分配、归还和整页回收。容量策略与分块搬移都在本模块内。
+ *
+ * @code
+ * use std::io
+ * use std::data::buf
+ *
+ * fn main() -> i32 {
+ *     var b: buf<i64> = buf<i64>::withCap(4)
+ *     var i: i64 = 0
+ *     while i < 10 { b.push(i)  i = i + 1 }
+ *     println("len=", b.len(), " cap=", b.capacity(), " last=", b.view()[9],
+ *             " moves=", b.relocations(), " live=", buf::bufLive())
+ *     return 0
+ * }
+ * @endcode
+ */
+
+use std::sys::heap as sysheap
+use std::sys::bufrt as bufrt
+
+/* 这些 C 入口声明在 `std::sys::bufrt`（不含泛型的那一层）：入口住在这里会把整个 `buf<T>`
+ * 泛型声明拖进只用 `string` 的程序，见那个文件的头注释。策略仍全在这个文件里。 */
+
+/* 预留策略的常数。写成字面量而不是 `i64(2097152)`：带检查的转换会让静态初始化器不是常量
+ * （与 `std/mem.extc` 的 PAGE/CHUNK 同一条理由）。 */
+const BUF_FLOOR_BYTES: i64 = 2097152      /* 超出密排槽范围时，首次申请的地址空间下限 */
+const BUF_MAX_BYTES: i64 = 1073741824     /* 额外增长余量以 1 GiB 为上限，明确请求的大容量仍可超过它 */
+const BUF_HEADROOM: i64 = 16              /* 搬家时按 16 倍长留，够装下「终值远大于当前」的情形 */
+const BUF_MOVE_BYTES: i64 = 2097152       /* 每搬完 2 MiB 的完整区间就归还对应的旧页 */
+const BUF_SLOT_BYTES: i64 = 65536         /* 载荷不超过这么多字节时走密排槽，超过就走 2 MiB 量子的预留 */
+
+/* 尺寸类：16 B 起、每次翻倍，13 类到 64 KiB。返回值 >= want（want >= 1）。 */
+@private
+fn bufClassBytes(want: i64) -> i64 {
+    var c: i64 = 16
+    while c < want { c = c * 2 }
+    return c
+}
+
+/* 先核对有符号元素数及字节数，避免溢出后误选小槽。 */
+@private
+@inline
+fn bufLength(n: i64, more: i64) -> i64 {
+    if more > 9223372036854775807 - n { trap("buf: element count is too large") }
+    return n + more
+}
+
+@private
+@inline
+fn bufBytes(n: i64, esz: i64) -> i64 {
+    if n > 9223372036854775807 / esz { trap("buf: capacity exceeds the byte range") }
+    return n * esz
+}
+
+/* 初始预留的增长基数是请求容量，搬家时是上次的预留上限。
+ * 计算余量之前先限幅，避免接近 i64 上限时先做 16 倍乘法。 */
+@private
+fn bufLarge(want: i64, esz: i64, base: i64, floorBytes: i64) -> mut slice<u8> {
+    var lim: i64 = BUF_MAX_BYTES / esz
+    if lim < want { lim = want }
+    var maxElems: i64 = lim
+    if base <= lim / BUF_HEADROOM { maxElems = base * BUF_HEADROOM }
+    if maxElems < want { maxElems = want }
+    let floorElems = floorBytes / esz
+    if maxElems < floorElems { maxElems = floorElems }
+    var span: i64 = maxElems * esz
+    var raw: ?ref u8 = bufrt::extc_buf_reserve(u64(span))
+    if raw == null { trap("buf: cannot reserve address space") }
+    /* 大预留还会向上取整到分配器的量子，按实际跨度记账。 */
+    if raw != null {
+        let got = bufrt::extc_buf_span(raw)
+        if got > span { span = got }
+    }
+    return sysheap::extc_viewOf(raw, span)
+}
+
+@private
+fn bufStorage(want: i64, esz: i64, base: i64, previousBytes: u64, floorBytes: i64) -> mut slice<u8> {
+    var bytes = bufBytes(want, esz)
+    if bytes > BUF_SLOT_BYTES { return bufLarge(want, esz, base, floorBytes) }
+    /* 小槽在每个尺寸类上翻倍。搬家时旧槽必小于 64 KiB，
+     * 因为 want 已经大于上一片预留能装下的元素数。 */
+    let doubled = i64(previousBytes) * 2
+    if doubled > bytes { bytes = doubled }
+    let size = bufClassBytes(bytes)
+    var raw: ?ref u8 = bufrt::extc_buf_slotReserve(u64(size))
+    if raw == null { trap("buf: cannot reserve storage") }
+    /* 密排槽已按尺寸类取整，不必再次查询跨度。 */
+    return sysheap::extc_viewOf(raw, size)
+}
+
+/* 撤销 [from, to) 的引用登记。平凡元素没有待撤销的引用或资源。 */
+@private
+@inline
+fn dropRefs<T>(owner: ref buf<T>, from: i64, to: i64) {
+    @comptime if T.caps.plainCopy { return }
+    else {
+        if to <= from { return }
+        let esz: i64 = extc_sizeOf<T>()
+        let _r: i32 = bufrt::extc_buf_releaseRefs(owner.mem.data, esz, from, to)
+    }
+}
+
+/* 只在能丢弃原槽字节时整块搬移。其余类型按目标方向从空槽开始，
+ * 每次先取走源元素，再写入目标空槽，保持引用登记和所有权。 */
+@private
+@inline
+fn moveRange<T>(dst: mut slice<T>, src: mut slice<T>, count: i64, backwards: bool) {
+    @comptime if T.caps.plainCopy {
+        copyInto<T>(dst, src, count)
+    } else {
+        if backwards {
+            var i: i64 = count
+            while i > 0 {
+                i = i - 1
+                let _put: bool = elemPut<T>(dst, i, elemTake<T>(src, i))
+            }
+        } else {
+            var i: i64 = 0
+            while i < count {
+                let _put: bool = elemPut<T>(dst, i, elemTake<T>(src, i))
+                i = i + 1
+            }
+        }
+    }
+}
+
+/* 借来的元素必须能复制。elemPut 初始化空槽，普通覆盖赋值要求目标槽已有值。 */
+@private
+@inline
+fn copyRange<T>(dst: mut slice<T>, src: slice<T>) {
+    @comptime if T.caps.plainCopy {
+        copyInto<T>(dst, src, src.len)
+    } else {
+        var i: i64 = 0
+        while i < src.len {
+            let _put: bool = elemPut<T>(dst, i, src[i])
+            i = i + 1
+        }
+    }
+}
+
+@noCopy
+@buffer
+@owning              /* vals/mem 指向这片预留里、由 @drop 整片交还：所以缓冲可以搬到另一个线程 */
+struct buf<T> {
+    @private mem:      mut slice<u8>   /* 整片预留（len = reserved 字节）；视图不碰内存，所以 PROT_NONE 也拿得住 */
+    @private vals:     mut slice<T>    /* 预留的类型化视图，len = cap */
+    @private reserved: u64             /* 预留字节数（已按页取整） */
+    @private moves:    i64             /* 存储搬过几次家：可观测的「增长代价」计数 */
+    @private n:        i64             /* 已用长度 */
+    @private cap:      i64             /* 预留内已承诺的容量（页由写触发提交） */
+    @private max:      i64             /* 预留最多装几个元素：撞到就搬家 */
+    @private pins:     i64             /* 活着的 `borrow()` 守卫个数：> 0 时不许换存储 */
+
+    /** @brief 交还整片预留。离开作用域、被覆盖、或函数中途返回时由编译器发出；也可以现在就调。
+     *
+     * 对本对象的第二次调用是空操作（`reserved` 已经是 0），所以 `release()` 之后即使
+     * `@drop` 再发一次也不会重复归还。这是「提前还」的公开入口：想在块中途把大预留还给
+     * 分配器（而不是等作用域结束）时用它。 */
+    fn release(self: mut ref buf<T>) {
+        if self.pins > 0 { trap("this buffer is frozen by a live borrow") }
+        if self.giveBack() != 0 { trap("buf: cannot give the reservation back") }
+        var mem: mut slice<u8> = sysheap::emptyView()
+        self.mem = mem
+        self.vals = extc_viewOfT<T>(mem.data, i64(0))
+    }
+
+    /** @brief 自动清理时继续归还其它资源，底层保留交还失败的记录。 */
+    @private
+    @drop
+    fn finish(self: mut ref buf<T>) {
+        let _rc: i32 = self.giveBack()
+    }
+
+    @private
+    fn giveBack(self: mut ref buf<T>) -> i32 {
+        if self.reserved == u64(0) { return 0 }
+        dropRefs(self, 0, self.n)
+        elemDrop<T>(self.vals, 0, self.n)
+        let rc: i32 = bufrt::extc_buf_release(self.mem.data, self.reserved)
+        self.reserved = u64(0)
+        self.max = 0
+        self.n = 0
+        self.cap = 0
+        return rc
+    }
+
+    /** @brief 交出原有存储后留下不占预留的空缓冲区。首次写入再申请。 */
+    @empty
+    fn vacant() -> buf<T> {
+        var mem: mut slice<u8> = sysheap::emptyView()
+        var vals: mut slice<T> = extc_viewOfT<T>(mem.data, i64(0))
+        return {mem:mem, vals:vals, reserved:u64(0), moves:0, n:0, cap:0, max:0, pins:0}
+    }
+
+    /** @brief 建立容量至少为 1 的缓冲区。存储按元素宽度和初始容量选择尺寸类。 */
+    @inline
+    fn withCap(c: i64) -> buf<T> {
+        let esz: i64 = extc_sizeOf<T>()
+        var cc: i64 = c
+        if cc < 1 { cc = 1 }
+        var mem = bufStorage(cc, esz, cc, u64(0), BUF_FLOOR_BYTES)
+        let span = mem.len
+        let realMax = span / esz
+        var vals: mut slice<T> = extc_viewOfT<T>(mem.data, cc)
+        var b: buf<T> = {
+            mem:      mem,
+            vals:     vals,
+            reserved: u64(span),
+            moves:    0,
+            n:        0,
+            cap:      cc,
+            max:      realMax,
+            pins:     0,
+        }
+        return b
+    }
+
+    /** @brief 元素个数。 */
+    @inline
+    fn len(self: ref buf<T>) -> i64 { return self.n }
+
+    /** @brief 当前承诺的容量（不含搬家）。 */
+    @inline
+    fn capacity(self: ref buf<T>) -> i64 { return self.cap }
+
+    /** @brief 这片预留最多装几个元素：超过它就要搬一次家。 */
+    @inline
+    fn maxCapacity(self: ref buf<T>) -> i64 { return self.max }
+
+    /** @brief 存储搬过几次家（每次搬家拷一次当时的长；这是「增长代价」的可观测计数）。 */
+    @inline
+    fn relocations(self: ref buf<T>) -> i64 { return self.moves }
+
+    /** @brief 整片预留的地址空间字节数（不是驻留内存）。 */
+    @inline
+    fn reservedBytes(self: ref buf<T>) -> u64 { return self.reserved }
+
+    /** @brief 只读视图 `[0, len)`。实际搬迁或结束已有访问后失效。 */
+    @inline
+    fn view(self: ref buf<T>) -> slice<T> { return self.vals[0..self.n] }
+
+    /** @brief 可写视图：`[0, len)`。 */
+    @inline
+    fn viewMut(self: mut ref buf<T>) -> mut slice<T> { return self.vals[0..self.n] }
+
+    /** @brief 追加一个元素；容量不够时在预留内原地长（不拷贝），撞到预留上限才搬一次家。 */
+    @inline
+    fn push(self: mut ref buf<T>, take v: T) {
+        if self.n == self.cap { self.reserve(1) }
+        let _put: bool = elemPut<T>(self.vals, self.n, v)
+        self.n = self.n + 1
+    }
+
+    /** @brief 复制并追加一段视图。来源可以是自身的完整视图或子视图，空视图不改变存储。
+     * 元素必须能从借用位置复制。需要搬迁时，先复制追加段再结束对旧存储的访问。 */
+    @inline
+    fn extend(self: mut ref buf<T>, src: slice<T>) {
+        let extra = src.len
+        if extra == 0 { return }
+        let pos = self.n
+        if extra > self.max - pos {
+            self.extendAtNewStorage(src, extra)
+        } else {
+            if extra > self.cap - pos { self.reserve(extra) }
+            copyRange(self.vals[pos..], src)
+        }
+        self.n = pos + extra
+    }
+
+    /* 保持 src 有效直至最后一次读取。追加段直接写入新预留的尾部，
+     * 旧前缀分块搬迁，不分配与 src 等长的临时数组。 */
+    @private
+    fn extendAtNewStorage(self: mut ref buf<T>, src: slice<T>, extra: i64) {
+        let pos = self.n
+        let want = bufLength(pos, extra)
+        var mem: mut slice<u8> = self.nextMemory(want)
+        var dst: mut slice<T> = extc_viewOfT<T>(mem.data, want)
+        copyRange(dst[pos..], src)
+        self.moveTo(mem)
+    }
+
+    /** @brief 仅在搬迁或结束已有元素的访问时更新代号。 */
+    @private
+    @invalidates(vals, checked)
+    fn endAccess(self: mut ref buf<T>) {
+        if self.pins > 0 { trap("this buffer is frozen by a live borrow") }
+    }
+
+    /** @brief 弹出最后一个元素；空的时候返 `none`。 */
+    @inline
+    fn pop(self: mut ref buf<T>) -> ?T {
+        if self.n == 0 { return none }
+        self.endAccess()
+        self.n = self.n - 1
+        dropRefs(self, self.n, self.n + 1)
+        /* Move the element out and leave a **zero** behind: the slot belongs to the container
+         * again, and a zero value runs no hook when it is later overwritten or cleared. */
+        return some(elemTake<T>(self.vals, self.n))
+    }
+
+    /** @brief 在 `i` 处插入 `v`；`i` 可以等于 `len`（等价于追加）。越界返 `false`。
+     *
+     * 插入点之后的元素整体后移一格。搬动前先把 `[i, len)` 的引用域登记撤掉：
+     * 这些地址原来的元素换了位置，旧登记描述的是一个不再存在的布局。 */
+    fn insertAt(self: mut ref buf<T>, i: i64, take v: T) -> bool {
+        if i < 0 || i > self.n { return false }
+        if self.n == self.cap { self.reserve(1) }
+        if i < self.n {
+            self.endAccess()
+            dropRefs(self, i, self.n)
+            moveRange(self.vals[i + 1..], self.vals[i..], self.n - i, true)
+        }
+        let _placed: bool = elemPut<T>(self.vals, i, v)
+        self.n = self.n + 1
+        return true
+    }
+
+    /** @brief 删掉 `i` 处的元素并返回它；越界返 `none`。后面的元素整体前移一格。 */
+    fn removeAt(self: mut ref buf<T>, i: i64) -> ?T {
+        if i < 0 || i >= self.n { return none }
+        self.endAccess()
+        let out: T = elemTake<T>(self.vals, i)
+        dropRefs(self, i, self.n)
+        if i + 1 < self.n {
+            moveRange(self.vals[i..], self.vals[i + 1..], self.n - i - 1, false)
+        }
+        self.n = self.n - 1
+        return some(out)
+    }
+
+    /** @brief 只留前 `k` 个元素（`k` 钳到 `[0, len]`）；容量与页保留，只丢尾部元素。 */
+    fn truncate(self: mut ref buf<T>, k: i64) {
+        var kk: i64 = k
+        if kk < 0 { kk = 0 }
+        if kk > self.n { kk = self.n }
+        if kk == self.n { return }
+        if kk < self.n { self.endAccess() }
+        dropRefs(self, kk, self.n)
+        elemDrop<T>(self.vals, kk, self.n)
+        self.n = kk
+    }
+
+    /** @brief 保证还能再放 `more` 个元素（长度不变）。预留内原地长，撞上限才搬家。 */
+    fn reserve(self: mut ref buf<T>, more: i64) {
+        if more <= 0 { return }
+        let want: i64 = bufLength(self.n, more)
+        if want <= self.cap { return }
+        if want <= self.max {
+            /* 预留内长：地址不动，只把承诺的容量往前推。页由第一次写触发提交，
+             * 所以这里一次分配、一次拷贝都没有（`relocations()` 不动）。 */
+            var ncap: i64 = self.max
+            if self.cap / 2 <= self.max - self.cap { ncap = self.cap + self.cap / 2 }
+            if ncap < 4 { ncap = 4 }
+            if ncap < want { ncap = want }
+            if ncap > self.max { ncap = self.max }
+            self.cap = ncap
+            self.vals = extc_viewOfT<T>(self.mem.data, self.cap)
+            return
+        }
+        var mem: mut slice<u8> = self.nextMemory(want)
+        self.moveTo(mem)
+    }
+
+    /* 申请新预留。即使尚未分配，守卫也固定了当前存储身份。 */
+    @private
+    fn nextMemory(self: ref buf<T>, want: i64) -> mut slice<u8> {
+        if self.pins > 0 { trap("this buffer is frozen by a live borrow") }
+        return bufStorage(want, extc_sizeOf<T>(), self.max, self.reserved, 0)
+    }
+
+    /* 仅搬动原来的前缀，保留调用方可能已经写入的尾段。 */
+    @private
+    fn moveTo(self: mut ref buf<T>, nmem: mut slice<u8>) {
+        if self.reserved != u64(0) { self.endAccess() }
+        let esz: i64 = extc_sizeOf<T>()
+        let span: i64 = nmem.len
+        let realMax: i64 = span / esz
+        var nvals: mut slice<T> = extc_viewOfT<T>(nmem.data, realMax)
+        /* 按完整元素跨过下一条 2 MiB 边界，只丢弃已搬完的整块。
+         * 例如 24 字节的记录会跨页，若每次各自向内取整，交界页会一直累积。
+         * 此处边界连续，每次归还前额外占用至多一块加一个元素。 */
+        var done: i64 = 0
+        var retired: i64 = 0
+        while done < self.n {
+            let budget: i64 = BUF_MOVE_BYTES - (done * esz - retired)
+            var cn: i64 = (budget - 1) / esz + 1
+            if cn > self.n - done { cn = self.n - done }
+            moveRange(nvals[done..], self.vals[done..], cn, false)
+            done = done + cn
+            let copied: i64 = done * esz
+            let boundary: i64 = copied - copied % BUF_MOVE_BYTES
+            if boundary > retired {
+                var srcHere: mut slice<u8> = self.mem[retired..boundary]
+                bufrt::extc_buf_discard(srcHere.data, u64(boundary - retired))
+                retired = boundary
+            }
+        }
+        dropRefs(self, 0, self.n)
+        let oldMem: slice<u8> = self.mem
+        let oldBytes: u64 = self.reserved
+        self.mem = nmem
+        self.vals = nvals
+        self.reserved = u64(span)
+        self.max = realMax
+        self.cap = realMax
+        self.moves = self.moves + 1
+        if oldBytes != u64(0) && bufrt::extc_buf_release(oldMem.data, oldBytes) != 0 {
+            trap("buf: cannot give the old reservation back")
+        }
+    }
+
+    /** @brief 长度改成 `k`（不超过当前长度），并把 `[k, cap)` 的页还给操作系统。
+     *
+     * 地址不变、容量变成 `k`：之后在预留内再 push 会重新提交那些页（内容为零），
+     * 所以「借出去的视图」看到的地址仍是同一个 —— 但它看到过的字节不再有效。 */
+    fn shrink(self: mut ref buf<T>, k: i64) {
+        if k < 0 { trap("buf: shrink needs a length >= 0") }
+        var kk: i64 = k
+        if kk > self.n { kk = self.n }
+        if kk < self.n { self.endAccess() }
+        dropRefs(self, kk, self.n)
+        elemDrop<T>(self.vals, kk, self.n)
+        if kk < self.cap {
+            let esz: i64 = extc_sizeOf<T>()
+            var tail: mut slice<u8> = self.mem[kk * esz .. self.cap * esz]
+            let drop: u64 = u64((self.cap - kk) * esz)
+            if bufrt::extc_buf_discard(tail.data, drop) != 0 {
+                trap("buf: cannot give pages back")
+            }
+            self.cap = kk
+            self.vals = extc_viewOfT<T>(self.mem.data, kk)
+        }
+        self.n = kk
+    }
+
+    /** @brief 清空长度，预留与页都留着（下一次 `push` 直接复用）。要还页用 `shrink(0)`。 */
+    @inline
+    fn clear(self: mut ref buf<T>) {
+        if self.n == 0 { return }
+        self.endAccess()
+        dropRefs(self, 0, self.n)
+        elemDrop<T>(self.vals, 0, self.n)
+        self.n = 0
+    }
+
+    /** @brief 借出：返回一个守卫，它在作用域里期间这块存储不许搬家。 */
+    fn borrow(self: mut ref buf<T>) -> borrowGuard<T> {
+        self.pins = self.pins + 1
+        return { b: self, p: ref self.pins }
+    }
+
+    /** @brief 复制一份独立存储。元素必须可以从借出的视图复制。 */
+    fn clone(self: ref buf<T>) -> buf<T> {
+        var out: buf<T> = buf<T>::withCap(self.n)
+        copyRange(out.vals, self.view())
+        out.n = self.n
+        return out
+    }
+}
+
+/** @brief 进程当前为所有活着的 `buf` 预留了多少**地址空间**（不是驻留内存）。
+ *
+ * 一个数就够写泄漏判据：块前块后相等，说明 `@drop` 把预留全还了。 */
+fn bufLive() -> i64 { return bufrt::extc_buf_live() }
+
+/** @brief `buf::borrow()` 的守卫：活着的时候缓冲区的存储被冻结。 */
+@noCopy
+struct borrowGuard<T> {
+    @private b: ref buf<T>
+    @private p: mut ref i64
+
+    @private
+    @drop
+    fn release(self: mut ref borrowGuard<T>) { *self.p = *self.p - 1 }
+
+    /** @brief 只读视图：与 `buf::view()` 相同，但受守卫保护。 */
+    fn view(self: ref borrowGuard<T>) -> slice<T> { return self.b.vals[0..self.b.n] }
+
+    /** @brief 元素个数。 */
+    fn len(self: ref borrowGuard<T>) -> i64 { return self.b.n }
+}

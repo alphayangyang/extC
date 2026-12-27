@@ -1,0 +1,254 @@
+/** @file u128.extc
+ * @brief 模 2^128 的无符号整数，按数值顺序存放两个字。解析时检查溢出。
+ */
+use std::num::word
+
+type u128 = word::pair
+
+/** @brief 依次接收低字和高字，二者均原样保留。 */
+@inline
+fn ofWords(lo: u64, hi: u64) -> u128 {
+    let parts: word::pair = {lo: lo, hi: hi}
+    return u128(parts)
+}
+
+/** @brief 从一个 u64 构造，高字补零。 */
+@inline
+fn from(value: u64) -> u128 { return ofWords(value, 0) }
+
+@private
+@inline
+fn less(a: word::pair, b: word::pair) -> bool {
+    return a.hi < b.hi || (a.hi == b.hi && a.lo < b.lo)
+}
+
+@private
+@inline
+fn zeros(x: word::pair) -> i64 {
+    if x.hi != 0 { return x.hi.clz() }
+    return 64 + x.lo.clz()
+}
+
+impl u128 {
+    @display
+    fn display(self: ref u128, out: mut ref [39]u8) -> i64 {
+        return writeDecimal(*self, out[..])!
+    }
+
+    /** @brief 取低 64 位。 */
+    @inline fn low(self: ref u128) -> u64 { return u128::repr(*self).lo }
+    /** @brief 取高 64 位。 */
+    @inline fn high(self: ref u128) -> u64 { return u128::repr(*self).hi }
+
+    @inline fn +(self: ref u128, b: u128) -> u128 {
+        return u128(word::add(u128::repr(*self), u128::repr(b)))
+    }
+
+    @inline fn -(self: ref u128, b: u128) -> u128 {
+        return u128(word::sub(u128::repr(*self), u128::repr(b)))
+    }
+
+    @inline fn *(self: ref u128, b: u128) -> u128 {
+        return u128(word::mul(u128::repr(*self), u128::repr(b)))
+    }
+
+    @inline fn ==(self: ref u128, b: u128) -> bool {
+        return self.low() == b.low() && self.high() == b.high()
+    }
+
+    @inline fn <(self: ref u128, b: u128) -> bool {
+        return less(u128::repr(*self), u128::repr(b))
+    }
+
+    @inline fn <=(self: ref u128, b: u128) -> bool {
+        return !less(u128::repr(b), u128::repr(*self))
+    }
+
+    @inline fn >(self: ref u128, b: u128) -> bool {
+        return less(u128::repr(b), u128::repr(*self))
+    }
+
+    @inline fn >=(self: ref u128, b: u128) -> bool {
+        return !less(u128::repr(*self), u128::repr(b))
+    }
+
+    @inline fn &(self: ref u128, b: u128) -> u128 {
+        return ofWords(self.low() & b.low(), self.high() & b.high())
+    }
+
+    @inline fn |(self: ref u128, b: u128) -> u128 {
+        return ofWords(self.low() | b.low(), self.high() | b.high())
+    }
+
+    @inline fn ^(self: ref u128, b: u128) -> u128 {
+        return ofWords(self.low() ^ b.low(), self.high() ^ b.high())
+    }
+
+    /** @brief 将全部 128 位取反。 */
+    @inline fn complement(self: ref u128) -> u128 {
+        return ofWords(~self.low(), ~self.high())
+    }
+
+    @inline fn <<(self: ref u128, n: u64) -> u128 {
+        if n >= 128 { trap("shift count out of range") }
+        return u128(word::shl(u128::repr(*self), n))
+    }
+
+    @inline fn >>(self: ref u128, n: u64) -> u128 {
+        if n >= 128 { trap("shift count out of range") }
+        return u128(word::shr(u128::repr(*self), n))
+    }
+
+    /** @brief 计算前导零个数，零值返回 128。 */
+    @inline fn clz(self: ref u128) -> i64 { return zeros(u128::repr(*self)) }
+
+    /** @brief 计算末尾零个数，零值返回 128。 */
+    @inline fn ctz(self: ref u128) -> i64 {
+        if self.low() != 0 { return self.low().ctz() }
+        return 64 + self.high().ctz()
+    }
+
+    /** @brief 计算二进制表示中 1 的个数。 */
+    @inline fn popcount(self: ref u128) -> i64 {
+        return self.low().popcount() + self.high().popcount()
+    }
+}
+
+@private
+fn digitValue(c: u8) -> u64 {
+    if c >= 48 && c <= 57 { return u64(c) - 48 }
+    if c >= 65 && c <= 70 { return u64(c) - 55 }
+    if c >= 97 && c <= 102 { return u64(c) - 87 }
+    return 16
+}
+
+/** @brief 按十进制或 0b、0o、0x 指定的进制读取。下划线只能位于数字之间，溢出或格式无效时返回 none。 */
+fn parse(s: slice<u8>) -> ?u128 {
+    var base: u64 = 10
+    var i: i64 = 0
+    if s.len >= 2 && s[0] == 48 {
+        let tag = s[1]
+        if tag == 88 || tag == 120 { base = 16 }
+        if tag == 66 || tag == 98 { base = 2 }
+        if tag == 79 || tag == 111 { base = 8 }
+        if base != 10 { i = 2 }
+    }
+    var lo: u64 = 0
+    var hi: u64 = 0
+    var digit = false
+    while i < s.len {
+        let c = s[i]
+        i += 1
+        if c == 95 {
+            if !digit { return none }
+            digit = false
+            continue
+        }
+        let d = digitValue(c)
+        if d >= base { return none }
+        digit = true
+        let low = word::mulFull(lo, base)
+        let high = word::mulFull(hi, base)
+        let next = low.lo + d
+        let top = word::addCarry(high.lo, low.hi, next < low.lo)
+        if high.hi != 0 || top.overflow { return none }
+        lo = next
+        hi = top.value
+    }
+    if !digit { return none }
+    return some(ofWords(lo, hi))
+}
+
+impl u128 {
+    @comptime fn numberLiteral(s: slice<u8>) -> ?u128 { return parse(s) }
+    @comptime fn literal(s: slice<u8>) -> ?u128 { return parse(s) }
+}
+
+struct division {
+    quotient: u128
+    remainder: u128
+}
+
+/* 0 < d < 2^32. Each remainder fits above the next 32-bit digit. */
+@private
+@inline
+fn divSmall(a: word::pair, d: u64) -> division {
+    let mid = ((a.hi % d) << 32) | (a.lo >> 32)
+    let lo = ((mid % d) << 32) | (a.lo & 0xffffffff)
+    let q = ofWords(((mid / d) << 32) | (lo / d), a.hi / d)
+    return {quotient: q, remainder: from(lo % d)}
+}
+
+/** @brief 同时返回商和余数，除数为零时中止。 */
+fn divRem(value: u128, by: u128) -> division {
+    var r = u128::repr(value)
+    let d = u128::repr(by)
+    if d.hi == 0 && d.lo == 0 { trap("division by zero") }
+    if less(r, d) { return {quotient: from(0), remainder: value} }
+    if r.hi == 0 {
+        return {quotient: from(r.lo / d.lo), remainder: from(r.lo % d.lo)}
+    }
+    if d.hi == 0 && d.lo <= 0xffffffff { return divSmall(r, d.lo) }
+    if by.popcount() == 1 {
+        let q = word::shr(r, u64(by.ctz()))
+        return {quotient: u128(q), remainder: value & (by - from(1))}
+    }
+    // Align the most significant bits. The first shift cannot discard a bit.
+    var bit = zeros(d) - zeros(r)
+    var cursor = word::shl(d, u64(bit))
+    var q: word::pair
+    while bit >= 0 {
+        if !less(r, cursor) {
+            r = word::sub(r, cursor)
+            if bit >= 64 { q.hi = q.hi | u64(1) << u64(bit - 64) }
+            else { q.lo = q.lo | u64(1) << u64(bit) }
+        }
+        cursor = word::shr(cursor, 1)
+        bit -= 1
+    }
+    return {quotient: u128(q), remainder: u128(r)}
+}
+
+impl u128 {
+    @inline fn /(self: ref u128, b: u128) -> u128 {
+        return divRem(*self, b).quotient
+    }
+
+    @inline fn %(self: ref u128, b: u128) -> u128 {
+        return divRem(*self, b).remainder
+    }
+}
+
+/** @brief 写出无前导零的十进制表示并返回长度。容量不足时保持 out 不变并返回 none。 */
+fn writeDecimal(value: u128, out: mut slice<u8>) -> ?i64 {
+    var digits: [39]u8
+    var pos: i64 = 39
+    var a = u128::repr(value)
+    while a.hi != 0 {
+        let part = divSmall(a, 1000000000)
+        a = u128::repr(part.quotient)
+        var n = part.remainder.low()
+        let begin = pos - 9
+        while pos > begin {
+            pos -= 1
+            digits[pos] = u8(n % 10 + 48)
+            n /= 10
+        }
+    }
+    var n = a.lo
+    while n >= 10 {
+        pos -= 1
+        digits[pos] = u8(n % 10 + 48)
+        n /= 10
+    }
+    pos -= 1
+    digits[pos] = u8(n + 48)
+    let size = 39 - pos
+    if out.len < size { return none }
+    var i: i64 = 0
+    while i < size {
+        out[i] = digits[pos + i]
+        i += 1
+    }
+    return some(size)
+}

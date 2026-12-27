@@ -1,0 +1,89 @@
+/** @file word.extc
+ * @brief 无符号字和双字运算。双字按低字、高字的顺序排列，与宿主字节序无关。
+ */
+@private
+@builtin
+fn extcMulFull64(a: u64, b: u64) -> pair effects noeffects
+
+/** @brief 返回两个单字相乘的高 64 位。 */
+@inline
+fn mulHigh(a: u64, b: u64) -> u64 {
+    return extcMulFull64(a, b).hi
+}
+
+/** @brief 按 C 结构体的布局和对齐存放两个 u64，先低字后高字。 */
+@frozen
+struct pair {
+    lo: u64
+    hi: u64
+}
+
+/** @brief 单步结果包含低字 value 和进位或借位 overflow。 */
+struct step {
+    value: u64
+    overflow: bool
+}
+
+/** @brief 计算 a + b + carry，结果超出一个字时置位 overflow。 */
+@inline
+fn addCarry(a: u64, b: u64, carry: bool) -> step {
+    let sum = a + b
+    if !carry { return {value: sum, overflow: sum < a} }
+    let next = sum + 1
+    return {value: next, overflow: next <= a}
+}
+
+/** @brief 计算 a - b - borrow，需要向高字借位时置位 overflow。 */
+@inline
+fn subBorrow(a: u64, b: u64, borrow: bool) -> step {
+    if !borrow { return {value: a - b, overflow: a < b} }
+    return {value: a - b - 1, overflow: a <= b}
+}
+
+/** @brief 返回两个单字的完整 128 位乘积。 */
+@inline
+fn mulFull(a: u64, b: u64) -> pair {
+    return extcMulFull64(a, b)
+}
+
+/** @brief 双字相加，丢弃第 128 位以上的进位。 */
+@inline
+fn add(a: pair, b: pair) -> pair {
+    let lo = a.lo + b.lo
+    var hi = a.hi + b.hi
+    if lo < a.lo { hi += 1 }
+    return {lo: lo, hi: hi}
+}
+
+/** @brief 双字相减，结果取模 2^128。 */
+@inline
+fn sub(a: pair, b: pair) -> pair {
+    var hi = a.hi - b.hi
+    if a.lo < b.lo { hi -= 1 }
+    return {lo: a.lo - b.lo, hi: hi}
+}
+
+/** @brief 双字相乘，保留乘积的低 128 位。 */
+@inline
+fn mul(a: pair, b: pair) -> pair {
+    let low = mulFull(a.lo, b.lo)
+    return {lo: low.lo, hi: low.hi + a.lo*b.hi + a.hi*b.lo}
+}
+
+/** @brief 逻辑左移，n 达到 128 时返回零。内部的单字位移量始终小于 64。 */
+@inline
+fn shl(a: pair, n: u64) -> pair {
+    if n >= 128 { return {lo: 0, hi: 0} }
+    if n >= 64 { return {lo: 0, hi: a.lo << (n-64)} }
+    if n == 0 { return a }
+    return {lo: a.lo << n, hi: (a.hi << n) | (a.lo >> (u64(64)-n))}
+}
+
+/** @brief 逻辑右移，n 达到 128 时返回零。内部的单字位移量始终小于 64。 */
+@inline
+fn shr(a: pair, n: u64) -> pair {
+    if n >= 128 { return {lo: 0, hi: 0} }
+    if n >= 64 { return {lo: a.hi >> (n-64), hi: 0} }
+    if n == 0 { return a }
+    return {lo: (a.lo >> n) | (a.hi << (u64(64)-n)), hi: a.hi >> n}
+}

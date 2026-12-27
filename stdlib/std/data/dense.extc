@@ -1,0 +1,246 @@
+/* std/data/dense.extc —— 类型化块存储（block<T>）
+ *
+ * 容器存储从「运行期池」上撤下来之后，所有平坦列（map 的节点列、hashMap 的三列）都建在
+ * 这个类型上：一块**拥有的**类型化存储，容量固定、整块归还，用多少由 used 记账。
+ *
+ * **为什么不是 buf<T>**：buf<T> 的不变量是「一个可增长的前缀 + 一片预留」，元素只能追加
+ * 或整体搬家；而平坦列要的是「容量固定、任意下标读写」的数组（桶列、节点列）。所以它直接用
+ * std::sys::bufrt 的四个 C 入口（预留 / 密排槽 / 归还 / 保留引用登记），与 buf<T> 共用同一片
+ * 竞技场与同一本账 —— 一个进程里只有一种「向系统要地址空间」的路。
+ *
+ * **used 不是装饰**：bufrt 的槽是复用的，复用的槽里留着上一个使用者的字节，所以块的内存
+ * 是**脏**的：block<T> 只对 [0, used) 里的槽跑钩子、只对 [0, used) 撤引用边；[used, cap)
+ * 是「没有元素的容量」。
+ *
+ * **引用边**：元素里可能含引用域，写入这些域会在回收运行期的外部边表里留一条登记，键是
+ * 槽地址。所以任何**搬动或丢弃**元素的动作都要先撤销 [from, to) 的登记（dropRefs），
+ * 不然那块存储会被当成永远的标记根。不含引用的 T 里这条调用是空表检查。
+ */
+use std::sys::bufrt as bufrt
+use std::sys::heap as sysheap
+
+/* 载荷不超过这么多字节时走密排槽，超过就走 2 MiB 量子的预留（与 `buf<T>` 同一条界线）。 */
+const DENSE_SLOT_BYTES: i64 = 65536
+/* 稠密槽的最小容量：一张新表至少这么多槽，省掉「插入第二个元素就长一次」。 */
+const DENSE_MIN_CAP: i64 = 8
+
+/* 尺寸类：16 B 起、每次翻倍，到 64 KiB。返回值 >= want。 */
+    @private
+fn denseClassBytes(want: i64) -> i64 {
+    var c: i64 = 16
+    while c < want { c = c * 2 }
+    return c
+}
+
+/* 一块**拥有的**类型化存储：容量固定（`capacity()`）、整块归还、`[0, used)` 是元素。
+ *
+ * 它只做三件事：给定容量拿存储、按下标读写、整块还回去。增长由使用者做：
+ * 先把元素一个个**搬出来**（元素可能拥有存储），再还旧块 —— 那是使用者的语义。 */
+@noCopy
+@owning              /* 指针全指向自己 drop 交还的那片存储：所以整块可以搬到另一个线程 */
+struct block<T> {
+    @private mem:   mut slice<u8>   /* 同一片存储的字节视图（归还时交出 `mem.data`） */
+    @private vals:  mut slice<T>    /* 类型化视图，`len == cap` */
+    @private cap:   i64
+    @private cnt:  i64             /* [0, used) 是元素，[used, cap) 是没碰过的脏内存 */
+    @private bytes: u64             /* 实际预留字节（`extc_buf_span` 报的块大小，账本口径） */
+
+    /** @brief 空块不占预留，随后可由 growTo 或 adopt 填充。 */
+    @empty
+    fn vacant() -> block<T> {
+        var mem: mut slice<u8> = sysheap::emptyView()
+        var vals: mut slice<T> = extc_viewOfT<T>(mem.data, i64(0))
+        return { mem: mem, vals: vals, cap: 0, cnt: 0, bytes: u64(0) }
+    }
+
+    /** @brief 拿一块能装 `c` 个元素的存储（`c` 至少 1）。内容**不清零** —— 见 `used`。 */
+    fn withCap(c: i64) -> block<T> {
+        let esz: i64 = extc_sizeOf<T>()
+        var cc: i64 = c
+        if cc < 1 { cc = 1 }
+        let need: i64 = cc * esz
+        var raw: ?ref u8 = null
+        if need <= DENSE_SLOT_BYTES {
+            raw = bufrt::extc_buf_slotReserve(u64(denseClassBytes(need)))
+        } else {
+            raw = bufrt::extc_buf_reserve(u64(need))
+        }
+        if raw == null { trap("dense block: cannot reserve storage") }
+        var span: i64 = need
+        if raw != null {
+            let got: i64 = bufrt::extc_buf_span(raw)
+            if got > span { span = got }
+        }
+        var mem: mut slice<u8> = sysheap::extc_viewOf(raw, span)
+        var vals: mut slice<T> = extc_viewOfT<T>(mem.data, cc)
+        var b: block<T> = { mem: mem, vals: vals, cap: cc, cnt: 0, bytes: u64(span) }
+        return b
+    }
+
+    /** @brief 容量（元素数）。 */
+    @inline
+    fn capacity(self: ref block<T>) -> i64 { return self.cap }
+
+    /** @brief 现在装着几个元素。 */
+    @inline
+    fn len(self: ref block<T>) -> i64 { return self.cnt }
+
+    /** @brief 记账：把 `u` 个槽认作元素（越界是容器自己的错，当场响亮失败）。 */
+    @inline
+    fn setLen(self: mut ref block<T>, u: i64) {
+        if u < 0 || u > self.cap { trap("dense block: used count out of range") }
+        self.cnt = u
+    }
+
+    /** @brief 这块存储实际握着多少字节（账本口径，不是请求字节）。 */
+    @inline
+    fn bytesOf(self: ref block<T>) -> i64 { return i64(self.bytes) }
+
+    /** @brief 读一个元素（越界带位置 trap）。 */
+    @inline
+    fn [](self: ref block<T>, i: i64) -> T { return self.vals[i] }
+
+    /** @brief 写一个**空槽**：值转移进去，槽里原来的字节一概不管。
+     *
+     * 这条路径不用普通赋值 —— 普通赋值是「替换」，会先对槽里的旧内容跑钩子；而块的内存在
+     * 这里是复用的脏内存，「旧内容」只是上一个使用者留下的字节，对它跑钩子就是读垃圾。
+     * 要覆盖一个**活**元素，先 `dropAt(i)` 再写。 */
+    @inline
+    fn []=(self: mut ref block<T>, i: i64, take v: T) -> bool {
+        let _ok: bool = elemPut<T>(self.vals, i, v)
+        return true
+    }
+
+    /** @brief 只读视图 `[from, to)`（不拷贝；块换存储之后失效）。 */
+    @inline
+    fn view(self: ref block<T>, from: i64, to: i64) -> slice<T> { return self.vals[from..to] }
+
+    /** @brief 可写视图 `[from, to)`（元素地址在块里连续；块换存储之后失效）。 */
+    fn viewMut(self: mut ref block<T>, from: i64, to: i64) -> mut slice<T> { return self.vals[from..to] }
+
+    /** @brief 把第 `i` 个元素**搬出去**，槽里留零（容器自己记账）。 */
+    fn take(self: mut ref block<T>, i: i64) -> T { return elemTake<T>(self.vals, i) }
+
+    /** @brief 就地跑第 `i` 个元素的 `@drop` 钩子，然后留零。 */
+    fn dropAt(self: mut ref block<T>, i: i64) { elemDrop<T>(self.vals, i, i + 1) }
+
+    /** @brief 对 `[from, to)` 的元素跑 `@drop` 钩子然后留零（无钩子的 `T` 是空操作）。 */
+    @private
+    fn dropRange(self: mut ref block<T>, from: i64, to: i64) { elemDrop<T>(self.vals, from, to) }
+
+    /** @brief 撤销 `[from, to)` 这些元素里引用域的外部边登记（见文件头）。 */
+    @private
+    fn dropRefs(self: ref block<T>, from: i64, to: i64) {
+        if to <= from { return }
+        let esz: i64 = extc_sizeOf<T>()
+        let _r: i32 = bufrt::extc_buf_releaseRefs(self.mem.data, esz, from, to)
+    }
+
+    /** @brief 长到 `want` 个元素：新块按 `want` 拿、旧元素逐个**搬**进去、旧块当场还掉。
+     *
+     * 搬（`elemTake`）而不是拷：元素可能拥有存储，拷贝一份等于两个主人。搬完的旧槽是零，
+     * 所以旧块的钩子遍历只会碰到零值（空操作），旧块也不会把已经搬走的存储再释放一次。 */
+    fn growTo(self: mut ref block<T>, want: i64) {
+        if want <= self.cap { return }
+        var nb: block<T> = block<T>::withCap(want)
+        var i: i64 = 0
+        while i < self.cnt {
+            nb[i] = elemTake<T>(self.vals, i)
+            i = i + 1
+        }
+        let u: i64 = self.cnt
+        nb.cnt = u
+        self.cnt = 0
+        self.dropRefs(0, self.cap)
+        self.dropRange(0, u)
+        let rc: i32 = bufrt::extc_buf_release(self.mem.data, self.bytes)
+        if rc != 0 { trap("dense block: cannot give the block back") }
+        self.mem = nb.mem
+        self.vals = nb.vals
+        self.cap = nb.cap
+        self.cnt = nb.cnt
+        self.bytes = nb.bytes
+        nb.bytes = u64(0)
+    }
+
+    /** @brief 接管 `other` 的整块内容；`other` 变成空块，它随后的自动 `@drop` 是空操作。
+     *
+     * 重建路径（`hashMap::rebuild` 那一类「先在新列里重排、再整列换上」）需要这一件事，
+     * 而 `@noCopy` 的值不能按值赋来赋去。唯一的正确语义是：旧块当场还、新块的字段整体搬
+     * 过来、对方被清成空块。 */
+    fn adopt(self: mut ref block<T>, other: mut ref block<T>) {
+        if other.bytes == u64(0) { return }
+        if self.giveBack() != 0 { trap("dense block: cannot give the block back") }
+        self.mem = other.mem
+        self.vals = other.vals
+        self.cap = other.cap
+        self.cnt = other.cnt
+        self.bytes = other.bytes
+        other.forget()
+        other.bytes = u64(0)
+        other.cap = 0
+        other.cnt = 0
+    }
+
+    /** @brief 缩到 `want` 个元素：新块搬 `[0, min(used,want))`、丢掉并还掉旧块。 */
+    @private
+    fn shrinkTo(self: mut ref block<T>, want: i64) {
+        if want >= self.cap { return }
+        var w: i64 = want
+        if w < 0 { w = 0 }
+        var nb: block<T> = block<T>::withCap(w)
+        var keep: i64 = self.cnt
+        if keep > w { keep = w }
+        var i: i64 = 0
+        while i < keep {
+            nb[i] = elemTake<T>(self.vals, i)
+            i = i + 1
+        }
+        nb.cnt = keep
+        let u: i64 = self.cnt
+        self.cnt = 0
+        self.dropRefs(0, self.cap)
+        self.dropRange(0, u)
+        let rc: i32 = bufrt::extc_buf_release(self.mem.data, self.bytes)
+        if rc != 0 { trap("dense block: cannot give the block back") }
+        self.mem = nb.mem
+        self.vals = nb.vals
+        self.cap = nb.cap
+        self.cnt = nb.cnt
+        self.bytes = nb.bytes
+        nb.bytes = u64(0)
+    }
+
+    /** @brief 整块交还（第二次调用是空操作，所以字段的自动 `@drop` 不会重复归还）。 */
+    fn release(self: mut ref block<T>) {
+        if self.giveBack() != 0 { trap("dense block: cannot give the block back") }
+        self.forget()
+    }
+
+    @private
+    fn forget(self: mut ref block<T>) {
+        var mem: mut slice<u8> = sysheap::emptyView()
+        self.mem = mem
+        self.vals = extc_viewOfT<T>(mem.data, i64(0))
+    }
+
+    /** @brief 自动清理时继续归还其它资源，底层保留交还失败的记录。 */
+    @private
+    @drop
+    fn finish(self: mut ref block<T>) {
+        let _rc: i32 = self.giveBack()
+    }
+
+    @private
+    fn giveBack(self: mut ref block<T>) -> i32 {
+        if self.bytes == u64(0) { return 0 }
+        let u: i64 = self.cnt
+        self.cnt = 0
+        self.dropRefs(0, self.cap)
+        self.dropRange(0, u)
+        let rc: i32 = bufrt::extc_buf_release(self.mem.data, self.bytes)
+        self.bytes = u64(0)
+        self.cap = 0
+        return rc
+    }
+}

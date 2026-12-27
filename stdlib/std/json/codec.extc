@@ -1,0 +1,295 @@
+/** @file codec.extc
+ * @brief 为具体类型生成 JSON 读写过程，编译时按类型选择分支，无需运行期反射表。
+ */
+use std::json
+use std::text::string
+use std::text::utf8
+use std::text::rune
+use std::num::decimal
+use std::num::u128
+use std::num::real
+use std::num::bits
+
+/** @brief 显式写入协议优先于结构化编码，由实现者选择公开哪些信息。 */
+trait Writer {
+    fn writeJson(self: ref Self, out: mut ref json::builder) -> bool
+}
+
+/** @brief 显式读入协议优先于结构化解码，由实现者负责值域校验和资源构造。 */
+trait Reader {
+    fn readJson(v: json::value) -> ?Self
+}
+
+@private
+type unsigned = {u8 | u16 | u32 | u64}
+
+@private
+fn putText(out: mut ref json::builder, s: slice<u8>) -> bool {
+    if !utf8::valid(s) { return false }
+    out.str(s)
+    return out.ok()
+}
+
+/** @brief 向构建器追加一个值。返回 false 时应丢弃本轮全部输出。 */
+fn write(T: type)(out: mut ref json::builder, v: ref T) -> bool {
+    @comptime if T in Writer {
+        return v.writeJson(out) && out.ok()
+    } else if T == type(utf8::utf8) {
+        out.str(v.bytes())
+    } else if T == type(rune::rune) {
+        var tmp: [4]u8
+        let n = rune::encode(*v, tmp[..])!
+        out.str(tmp[..n])
+    } else if T == type(string::string) {
+        return putText(out, v.view())
+    } else if T == type(slice<u8>) || T == type(mut slice<u8>) {
+        return putText(out, *v)
+    } else if T == type(decimal::decimal) {
+        var tmp: [21]u8
+        let n = decimal::writeDecimal(*v, tmp[..])!
+        out.raw(tmp[..n])
+    } else if T == type(u128::u128) {
+        var tmp: [39]u8
+        let n = u128::writeDecimal(*v, tmp[..])!
+        out.raw(tmp[..n])
+    } else {
+        @comptime match T.kind {
+            "bool" => { out.boolean(*v) }
+            "int" => {
+                @comptime if T in unsigned { out.uint(u64(*v)) }
+                else { out.int(i64(*v)) }
+            }
+            "float" => {
+                @comptime if T == f32 { out.flt32(*v) }
+                else { out.flt(*v) }
+            }
+            "derived" => {
+                @comptime if T.isScalar {
+                    let raw = T::repr(*v)
+                    return write(T.representation)(out, raw)
+                } else {
+                    return write(T.representation)(out, T::repr(*v))
+                }
+            }
+            "struct" => {
+                @comptime assert(T.fields.complete, "JSON encoding requires visible fields or codec::Writer")
+                out.beginObj()
+                @comptime for f in T.fields {
+                    out.key(f.name)
+                    if !write(f.type)(out, v.(f)) { return false }
+                }
+                out.endObj()
+            }
+            "array" => {
+                out.beginArr()
+                var i: i64 = 0
+                while i < T.len {
+                    if !write(T.element)(out, v[i]) { return false }
+                    i += 1
+                }
+                out.endArr()
+            }
+            "enum" => {
+                out.beginObj()
+                match *v {
+                    @comptime for a in T.variants => {
+                        out.key(a.name)
+                        out.beginArr()
+                        @comptime for p in a.payloads {
+                            if !write(p.type)(out, p.value) { return false }
+                        }
+                        out.endArr()
+                    }
+                }
+                out.endObj()
+            }
+            _ => { @comptime assert(false, "missing JSON writer for this type") }
+        }
+    }
+    return out.ok()
+}
+
+/** @brief 把一个完整值写入 out，成功返回字节数，失败时输出可能含不完整前缀。 */
+fn encode(T: type)(v: ref T, out: mut slice<u8>) -> ?i64 {
+    var b = json::builder::open(out)?
+    if !write(T)(ref b, v) { return none }
+    return some(b.len())
+}
+
+/* Unescaped keys compare directly against the generated constants. A
+ * decoded key longer than the longest legal spelling cannot match. */
+@private
+fn keyBytes(key: json::value, scratch: mut slice<u8>) -> ?slice<u8> {
+    if !key.escaped() { return some(key.raw()) }
+    let n = key.decoded(scratch)?
+    let name: slice<u8> = scratch[..n]
+    return some(name)
+}
+
+/* Keep the two input slices in the parent while calling a field reader.
+ * Node indices stay valid for the duration of one synchronous read. */
+@private
+fn child(T: type)(v: ref json::value, index: i64) -> ?T {
+    var value = *v
+    value.idx = index
+    return read(T)(value)
+}
+
+/* Collect one index per field. A child of an object follows its parent,
+ * so zero is never the index of a member. Each key is inspected once. */
+@private
+fn record(T: type, n: i64, k: i64)(v: json::value) -> ?T {
+    var slots: [n]i64
+    var tmp: [k]u8
+    var it = v.children()
+    var i: i64 = 0
+    while i < n {
+        let name = keyBytes(it.key()?, tmp[..])?
+        let field: i64 = match name {
+            @comptime for f in T.fields : f.name => f.index,
+            _ => -1
+        }
+        if field < 0 || slots[field] != 0 { return none }
+        let value = it.next()?
+        slots[field] = value.idx
+        i += 1
+    }
+    return some(T{
+        @comptime for f in T.fields => child(f.type)(v, slots[f.index])?
+    })
+}
+
+@private
+fn variant(T: type, k: i64)(v: json::value) -> ?T {
+    if !v.isObject() || v.count() != 1 { return none }
+    var tmp: [k]u8
+    var it = v.children()
+    let name = keyBytes(it.key()?, tmp[..])?
+    let values = it.next()?
+    if !values.isArray() { return none }
+    var args = values.children()
+    match name {
+        @comptime for a in T.variants : a.name => {
+            if values.count() != a.arity { return none }
+            return some(a(@comptime for p in a.payloads => read(p.type)(args.next()?)?))
+        }
+        _ => { return none }
+    }
+}
+
+/* The result owns a copy even for unescaped input. */
+@private
+fn bytes(v: json::value) -> ?mut slice<u8> {
+    if !v.isString() { return none }
+    let raw = v.raw()
+    var data = new u8[raw.len]
+    let n = v.decoded(data)?
+    if !utf8::valid(data[..n]) { return none }
+    return some(data[..n])
+}
+
+/** @brief 从已解析节点读取目标类型。声明了释放操作的记录必须自行实现 Reader。 */
+fn read(T: type)(v: json::value) -> ?T {
+    @comptime if T in Reader {
+        return T::readJson(v)
+    } else if T == i64 {
+        return v.integer()
+    } else if T == u64 {
+        return v.unsigned()
+    } else if T == type(utf8::utf8) {
+        if !v.isString() { return none }
+        if !v.escaped() { return utf8::from(v.raw()) }
+        return utf8::from(bytes(v)?)
+    } else if T == type(rune::rune) {
+        if !v.isString() { return none }
+        var tmp: [4]u8
+        let n = v.decoded(tmp[..])?
+        let scalar = rune::decode(tmp[..n], 0)?
+        if scalar.width != n { return none }
+        return some(scalar.value)
+    } else if T == type(string::string) {
+        if !v.isString() { return none }
+        if !v.escaped() {
+            let raw = v.raw()
+            if !utf8::valid(raw) { return none }
+            return some(string::from(raw))
+        }
+        return some(string::from(bytes(v)?))
+    } else if T == type(slice<u8>) || T == type(mut slice<u8>) {
+        var data: T = bytes(v)?
+        return some(data)
+    } else if T == type(decimal::decimal) {
+        if !v.isNumber() { return none }
+        return decimal::parse(v.raw())
+    } else if T == type(u128::u128) {
+        if !v.isNumber() { return none }
+        return u128::parse(v.raw())
+    } else {
+        @comptime match T.kind {
+            "bool" => {
+                if !v.isBool() { return none }
+                return some(v.truth())
+            }
+            "int" => {
+                @comptime if T in unsigned {
+                    let x = v.unsigned()?
+                    if x >= (u64(1) << u64(T.bits)) { return none }
+                    return some(T(x))
+                } else {
+                    let x = v.integer()?
+                    let bound = i64(1) << (T.bits - 1)
+                    if x < -bound || x >= bound { return none }
+                    return some(T(x))
+                }
+            }
+            "float" => {
+                if !v.isNumber() { return none }
+                @comptime if T == f32 {
+                    return real::parse32(v.raw())
+                } else {
+                    let x = v.num()
+                    if (bits::to64(x) & 0x7ff0000000000000) == 0x7ff0000000000000 { return none }
+                    return some(x)
+                }
+            }
+            "derived" => {
+                @comptime if T.isScalar {
+                    return T::tryFrom(read(T.representation)(v)?)
+                } else {
+                    return some(T::of(read(T.representation)(v)?))
+                }
+            }
+            "struct" => {
+                @comptime assert(T.fields.complete, "JSON decoding requires visible fields or codec::Reader")
+                @comptime assert(!T.caps.declaresRelease, "resource construction requires codec::Reader")
+                if !v.isObject() || v.count() != T.fields.len { return none }
+                @comptime if T.fields.len == 0 { return some(T{}) }
+                else { return record(T, T.fields.len, T.fields.maxNameLen)(v) }
+            }
+            "array" => {
+                if !v.isArray() || v.count() != T.len { return none }
+                var it = v.children()
+                @comptime if T.element.kind == "int" || T.element.kind == "bool" || T.element.kind == "float" {
+                    var out: T
+                    var i: i64 = 0
+                    while i < T.len {
+                        out[i] = read(T.element)(it.next()?)?
+                        i += 1
+                    }
+                    return some(out)
+                } else {
+                    return some([@comptime for i in 0..T.len => read(T.element)(it.next()?)?])
+                }
+            }
+            "enum" => { return variant(T, T.variants.maxNameLen)(v) }
+            _ => { @comptime assert(false, "missing JSON reader for this type") }
+        }
+    }
+}
+
+/** @brief 解析并转换一个完整值。内置转换只临时借用输入和节点池，自定义返回借用时遵守普通生命周期规则。 */
+fn decode(T: type)(s: slice<u8>, work: mut slice<json::node>) -> ?T {
+    let parsed = json::parse(s, work)
+    if !json::isOk(parsed) { return none }
+    return read(T)(json::doc::of(s, work, parsed).root())
+}

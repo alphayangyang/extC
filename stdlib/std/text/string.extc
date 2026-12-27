@@ -1,0 +1,1667 @@
+/* std/text/string.extc —— SSO 字节串（内联 16 字节，超过了才向 buf 基质要存储）
+ *
+ * 口径：**序列化面保持连续** —— 下游全吃 `slice<u8>`（print · IO · 哈希 · `extern!` 边界），
+ * `view()` 借出连续字节，`snapshot()` 复制到独立存储。
+ *
+ * 两态存储，判据**只有一个**：`cap == 0` ⟺ 内联（内容在 `small[16]u8` 里）。
+ *   · **零值 = 内联空串**：合法、可用、零分配 —— `var s: string` 直接写，`isEmpty()` 为真、
+ *     `capacity()` 为 0。所以这个类型可以零初始化（字段里没有裸的引用，`big` 的零值是 `none`）；
+ *   · 逐字节追加时，第 17 个字节触发升级，之后按 1.5 倍扩容。
+ *     预先知道最终长度的构造操作可以直接申请目标大小。
+ *     `shrinkToFit` 缩小容量，`release` 释放存储并回到内联空串。
+ *
+ * **存储基质是 bufrt，不是 `buf<u8>` 字段**：≤ 64 KiB 的载荷从 16 B..64 KiB 的 13 个尺寸类里
+ * 拿一个密排槽（槽与邻居共页），更大的从 2 MiB 量子的地址预留里切；归还都走同一个
+ * `extc_buf_release`（按地址查类）。**为什么不直接放一个 `buf<u8>` 字段**：`buf` 内部持有
+ * 非空引用（`mem: mut slice<u8>`），含引用的结构体不能零初始化，而零值 = 内联空串是全仓依赖的
+ * 不变量；所以这里只借基质的四个入口（`slotReserve` / `reserve` / `span` / `release`），
+ * 策略（何时长、长多少、何时还）全在本文件。
+ *
+ * **值语义**：`@value` + `@drop`。拷贝一律走 `clone`（深拷贝），所以两份**不共享**存储，
+ * 视图仍需跟踪原串的访问版本。内联版本属于位置，外部版本属于分配。
+ *
+ * 内联态**不花存储、不分配**：100 万次构造 + 写一字节 + 读回
+ * 实测 eager 9.35 ms · 零值惰性 14.59 ms · **SSO 0.39 ms**。
+ *
+ * 内联态 `capacity()` 如实回答 0（没有要过存储），但**物理上**还能再装 16 个字节 ——
+ * 写入路径 `push` / `append` 先看 `n < 16` 就地写，装不下才升级。
+ *
+ * @code
+ * use std::io
+ * use std::text::string
+ *
+ * fn main() -> i32 {
+ *     var s: string = string::withCap(8)
+ *     s.append("hello")
+ *     return 0
+ * }
+ * @endcode
+ */
+use std::data::vector
+use std::io
+use std::sys::heap as sysheap
+use std::sys::bufrt as bufrt
+use std::mem as sysmem
+
+/* 16 B..64 KiB 的尺寸类：与 buf 基质同一套（向上取到 2 的幂，下限 16）。 */
+@private fn classBytes(want: i64) -> i64 {
+    var c: i64 = 16
+    while c < want { c = c + c }
+    return c
+}
+
+
+
+
+/* 从可选载荷中取出当前描述符，更新访问版本后再放回。 */
+@owning
+struct byteAccess {
+    data: mut slice<u8>
+    @invalidates(data, checked)
+    fn retire(self: mut ref byteAccess) {}
+
+    fn dispose(self: ref byteAccess) {
+        if self.data.len > 0 {
+            let _r: i32 = bufrt::extc_buf_release(self.data.data, u64(self.data.len))
+        }
+    }
+}
+
+@value
+@owning              /* 内联缓冲在值里、大块在基质里由 `@drop` 交还：整串可以搬到另一个线程 */
+struct string {
+    @private small:  [16]u8          /* 内联缓冲：零值 = 内联空串（零分配的合法状态） */
+    @private n:      i64
+    @private cap:    i64             /* 0 = 内联；!= 0 = 基质给的认领字节（槽的类字节或预留的 span） */
+    @private big:    ?mut slice<u8>  /* 只有升级之后才 some —— 存一次，换片时整片还回去 */
+    @private pins:   i64             /* 活着的 `borrow()` 守卫个数：> 0 时存储被冻结 */
+
+
+    @private
+    @invalidates(small, checked)
+    fn retireInline(self: mut ref string) {}
+
+    /* 清空或移动已有元素会结束访问，即使后续重用相同的字节。 */
+    @private fn endAccess(self: mut ref string) {
+        if self.pins > 0 { self.frozen() }
+        if self.cap == 0 {
+            self.retireInline()
+            return
+        }
+        var owner = byteAccess { data: self.big! }
+        owner.retire()
+        self.big = some(owner.data)
+    }
+
+    /* 向基质要一片存储并把 `big` / `cap` 设好。
+     *
+     * 两个数分得清：`cap` 是**答应给调用者的容量**（`capacity()` 就返回它，等于请求的字节数），
+     * `big.len` 是基质实际给的片长（尺寸类或 2 MiB 量子的粒度，总是 >= `cap`）。归还按 `big.len`
+     * 整片还，抬容量时只要还装得下就一个字节都不搬 —— 这就是尺寸类白送的原地增长。 */
+    @private fn alloc(self: mut ref string, want: i64) {
+        var bytes: i64 = want
+        if bytes < 16 { bytes = 16 }
+        if bytes <= 65536 {
+            /* 小载荷走尺寸类槽：类字节就是基质实际给的片长。 */
+            let cb = classBytes(bytes)
+            let raw = bufrt::extc_buf_slotReserve(u64(cb))
+            if raw == null { trap("string: cannot reserve storage") }
+            self.big = some(sysheap::extc_viewOf(raw!, cb))
+        } else {
+            /* 大载荷走 2 MiB 量子的预留：片长要问基质（`span`），容量仍旧按请求报。 */
+            let raw = bufrt::extc_buf_reserve(u64(bytes))
+            if raw == null { trap("string: cannot reserve storage") }
+            let sp = bufrt::extc_buf_span(raw!)
+            var got: i64 = bytes
+            if sp >= bytes { got = sp }
+            self.big = some(sysheap::extc_viewOf(raw!, got))
+        }
+        self.cap = bytes
+    }
+
+    /* 把存储还给基质并收成内联空串。幂等（`cap` 归零之后不再动基质），所以显式
+     * `s.release()` 之后编译器再跑一次 `@drop` 也没有第二次归还。 */
+    @inline
+    @private fn freeStorage(self: mut ref string) {
+        match self.big {
+            some(bk) => {
+                let owner = byteAccess { data: bk }
+                owner.dispose()
+            }
+            none => { }
+        }
+        self.big = none
+        self.cap = 0
+        self.n   = 0
+    }
+
+    /* 构造器（`withCap` 的落点）。非泛型类型上 `string::new(...)` 会被读成
+     * "模块 string 的函数 new"（模块名与类型名同名），所以这里叫 `create`；
+     * `new` / `empty` 两个名字留给**模块级**函数（文件末尾），从模块外写才对得上。
+     *
+     * 语义：**要了容量就真要一片存储**（`c` 下限 16 ⇒ `capacity()` 立刻 >= 16），
+     * 因为"预分配 n 字节"这句承诺不能靠内联的 16 字节兑现。SSO 省下的是**零值**与短串的
+     * 默认构造，不是显式的 `withCap`。 */
+    fn withCapacity(c: i64) -> string {
+        var s: string
+        var cc: i64 = c
+        if cc < 16 { cc = 16 }
+        s.alloc(cc)
+        return s
+    }
+
+    @inline
+    fn len(self: ref string) -> i64 { return self.n }
+
+    @inline
+    fn capacity(self: ref string) -> i64 { return self.cap }
+
+    @inline
+    fn isEmpty(self: ref string) -> bool { return self.n == 0 }
+
+    /** 借出一个只读字节视图（**不拷贝**）：`string` 因此能直接出现在收 `slice<u8>` 的参数上
+     *  （自动借出看的就是这个名字与签名）。要一份独立的拷贝用 `snapshot`。 */
+    @display fn view(self: ref string) -> slice<u8> { return self.subView(0, self.n) }
+
+    fn snapshot(self: ref string) -> slice<u8> {
+        var out: mut slice<u8> = new u8[self.n]
+        copyInto<u8>(out, self.subView(0, self.n), self.n)
+        return out
+    }
+
+    /** @brief Independently copy the live bytes. Automatic value copies
+     * use the same operation. A short copy needs no external storage. */
+    fn clone(self: ref string) -> string { return from(self.view()) }
+
+    /* Only called on new zero-initialized storage. The constructor knows
+     * the exact size, so it needs neither capacity growth nor relocation. */
+    @private
+    @inline
+    fn initBytes(self: mut ref string, b: slice<u8>) {
+        if b.len <= 16 {
+            copyInto<u8>(self.small[..], b, b.len)
+        } else {
+            self.alloc(b.len)
+            var dst: mut slice<u8> = self.big!
+            copyInto<u8>(dst, b, b.len)
+        }
+        self.n = b.len
+    }
+
+    /* ---------------------------------------------------------------- 比较与哈希
+     *
+     * `==` / `<` are defined per RIGHT-OPERAND type (that is how every overloadable operator in
+     * extC is matched), so a string can be compared with another string and with a raw `slice<u8>`
+     * alike -- the second is what makes `s == "abc"` work, since a literal is a byte slice.
+     * `!=` needs no method: the operator lookup falls back to `==`. There is no implicit
+     * conversion between `string` and `slice<u8>`, hence the two spellings instead of one.
+     *
+     * Both sides go through `subView(0, n)`: a read-only view of this value, consumed by the
+     * comparison before anything can change. */
+    fn ==(self: ref string, other: ref string) -> bool {
+        return string::bytesEq(self.subView(0, self.n), other.subView(0, other.n))
+    }
+
+    fn ==(self: ref string, other: slice<u8>) -> bool { return string::bytesEq(self.subView(0, self.n), other) }
+
+    fn <(self: ref string, other: ref string) -> bool {
+        return string::bytesLt(self.subView(0, self.n), other.subView(0, other.n))
+    }
+
+    fn <(self: ref string, other: slice<u8>) -> bool { return string::bytesLt(self.subView(0, self.n), other) }
+
+    /* 逐字节比较的两条循环都**跳过边界检查**（`@unchecked`，手册 12.5）。
+     *
+     * 范围由哪一行保证，一个用点一行 —— 这正是这个注解的规矩：指不出那一行就不许标。
+     *   · `bytesEq`：上一句 `if a.len != b.len { return false }` 之后 `a.len == b.len`，
+     *     循环条件又是 `i < a.len` ⇒ 两个下标同时在范围内；
+     *   · `bytesLt`：循环条件自己就是 `i < a.len && i < b.len`，一人管一半。
+     * 代价写在手册里：越界从此是未定义行为，不再有带位置的 trap。所以只对"长度已经对上"的
+     * 字节循环成立；它们是 `string` 的 `==` / `<` 的内层，每次比较都要走一遍。 */
+    @unchecked
+    fn bytesEq(a: slice<u8>, b: slice<u8>) -> bool {
+        if a.len != b.len { return false }
+        var i: i64 = 0
+        while i < a.len {
+            if a[i] != b[i] { return false }
+            i = i + 1
+        }
+        return true
+    }
+
+    @unchecked
+    fn bytesLt(a: slice<u8>, b: slice<u8>) -> bool {
+        var i: i64 = 0
+        while i < a.len && i < b.len {
+            if a[i] != b[i] { return a[i] < b[i] }
+            i = i + 1
+        }
+        return a.len < b.len
+    }
+
+    /* FNV-1a over the bytes, folded to a non-negative i64 -- good enough for a hash table and
+     * cheap: `hashMap<string, V>` needs exactly this plus `==`. */
+    /* `@unchecked`：范围由循环条件 `i < v.len` 那一行保证（`v` 是本函数自己取的视图，之后不再变）。 */
+    @unchecked
+    fn hash(self: ref string) -> i64 {
+        let v = self.subView(0, self.n)
+        var h: i64 = 1469598103934665603
+        var i: i64 = 0
+        while i < v.len {
+            h = h ^ i64(v[i])
+            h = h * 1099511628211
+            i = i + 1
+        }
+        return h & 9223372036854775807
+    }
+
+    /* ---------------------------------------------------------------- 拼接
+     *
+     * THREE SPELLINGS, one meaning each:
+     *   - `s.append(t)` grows the receiver in place (the usual way to build a string);
+     *   - `s.concat(t)` returns a NEW string, leaving the receiver alone (take any byte view,
+     *     so a `string` argument is borrowed, never copied);
+     *   - `s + t` is the operator spelling of the same thing (see the two `fn +` overloads
+     *     below). It allocates through the same zone the concat methods use, so the operator
+     *     call site needs no arena argument beyond the zone the operator path already passes.
+     *
+     * The result starts as a **zero value** (inline, no pool) and reaches for the pool only if the
+     * concatenation does not fit in the 16 inline bytes -- a short join allocates nothing at all. */
+    fn concat(self: ref string, other: slice<u8>) -> string {
+        if other.len > io::I64_MAX - self.n { trap("string: length overflow") }
+        var out = forLength(self.n + other.len)
+        out.append(self.subView(0, self.n))
+        out.append(other)
+        return out
+    }
+
+    /* `s + t`：拼接的运算符写法。返回新值，不写接收者；
+     * 右操作数按类型重载 —— `slice<u8>`（字面量与视图）、`ref string`（**借**，不拷接收者）、
+     * 数字与布尔。分配落在
+     * 调用点给的 arena 上（运算符调用点现在与方法调用点走同一套 home/zone 记账）。 */
+    fn +(self: ref string, other: slice<u8>) -> string { return self.concat(other) }
+
+    fn +(self: ref string, other: ref string) -> string { return self.concat(other.view()) }
+
+    /* 数字与布尔值的运算符重载：`"a=" + n` 直接得到字符串（值形式的 f-string 就靠这一组
+     * 脱糖）。走的是"复制接收者 + 追加"的朴素路径，与 `appendI64` 一样不为数字多写一层
+     * 临时视图。整数按位宽各一份 —— 运算符重载按右操作数的静态类型精确选，没有隐式加宽。 */
+    fn +(self: ref string, other: i64) -> string { return self.pNumeric(i64(other)) }
+    fn +(self: ref string, other: i32) -> string { return self.pNumeric(i64(other)) }
+    fn +(self: ref string, other: i16) -> string { return self.pNumeric(i64(other)) }
+    fn +(self: ref string, other: i8) -> string { return self.pNumeric(i64(other)) }
+    fn +(self: ref string, other: u32) -> string { return self.pNumeric(i64(other)) }
+    fn +(self: ref string, other: u16) -> string { return self.pNumeric(i64(other)) }
+    fn +(self: ref string, other: u8) -> string { return self.pNumeric(i64(other)) }
+    /* `u64` gets its own path: its upper half has no `i64` value, so widening to `i64`
+     * would print the wrong number. `appendU64` prints the unsigned decimal. */
+    fn +(self: ref string, other: u64) -> string {
+        var out: string
+        out.append(self.subView(0, self.n))
+        out.appendU64(other)
+        return out
+    }
+
+    fn +(self: ref string, other: bool) -> string {
+        var out: string
+        out.append(self.subView(0, self.n))
+        if other { out.append("true") } else { out.append("false") }
+        return out
+    }
+
+    /* 复制接收者再追加一个十进制数字：`+` 的数字重载共用这一条。 */
+    @private fn pNumeric(self: ref string, v: i64) -> string {
+        var out: string
+        out.append(self.subView(0, self.n))
+        out.appendI64(v)
+        return out
+    }
+
+    /* ---------------------------------------------------------------- 取字节与视图 */
+    /* One byte, or `none` when out of range (no trap: reading past the end is a condition). */
+    fn at(self: ref string, i: i64) -> ?u8 {
+        if i < 0 || i >= self.n { return none }
+        if self.cap == 0 { return some(self.small[i]) }
+        return some(self.big![i])
+    }
+
+    /** @brief Copy the clamped byte range into caller-owned storage. */
+    fn sub(self: ref string, lo: i64, hi: i64) -> slice<u8> {
+        let bytes = self.subView(lo, hi)
+        var out: mut slice<u8> = new u8[bytes.len]
+        copyInto<u8>(out, bytes, bytes.len)
+        return out
+    }
+
+    /** @brief Borrow the clamped range [lo, hi). A reversed range is empty.
+     * A view retains its length through in-place appends. Moving storage,
+     * shifting or removing bytes, and releasing the owner end the borrow.
+     * Use sub or snapshot when a copy must survive these operations. */
+    fn subView(self: ref string, lo: i64, hi: i64) -> slice<u8> {
+        var a: i64 = lo
+        var b: i64 = hi
+        if a < 0 { a = 0 }
+        if a > self.n { a = self.n }
+        if b > self.n { b = self.n }
+        if b < a { b = a }
+        if self.cap == 0 { return self.small[a..b] }
+        return self.big![a..b]
+    }
+
+    /* 文本视图方法的接收者版本：`string` 上 `s.trim()` 与 `s[..].trim()` 等价。
+     * 实现仍只有一份（`trim`/`trimStart`/`trimEnd`/`split` 自由函数），这里只转走视图。 */
+    fn trim(self: ref string) -> slice<u8> { return self.subView(0, self.n).trim() }
+
+    fn trimStart(self: ref string) -> slice<u8> { return self.subView(0, self.n).trimStart() }
+
+    fn trimEnd(self: ref string) -> slice<u8> { return self.subView(0, self.n).trimEnd() }
+
+    fn split(self: ref string, sep: slice<u8>) -> vector<slice<u8>> {
+        return split(self.subView(0, self.n), sep)
+    }
+
+    /** @brief Return the byte offset of the leftmost match. The empty pattern matches at zero. */
+    fn find(self: ref string, needle: slice<u8>) -> ?i64 {
+        let m = self.n
+        let n = needle.len
+        if n == 0 { return some(0) }
+        if n > m { return none }
+        let hay = self.subView(0, m)
+        /* `hay.data` is the first byte, `needle.data` the first pattern byte; `m` is the whole
+         * string and `n <= m` holds from the line above, so the runtime sees a range it can use. */
+        let r = std::mem::extc_memFind(hay.data, m, needle.data, n)
+        if r < 0 { return none }
+        return some(r)
+    }
+
+    fn contains(self: ref string, needle: slice<u8>) -> bool {
+        let at = self.find(needle) ?? -1      /* a found offset is never negative */
+        return at >= 0
+    }
+
+    /* `startsWith` / `endsWith` are one `memcmp` (through the runtime's integer door --
+     * `memcmp` itself cannot be declared in extC: its `const void *` / `size_t` parameters
+     * cannot be spelled here, so a hand-written declaration cannot agree with `<string.h>`,
+     * which the generated C includes).
+     *
+     * Both take a prefix/suffix view first, so the lengths on the two sides of the compare are
+     * equal by construction: `subView(0, p.len)` clamps to `self.n`, and the `p.len > self.n`
+     * guard above means no clamping happens. The empty pattern compares nothing and is true. */
+    fn startsWith(self: ref string, p: slice<u8>) -> bool {
+        if p.len > self.n { return false }
+        if p.len == 0 { return true }
+        let v = self.subView(0, p.len)
+        return std::mem::extc_memEq(v.data, p.data, p.len) == 1
+    }
+
+    fn endsWith(self: ref string, p: slice<u8>) -> bool {
+        if p.len > self.n { return false }
+        if p.len == 0 { return true }
+        let off = self.n - p.len
+        let v = self.subView(off, self.n)
+        return std::mem::extc_memEq(v.data, p.data, p.len) == 1
+    }
+
+    /* 冻结位：有活着的借用时改存储身份是**确定性错误**，不是未定义行为。 */
+    @private
+    fn frozen(self: ref string) {
+        trap("this string is frozen by a live borrow")
+    }
+
+    /* 借出守卫：活着的时候字符串不许换块/释放（跨函数借出时静态检查看不见增长）。 */
+    fn borrow(self: mut ref string) -> stringGuard {
+        self.pins = self.pins + 1
+        return { s: self, p: ref self.pins }
+    }
+
+    /* Compute the same sequence of promised capacities as repeated growth,
+     * but acquire at most one new block. Read both inputs before retiring
+     * the old storage, so s.append(s.view()) needs no temporary snapshot. */
+    @private
+    fn expand(self: mut ref string, need: i64, suffix: slice<u8>) {
+        var want = self.cap
+        if want == 0 { want = 32 }
+        while want < need {
+            let step = want / 2
+            if step > io::I64_MAX - want { want = need  break }
+            want += step
+        }
+        let keep = self.n
+        let old = self.big
+        if let some(b) = old {
+            if need <= b.len {
+                if want > b.len { want = b.len }
+                var target: mut slice<u8> = b
+                if suffix.len > 0 { copyInto<u8>(target[keep..], suffix, suffix.len) }
+                self.cap = want
+                self.n = keep + suffix.len
+                return
+            }
+        }
+        if self.pins > 0 { self.frozen() }
+        self.alloc(want)
+        var dst: mut slice<u8> = self.big!
+        if keep > 0 {
+            match old {
+                some(b) => { copyInto<u8>(dst, b, keep) }
+                none => { copyInto<u8>(dst, self.small[..], keep) }
+            }
+        }
+        if suffix.len > 0 { copyInto<u8>(dst[keep..], suffix, suffix.len) }
+        self.n = keep + suffix.len
+        match old {
+            some(b) => {
+                let owner = byteAccess { data: b }
+                owner.dispose()
+            }
+            none => { self.retireInline() }
+        }
+    }
+
+    /** @brief Grow the capacity by one step without changing the contents. */
+    fn grow(self: mut ref string) {
+        if self.cap == io::I64_MAX { trap("string: capacity overflow") }
+        self.expand(self.cap + 1, "")
+    }
+
+    /* 两处调用都保证 0 <= n < cap，且 cap > 0 时 big 指向有效的外部存储。
+     * big 的字节在独立的预留区，写入不会改变串头的 n，因此可以共用写入前的值。
+     * @unchecked 省略解包、视图有效性和下标检查。 */
+    @private
+    @unchecked
+    fn pushByte(self: mut ref string, b: u8) {
+        let n = self.n
+        self.big![n] = b
+        self.n = n + 1
+    }
+
+    /* cap 为零表示使用内联存储。只有写满才需要经过 grow 的借用和容量检查。 */
+    @private
+    fn pushInlineOrGrow(self: mut ref string, b: u8) {
+        if self.cap == 0 && self.n < 16 {
+            self.small[self.n] = b
+            self.n = self.n + 1
+            return
+        }
+        self.grow()
+        self.pushByte(b)
+    }
+
+    /** @brief Append one byte without moving the storage if it still has room. */
+    fn push(self: mut ref string, b: u8) {
+        if self.n < self.cap { self.pushByte(b) }
+        else { self.pushInlineOrGrow(b) }
+    }
+
+    /* 追加一段字节（"序列化面"最常见的一步）。
+     *
+     * 批量追加先确定目标长度，按需扩容后一次 copyInto，省去逐字节容量判断。
+     *
+     * SSO：装得下 16 个内联字节就地写（**一个池都不建**）；装不下先 `grow` 升级再搬。 */
+    /* 复合赋值的语句级钩子：`s += x` 就地追加，不建中间值。`+` 必须造一个新字符串（它是值），
+     * 所以 `s = s + x` 每轮都会留下上一份存储；用 `+=` 就是摊还 O(|x|)、零垃圾。语义与默认脱
+     * 糖（`s = s + x`）相同，只是不经过临时量。右操作数按类型各一份，与 `+` 的重载集对齐。 */
+    fn +=(self: mut ref string, other: slice<u8>) { self.append(other) }
+    fn +=(self: mut ref string, other: ref string) { self.append(other.view()) }
+    fn +=(self: mut ref string, other: i64) { self.appendI64(other) }
+    fn +=(self: mut ref string, other: u64) { self.appendU64(other) }
+    fn +=(self: mut ref string, other: f64) { self.appendF64(other, 6) }
+    fn append(self: mut ref string, s: slice<u8>) {
+        if s.len == 0 { return }
+        if s.len > io::I64_MAX - self.n { trap("string: length overflow") }
+        let need = self.n + s.len
+        if self.cap == 0 && need <= 16 {
+            copyInto<u8>(self.small[self.n..need], s, s.len)
+        } else if need <= self.cap {
+            var dst: mut slice<u8> = self.big!
+            copyInto<u8>(dst[self.n..need], s, s.len)
+        } else {
+            self.expand(need, s)
+            return
+        }
+        self.n = need
+    }
+
+    /* Only borrow the writable backing after capacity and invalidation
+     * decisions. The caller must initialize every newly exposed byte. */
+    @private
+    @inline
+    fn storage(self: mut ref string) -> mut slice<u8> {
+        if self.cap == 0 { return self.small[..] }
+        return self.big!
+    }
+
+    /** @brief Remove up to n bytes from the front. */
+    fn removeFront(self: mut ref string, n: i64) {
+        self.erase(0, n)
+    }
+
+    /** @brief Erase the clamped interval [lo, hi). Empty ranges keep views valid. */
+    fn erase(self: mut ref string, lo: i64, hi: i64) -> i64 {
+        var a = lo
+        var b = hi
+        if a < 0 { a = 0 }
+        if b > self.n { b = self.n }
+        if a >= b { return 0 }
+        self.endAccess()
+        var w = self.storage()
+        let keep = self.n - b
+        if keep > 0 { copyInto<u8>(w[a..], w[b..self.n], keep) }
+        self.n = a + keep
+        return b - a
+    }
+
+    /* Bytes can be a subview of either side of the edit. Keep them stable
+     * before retiring old views and moving the suffix. Short edits fit in
+     * the inline buffer. Both index arguments are already in bounds. */
+    @private
+    fn splice(self: mut ref string, lo: i64, hi: i64, bytes: slice<u8>) {
+        let keep = self.n - hi
+        if bytes.len > io::I64_MAX - keep - lo { trap("string: length overflow") }
+        let end = lo + bytes.len
+        let need = end + keep
+        let saved = from(bytes)
+        self.endAccess()
+        if need > self.cap && (self.cap != 0 || need > 16) { self.expand(need, "") }
+        var w = self.storage()
+        if keep > 0 && end != hi { copyInto<u8>(w[end..], w[hi..self.n], keep) }
+        copyInto<u8>(w[lo..], saved.view(), saved.len())
+        self.n = need
+    }
+
+    /** @brief Insert at a clamped byte offset. Insertion at the end is append. */
+    fn insert(self: mut ref string, at: i64, s: slice<u8>) {
+        if s.len == 0 { return }
+        var p = at
+        if p < 0 { p = 0 }
+        if p >= self.n { self.append(s)  return }
+        self.splice(p, p, s)
+    }
+
+    /** @brief Replace non-overlapping occurrences, using the original values
+     * of both operands. Empty needles and unsuccessful searches do nothing. */
+    fn replace(self: mut ref string, needle: slice<u8>, with: slice<u8>) -> i64 {
+        let nl = needle.len
+        if nl == 0 { return 0 }
+        var at = self.find(needle) ?? -1
+        if at < 0 { return 0 }
+        var count: i64 = 0
+        if nl == with.len {
+            /* Overwriting bytes preserves the storage identity. Both inputs
+             * may overlap the first match or an earlier replacement. */
+            let pattern = from(needle)
+            let saved = from(with)
+            var w = self.storage()
+            while at >= 0 {
+                copyInto<u8>(w[at..], saved.view(), nl)
+                count += 1
+                at = self.findFrom(at + nl, pattern.view()) ?? -1
+            }
+            return count
+        }
+        /* No mutation until the last read of either operand. Rebuild in a
+         * single forward pass so repeated edits never shift the same tail. */
+        if self.pins > 0 { self.frozen() }
+        var out = forLength(self.n)
+        var start: i64 = 0
+        while at >= 0 {
+            out.append(self.subView(start, at))
+            out.append(with)
+            count += 1
+            start = at + nl
+            at = self.findFrom(start, needle) ?? -1
+        }
+        out.append(self.subView(start, self.n))
+        self.clear()
+        self.append(out.view())
+        return count
+    }
+
+    /** @brief Replace the first match, retiring views only on success. */
+    fn replaceFirst(self: mut ref string, needle: slice<u8>, with: slice<u8>) -> bool {
+        if needle.len == 0 { return false }
+        let at = self.find(needle) ?? -1
+        if at < 0 { return false }
+        self.splice(at, at + needle.len, with)
+        return true
+    }
+
+    /* Search for a byte pattern at or after start. */
+    fn findFrom(self: ref string, start: i64, needle: slice<u8>) -> ?i64 {
+        var f: i64 = start
+        if f < 0 { f = 0 }
+        if f > self.n { return none }
+        let n: i64 = needle.len
+        if n == 0 { return some(f) }
+        let hay = self.subView(f, self.n)
+        if n > hay.len { return none }
+        let r = std::mem::extc_memFind(hay.data, hay.len, needle.data, n)
+        if r < 0 { return none }
+        return some(f + r)
+    }
+
+    /* 最后一次出现的位置。朴素地从右往左滑（字节串没有反向跳表）。 */
+    fn rfind(self: ref string, needle: slice<u8>) -> ?i64 {
+        let nl: i64 = needle.len
+        if nl == 0 { return some(self.n) }
+        if nl > self.n { return none }
+        var i: i64 = self.n - nl
+        while i >= 0 {
+            if std::mem::extc_memEq(self.subView(i, i + nl).data, needle.data, nl) == 1 {
+                return some(i)
+            }
+            i = i - 1
+        }
+        return none
+    }
+
+    /* `needle` 不重叠出现的次数。 */
+    fn count(self: ref string, needle: slice<u8>) -> i64 {
+        let nl: i64 = needle.len
+        if nl == 0 { return 0 }
+        var found: i64 = 0
+        var start: i64 = 0
+        while true {
+            match self.findFrom(start, needle) {
+                some(at) => {
+                    found = found + 1
+                    start = at + nl
+                }
+                none => { break }
+            }
+        }
+        return found
+    }
+
+    /* ASCII 大小写（原地）：只动 `a`–`z` / `A`–`Z`。`string` 是字节串，Unicode 折叠需要表，
+     * 那是别的模块的事。 */
+    fn toUpper(self: mut ref string) {
+        var i: i64 = 0
+        while i < self.n {
+            let b = self.sByte(i)
+            if b >= u8(97) && b <= u8(122) { self.sSet(i, u8(i64(b) - 32)) }
+            i = i + 1
+        }
+    }
+
+    fn toLower(self: mut ref string) {
+        var i: i64 = 0
+        while i < self.n {
+            let b = self.sByte(i)
+            if b >= u8(65) && b <= u8(90) { self.sSet(i, u8(i64(b) + 32)) }
+            i = i + 1
+        }
+    }
+
+    /* 写下标一个字节（`at` 的写版）；越界返回 `false`，和"读越界是条件"对称。 */
+    fn setAt(self: mut ref string, i: i64, b: u8) -> bool {
+        if i < 0 || i >= self.n { return false }
+        self.sSet(i, b)
+        return true
+    }
+
+    /* 内部：读/写一个字节，调用方已确认 `i` 在 `[0, n)`。 */
+    @private fn sByte(self: ref string, i: i64) -> u8 {
+        if self.cap == 0 { return self.small[i] }
+        return self.big![i]
+    }
+
+    @private fn sSet(self: mut ref string, i: i64, b: u8) {
+        if self.cap == 0 { self.small[i] = b  return }
+        self.big![i] = b
+    }
+
+    fn appendByte(self: mut ref string, b: u8) { self.push(b) }
+
+    /* 十进制整数的追加：`s.appendI64(n)`。与 `s.append(str::fromI64(n).snapshot())` 的区别是
+     * 中间那个临时 `string` 不出现 —— 拼日志/报表时不必为"数字"多写一层转换，
+     * 也不会踩到"切临时值的视图"的借用规则。负数带 `-`，`i64` 最小值按无符号处理不会溢出。 */
+    fn appendI64(self: mut ref string, v: i64) {
+        var buf: [20]u8
+        let start = pSignedStart(v, ref buf)
+        self.append(buf[start..])
+    }
+
+    fn appendU64(self: mut ref string, v: u64) {
+        var buf: [20]u8
+        let start = pDigits(v, ref buf)
+        self.append(buf[start..])
+    }
+
+    /* 换一片刚好装下的（下限 16）；连续性与字节不变。
+     *
+     * 内联态（`cap == 0`）没有可缩的：它本来就只占 16 字节，而且"下限 16"这条承诺
+     * 与内联缓冲等大 —— 有存储的缩到 16 之后仍然有存储，不往回退（退回内联会让 `capacity()`
+     * 从 16 掉到 0，那是另一个语义）。 */
+    fn shrinkToFit(self: mut ref string) {
+        if self.cap == 0 { return }
+        var want: i64 = self.n
+        if want < 16 { want = 16 }
+        if want >= self.cap { return }
+        var have: i64 = 0
+        match self.big {
+            some(bk) => {
+                var m: mut slice<u8> = bk
+                have = m.len
+            }
+            none => { }
+        }
+        /* 只有片比需要的容量大一倍以上才真搬家还内存：跨一个尺寸类边界就搬一次的话，
+         * `shrink()` 每调用一次都要付一次拷贝，而换回来的常常是零字节。 */
+        if have - want <= want {
+            self.cap = want
+            return
+        }
+        if self.pins > 0 { self.frozen() }
+        let keep: i64 = self.n
+        var oldSlice: mut slice<u8> = self.big!
+        let old: i64 = oldSlice.len
+        self.big = none
+        self.cap = 0
+        self.alloc(want)
+        if keep > 0 {
+            var dst: mut slice<u8> = self.big!
+            copyInto<u8>(dst[0..keep], oldSlice[0..keep], keep)
+        }
+        let _r: i32 = bufrt::extc_buf_release(oldSlice.data, u64(old))
+    }
+
+    fn clear(self: mut ref string) {
+        if self.n == 0 { return }
+        self.endAccess()
+        self.n = 0
+    }
+
+    /* Automatic cleanup. Use release() to explicitly reset a live string. */
+    @private
+    @drop
+    fn finish(self: mut ref string) { self.freeStorage() }
+
+    fn release(self: mut ref string) {
+        if self.pins > 0 { self.frozen() }
+        if self.cap == 0 { self.retireInline() }
+        self.freeStorage()
+    }
+
+}
+
+/* 模块级构造器。
+ *
+ * 为什么需要它们：模块名与类型名同名（`stl/string.extc` 里的 `string`）时，
+ * `string::new(c)` 会被读成"模块 string 的函数 new"，`string(c)` 也解析不到类型
+ * （两条路都要消歧）。泛型容器没这个问题 —— `vector<i32>::new()` 的 `<>` 就消歧了。
+ * 这里用"模块级函数"这条路：`withCap(n)` 明确是模块导出的函数。
+ *
+ * 所以：**要容量用 `withCap(n)`；要空串用 `new()` / `empty()`；零值 `var s: string` 也对**。
+ * `new()` / `empty()` 与零值完全等价（内联、零分配、`capacity() == 0`）——
+ * 它们存在只是为了让手册里那句 `new()` 真的能用（此前只有类型上的 `new(c)`，
+ * 从模块外写 `new()` 根本不存在）。 */
+fn withCap(c: i64) -> string { return string::withCapacity(c) }
+fn new() -> string { var s: string  return s }
+fn empty() -> string { var s: string  return s }
+
+/**
+ * @brief 把十进制文本解析成 `f64`：`[+-]digits[.digits][(e|E)[+-]digits]`。
+ *
+ * 与 `toI64` 同一条路：先在这里判定形状，不合形状一律 `none`（调用者用 `??` 兜底）。
+ * 不做 `inf`/`nan`/十六进制浮点，也不接受单独的小数点开头（`.5`）—— 要那样写就补个 `0`。
+ * 尾数逐位累进 `f64`，指数逐次乘/除 10（不调 `pow`）：常见输入上与 printf 解析一致，
+ * 极端位数会有末位差别，文档里写明。
+ *
+ * @param b  待解析的字节视图。
+ * @return   `some(v)`；形状不对或溢出时 `none`。
+ */
+fn toF64(b: slice<u8>) -> ?f64 {
+  if b.len == 0 { return none }
+  var i: i64 = 0
+  var neg: bool = false
+  if b[0] == u8(45) || b[0] == u8(43) {
+    neg = b[0] == u8(45)
+    i = 1
+    if i == b.len { return none }
+  }
+  var mant: f64 = 0.0
+  var scale: f64 = 1.0
+  var digits: i64 = 0
+  var seenDot: bool = false
+  while i < b.len {
+    let c: u8 = b[i]
+    if c == u8(46) {
+      if seenDot { return none }
+      seenDot = true
+      i = i + 1
+      continue
+    }
+    if c < u8(48) || c > u8(57) { break }
+    digits = digits + 1
+    if seenDot { scale = scale * 10.0 }
+    mant = mant * 10.0 + f64(c - u8(48))
+    i = i + 1
+  }
+  if digits == 0 { return none }
+  if scale != 1.0 { mant = mant / scale }
+  var exp: i64 = 0
+  if i < b.len && (b[i] == u8(101) || b[i] == u8(69)) {
+    i = i + 1
+    var eneg: bool = false
+    if i < b.len && (b[i] == u8(45) || b[i] == u8(43)) {
+      eneg = b[i] == u8(45)
+      i = i + 1
+    }
+    var ed: i64 = 0
+    var edigits: i64 = 0
+    while i < b.len {
+      let c: u8 = b[i]
+      if c < u8(48) || c > u8(57) { return none }
+      ed = ed * 10 + (i64(c) - u8(48))
+      if ed > 400 { return none }
+      edigits = edigits + 1
+      i = i + 1
+    }
+    if edigits == 0 { return none }
+    exp = ed
+    if eneg { exp = 0 - ed }
+  }
+  if i != b.len { return none }
+  var v: f64 = mant
+  if exp != 0 {
+    var e: i64 = exp
+    if e < 0 { e = 0 - e }
+    var k: i64 = 0
+    var p: f64 = 1.0
+    while k < e {
+      p = p * 10.0
+      k = k + 1
+    }
+    if exp < 0 { v = v / p } else { v = v * p }
+  }
+  if neg { v = 0.0 - v }
+  return some(v)
+}
+
+/* Only explicit capacity requests force external storage for short data. */
+@private
+@inline
+fn forLength(n: i64) -> string {
+    var out: string
+    if n > 16 { out.alloc(n) }
+    return out
+}
+
+/** @brief Copy exactly the bytes in b, including embedded NULs. Up to 16
+ * bytes stay inline. Use withCap for an explicit capacity reservation. */
+@inline
+fn from(b: slice<u8>) -> string {
+    var out: string
+    out.initBytes(b)
+    return out
+}
+
+/* The last digit is always at index 19. Write directly into the suffix
+ * shared by string append and immediate interpolation, including zero. */
+@private
+@inline
+fn pDigits(v: u64, buf: mut ref [20]u8) -> i64 {
+    var x = v
+    var pos: i64 = 20
+    while true {
+        pos -= 1
+        buf[pos] = u8(48 + x % 10)
+        x /= 10
+        if x == 0 { break }
+    }
+    return pos
+}
+
+@private
+@inline
+fn pSignedStart(v: i64, buf: mut ref [20]u8) -> i64 {
+    if v >= 0 { return pDigits(u64(v), buf) }
+    let first = pDigits(u64(0) - u64(v), buf) - 1
+    buf[first] = 45
+    return first
+}
+
+@private
+fn pWriteI64(v: i64) {
+    var buf: [20]u8
+    let start = pSignedStart(v, ref buf)
+    io::print(buf[start..])
+}
+
+@private
+fn pWriteU64(v: u64) {
+    var buf: [20]u8
+    let start = pDigits(v, ref buf)
+    io::print(buf[start..])
+}
+
+@private
+fn pFieldI64(v: i64, width: i64, fill: u8, align: i64) {
+    var buf: [20]u8
+    let start = pSignedStart(v, ref buf)
+    if v < 0 && fill == 48 && align == io::RIGHT && width > 20 - start {
+        io::print("-")
+        io::padText(buf[start + 1..], width - 1, fill, align)
+    } else {
+        io::padText(buf[start..], width, fill, align)
+    }
+}
+
+@private
+fn pFieldU64(v: u64, width: i64, fill: u8, align: i64) {
+    var buf: [20]u8
+    let start = pDigits(v, ref buf)
+    io::padText(buf[start..], width, fill, align)
+}
+
+/* Consume the same fixed-point conversion as a value f-string. A trap
+ * must precede all output from the enclosing print call. */
+@private
+@inline
+fn pFieldFloat(v: f64, prec: i64, out: mut ref [117]u8) -> i64 {
+    return io::fmtF(v, prec, out[..])
+}
+
+/** @brief Format a signed integer using the same digits as appendI64. */
+fn fromI64(n: i64) -> string {
+    var out: string
+    out.appendI64(n)
+    return out
+}
+
+/** @brief Format an unsigned integer, including values above I64_MAX. */
+fn fromU64(n: u64) -> string {
+    var out: string
+    out.appendU64(n)
+    return out
+}
+
+/* 按分隔符切分：每一段都是 `s` 的**零拷贝视图**，存放它们的数组由调用者的 arena 拥有。
+ * 空分隔符没有可切的边界 ⇒ 返回空数组（不把每个字节切出来）。
+ * 末尾那一段总是入列（可以为空视图）⇒ 段数 = 出现次数 + 1，`"a,b,"` 切出 3 段。
+ *
+ * 比较走 `string::bytesEq`：字节比较是它的专长（长度对上后循环跳过边界检查）；
+ * `slice<T>::==` 现在按实例发射，写 `==` 也不会牵连别的 `T`，这里留在 bytesEq 只是为了少一层调用。 */
+fn split(s: slice<u8>, sep: slice<u8>) -> vector<slice<u8>> {
+    var out: vector<slice<u8>> = vector<slice<u8>>::withCap(4)
+    if sep.len == 0 { return out }
+    var start: i64 = 0
+    var i: i64 = 0
+    while i + sep.len <= s.len {
+        if string::bytesEq(s[i..i + sep.len], sep) {
+            out.push(s[start..i])
+            i = i + sep.len
+            start = i
+        } else {
+            i = i + 1
+        }
+    }
+    out.push(s[start..s.len])
+    return out
+}
+
+/** @brief Parse an entire signed decimal byte sequence, optionally prefixed
+ * by + or -. Reject empty input, a lone sign, trailing bytes and overflow.
+ * Accumulating negative values keeps the minimum i64 representable. */
+fn toI64(b: slice<u8>) -> ?i64 {
+    if b.len == 0 { return none }
+    let neg = b[0] == u8(45)
+    var i: i64 = 0
+    if neg || b[0] == u8(43) { i = 1 }
+    if i == b.len { return none }
+    var acc: i64 = 0
+    while i < b.len {
+        let d = i64(b[i]) - 48
+        if d < 0 || d > 9 { return none }
+        if acc < -922337203685477580 ||
+            (acc == -922337203685477580 && (d > 8 || (!neg && d == 8))) { return none }
+        acc = acc * 10 - d
+        i += 1
+    }
+    if neg { return some(acc) }
+    return some(0 - acc)
+}
+
+/* ---------------------------------------------------------------- 裁剪与拼接
+ *
+ * 这两件事每天都要写：`trim` 把协议行两端的空白去掉，`join` 把 `split` 的段拼回去。它们放
+ * 在这里而不是让调用者手写，是因为手写版本每次都有人写错边界（`s.len - 1`、空串、全空白）。
+ *
+ * `trim` 系列返回的是**原缓冲的视图**（零拷贝）：裁剪只挪起点和长度，不复制字节。
+ */
+
+/* ASCII 空白：空格、`\t`、`\n`、`\r`、`\v`、`\f`。非 ASCII 一律不算空白 —— 不猜编码。
+ * 判定写在两个函数体里而不是抽成公开助手：这是库的**公开面**，一个只服务两行代码的谓词没有
+ * 独立存在的价值（公开面每多一个名字都要在手册里写清语义）。 */
+/* 去掉开头的空白。 */
+fn trimStart(s: slice<u8>) -> slice<u8> {
+    var lo: i64 = 0
+    while lo < s.len && (s[lo] == u8(32) || s[lo] == u8(9) || s[lo] == u8(10) || s[lo] == u8(13) || s[lo] == u8(11) || s[lo] == u8(12)) { lo = lo + 1 }
+    return s[lo..s.len]
+}
+
+/* 去掉结尾的空白。 */
+fn trimEnd(s: slice<u8>) -> slice<u8> {
+    var hi: i64 = s.len
+    while hi > 0 && (s[hi - 1] == u8(32) || s[hi - 1] == u8(9) || s[hi - 1] == u8(10) || s[hi - 1] == u8(13) || s[hi - 1] == u8(11) || s[hi - 1] == u8(12)) { hi = hi - 1 }
+    return s[0..hi]
+}
+
+/* 去掉两端的空白，返回视图。 */
+fn trim(s: slice<u8>) -> slice<u8> {
+    let lo = trimStart(s)
+    return trimEnd(lo)
+}
+
+/* 把 `parts` 用 `sep` 连起来。空数组给空串；`sep` 可以是空视图（纯拼接）。
+ *
+ * 先算总长一次分配：`append` 自己会增长，但一次给够省掉中间几次搬家（`forLength(total)` 之后
+ * 的 append 不再扩容）。 */
+fn join(parts: slice<slice<u8>>, sep: slice<u8>) -> string {
+    var total: i64 = 0
+    var i: i64 = 0
+    while i < parts.len {
+        if parts[i].len > io::I64_MAX - total { trap("string: length overflow") }
+        total += parts[i].len
+        if i + 1 < parts.len {
+            if sep.len > io::I64_MAX - total { trap("string: length overflow") }
+            total += sep.len
+        }
+        i = i + 1
+    }
+    var out = forLength(total)
+    i = 0
+    while i < parts.len {
+        if i > 0 { out.append(sep) }
+        out.append(parts[i])
+        i = i + 1
+    }
+    return out
+}
+
+/* `io::cout << s`：把 `string` 直接交给输出流，打印它的字节。挂在 `string` 自己这里，所以
+ * `use std::text::string` 就够了，不用再 import `std::text::stringio`；`std::io` 不 import `stl`，
+ * 依赖方向是 `std::text::string → std::io`，不成环。
+ */
+impl io::ostream {
+    fn <<(self: ref ostream, v: ref string) -> ostream { return self << v.view() }
+}
+
+/* stl/stringio.extc -- streaming I/O for `string`, attached with an `impl` block.
+ *
+ * Why a separate module: `string` is a container and knows nothing about file descriptors or
+ * buffered readers. Streaming belongs to the I/O layer, and an `impl` block is exactly the tool
+ * for adding behaviour to a type from outside its own body -- here, from outside its own file.
+ *
+ * What "streaming" means on both sides:
+ *   in  -- readLineFrom and readAllFrom append spans directly from the reader.
+ *   out -- `writeTo` / `writeLineTo` hand the string's bytes to a writer, which buffers and
+ *          flushes on its own schedule.
+ *
+ * The methods grow the string as needed, so the caller never sizes it up front. */
+use std::io
+use std::fs
+
+impl string {
+    /* Avoid a memmove call for very short lines and tokens. Larger runs
+     * use one copy. See the line-size sweep in bench/stdlib. */
+    @private
+    @inline
+    fn appendInput(self: mut ref string, chunk: slice<u8>, start: i64, stop: i64) {
+        if stop - start <= 8 {
+            var i = start
+            while i < stop { self.push(chunk[i])  i += 1 }
+        } else { self.append(chunk[start..stop]) }
+    }
+
+    /** @brief Append one line without LF or CRLF and return the number of
+     * bytes appended. Unlike reader.nextLine, preserve a lone CR at EOF.
+     * A CR split from a possible LF by a block boundary waits for the
+     * next block, so an existing prefix is never mistaken for input. */
+    fn readLineFrom(self: mut ref string, r: mut ref io::reader) -> result<i64, io::ioError> {
+        let start = self.n
+        var heldCR = false
+        while true {
+            if r.pos >= r.len {
+                let got = r.fill()?
+                if got == 0 {
+                    if heldCR { self.push(u8(13)) }
+                    break
+                }
+            }
+            var end = r.len
+            if let some(k) = sysmem::find(r.chunk[r.pos..r.len], "\n") { end = r.pos + k }
+            if end > r.pos {
+                if heldCR { self.push(u8(13)) }
+                heldCR = r.chunk[end - 1] == u8(13)
+                var stop = end
+                if heldCR { stop -= 1 }
+                self.appendInput(r.chunk, r.pos, stop)
+            }
+            r.pos = end
+            if end < r.len { r.pos += 1  break }
+        }
+        return success(self.n - start)
+    }
+
+    /* Read everything that is left, one buffered chunk per append. */
+    fn readAllFrom(self: mut ref string, r: mut ref io::reader) -> result<i64, io::ioError> {
+        var n: i64 = 0
+        while true {
+            let have = r.avail()
+            if have > 0 {
+                self.append(r.chunk[r.pos..r.pos + have])
+                r.pos = r.len
+                n = n + have
+                continue
+            }
+            let got = r.fill()?
+            if got == 0 { break }
+        }
+        return success(n)
+    }
+
+    /* Write the whole string out. */
+    fn writeTo(self: ref string, w: mut ref io::writer) -> result<i64, io::ioError> {
+        /* Straight at the storage, no intermediate copy: `w.write` copies the bytes into the
+         * writer's own buffer anyway, so a `snapshot()` here would copy them twice. The view is
+         * consumed by the call and dies with it. */
+        let n = w.write(self.subView(0, self.len()))?
+        return success(n)
+    }
+
+    /* Write the whole string, then a newline.
+     *
+     * The newline is a **string literal**, not a view of a local array: a literal's storage is
+     * static (depth 0), while `nl[..]` hands an unanalyzable callee a reference into the
+     * callee's own frame -- the escape checker refuses that, and rightly so. */
+    fn writeLineTo(self: ref string, w: mut ref io::writer) -> result<i64, io::ioError> {
+        let n = w.write(self.subView(0, self.len()))?   /* see `writeTo`: no intermediate copy */
+        let m = w.write("\n")?
+        return success(n + m)
+    }
+
+    /* 定点浮点数的追加：`s.appendF64(x, 2)`。与 `string::appendI64` 同一个目的 —— 拼一行
+     * 日志少一次临时 `string`。`prec` 上限 20，与 `fromF64` 同一条口径。 */
+    fn appendF64(self: mut ref string, x: f64, prec: i64) {
+        var buf: [117]u8
+        let n = io::fmtF(x, prec, buf[..])
+        self.append(buf[0..n])
+    }
+
+    /* 浮点数的运算符重载：`s + 1.5` 得到新字符串（默认 6 位小数，与 `appendF64` 的常用
+     * 精度一致；要别的精度写 `s.appendF64(x, prec)`）。放在这里而不是 `stl/string.extc`，
+     * 是因为十进制格式化（`io::fmtF`）属于 I/O 层。 */
+    fn +(self: ref string, other: f64) -> string {
+        var out: string
+        out.append(self.subView(0, self.len()))
+        out.appendF64(other, 6)
+        return out
+    }
+
+    fn +(self: ref string, other: f32) -> string { return (*self) + f64(other) }
+}
+
+/* `>>` into a `string`: the operator overloads the I/O layer already has (`mut ref i64`,
+ * `mut slice<u8>`, `mut ref u8`) live in `std::io` / `std::fs`, and a `string` overload has to
+ * live where **both** sides are importable -- `std` cannot import `stl` (that would be an import
+ * cycle), so this is the module for it. An `impl` block attaches it to a type from another
+ * module, which is exactly what `impl` was added for.
+ *
+ * Semantics match `>> slice<u8>`: one line, newline stripped, destination **replaced**.
+ */
+impl io::istream {
+    fn >>(self: ref istream, v: mut ref string) -> istream {
+        let fd = self.fd
+        var r: io::reader = io::inSync()
+        match r.eof() {
+            success(atEnd) => {
+                if atEnd { io::inFailed = true }
+                else {
+                    v.clear()
+                    match v.readLineFrom(ref r) {
+                        success(n) => { }
+                        failure(e) => { io::inFailed = true }
+                    }
+                }
+            }
+            failure(e) => { io::inFailed = true }
+        }
+        r.save()
+        return { fd: fd }
+    }
+}
+
+/* The same for a file stream, so "read a save file" and "read player input" stay one shape.
+ *
+ * This shell looks like the one above because it has to: what differs is only where the reader
+ * comes from (`inSync`/`inSave` for the console, `self.r` for a file) and which "we hit the end"
+ * flag to raise (`io::inFailed` vs `self.failed`). Both of those are module-private state, and
+ * without traits there is nothing to abstract them with -- the part that is worth sharing (the
+ * line rule: strip '\n', handle CRLF, grow the string) has exactly one home:
+ * `string::readLineFrom`. `std::fs` already writes its three built-in `>>` overloads out twice
+ * for the same reason (`ifstream` and `inStream`), so this follows the established shape rather
+ * than inventing a second one.
+ */
+impl fs::ifstream {
+    fn >>(self: mut ref ifstream, v: mut ref string) -> mut ref ifstream {
+        match self.r.eof() {
+            success(atEnd) => {
+                if atEnd { self.failed = true }
+                else {
+                    v.clear()
+                    match v.readLineFrom(ref self.r) {
+                        success(n) => { }
+                        failure(e) => { self.failed = true }
+                    }
+                }
+            }
+            failure(e) => { self.failed = true }
+        }
+        return self
+    }
+}
+
+/* `io::cout << s` 的形状 = `impl ostream { fn <<(self: ref ostream, v: string) -> ostream }`：
+ * 现在挂在 `std::text::string` 里（`use std::text::string` 就够），`impl` 方法需要的 home 实参由运算符/
+ * 方法的 home 记账补齐。回归：`tests/stl/string_print.extc`（只 import `std::text::string`，
+ * `io::cout << s` 逐字节正确）。
+ */
+
+/* 浮点数转 `string`：`fromF64(x, prec)`（定点 `prec` 位小数，四舍五入）。
+ *
+ * 为什么放这里：格式化浮点的实现（`io::fmtF`）属于 I/O 层，而 `string` 是容器 —— 容器不
+ * 该认识"小数点后几位"这种显示决策。这一层同时认识两边，所以转换放这一层。
+ *
+ * 与 `io::cout << x` 的区别：那条路走 `%g`（最短可回读形式），这里走固定小数位（报表/日志的
+ * 形状）。`prec` 上限 99，与 f-string 一致。
+ */
+fn fromF64(x: f64, prec: i64) -> string {
+    var buf: [117]u8
+    let n = io::fmtF(x, prec, buf[..])
+    var out: string
+    out.initBytes(buf[..n])
+    return out
+}
+
+/* ---------------------------------------------------------------- 值 f-string 的填充原语
+ *
+ * `let s: string = f"{x:>8}"` 里带说明符的槽要一个**返回 string** 的填充函数：流上的
+ * `padInt`/`padF`/`padText` 是写到 fd 的，值位置不能借用。语义与流上的那三个逐条对齐
+ * （宽度按字节、`^` 左右各一半且左少右多、`0` 填充时符号在前）。
+ */
+
+/* Format directly from the numeric scratch buffer into the final value.
+ * Only a signed integer with right-aligned zero fill moves its sign in
+ * front of the padding, matching the corresponding stream operation. */
+@private
+fn fillField(out: mut ref string, v: slice<u8>, width: i64, fill: u8, align: i64, signed: bool) {
+    if width <= v.len { out.append(v)  return }
+    let n = width - v.len
+    var left = n
+    if align == io::CENTER { left = n / 2 }
+    else if align == io::LEFT { left = 0 }
+    var start: i64 = 0
+    if signed && fill == u8(48) && align == io::RIGHT {
+        out.push(u8(45))
+        start = 1
+    }
+    var i: i64 = 0
+    while i < left { out.push(fill)  i += 1 }
+    out.append(v[start..])
+    while i < n { out.push(fill)  i += 1 }
+}
+
+@private
+fn forField(bytes: i64, width: i64) -> string {
+    if width > bytes { return forLength(width) }
+    return forLength(bytes)
+}
+
+/** @brief Pad a byte view to the requested width without truncation. */
+fn padText(v: slice<u8>, width: i64, fill: u8, align: i64) -> string {
+    var out = forField(v.len, width)
+    fillField(ref out, v, width, fill, align, false)
+    return out
+}
+
+fn padI64(v: i64, width: i64, fill: u8, align: i64) -> string {
+    var buf: [20]u8
+    let start = pSignedStart(v, ref buf)
+    var out = forField(20 - start, width)
+    fillField(ref out, buf[start..], width, fill, align, v < 0)
+    return out
+}
+
+fn padU64(v: u64, width: i64, fill: u8, align: i64) -> string {
+    var buf: [20]u8
+    let start = pDigits(v, ref buf)
+    var out = forField(20 - start, width)
+    fillField(ref out, buf[start..], width, fill, align, false)
+    return out
+}
+
+fn padF64(x: f64, width: i64, prec: i64, fill: u8, align: i64) -> string {
+    var buf: [117]u8
+    let n = io::fmtF(x, prec, buf[..])
+    var out = forField(n, width)
+    fillField(ref out, buf[..n], width, fill, align, false)
+    return out
+}
+
+/* ---------------------------------------------------------------- 从 stdin 读整块文本
+ *
+ * 用 `impl` 块里的 `readLineFrom` / `readAllFrom` 能做到，但每个调用点都要
+ * `io::inSync()` + `r.save()` 两行样板：控制台读取的状态住在 `std::io` 的模块级缓冲里
+ * （`inPos` 等），不 save 回去，下一次 `inSync()` 就会重读同一段。这两个函数把"同步取还"
+ * 收进来，调用点只剩一句。
+ *
+ * 返回 `none` 只表示 **EOF 且什么都没读到**（空行是 `some("")`，与 EOF 区分开）；读取错误也
+ * 用 `none` 表示（控制台读失败基本只意味着 fd 坏了，不值得为它加一条分支）。
+ */
+
+/** @brief Read a line from stdin. An empty line returns some(empty)
+ * and EOF returns none. Follow readLineFrom for CRLF and a lone CR. */
+fn readLine() -> ?string {
+    var r: io::reader = io::inSync()
+    var s: string
+    match r.eof() {
+        failure(_) => { r.save()  return none }
+        success(end) => { if end { r.save()  return none } }
+    }
+    let result = s.readLineFrom(ref r)
+    r.save()
+    if let failure(_) = result { return none }
+    return some(s)
+}
+
+/* 读剩下的全部输入。 */
+fn readAll() -> ?string {
+    var r: io::reader = io::inSync()
+    var s: string
+    let result = s.readAllFrom(ref r)
+    r.save()
+    if let failure(_) = result { return none }
+    return some(s)
+}
+
+/* ---------------------------------------------------------------- 读一个「词」 */
+
+/** @brief Read one whitespace-separated token, leaving its delimiter for
+ * the next read. Leading ASCII whitespace is skipped. EOF returns none. */
+fn readToken() -> ?string {
+    var r: io::reader = io::inSync()
+    if let failure(_) = r.skipSpace() { r.save()  return none }
+    if !r.buffered() { r.save()  return none }
+    var s: string
+    while true {
+        let start = r.pos
+        while r.pos < r.len {
+            let b = i64(r.chunk[r.pos])
+            if b == 32 || (b >= 9 && b <= 13) { break }
+            r.pos += 1
+        }
+        s.appendInput(r.chunk, start, r.pos)
+        if r.pos < r.len { break }
+        match r.fill() {
+            failure(_) => { r.save()  return none }
+            success(n) => { if n == 0 { break } }
+        }
+    }
+    r.save()
+    return some(s)
+}
+
+/* ---------------------------------------------------------------- 控制台对象上的同名方法
+ *
+ * 与自由函数 readLine() / readAll() / readToken() 是同一份实现，只是换了「对对象说话」的形状：
+ *   var line = stdin.readLine()!
+ * 参数是零字段的流对象（std::io 的 stdin），不需要也不改变任何状态。
+ */
+impl io::stdinStream {
+    fn readLine(self: ref io::stdinStream) -> ?string { return readLine() }
+    fn readAll(self: ref io::stdinStream) -> ?string { return readAll() }
+    fn readToken(self: ref io::stdinStream) -> ?string { return readToken() }
+}
+
+/* std/b64.extc —— Base64（RFC 4648 §4 标准表 / §5 URL 安全表）。
+ *
+ * 手写而不是 vendor：它没有 ABI 面、没有"库"可言，而且我们要的是**零分配**的
+ * "调用方给缓冲"形状 —— 与 `std::json` 的 `strInto` 同一惯用法（跨界只传值 + 缓冲）。
+ *
+ * @code
+ * use std::io
+ * use std::text::string
+ *
+ * fn main() -> i32 {
+ *     var src: [8]u8
+ *     src[0] = u8(102)                 // f
+ *     src[1] = u8(111)                 // o
+ *     src[2] = u8(111)                 // o
+ *     var out: [16]u8
+ *     let n: i64 = string::encode(src[0..3], out[..])   // 返回写入长度；缓冲不够 -1
+ *     io::cout << "n=" << n << " " << out[0..n] << "\n"
+ *     return 0
+ * }
+ * @endcode
+ *
+ * 用在哪：WebSocket 握手的 `Sec-WebSocket-Accept = base64(SHA1(key + wsGuid))`、HTTP Basic、
+ * 以后 QQ 富媒体的分片上传。**不做流式**：这些负载都是几十字节，缓冲直接给够最省事。
+ *
+ * 分工：标准表给 `encode`/`decode`，URL 安全表（`-` `_`）给 `encodeUrl`/`decodeUrl` ——
+ * 不让调用方自己换字符（换了之后 `decode` 会把 `-` 当非法输入，错得静默）。
+ * 两种都**带 `=` 填充**（RFC 4648 §5 的 URL 安全表也是带填充的；"无填充"是 JWT 自己的约定，
+ * 要它就在调用方 `trimEnd('=')`）。
+ */
+
+const PAD: u8 = 61            /* '=' */
+
+/* 6 bit → 输出字符 */
+@private
+fn pEnc6(v: i64, url: bool) -> u8 {
+    if v < 26 { return u8(i32(65) + i32(v)) }
+    if v < 52 { return u8(i32(97) + i32(v) - i32(26)) }
+    if v < 62 { return u8(i32(48) + i32(v) - i32(52)) }
+    if v == 62 {
+        if url { return u8(45) }
+        return u8(43)
+    }
+    if url { return u8(95) }
+    return u8(47)
+}
+
+/* 输入字符 → 6 bit；非法给 -1（`=` 由调用方在分组层处理，不进这里） */
+@private
+fn pDec6(c: u8, url: bool) -> i64 {
+    if c >= u8(65) && c <= u8(90) { return i64(i32(c) - i32(65)) }
+    if c >= u8(97) && c <= u8(122) { return i64(i32(c) - i32(97) + i32(26)) }
+    if c >= u8(48) && c <= u8(57) { return i64(i32(c) - i32(48) + i32(52)) }
+    if url {
+        if c == u8(45) { return 62 }
+        if c == u8(95) { return 63 }
+        return -1
+    }
+    if c == u8(43) { return 62 }
+    if c == u8(47) { return 63 }
+    return -1
+}
+
+/* `n` 字节编码后要多长（含填充）。调用方用它算缓冲大小。 */
+fn encodedLen(n: i64) -> i64 {
+    if n <= 0 { return 0 }
+    return ((n + 2) / 3) * 4
+}
+
+/* `n` 个 base64 字符最多解出多少字节（上界，用来算缓冲大小）。 */
+fn decodedMax(n: i64) -> i64 {
+    if n <= 0 { return 0 }
+    return (n / 4) * 3
+}
+
+@private
+fn pEnc(src: slice<u8>, out: mut slice<u8>, url: bool) -> i64 {
+    let need: i64 = encodedLen(src.len)
+    if out.len < need { return -1 }
+    var i: i64 = 0
+    var o: i64 = 0
+    while i + 3 <= src.len {
+        let n: i64 = i64(src[i]) * 65536 + i64(src[i + 1]) * 256 + i64(src[i + 2])
+        out[o] = pEnc6(n / 262144, url)
+        out[o + 1] = pEnc6((n / 4096) % 64, url)
+        out[o + 2] = pEnc6((n / 64) % 64, url)
+        out[o + 3] = pEnc6(n % 64, url)
+        i = i + 3
+        o = o + 4
+    }
+    let rem: i64 = src.len - i
+    if rem == 1 {
+        let n: i64 = i64(src[i]) * 65536
+        out[o] = pEnc6(n / 262144, url)
+        out[o + 1] = pEnc6((n / 4096) % 64, url)
+        out[o + 2] = PAD
+        out[o + 3] = PAD
+    } else if rem == 2 {
+        let n: i64 = i64(src[i]) * 65536 + i64(src[i + 1]) * 256
+        out[o] = pEnc6(n / 262144, url)
+        out[o + 1] = pEnc6((n / 4096) % 64, url)
+        out[o + 2] = pEnc6((n / 64) % 64, url)
+        out[o + 3] = PAD
+    }
+    return need
+}
+
+@private
+fn pDec(src: slice<u8>, out: mut slice<u8>, url: bool) -> i64 {
+    let n: i64 = src.len
+    if n == 0 { return 0 }
+    if n % 4 != 0 { return -1 }        /* 长度必须是 4 的倍数 */
+    var pad: i64 = 0
+    if n >= 1 && src[n - 1] == PAD { pad = pad + 1 }
+    if n >= 2 && src[n - 2] == PAD { pad = pad + 1 }
+    if pad > 2 { return -1 }
+    let total: i64 = (n / 4) * 3 - pad
+    if out.len < total { return -1 }
+    var o: i64 = 0
+    var g: i64 = 0
+    while g < n {
+        let last: bool = g + 4 >= n
+        let c0: i64 = pDec6(src[g], url)
+        let c1: i64 = pDec6(src[g + 1], url)
+        if c0 < 0 || c1 < 0 { return -1 }
+        var c2: i64 = 0
+        var c3: i64 = 0
+        if src[g + 2] == PAD {
+            if !last || src[g + 3] != PAD { return -1 }   /* 填充只能出现在最后一组，且连用 */
+        } else if src[g + 3] == PAD {
+            if !last { return -1 }
+            c2 = pDec6(src[g + 2], url)
+            if c2 < 0 { return -1 }
+        } else {
+            c2 = pDec6(src[g + 2], url)
+            c3 = pDec6(src[g + 3], url)
+            if c2 < 0 || c3 < 0 { return -1 }
+        }
+        let v: i64 = c0 * 262144 + c1 * 4096 + c2 * 64 + c3
+        if o < total { out[o] = u8((v / 65536) % 256)  o = o + 1 }
+        if o < total { out[o] = u8((v / 256) % 256)  o = o + 1 }
+        if o < total { out[o] = u8(v % 256)  o = o + 1 }
+        g = g + 4
+    }
+    return total
+}
+
+fn encode(src: slice<u8>, out: mut slice<u8>) -> i64 { return pEnc(src, out, false) }
+fn decode(src: slice<u8>, out: mut slice<u8>) -> i64 { return pDec(src, out, false) }
+fn encodeUrl(src: slice<u8>, out: mut slice<u8>) -> i64 { return pEnc(src, out, true) }
+fn decodeUrl(src: slice<u8>, out: mut slice<u8>) -> i64 { return pDec(src, out, true) }
+
+/** @brief `string::borrow()` 的守卫：允许原地追加和修改，禁止搬迁、删除及释放。
+ *
+ * 它不拥有存储、也不决定寿命：只把"改变存储身份"从"读回收掉的字节"变成一条带位置的 `trap`。
+ */
+@noCopy
+struct stringGuard {
+    @private s: ref string
+    @private p: mut ref i64
+
+    @private
+    @drop
+    fn release(self: mut ref stringGuard) { *self.p = *self.p - 1 }
+
+    /** @brief 只读视图：与 `string::view()` 相同，但受守卫保护。 */
+    @display fn view(self: ref stringGuard) -> slice<u8> { return self.s.view() }
+
+    /** @brief 字节数。 */
+    fn len(self: ref stringGuard) -> i64 { return self.s.len() }
+}
+
+/* ================================================================ 视图上的文本方法
+ *
+ * 字符串字面量的静态类型是 `slice<u8>`（视图），不是 `string`。所以 `"  a b  ".trim()`、
+ * `"a,b".split(",")` 这类写法只有在 `slice<u8>` 上放方法才成立；自由函数留着当实现，
+ * 方法只做转发（同一份代码、同一份语义、零拷贝）。
+ *
+ * 只给 `slice<u8>`：`slice<f64>`、`slice<i64>` 上的 `trim` 没有意义，把方法收在字节视图上
+ * 正好也是"文本"这个概念的最小面。
+ *
+ * `len()` 是**只读**的：视图的 `data`/`len` 由编译器构造，用户代码不能写（`s.len = 1` 是
+ * 编译错误），要更短的视图就切一刀 `s[lo..hi]`。
+ */
+impl slice<u8> {
+    fn len(self: ref slice<u8>) -> i64 { return self.len }
+
+    fn isEmpty(self: ref slice<u8>) -> bool { return self.len == 0 }
+
+    fn trim(self: ref slice<u8>) -> slice<u8> { return trim(self[..]) }
+
+    fn trimStart(self: ref slice<u8>) -> slice<u8> { return trimStart(self[..]) }
+
+    fn trimEnd(self: ref slice<u8>) -> slice<u8> { return trimEnd(self[..]) }
+
+    fn split(self: ref slice<u8>, sep: slice<u8>) -> vector<slice<u8>> {
+        return split(self[..], sep)
+    }
+
+    fn toI64(self: ref slice<u8>) -> ?i64 { return toI64(self[..]) }
+
+    fn toF64(self: ref slice<u8>) -> ?f64 { return toF64(self[..]) }
+
+    fn find(self: ref slice<u8>, needle: slice<u8>) -> ?i64 {
+        let m = self.len
+        let n = needle.len
+        if n == 0 { return some(0) }
+        if n > m { return none }
+        let hay = self[..]
+        let r = std::mem::extc_memFind(hay.data, m, needle.data, n)
+        if r < 0 { return none }
+        return some(r)
+    }
+
+    fn contains(self: ref slice<u8>, needle: slice<u8>) -> bool {
+        return (self.find(needle) ?? -1) >= 0
+    }
+
+    fn startsWith(self: ref slice<u8>, p: slice<u8>) -> bool {
+        let s = self[..]
+        if p.len > s.len { return false }
+        var i: i64 = 0
+        while i < p.len {
+            if s[i] != p[i] { return false }
+            i = i + 1
+        }
+        return true
+    }
+
+    fn endsWith(self: ref slice<u8>, p: slice<u8>) -> bool {
+        let s = self[..]
+        if p.len > s.len { return false }
+        let off = s.len - p.len
+        var i: i64 = 0
+        while i < p.len {
+            if s[off + i] != p[i] { return false }
+            i = i + 1
+        }
+        return true
+    }
+}

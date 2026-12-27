@@ -1,0 +1,231 @@
+/* std/data/vector.extc —— 由 `buf<T>` 持有连续存储的动态数组
+ *
+ * `vector` 独占存储。MIR 下用 `var dst = take src` 转移整个数组，
+ * `src` 随即变为空数组，可继续追加。可复制的元素可用 `clone()` 建立独立副本。
+ *
+ * 在预留内增长时元素地址不变。超出预留上限时，由 `buf<T>` 分块搬迁旧元素。
+ * `shrinkToFit()` 归还尾部的完整页，`release()` 或自动清理归还整个预留。
+ *
+ * @code
+ * use std::io
+ * use std::data::vector
+ *
+ * fn main() -> i32 {
+ *     var v = vector<i32>::new()
+ *     v.push(i32(7))
+ *     v.push(i32(9))
+ *     let first: i32 = v.get(0) ?? i32(-1)
+ *     io::cout << "len=" << v.len() << " cap=" << v.capacity() << " v[0]=" << first << "\n"
+ *     return 0
+ * }
+ * @endcode
+ */
+use std::data::buf
+use std::data::seq
+
+@private
+@inline
+fn initialCapacity(n: i64) -> i64 {
+    if n < 4 { return 4 }
+    return n
+}
+
+@noCopy
+struct vector<T> {
+    @private b: buf<T>
+
+    /** @brief 交出原数组后留下的空值，可以直接继续追加。 */
+    @empty
+    fn vacant() -> vector<T> { return { b: buf<T>::vacant() } }
+
+    /** @brief 建立初始容量为 `max(c, 4)` 的空数组。 */
+    fn withCap(c: i64) -> vector<T> {
+        return { b: buf<T>::withCap(initialCapacity(c)) }
+    }
+
+    /** @brief 建一个空数组（容量下限 4）。 */
+    fn new() -> vector<T> { return vector<T>::withCap(4) }
+
+    /** @brief 元素个数。 */
+    @inline
+    fn len(self: ref vector<T>) -> i64 { return self.b.len() }
+
+    /** @brief 当前承诺的容量（预留内可以原地长到这个数，不搬家）。 */
+    @inline
+    fn capacity(self: ref vector<T>) -> i64 { return self.b.capacity() }
+
+    /** @brief 这片预留最多装几个元素。 */
+    @inline
+    fn maxCapacity(self: ref vector<T>) -> i64 { return self.b.maxCapacity() }
+
+    /** @brief 存储搬过几次家（增长代价的可观测计数）。 */
+    @inline
+    fn relocations(self: ref vector<T>) -> i64 { return self.b.relocations() }
+
+    /** @brief 没有元素。 */
+    @inline
+    fn isEmpty(self: ref vector<T>) -> bool { return self.b.len() == 0 }
+
+    /** @brief 下标读：越界给 `none`（条件用值，不 trap）。 */
+    fn get(self: ref vector<T>, i: i64) -> option<T> {
+        if i < 0 || i >= self.b.len() { return option<T>::none }
+        return option<T>::some(self.b.view()[i])
+    }
+
+    /** @brief 下标写：越界就什么都不做（调用者用 `get` 先问）。 */
+    fn set(self: mut ref vector<T>, i: i64, v: T) -> bool {
+        if i < 0 || i >= self.b.len() { return false }
+        self.b.viewMut()[i] = v
+        return true
+    }
+
+    /** @brief 下标读 `v[i]`：越界 trap（要 `none` 用 `get`）。 */
+    @inline
+    fn [](self: ref vector<T>, i: i64) -> T { return self.b.view()[i] }
+
+    /** @brief 下标写 `v[i] = x`：越界 trap（由视图写入检查报出），旧元素照常跑 `@drop`。 */
+    fn []=(self: mut ref vector<T>, i: i64, take v: T) -> bool {
+        self.b.viewMut()[i] = v
+        return true
+    }
+
+    /** @brief 借出 `[0, len)` 的只读视图，长度固定，搬迁或结束已有访问时失效。 */
+    fn view(self: ref vector<T>) -> slice<T> { return self.b.view() }
+
+    /** @brief 借出 `[0, len)` 的可写视图，失效条件同 `view()`。 */
+    fn viewMut(self: mut ref vector<T>) -> mut slice<T> { return self.b.viewMut() }
+
+    /** @brief 拷一份到调用者所在的地方（`snapshot` 是拷贝，不是视图）。 */
+    fn snapshot(self: ref vector<T>) -> slice<T> {
+        var out: mut slice<T> = new T[self.b.len()]
+        copyInto<T>(out, self.b.view(), self.b.len())
+        return out
+    }
+
+    /** @brief 复制到独立存储的数组，复制规则由元素类型决定。 */
+    fn clone(self: ref vector<T>) -> vector<T> {
+        return from(self.b.view())
+    }
+
+    /** @brief 内容相等：比的是元素，不是身份。两边都借，所以 @noCopy 的数组也能直接写 a == b。 */
+    fn ==(self: ref vector<T>, other: ref vector<T>) -> bool {
+        if self.len() != other.len() { return false }
+        var i: i64 = 0
+        while i < self.len() {
+            if self[i] != other[i] { return false }
+            i = i + 1
+        }
+        return true
+    }
+
+    /** @brief 有没有元素等于 v（用 == 比较）。 */
+    fn contains(self: ref vector<T>, v: T) -> bool {
+        var i: i64 = 0
+        while i < self.len() {
+            if self.b.view()[i] == v { return true }
+            i = i + 1
+        }
+        return false
+    }
+
+    /** @brief 第一个等于 v 的下标；没有就是 none。 */
+    fn indexOf(self: ref vector<T>, v: T) -> ?i64 {
+        var i: i64 = 0
+        while i < self.len() {
+            if self.b.view()[i] == v { return some(i) }
+            i = i + 1
+        }
+        return none
+    }
+
+    /** @brief 按 < 升序原地排序（seq::sort，最坏 O(n log n)）。 */
+    fn sort(self: mut ref vector<T>) { seq::sort(self.viewMut()) }
+
+    /** @brief 原地反转元素顺序。 */
+    fn reverse(self: mut ref vector<T>) {
+        var s: mut slice<T> = self.b.viewMut()
+        var i: i64 = 0
+        var j: i64 = s.len - 1
+        while i < j {
+            let t: T = s[i]
+            s[i] = s[j]
+            s[j] = t
+            i = i + 1
+            j = j - 1
+        }
+    }
+
+    /** @brief 把每个元素都设成 v（长度不变）。 */
+    fn fill(self: mut ref vector<T>, v: T) {
+        var s: mut slice<T> = self.b.viewMut()
+        var i: i64 = 0
+        while i < s.len { s[i] = v  i = i + 1 }
+    }
+
+    /** @brief 追加一个元素；容量不够时在预留内原地长，撞到预留上限才搬一次家。 */
+    @inline
+    fn push(self: mut ref vector<T>, take v: T) { self.b.push(v) }
+
+    /** @brief 将可复制元素追加到末尾，来源可以是自身的完整视图或子视图。 */
+    @inline
+    fn extend(self: mut ref vector<T>, src: slice<T>) { self.b.extend(src) }
+
+    /** @brief 弹出最后一个元素；空的时候返 `none`。 */
+    @inline
+    fn pop(self: mut ref vector<T>) -> option<T> {
+        if self.b.len() == 0 { return option<T>::none }
+        return self.b.pop()
+    }
+
+    /** @brief 在 `i` 处插入 `v`；`i` 可以等于 `len()`（等价于追加）。越界返 `false`。 */
+    fn insert(self: mut ref vector<T>, i: i64, take v: T) -> bool { return self.b.insertAt(i, v) }
+
+    /** @brief 删掉 `i` 处的元素并返回它；越界返 `none`。 */
+    fn removeAt(self: mut ref vector<T>, i: i64) -> option<T> { return self.b.removeAt(i) }
+
+    /** @brief 只留前 `k` 个元素（`k` 钳到 `[0, len()]`）；容量保留，只丢尾部元素。 */
+    fn truncate(self: mut ref vector<T>, k: i64) { self.b.truncate(k) }
+
+    /** @brief 保证还能再放 `more` 个元素（长度不变）；预留内原地长，撞上限才搬家。 */
+    fn reserve(self: mut ref vector<T>, more: i64) { self.b.reserve(more) }
+
+    /** @brief 缩到刚好装下 `len()` 个元素（下限 4），尾部页还给操作系统。 */
+    fn shrinkToFit(self: mut ref vector<T>) {
+        var ncap: i64 = self.b.len()
+        if ncap < 4 { ncap = 4 }
+        if ncap >= self.b.capacity() { return }
+        self.b.shrink(ncap)
+    }
+
+    /** @brief 清空但保留容量（下一次填回来不用重新提交页）。 */
+    @inline
+    fn clear(self: mut ref vector<T>) { self.b.clear() }
+
+    /** @brief 现在就把整片预留还给分配器（之后 `@drop` 再发一次也是空操作）。 */
+    fn release(self: mut ref vector<T>) { self.b.release() }
+
+    /** @brief 借出：守卫活着的时候数组不许搬家。 */
+    fn borrow(self: mut ref vector<T>) -> vectorGuard<T> {
+        var g: vectorGuard<T> = { g: self.b.borrow() }
+        return g
+    }
+}
+
+/** @brief 从一段视图**拷贝**出一个 `vector`（`T` 靠推断）。 */
+@inline
+fn from<T>(a: slice<T>) -> vector<T> {
+    var v: vector<T> = { b: buf<T>::withCap(initialCapacity(a.len)) }
+    v.extend(a)
+    return v
+}
+/** @brief `vector::borrow()` 的守卫：活着的时候存储被冻结（搬家会 trap）。 */
+@noCopy
+struct vectorGuard<T> {
+    @private g: borrowGuard<T>
+
+    /** @brief 只读视图：与 `vector::view()` 相同，但受守卫保护。 */
+    fn view(self: ref vectorGuard<T>) -> slice<T> { return self.g.view() }
+
+    /** @brief 元素个数。 */
+    fn len(self: ref vectorGuard<T>) -> i64 { return self.g.len() }
+}

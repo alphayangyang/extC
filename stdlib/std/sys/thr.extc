@@ -1,0 +1,66 @@
+// 线程运行期能写成 C 体的部分：参数只有标量和引用，所以签名在 extC 侧写得下。
+// 结构体与函数指针留在发射器的文本里（ExtcThread/ExtcNursery/任务入口/join/nursery），
+// C 体签名表达不了它们——那是这一阶段的停点，清单里逐条记着。
+
+// 前言：pthread 的声明与两个线程本地的状态。任务入口在文本里，它读写的
+// extc_thrJB 与 extc_thrLive 只能先在这里定义，因为 C 体段落发在运行期文本之前。
+inline_c {
+    #include <pthread.h>
+    #include <setjmp.h>
+    #include <stdio.h>
+
+    /* glibc 只在 _GNU_SOURCE 下声明这两个，运行期不依赖那个宏，所以自己写原型。 */
+    extern int pthread_getattr_np(pthread_t, pthread_attr_t *);
+    extern int pthread_attr_getstack(const pthread_attr_t *, void **, size_t *);
+
+    /* 任务线程的落地垫：trap 钩子从这里 longjmp 回去。 */
+    static _Thread_local jmp_buf *extc_thrJB = NULL;
+
+    /* 活任务计数：先加再比，超限时先减回去，否则计数会永久漏一个。 */
+    static int64_t extc_thrLive = 0;
+}
+
+// 任务里 trap 的落点：extc_die 只调一次这个钩子，它把线程带回任务入口的 setjmp。
+@private
+fn thrDieTask() -> void {
+    inline_c {
+        longjmp(*extc_thrJB, 1);
+    }
+}
+
+// 启动前的计数闸门。文案里写上限本身，因为用户要看到的是自己撞了哪条规则。
+@private
+fn thrLiveEnter(max: i64) -> void {
+    inline_c {
+        int64_t live = __atomic_add_fetch(&extc_thrLive, 1, __ATOMIC_RELAXED);
+        if (live > max) {
+            (void)__atomic_sub_fetch(&extc_thrLive, 1, __ATOMIC_RELAXED);
+            char msg[96];
+            snprintf(msg, sizeof msg, "too many live tasks (the limit is %lld)", (long long)max);
+            EXTC_C_TRAP(msg);
+        }
+    }
+}
+
+// join 放掉一个活任务。与 thrLiveEnter 同一个计数，原子操作保证跨线程的加减不打架。
+@private
+fn thrLiveLeave() -> void {
+    inline_c {
+        (void)__atomic_sub_fetch(&extc_thrLive, 1, __ATOMIC_RELAXED);
+    }
+}
+
+// 任务线程的栈底。静态 TLS 块就压在同一个栈顶，所以不能拿「入口帧减栈大小」算：
+// 唯一可靠的办法是问 pthread 这块映射从哪开始，再把余量加回去。
+@private
+fn thrStackFloor(floorOut: ref u64, margin: i64) -> void {
+    inline_c {
+        pthread_attr_t at;
+        void *base = NULL;
+        size_t size = 0;
+        if (pthread_getattr_np(pthread_self(), &at) != 0) return;
+        if (pthread_attr_getstack(&at, &base, &size) == 0 && base != NULL && size > (size_t)margin)
+            *floorOut = (uint64_t)base + (uint64_t)margin;
+        (void)pthread_attr_destroy(&at);
+    }
+}

@@ -1,0 +1,16 @@
+/** @file time.extc
+ * @brief 时钟的底层接口。各平台在运行时处理原生时钟和时间结构，跨边界只传递 i64 纳秒。
+ * 默认 MIR 后端按需引入时钟支持。读取时钟只返回当次采样，不保留调用者的存储。
+ */
+
+/* 单调钟：**不会倒退**，不受墙钟调整影响 —— 测"过了多久"用它。失败返回 -1。 */
+extern!("extc-time") fn extc_time_mono_ns() -> i64
+    effects Addr=0 Cont=0 Thread=0
+
+/* 墙钟：问"现在几点"用它。它会跳（NTP、时区、管理员改表）—— 别拿它测时长。失败返回 -1。 */
+extern!("extc-time") fn extc_time_real_ns() -> i64
+    effects Addr=0 Cont=0 Thread=0
+
+/* 至少睡这么多纳秒（被信号打断会自动接着睡剩下的）。 */
+extern!("extc-time") fn extc_time_sleep_ns(ns: i64) -> void
+    effects Addr=0 Cont=0 Thread=0
