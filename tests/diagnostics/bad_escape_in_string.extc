@@ -1,5 +1,5 @@
-use std::io
+use std::console::{print}
 fn main() -> i32 {
-    io::cout << "\u64"
+    print("\u64")
     return 0
 }

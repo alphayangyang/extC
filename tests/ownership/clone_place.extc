@@ -1,4 +1,4 @@
-use std::io
+use std::console::{print}
 use std::data::buf
 
 @value
@@ -15,6 +15,6 @@ fn main() -> i32 {
     a.push(1)
     var c: blob = a.clone()
     c.push(99)
-    io::cout << "a=" << a.len() << "/" << a.at(0) << " c=" << c.len() << "/" << c.at(1) << "\n"
+    print("a=")  print(a.len())  print("/")  print(a.at(0))  print(" c=")  print(c.len())  print("/")  print(c.at(1))  print("\n")
     return 0
 }

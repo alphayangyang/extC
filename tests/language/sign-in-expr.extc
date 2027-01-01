@@ -1,4 +1,4 @@
-use std::io
+use std::console::{print}
 
 var evals: i64 = 0
 fn more() -> ?bool { evals = evals + 1  return some(evals < 3) }
@@ -17,6 +17,6 @@ fn main() -> i32 {
     o! = 9
     var payload: i64 = o ?? -1
 
-    io::cout << "evals=" << evals << " loops=" << loops << " calls=" << calls << " sum=" << sum << " payload=" << payload << "\n"
+    print("evals=")  print(evals)  print(" loops=")  print(loops)  print(" calls=")  print(calls)  print(" sum=")  print(sum)  print(" payload=")  print(payload)  print("\n")
     return 0
 }

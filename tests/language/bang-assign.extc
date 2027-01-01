@@ -1,17 +1,17 @@
-use std::io
+use std::console::{print}
 
 struct node {
     value: i64
 }
 
 fn pick(n: ?mut ref node) -> ?mut ref node {
-    io::cout << "calls=" << 1 << " "
+    print("calls=")  print(1)  print(" ")
     return n
 }
 
 fn main() -> i32 {
     var n: node = node { value: 1 }
     pick(ref n)!.value = 5
-    io::cout << "v=" << n.value << "\n"
+    print("v=")  print(n.value)  print("\n")
     return 0
 }

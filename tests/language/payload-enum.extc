@@ -13,7 +13,7 @@ type maybeName = | nothing | named(slice<u8>)
 fn lenOf(m: maybeName) -> i64 {
     match m {
         nothing    => { return 0 }
-        named(s)   => { return s.len }
+        named(s)   => { return s.len() }
     }
 }
 

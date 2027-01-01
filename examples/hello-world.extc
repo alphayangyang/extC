@@ -1,5 +1,5 @@
-use std::io
+use std::console::{println}
 
 fn main() {
-    io::println("hello, extC")
+    println("hello, extC")
 }

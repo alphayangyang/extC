@@ -1,4 +1,4 @@
-use std::io
+use std::console::{print}
 use std::data::seq
 
 struct pt {
@@ -31,14 +31,14 @@ fn fill(a: mut slice<i64>, n: i64, mode: i64) {
 fn sumOf(a: slice<i64>) -> i64 {
     var s: i64 = 0
     var i: i64 = 0
-    while i < a.len { s = s + a[i]  i = i + 1 }
+    while i < a.len() { s = s + a[i]  i = i + 1 }
     return s
 }
 
 fn xorOf(a: slice<i64>) -> i64 {
     var x: i64 = 0
     var i: i64 = 0
-    while i < a.len { x = x ^ a[i]  i = i + 1 }
+    while i < a.len() { x = x ^ a[i]  i = i + 1 }
     return x
 }
 
@@ -88,10 +88,10 @@ fn main() -> i32 {
     if ok >= 7 { okFlag = 1 }
     var ptFlag: i64 = 0
     if ptok { ptFlag = 1 }
-    io::cout << "ok=" << ok << " sorted=" << isS
-    io::cout << " sum=" << sumOf(tail[..1000]) << " xo=" << xorOf(tail[..1000])
-    io::cout << " sm0=" << tail[0] << " sm1=" << tail[999]
-    io::cout << " i64ok=" << okFlag << " ptok=" << ptFlag
-    io::cout << " pt0=" << pts[0].x
+    print("ok=")  print(ok)  print(" sorted=")  print(isS)
+    print(" sum=")  print(sumOf(tail[..1000]))  print(" xo=")  print(xorOf(tail[..1000]))
+    print(" sm0=")  print(tail[0])  print(" sm1=")  print(tail[999])
+    print(" i64ok=")  print(okFlag)  print(" ptok=")  print(ptFlag)
+    print(" pt0=")  print(pts[0].x)
     return 0
 }

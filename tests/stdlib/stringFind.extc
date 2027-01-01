@@ -1,4 +1,4 @@
-use std::io
+use std::console::{print}
 use std::text::string
 
 fn mk(s: mut ref string, bits: i64, len: i64) {
@@ -11,8 +11,8 @@ fn mk(s: mut ref string, bits: i64, len: i64) {
 }
 
 fn naive(h: slice<u8>, nd: slice<u8>) -> i64 {
-    let m = h.len
-    let n = nd.len
+    let m = h.len()
+    let n = nd.len()
     if n == 0 { return 0 }
     if n > m { return -1 }
     var i: i64 = 0
@@ -107,6 +107,6 @@ fn main() -> i32 {
     mkLit(ref q, "ba")         ; edge = edge + checkOne(ref s4, ref q, 1)
     mkLit(ref q, "abababab")   ; edge = edge + checkOne(ref s4, ref q, -1)
 
-    io::cout << "checked=" << checked << "|edge=" << edge << "|bad=" << bad << "\n"
+    print("checked=")  print(checked)  print("|edge=")  print(edge)  print("|bad=")  print(bad)  print("\n")
     return 0
 }

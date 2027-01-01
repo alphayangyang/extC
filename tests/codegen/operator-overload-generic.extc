@@ -1,4 +1,4 @@
-use std::io
+use std::console::{print}
 
 struct w<T> {
     v: T
@@ -9,6 +9,6 @@ struct w<T> {
 fn main() -> i32 {
     var a: w<i32> = { v: 5 }
     var b: w<i64> = { v: 5 }
-    io::cout << "i32eq=" << (a == 5) << " u8eq=" << (a == u8(5)) << " i64eq=" << (b == 5) << "\n"
+    print("i32eq=")  print((a == 5))  print(" u8eq=")  print((a == u8(5)))  print(" i64eq=")  print((b == 5))  print("\n")
     return 0
 }

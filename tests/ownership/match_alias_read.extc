@@ -1,4 +1,3 @@
-use std::io
 use std::data::vector
 
 fn make() -> vector<i64> {

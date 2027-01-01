@@ -1,4 +1,4 @@
-use std::io
+use std::console::{print}
 use std::data::buf
 
 @value
@@ -19,6 +19,6 @@ fn make(n: i64) -> blob {
 fn main() -> i32 {
     var t: blob = make(5)
     t.push(6)
-    io::cout << "t=" << t.len() << "/" << t.at(0) << "\n"
+    print("t=")  print(t.len())  print("/")  print(t.at(0))  print("\n")
     return 0
 }

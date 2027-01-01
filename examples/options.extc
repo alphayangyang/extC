@@ -1,5 +1,6 @@
+use std::console::{println}
 fn first(data: slice<u8>) -> ?u8 {
-    if data.len == 0 { return none }
+    if data.len() == 0 { return none }
     return some(data[0])
 }
 

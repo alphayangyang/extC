@@ -1,11 +1,11 @@
-use std::io
+use std::console::{print}
 
 fn note(t: slice<u8>) -> slice<u8> {
-    io::cout << "<" << t << ">"
+    print("<")  print(t)  print(">")
     return ""
 }
 
 fn main() -> i32 {
-    io::cout << "x" << note("f") << note("g") << "\n"
+    print("x")  print(note("f"))  print(note("g"))  print("\n")
     return 0
 }

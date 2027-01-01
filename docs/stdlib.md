@@ -4,7 +4,7 @@ Import modules with `use`. For example, `use std::data::vector` brings the vecto
 
 | Task | Module | Example or implementation |
 |---|---|---|
-| Write a line | [std::io](../stdlib/std/io.extc) | [Hello world](../examples/hello-world.extc) |
+| Write a line | [std::console](../stdlib/std/console.extc) | [Hello world](../examples/hello-world.extc) |
 | Read or write files | [std::fs](../stdlib/std/fs.extc) | Open files with `fs::openRead` and close them after use |
 | Own a mutable byte sequence | [std::text::string](../stdlib/std/text/string.extc) | [Strings](../examples/strings.extc) |
 | Validate text and decode scalar values | [std::text::utf8](../stdlib/std/text/utf8.extc), [std::text::rune](../stdlib/std/text/rune.extc) | [Unicode](../examples/unicode.extc) |

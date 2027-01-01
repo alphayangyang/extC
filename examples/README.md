@@ -17,6 +17,7 @@ make
 | Decisions and error handling | [Enums](enums.extc), [integer matches](match.extc), [options](options.extc), [results](results.extc) |
 | Reusable computations | [Generics](generics.extc), [closures](closures.extc), [derived types](derived-types.extc), [compile-time evaluation](comptime.extc) |
 | Collections and text | [Vectors](vector.extc), [hash maps](hash-map.extc), [strings](strings.extc), [Unicode](unicode.extc) |
+| Composition | [Pipeline](pipeline.extc), [temporary state and lexical cleanup](scoped-value.extc) |
 | Lifetime and ownership | [Linked list](linked-list.extc), [transfer with take](ownership.extc) |
 
 [Checkout](checkout.extc) combines a shared order list, price snapshots, parallel tasks and explicit error handling. Run `python3 tests/run.py --examples` to verify all examples against their expected output.

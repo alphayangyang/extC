@@ -1,4 +1,4 @@
-use std::io
+use std::console::{print}
 
 var calls: i32 = 0
 fn limit() -> i32 { calls = calls + 1  return 3 }
@@ -22,8 +22,8 @@ fn main() -> i32 {
     for x in xs { len = len + 1 }
     let vs: slice<i32> = xs[..]
     var len2: i64 = 0
-    for i in 0..vs.len { len2 = len2 + 1 }
+    for i in 0..vs.len() { len2 = len2 + 1 }
 
-    io::cout << "calls=" << i64(calls) << " rounds=" << rounds << " once=" << once << " twice=" << twice << " len=" << len2 << "\n"
+    print("calls=")  print(i64(calls))  print(" rounds=")  print(rounds)  print(" once=")  print(once)  print(" twice=")  print(twice)  print(" len=")  print(len2)  print("\n")
     return 0
 }

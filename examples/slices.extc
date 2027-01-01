@@ -1,3 +1,4 @@
+use std::console::{println}
 fn sum(values: slice<i64>) -> i64 {
     var total: i64 = 0
     for x in values { total += x }

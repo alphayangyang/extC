@@ -1,4 +1,4 @@
-use std::io
+use std::console::{print}
 use std::text::string
 
 fn firstByte(v: slice<u8>) -> i64 { return i64(v[0]) }
@@ -8,8 +8,8 @@ fn echoVia(v: slice<u8>) -> string { return string::from(v) }
 fn main() -> i32 {
     let s: string = f"abc"
     let copy: slice<u8> = s.snapshot()
-    let same: bool = copy.len == s.len()
+    let same: bool = copy.len() == s.len()
     let parts: i64 = firstByte(s)
-    io::cout << "first=" << parts << " via=" << echoVia(s) << " same=" << same << "\n"
+    print("first=")  print(parts)  print(" via=")  print(echoVia(s))  print(" same=")  print(same)  print("\n")
     return 0
 }

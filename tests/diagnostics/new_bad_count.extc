@@ -1,5 +1,5 @@
 struct node { value: i64 }
 fn main() {
     var p: mut slice<node> = new node["三个"]
-    println(p.len)
+    println(p.len())
 }

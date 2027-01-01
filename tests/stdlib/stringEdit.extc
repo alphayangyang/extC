@@ -1,4 +1,4 @@
-use std::io
+use std::console::{print}
 use std::text::string
 
 fn main() -> i32 {
@@ -23,6 +23,6 @@ fn main() -> i32 {
     let eg: i64 = e.erase(2, 4)
     var z: string = string::from("aaa")
     let zc: i64 = z.replace("aa", "b")
-    io::cout << f"r1={n1} r2={n2} r3={n3} erase={g} s={s.view()} rf={r1!}/{c} ff={f1!} first={ok} u={u.view()} w={w} bad={bad} eg={eg} e={e.view()} zc={zc} z={z.view()}\n"
+    print(f"r1={n1} r2={n2} r3={n3} erase={g} s={s.view()} rf={r1!}/{c} ff={f1!} first={ok} u={u.view()} w={w} bad={bad} eg={eg} e={e.view()} zc={zc} z={z.view()}\n")
     return 0
 }

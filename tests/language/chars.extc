@@ -1,14 +1,14 @@
-use std::io
+use std::console::{print}
 
 fn isLower(c: u8) -> bool { return c >= 'a' && c <= 'z' }
 
 fn main() -> i32 {
-    io::cout << "A=" << i64('A') << " 换行=" << i64('\n') << " 引号=" << i64('\'') << "\n"
-    io::cout << "反斜杠=" << i64('\\') << " 十六进制=" << i64('\x41') << "\n"
-    io::cout << "小写=" << isLower('z') << " 列="
+    print("A=")  print(i64('A'))  print(" 换行=")  print(i64('\n'))  print(" 引号=")  print(i64('\''))  print("\n")
+    print("反斜杠=")  print(i64('\\'))  print(" 十六进制=")  print(i64('\x41'))  print("\n")
+    print("小写=")  print(isLower('z'))  print(" 列=")
 
     var col: [1]u8
     col[0] = u8('A' + 2)
-    io::cout << col[..] << "\n"
+    print(col[..])  print("\n")
     return 0
 }

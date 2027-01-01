@@ -1,9 +1,9 @@
+use std::console::{print}
 use std::text::string
-use std::io
 
 fn check(name: slice<u8>, got: slice<u8>, want: slice<u8>) -> i64 {
   if string::from(got) == string::from(want) { return 0 }
-  io::cout << "MISMATCH " << name << ": got " << got << " want " << want << "\n"
+  print("MISMATCH ")  print(name)  print(": got ")  print(got)  print(" want ")  print(want)  print("\n")
   return 1
 }
 
@@ -25,6 +25,6 @@ fn main() -> i32 {
   match string::toI64("12x") { some(v) => { n = n + 1 } none => { } }
   match string::toI64("99999999999999999999") { some(v) => { n = n + 1 } none => { } }
   match string::toI64("9223372036854775808") { some(v) => { n = n + 1 } none => { } }
-  io::cout << "min=" << m << " max=" << i64(9223372036854775807) << "\n"
-  io::cout << "bad=" << bad << " accepted=" << n << "\n"
+  print("min=")  print(m)  print(" max=")  print(i64(9223372036854775807))  print("\n")
+  print("bad=")  print(bad)  print(" accepted=")  print(n)  print("\n")
   return i32(bad) }

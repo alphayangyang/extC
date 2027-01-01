@@ -1,4 +1,4 @@
-use std::io
+use std::console::{print}
 
 fn rangeSum() -> i64 {
     var sum: i64 = 0
@@ -37,6 +37,6 @@ fn skipFirst() -> i64 {
 }
 
 fn main() -> i32 {
-    io::cout << "range=" << rangeSum() << " cstyle=" << cstyleSum() << " foreach=" << foreachSum() << " nested=" << nestedHits() << " skipFirst=" << skipFirst() << "\n"
+    print("range=")  print(rangeSum())  print(" cstyle=")  print(cstyleSum())  print(" foreach=")  print(foreachSum())  print(" nested=")  print(nestedHits())  print(" skipFirst=")  print(skipFirst())  print("\n")
     return 0
 }

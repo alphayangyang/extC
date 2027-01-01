@@ -18,7 +18,7 @@ make check
 
 `make test` runs the public regression cases and examples. Use it for quick
 feedback. Before opening a PR, run `make check` for those tests and the
-additional backend checks. For a second C compiler, use a clean build.
+optimized builds and distribution checks. For a second C compiler, use a clean build.
 
 ```sh
 make clean
@@ -26,9 +26,8 @@ CC=clang make -j4
 CC=clang make check
 ```
 
-MIR is the default. Select Legacy explicitly with `--backend=legacy` when
-comparing behavior. Keep backend-specific code in its own subtree and share
-language rules through the frontend. See [src/](src/) and [runtime/](runtime/).
+All programs go through typed MIR. Keep the C emitter separate from the
+frontend and preserve the ownership checks when optimizing. See [src/](src/) and [runtime/](runtime/).
 
 ## Scope a pull request
 

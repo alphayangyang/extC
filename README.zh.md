@@ -13,6 +13,23 @@
 
 extC 是一门编译到 C11 的过程式语言。你可以用普通函数在构建时生成数据。对于运行时创建的对象，编译器会分析引用关系，决定哪些内存可以一起释放，哪些需要增量垃圾回收。
 
+从 [0.1.5-alpha 的示例](examples/) 开始，可以把筛选、变换和求和写成一条管道。下面的 [完整程序](examples/pipeline.extc) 打印 `29`。编译期展开这些操作，循环中无需构造中间数组。
+
+```extc
+use std::console::{println}
+
+fn main() {
+    let samples: [5]i64 = [2, -1, 3, 0, 4]
+    let total = samples
+        |> .filter($ > 0)
+        |> .map($ * $)
+        |> .fold(i64(0), $1 + $2)
+    println(total)
+}
+```
+
+下文的跨语言图表保留了上次发布的测量结果，不代表本版复测。
+
 ## 一百万次循环，运行时还剩什么？
 
 把下面的程序保存为 `fib.extc`。它用 64 位无符号整数计算第 100 万个斐波那契数，结果按 2⁶⁴ 取模。
@@ -145,9 +162,9 @@ make benchmark-memory
 
 ## 项目状态
 
-[extC 0.1.0-alpha](CHANGELOG.md) 支持使用 glibc 的 Linux x86-64 和使用 MinGW-w64 GCC 的 Windows x64。语法、标准库和命令行选项仍可能改变。默认后端使用带类型的中间表示（MIR），编译失败时不会自动回退。旧后端需显式指定 `--backend=legacy`。
+[extC 0.1.5-alpha](CHANGELOG.md) 支持使用 glibc 的 Linux x86-64 和使用 MinGW-w64 GCC 的 Windows x64。语法、标准库和命令行选项仍可能改变。编译器统一使用带类型的中间表示（MIR），编译失败时不会自动回退。Legacy 已移除。
 
-安装 Python 3 后运行 `make test`，或用 `make check` 验证优化构建和后端隔离。参见[贡献指南](CONTRIBUTING.md)和[发布政策](RELEASE.md)。
+安装 Python 3 后运行 `make test`，或用 `make check` 验证优化构建与发行目录。参见[贡献指南](CONTRIBUTING.md)和[发布政策](RELEASE.md)。
 
 这个标志由 [extC 程序](assets/source/logo.extc)调用 Cairo 绘制。运行 `make logo` 即可[重新生成](assets/README.md)。
 

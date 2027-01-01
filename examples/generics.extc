@@ -1,5 +1,6 @@
+use std::console::{println}
 fn indexOf<T>(items: slice<T>, key: T) -> i64 {
-    for i in 0..items.len {
+    for i in 0..items.len() {
         if items[i] == key { return i }
     }
     return -1

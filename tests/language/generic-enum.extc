@@ -10,7 +10,7 @@ fn unwrapOr(m: maybe<i64>, fallback: i64) -> i64 {
 fn describe(m: maybe<slice<u8>>) -> i64 {
     match m {
         nothing => { return 0 }
-        just(s) => { return s.len }
+        just(s) => { return s.len() }
     }
 }
 

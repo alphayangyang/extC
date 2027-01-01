@@ -1,3 +1,4 @@
+use std::console::{println}
 type issue = | empty
 
 fn average(total: i64, count: i64) -> result<i64, issue> {

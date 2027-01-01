@@ -1,8 +1,8 @@
 fn afterChar(text: slice<u8>, ch: u8) -> option<slice<u8>> {
     var i: i64 = 0
-    while i < text.len {
+    while i < text.len() {
         if text[i] == ch {
-            return some(text[i + 1..text.len])
+            return some(text[i + 1..text.len()])
         }
         i = i + 1
     }
@@ -27,7 +27,7 @@ fn nextLine(r: mut ref lineReader) -> option<slice<u8>> {
     if r.eof { return none }
     var start: i64 = r.pos
     var i: i64 = r.pos
-    while i < r.buf.len {
+    while i < r.buf.len() {
         if r.buf[i] == 10 {
             r.pos = i + 1
             return some(r.buf[start..i])
@@ -35,8 +35,8 @@ fn nextLine(r: mut ref lineReader) -> option<slice<u8>> {
         i = i + 1
     }
     r.eof = true
-    r.pos = r.buf.len
-    if start < r.buf.len { return some(r.buf[start..r.buf.len]) }
+    r.pos = r.buf.len()
+    if start < r.buf.len() { return some(r.buf[start..r.buf.len()]) }
     return none
 }
 

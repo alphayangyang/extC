@@ -1,3 +1,4 @@
+use std::console::{println}
 struct counter { value: i64 }
 
 fn increment(c: mut ref counter) {

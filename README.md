@@ -13,6 +13,23 @@
 
 extC is a procedural language that compiles to C11. You can use ordinary functions to generate data during the build. For objects created at run time, the compiler analyzes references to decide which allocations can be released together and which need incremental garbage collection.
 
+Try the [0.1.5-alpha examples](examples/). This [pipeline](examples/pipeline.extc) filters, transforms and sums values in one loop. The stages expand at compile time, so the loop needs no intermediate arrays. It prints `29`.
+
+```extc
+use std::console::{println}
+
+fn main() {
+    let samples: [5]i64 = [2, -1, 3, 0, 4]
+    let total = samples
+        |> .filter($ > 0)
+        |> .map($ * $)
+        |> .fold(i64(0), $1 + $2)
+    println(total)
+}
+```
+
+The cross-language charts below retain the earlier measurements. They have not been remeasured for this release.
+
 ## What survives a million iterations?
 
 Save this as `fib.extc`. It computes the millionth Fibonacci number modulo 2⁶⁴ using unsigned 64-bit arithmetic.
@@ -145,9 +162,9 @@ make benchmark-memory
 
 ## Project status
 
-[extC 0.1.0-alpha](CHANGELOG.md) targets Linux x86-64 with glibc and Windows x64 with MinGW-w64 GCC. Syntax, library APIs and command-line options may change. The default backend uses typed MIR. Compilation errors stop the build. Select the older backend explicitly with `--backend=legacy`.
+[extC 0.1.5-alpha](CHANGELOG.md) targets Linux x86-64 with glibc and Windows x64 with MinGW-w64 GCC. Syntax, library APIs and command-line options may change. All programs use typed MIR. Compilation errors stop the build. Legacy has been removed.
 
-With Python 3 installed, run `make test` or use `make check` to also verify optimized builds and backend isolation. See [Contributing](CONTRIBUTING.md) and [Release policy](RELEASE.md).
+With Python 3 installed, run `make test` or use `make check` to also verify optimized builds and distribution contents. See [Contributing](CONTRIBUTING.md) and [Release policy](RELEASE.md).
 
 The [logo generator](assets/source/logo.extc) is written in extC and draws the logo with Cairo. Run `make logo` to [rebuild the artwork](assets/README.md).
 

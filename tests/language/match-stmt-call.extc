@@ -1,4 +1,4 @@
-use std::io
+use std::console::{print}
 
 type step = | x1 | x2
 
@@ -28,6 +28,6 @@ fn main() -> i32 {
         i = i + 1
     }
     let payload: i64 = match nextSome() { some(v) => v, none => -1 }
-    io::cout << "calls=" << calls << " seen=" << seen[0] << "," << seen[1] << "," << seen[2] << " payload=" << payload << "\n"
+    print("calls=")  print(calls)  print(" seen=")  print(seen[0])  print(",")  print(seen[1])  print(",")  print(seen[2])  print(" payload=")  print(payload)  print("\n")
     return 0
 }

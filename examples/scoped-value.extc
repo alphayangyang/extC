@@ -1,0 +1,15 @@
+use std::scope
+use std::console::{println}
+
+fn visit(depth: mut ref i32) {
+    scope::withValue(depth, *depth + 1) macro() {
+        println(*depth)
+        return
+    }
+}
+
+fn main() {
+    var depth: i32 = 0
+    visit(ref depth)
+    println(depth)
+}

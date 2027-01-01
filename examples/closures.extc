@@ -1,3 +1,4 @@
+use std::console::{println}
 fn scale(factor: i64, x: i64) -> i64 {
     let times = fn(n: i64) -> i64 { return n * factor }
     return times(x)

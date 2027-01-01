@@ -15,13 +15,13 @@ You should see `hello, extC`. To use Clang for both builds in a fresh tree, set 
 Save this as `main.extc` in the current directory.
 
 ```extc
-use std::io
+use std::console::{println}
 
 fn main() {
     var prices: [3]i64 = [125, 220, 405]
     var total: i64 = 0
     for i in 0..3 { total += prices[i] }
-    io::println(f"total = {total}")
+    println(f"total = {total}")
 }
 ```
 
@@ -55,5 +55,16 @@ extc run examples/hello-world.extc
 Choose a prefix where `bin/extc` and `stdlib/` belong to this installation. If you move the executable, keep the library at `../stdlib` relative to its directory or point `EXTC_STD` at the library root containing `prelude.extc`.
 
 To start a project, put a `main.extc` in an empty directory and run `extc run` there. The driver also recognizes `src/main.extc` and an explicit entry in the `[build]` section of `packages.toml`. Use `extc run path/to/file.extc` to select a specific file.
+
+On a native Linux build, create a Forge project with a minimal entry point. Run the second build with the generated lock file.
+
+```sh
+extc new --bare hello
+cd hello
+extc build
+extc build --locked --offline
+```
+
+Keep `bin/extc.forge/` beside the compiler when moving an installation. On Windows, use the direct single-file commands with MinGW-w64.
 
 Next, read the [language tour](language.md) or explore the [examples](../examples/).

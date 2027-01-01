@@ -1,3 +1,4 @@
+use std::console::{println}
 // 一张购物单，两版价格。所有金额都用分表示。
 
 
@@ -57,7 +58,7 @@ fn checkout(rows: slice<order>, take book: snapshot<i64>) -> receipt {
 
 // 只改调用者交给这个过程的一段价格，按整数百分比向下取整。
 fn applyDiscount(prices: mut slice<i64>, percent: i64) {
-    for i in 0..prices.len {
+    for i in 0..prices.len() {
         prices[i] = prices[i] * (100 - percent) / 100
     }
 }

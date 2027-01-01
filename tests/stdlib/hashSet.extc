@@ -1,4 +1,4 @@
-use std::io
+use std::console::{print}
 use std::data::hashMap
 
 fn main() -> i32 {
@@ -6,17 +6,17 @@ fn main() -> i32 {
     var newN: i64 = 0
     if s.put(1) { newN = newN + 1 }
     if s.put(2) { newN = newN + 1 }
-    io::cout << "new=" << newN << " len=" << s.len()
+    print("new=")  print(newN)  print(" len=")  print(s.len())
     var again: i64 = 0
     if s.put(1) { again = again + 1 }
-    io::cout << " again=" << again << " len=" << s.len()
+    print(" again=")  print(again)  print(" len=")  print(s.len())
     var has2: i64 = 0
     if s.contains(2) { has2 = 1 }
     var rm: i64 = 0
     if s.remove(2) { rm = 1 }
     var gone: i64 = 0
     if s.contains(2) { gone = 1 }
-    io::cout << " has2=" << has2 << " rm=" << rm << " gone=" << gone << " len=" << s.len()
+    print(" has2=")  print(has2)  print(" rm=")  print(rm)  print(" gone=")  print(gone)  print(" len=")  print(s.len())
     var hits: i64 = 0
     var i: i64 = 0
     while i < 100000 {
@@ -24,8 +24,8 @@ fn main() -> i32 {
         if s.remove(7) { hits = hits + 1 }
         i = i + 1
     }
-    io::cout << " hits=" << hits << " cap=" << s.capacity()
+    print(" hits=")  print(hits)  print(" cap=")  print(s.capacity())
     s.clear()
-    io::cout << " cleared=" << s.len() << "\n"
+    print(" cleared=")  print(s.len())  print("\n")
     return 0
 }

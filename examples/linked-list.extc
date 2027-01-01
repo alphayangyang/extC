@@ -1,3 +1,4 @@
+use std::console::{println}
 struct node {
     value: i64
     next: ?mut ref node

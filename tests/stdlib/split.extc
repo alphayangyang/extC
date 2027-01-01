@@ -1,4 +1,4 @@
-use std::io
+use std::console::{print}
 use std::text::string as str
 
 fn main() -> i32 {
@@ -8,10 +8,10 @@ fn main() -> i32 {
     var total: i64 = 0
     while i < p.len() {
         let seg: slice<u8> = p.get(i) ?? ""
-        total = total + seg.len
+        total = total + seg.len()
         i = i + 1
     }
     let none = str::split(s, "")
-    io::cout << "n=" << p.len() << " total=" << total << " e=" << none.len() << "\n"
+    print("n=")  print(p.len())  print(" total=")  print(total)  print(" e=")  print(none.len())  print("\n")
     return 0
 }

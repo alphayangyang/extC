@@ -1,4 +1,4 @@
-use std::io
+use std::console::{print}
 
 var g: i32 = 0
 fn mk() -> [2]i32 { g = g + 1  return [g, 0] }
@@ -23,6 +23,6 @@ fn main() -> i32 {
 
     var bytes: [4]u8 = [7, 7, 7, 9]
     var scaned: i64 = scanWhileEqual(bytes[..])
-    io::cout << "rounds=" << rounds << " iter=" << n << " scaned=" << scaned << "\n"
+    print("rounds=")  print(rounds)  print(" iter=")  print(n)  print(" scaned=")  print(scaned)  print("\n")
     return 0
 }
