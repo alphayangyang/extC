@@ -97,12 +97,12 @@ $(FORGE_SEED): $(OBJS)
 	$(CC) $(CFLAGS) $^ -o $@
 
 FORGE_SUPPORT := $(wildcard tools/forge_extc/*.c) src/base/sha256.c src/base/sha256.h
-$(FORGE_NATIVE): $(FORGE_SEED) $(wildcard tools/forge_extc/*.extc) $(FORGE_STDLIB) $(FORGE_SUPPORT)
+$(FORGE_NATIVE): $(FORGE_SEED) Makefile $(wildcard tools/forge_extc/*.extc) $(FORGE_STDLIB) $(FORGE_SUPPORT)
 	@grep -Fxq "const VERSION = \"$$(cat VERSION)\"" tools/forge_extc/cli.extc || { echo "Forge version mismatch" >&2; exit 1; }
 	@mkdir -p $(@D)
 	@set -e; c=$(BUILDDIR)/forge-native.c; tmp=$$c.$$$$.c; exe=$@.$$$$; \
 	  trap 'rm -f "$$tmp" "$$exe"' EXIT; \
-	  EXTC_STD="$(abspath $(STDLIB))" $(FORGE_SEED) --backend=mir -Wno-narrow-arith -o "$$tmp" tools/forge_extc/main.extc; \
+	  EXTC_STD="$(abspath $(STDLIB))" $(FORGE_SEED) --remap-path-prefix "$(CURDIR)=." --backend=mir -Wno-narrow-arith -o "$$tmp" tools/forge_extc/main.extc; \
 	  if test -x "$@" && test -z "$(filter $(FORGE_SUPPORT),$?)" && cmp -s "$$tmp" "$$c"; then \
 	    touch "$@"; \
 	  else \
@@ -217,21 +217,21 @@ BINDIR   := $(PREFIX)/bin
 SHAREDIR := $(PREFIX)/stdlib
 
 install: $(BIN)
-	install -d $(DESTDIR)$(BINDIR) $(DESTDIR)$(SHAREDIR)
-	install -m 755 $(BIN) $(DESTDIR)$(BINDIR)/extc
+	install -d "$(DESTDIR)$(BINDIR)" "$(DESTDIR)$(SHAREDIR)"
+	install -m 755 $(BIN) "$(DESTDIR)$(BINDIR)/extc"
 	if test -n "$(FORGE_NATIVE)"; then \
-	  install -d $(DESTDIR)$(BINDIR)/extc.forge; \
-	  install -m 755 $(FORGE_NATIVE) $(DESTDIR)$(BINDIR)/extc.forge/native; \
-	  install -m 644 $(BIN).forge/profiles.bin $(DESTDIR)$(BINDIR)/extc.forge/; \
-	  cp -R $(BIN).forge/bindings $(DESTDIR)$(BINDIR)/extc.forge/; \
+	  install -d "$(DESTDIR)$(BINDIR)/extc.forge"; \
+	  install -m 755 $(FORGE_NATIVE) "$(DESTDIR)$(BINDIR)/extc.forge/native"; \
+	  install -m 644 $(BIN).forge/profiles.bin "$(DESTDIR)$(BINDIR)/extc.forge/"; \
+	  cp -R $(BIN).forge/bindings "$(DESTDIR)$(BINDIR)/extc.forge/"; \
 	fi
-	cp -R $(STDLIB)/. $(DESTDIR)$(SHAREDIR)/
+	cp -R $(STDLIB)/. "$(DESTDIR)$(SHAREDIR)/"
 	@printf 'installed: %s/extc (stdlib in %s)\n' "$(DESTDIR)$(BINDIR)" "$(DESTDIR)$(SHAREDIR)"
 
 uninstall:
-	rm -f $(DESTDIR)$(BINDIR)/extc
-	rm -rf $(DESTDIR)$(BINDIR)/extc.forge
-	rm -rf $(DESTDIR)$(SHAREDIR)
+	rm -f "$(DESTDIR)$(BINDIR)/extc"
+	rm -rf "$(DESTDIR)$(BINDIR)/extc.forge"
+	rm -rf "$(DESTDIR)$(SHAREDIR)"
 
 clean:
 	rm -rf $(BUILDDIR)

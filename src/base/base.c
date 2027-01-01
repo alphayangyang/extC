@@ -34,9 +34,15 @@ bool dbgOn(const char *name) {
      * branch is what keeps a disabled switch free. */
     static int anyExtc = -1;
     if (anyExtc < 0) {
+#ifdef _WIN32
+        /* MinGW exposes the CRT environment via an imported accessor. */
+        char **entries = _environ;
+#else
         extern char **environ;
+        char **entries = environ;
+#endif
         anyExtc = 0;
-        for (char **e = environ; e && *e; e++)
+        for (char **e = entries; e && *e; e++)
             if (strncmp(*e, "EXTC_", 5) == 0) { anyExtc = 1; break; }
     }
     if (!anyExtc) return false;

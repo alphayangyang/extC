@@ -3,7 +3,19 @@
 set -euo pipefail
 version=$(cat VERSION)
 name="extC-$version"
-target="$name-linux-x86_64"
+case "$(uname -s)-$(uname -m)" in
+    Linux-x86_64) target="$name-linux-x86_64" ;;
+    Darwin-arm64) target="$name-macos-arm64" ;;
+    Darwin-x86_64) target="$name-macos-x86_64" ;;
+    *) echo "Unsupported release host" >&2; exit 1 ;;
+esac
+if command -v sha256sum >/dev/null; then
+    digest=(sha256sum)
+else
+    digest=(shasum -a 256)
+fi
+export COPYFILE_DISABLE=1
+unset EXTC_STD EXTC_BACKEND EXTC_FORGE EXTC_RUN_DIR
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
@@ -13,6 +25,7 @@ src="$work/$name"
 prefix="$work/$target"
 make -C "$src" -j4
 make -C "$src" check
+python3 "$src/tools/check_bootstrap.py"
 make -C "$src" install PREFIX="$prefix"
 cp "$src"/{LICENSE,NOTICE,VERSION} "$prefix/"
 tar -C "$work" -czf "dist/$target.tar.gz" "$target"
@@ -23,6 +36,6 @@ bash .github/scripts/verify-install.sh "$work/unpacked/$target"
 git rev-parse HEAD > dist/REVISION
 (
     cd dist
-    sha256sum "$name.tar.gz" "$target.tar.gz" REVISION > SHA256SUMS
-    sha256sum --check SHA256SUMS
+    "${digest[@]}" "$name.tar.gz" "$target.tar.gz" REVISION > SHA256SUMS
+    "${digest[@]}" --check SHA256SUMS
 )

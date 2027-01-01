@@ -11,9 +11,9 @@ history.add_argument('--all-history', action='store_true',
                      help='inspect every commit reachable from local refs, including roots')
 history.add_argument('--since', help='also inspect every new commit since this Git ancestor')
 args = parser.parse_args()
-private = ('paper', 'prototype', 'experiments', 'proofs', 'bench', 'notes',
+private = ('AGENTS.md', 'paper', 'prototype', 'experiments', 'proofs', 'bench', 'notes',
            '.codex', '.codex-attachments', '.agents', '.claude', '.aws', '.env')
-internal = ('runtime/gc/audit', 'tools/allowlists', 'tools/baselines',
+internal = ('tests/mir', 'runtime/gc/audit', 'tools/allowlists', 'tools/baselines',
             'tools/data', 'stdlib/inline-c.tsv', 'stdlib/platform-seam.tsv')
 errors = []
 if (root / '.git').exists():
@@ -27,7 +27,7 @@ for name in private:
 for name in internal:
     if (root / name).exists():
         errors.append(f'Non-distribution path: {name}')
-for folder in ('assets', 'benchmarks', 'docs', 'src', 'runtime', 'tests', 'examples', 'tools', 'third_party', '.github', '.'):
+for folder in ('include', 'stdlib', 'assets', 'benchmarks', 'docs', 'src', 'runtime', 'tests', 'examples', 'tools', 'third_party', '.github', '.'):
     files = (root / folder).rglob('*.md') if folder != '.' else root.glob('*.md')
     for file in files:
         for link in re.findall(r'\]\(([^ )]+)', file.read_text(encoding='utf-8')):

@@ -4,7 +4,8 @@
 development, language rules, library APIs and driver flags may change. Record
 migration steps in [CHANGELOG.md](CHANGELOG.md). Generated C is an implementation
 detail. Binary targets are glibc Linux x86-64 and Windows x64 (MinGW-w64 GCC).
-macOS is a source CI target pending native validation. A C toolchain is
+The macOS workflow builds a candidate for its native architecture.
+Publish it only after native validation. A C toolchain is
 required even when using the prebuilt compiler.
 
 ## Prepare a candidate
@@ -27,8 +28,8 @@ required even when using the prebuilt compiler.
    verifies the unpacked ZIP and runs both public test modes.
 4. Download and unpack each workflow artifact into its own directory. In that directory, run
    `sha256sum --check SHA256SUMS`. Compare `REVISION` to the reviewed commit,
-   and inspect the contents of all three archives.
-5. After approval, tag that exact commit as `v<version>` and publish the three
+   and inspect the contents of all selected archives.
+5. After approval, tag that exact commit as `v<version>` and publish the selected
    archives, `REVISION`, checksums, release notes and supported platforms. Combine the checksum lists with a single matching REVISION entry.
    Tagging and publishing are separate manual decisions.
 
