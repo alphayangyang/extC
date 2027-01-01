@@ -7,6 +7,7 @@ Start with the [build and run guide](getting-started.md). All paths in these gui
 | [Language tour](language.md) | Types, functions, ownership, errors and compile-time evaluation |
 | [Standard library](stdlib.md) | Modules, containers, text, files and JSON |
 | [Compiler internals](internals.md) | Front end, MIR, storage plans and C emission |
+| [Phoenix Stage 0](stage0.md) | Recover the reference compiler from C sources |
 | [Contributing](../CONTRIBUTING.md) | Building and testing changes |
 
 从[中文首页](../README.zh.md)开始，运行[示例](../examples/)，然后按需要查阅专题。

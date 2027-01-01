@@ -46,6 +46,13 @@ It executes every binary outside the measured interval and checks the result
 against a Python calculation modulo 2⁶⁴. Timings include parsing and process
 startup, so they do not measure the cost of arithmetic alone.
 
+## Comparing compiler releases
+
+The programs here retain their original output calls so compiler versions
+can run the same input files. Changing the formatting library may introduce
+additional views and change the storage plan, even for a loop that finishes
+before the first output call. Measure API migrations separately.
+
 ## GC v2
 
 The [sources](memory/) implement four workloads. The [runner](run.py)

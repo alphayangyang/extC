@@ -30,7 +30,7 @@
 - Native Forge supports dependency resolution, semantic queries and
   C bindings. Header inspection cannot establish arbitrary pointer
   lifetimes or ownership. Review the contracts before relying on them.
-- The compiler ships a C bootstrap. The optional `make std-sdk` target
+- The [Phoenix Stage 0](docs/stage0.md) compiler ships a C bootstrap. The optional `make std-sdk` target
   produces host-specific artifacts. They have no stable binary ABI.
 - The MinGW runtime now uses matching aligned allocation and release
   functions for GC slabs.
@@ -42,6 +42,11 @@ Bundled native Forge requires a supported POSIX host. Linux-only event
 APIs, optional system libraries and host-specific C flags remain platform
 dependent. Compiling output still requires a C toolchain. Collection
 plans do not guarantee a bound on process RSS or on wall-clock pauses.
+
+On allocation-heavy workloads, introducing a slice anywhere in the program
+can currently inhibit conditional allocation and local-cell reuse. This can
+include slices created by formatting code after a loop. Compare storage plans
+and benchmark the complete program when changing output APIs.
 
 ## 0.1.0-alpha
 
