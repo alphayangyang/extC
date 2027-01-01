@@ -49,3 +49,21 @@ a release, use `--since <ancestor>`.
 Inspect file contents, commit metadata and the release archives separately.
 Keep private development history in a separate repository. Deleting files
 from the latest snapshot leaves earlier commits accessible.
+
+## Phoenix Stage 0
+
+Keep the exact source archive, revision and checksums for the reference C
+compiler. Rebuild from a fresh extraction using GNU Make and a C11 compiler.
+No extC installation, Forge binary or downloaded SDK is necessary.
+
+```sh
+make -j4 FORGE_BOOTSTRAP=0
+./build/extc -V
+make -j4
+python3 tools/check_bootstrap.py
+```
+
+The check rebuilds the seed from a small source-only tree, compares emitted
+freestanding C to the normal build, runs an exported function from C on every
+byte and checks rejection of use after move. This covers a bootstrap boundary.
+It does not establish equivalence for every program or a self-hosting fixed point.
