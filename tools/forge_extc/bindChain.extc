@@ -1,0 +1,177 @@
+// Infer one reviewable read path through a single owner. Pointer compatibility
+// proves data flow only. The proposed borrowing and domain assumptions must
+// still be confirmed before either sampling or generating safe wrappers.
+use bindComments as docs
+use bindFactory as f
+use bindTree as tree
+use bindUtil as b
+use std::text::ops
+use std::text::string
+
+struct step {
+    symbol:slice<u8>
+    key:bool
+    ctype:slice<u8>
+    evidence:slice<u8>
+    args:slice<slice<u8>>
+}
+struct path {
+    owner:f::factory
+    steps:slice<step>
+    result:slice<u8>
+}
+
+fn error(report:bool,message:slice<u8>)->?path {if report {b::fail(message)} return none}
+
+// No pointer casts, qualifier stripping, enum-to-int, or widening based on
+// the build host. The generated adapter checks the scalar ABI on the target.
+fn scalar(h:ref tree::header,ty:slice<u8>)->?slice<u8> {
+    var current=ty
+    for i in 0..16 {
+        if h.macro(current) {return none}
+        match current {
+            "_Bool"=>{return some("bool")}
+            "int"|"int32_t"=>{return some("i32")}
+            "unsigned int"|"uint32_t"=>{return some("u32")}
+            "int64_t"=>{return some("i64")}
+            "size_t"=>{return some("size")}
+            "uint64_t"=>{return some("u64")}
+            _=>{}
+        }
+        if !b::ident(current) {return none}
+        current=h.aliases.get(current)?
+    }
+    return none
+}
+
+fn pointer(h:ref tree::header,ty:slice<u8>)->bool {
+    if let some(_)=f::record(h,ty.stripPrefix("const ") ?? ty) {return true}
+    return false
+}
+fn accepts(ty:slice<u8>,arg:slice<u8>)->bool {
+    return ty==arg || arg.startsWith("const ") && ty==arg[6..]
+}
+// "returns the number of records stored in ..." describes a collection.
+// Only discard that passive modifier on a const, keyless scalar read. Keep
+// active verbs, pointer retention and clauses about storing the receiver.
+fn readText(d:ref f::declaration)->slice<u8> {
+    if d.args.len()!=1 || !d.args[0].startsWith("const ") || d.result.endsWith("*") {return d.lower}
+    var words=b::words()
+    for word in d.lower.words(" \t\r\n") {
+        let n=words.n
+        if word=="stored" && n>=3 && words.data[n-2]=="of" &&
+           docs::choice(words.data[n-3],"number|count|amount|quantity") &&
+           b::ident(words.data[n-1]) && !docs::choice(words.data[n-1],"pointers|references|arguments|receivers|addresses") {continue}
+        words.push(word)
+    }
+    return b::join(words.values()," ")
+}
+fn readOnly(d:ref f::declaration,ordered:bool)->bool {
+    let text=readText(d)
+    if !ordered && !docs::contains(text,"return|returns|get|gets|retrieve|retrieves|borrowed|read-only") {return false}
+    if f::conflicts(text) {return false}
+    if docs::contains(text,"allocat*|release*|destroy*|consume*|steal*|ownership|owned|newly*|new|copy|copies|free|freed|frees|deallocat*|retain*|transfer*|store*|invalidat*|mutate*|modif*|writ*|remove*|delet*|clear*|increment*|decrement*|refcount*|unref*|close*|dispos*|callback*|async*|thread-local|same thread|must first|must be called|requires|undefined|precondition*|unchecked|deprecated") {return false}
+    // Documentation that mentions another lifetime protocol is not
+    // enough evidence for a lexical borrow, even with explicit ordering.
+    for word in text.words(" _\t\r\n()[]") {
+        if docs::choice(word,"unref|dispose|free|release|destroy|detach|close") {return false}
+    }
+    for part in d.name.lowerAscii().snapshot().pieces("_") {
+        if docs::choice(part,"take|pop|pull|consume|steal|destroy|delete|free|release|unref|ref|detach|copy|clone|new|create|retain|set|put|swap|replace|insert|push|append|remove|drop|reset|write|clear|init|close|open|update|add|erase|unsafe|unchecked") {return false}
+    }
+    return true
+}
+
+fn project(h:ref tree::header,source:slice<u8>,name:slice<u8>,ordered:bool)->?step {
+    let d=f::inspect(h,source,name)?
+    if d.args.len()==0 || d.args.len()>2 || !pointer(h,d.args[0]) {return none}
+    if d.args.len()==2 && d.args[1]!="const char *" {return none}
+    if !readOnly(ref d,ordered) {return none}
+    if !pointer(h,d.result) {
+        if let none=scalar(h,d.result) {return none}
+    }
+    return some(step{symbol:name,key:d.args.len()==2,ctype:d.result,evidence:d.cite(source),args:d.args})
+}
+
+// Count complete orders, not just matching next arguments. A self-loop and
+// an outgoing edge can share a receiver but admit only one complete order.
+// Stop after a second solution or a bounded search; never guess on timeout.
+struct orders {
+    selected:mut slice<i64>
+    unique:mut slice<i64>
+    used:mut slice<bool>
+    count:i64
+    fuel:i64
+}
+fn visit(state:mut ref orders,items:slice<step>,receiver:slice<u8>,depth:i64,ordered:bool) {
+    state.fuel-=1
+    if depth==items.len() {
+        state.count+=1
+        for i in 0..depth {state.unique[i]=state.selected[i]}
+        return
+    }
+    for i in 0..items.len() {
+        if state.count>1 || state.fuel<=0 {return}
+        if ordered && depth!=i || state.used[i] {continue}
+        let current=items[i]
+        if !accepts(receiver,current.args[0]) {continue}
+        if current.ctype.endsWith(" *")==(depth==items.len()-1) {continue}
+        state.used[i]=true
+        state.selected[depth]=i
+        visit(state,items,current.ctype,depth+1,ordered)
+        state.used[i]=false
+    }
+}
+
+fn resolve(h:ref tree::header,source:slice<u8>,names:slice<slice<u8>>,pairs:ref b::index<slice<u8>>,ordered:bool)->?path {
+    if names.len()<2 || names.len()>18 {return error(ordered,"a read chain needs one factory and 1 to 16 operations")}
+    if pairs.keys.n>1 {return error(ordered,"only one --pair is allowed per read chain")}
+    var owners=b::list<f::factory>()
+    let reverse=f::reverseLinks(h,source)
+    for name in names {
+        let d=f::inspect(h,source,name) ?? return error(ordered,f"{name}: missing or ambiguous direct declaration or documentation")
+        if let some(owner)=f::candidate(h,source,ref d,pairs,ref reverse) {owners.push(owner)}
+        if ordered {break}
+    }
+    if owners.n!=1 {return error(ordered,"need exactly one factory with a documented or explicit release, supported inputs and no conflicting evidence")}
+    let owner=owners.data[0]
+    if !ordered {
+        let d=f::inspect(h,source,owner.acquire) ?? return none
+        let release=f::inspect(h,source,owner.drop) ?? return none
+        if d.text=="" || release.text=="" {return none}
+    }
+    if pairs.keys.n>0 && !pairs.has(owner.acquire) {return error(ordered,"--pair must identify the selected factory")}
+    var edges=b::list<step>()
+    var drops:i64=0
+    for i in 0..names.len() {
+        let name=names[i]
+        if name==owner.acquire {
+            if ordered && i!=0 {return error(ordered,"cannot acquire the owner twice in one read chain")}
+            continue
+        }
+        if name==owner.drop {
+            drops+=1
+            if drops>1 || ordered && i!=1 && i!=names.len()-1 {return error(ordered,"omit the release from --chain or list it once next to the factory or at the end")}
+            continue
+        }
+        let edge=project(h,source,name,ordered) ?? return error(ordered,f"{name}: need a read-only struct-pointer receiver with optional string key and a borrowed struct pointer or integer result")
+        edges.push(edge)
+    }
+    let n=edges.n
+    if n<1 || n>16 {return error(ordered,"need 1 to 16 read operations ending with an integer or boolean")}
+    var state:orders={selected:new i64[n],unique:new i64[n],used:new bool[n],count:0,fuel:4096}
+    visit(ref state,edges.values(),owner.dropArg,0,ordered)
+    if state.count>1 || state.fuel<=0 {return error(ordered,"ambiguous or complex read order; provide one explicit --chain")}
+    if state.count==0 {return error(ordered,"no complete read chain: check receiver types, const qualification and the final scalar result")}
+    var steps=b::list<step>()
+    for i in state.unique {steps.push(edges.data[i])}
+    let result=scalar(h,steps.data[n-1].ctype)?
+    return some(path{owner:owner,steps:steps.values(),result:result})
+}
+
+fn discover(h:ref tree::header,source:slice<u8>,names:slice<slice<u8>>,pairs:ref b::index<slice<u8>>)->?path {
+    return resolve(h,source,names,pairs,true)
+}
+fn inferOrder(h:ref tree::header,source:slice<u8>,names:slice<slice<u8>>,pairs:ref b::index<slice<u8>>)->?path {
+    return resolve(h,source,names,pairs,false)
+}

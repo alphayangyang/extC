@@ -5,6 +5,11 @@
 #include "mir.h"
 #include "origins.h"
 
+/** @brief Enable optional checked scalar body snapshots for one target program. */
+void mirLowerCacheBegin(TypeTable *tt, const char *prior, size_t length);
+/** @brief Return the new record and operation counters after product lowering. */
+const Buf *mirLowerCacheFinish(TypeTable *tt, Buf *stats);
+
 /** @brief Lower a concrete shape without manufacturing a user expression. */
 MirTypeId mirQueryType(TypeTable *tt, Ctx *ctx, MirModule *m, Type *t);
 /** @brief Intern a concrete type in a query module for compile-time capability checks. */
@@ -15,6 +20,6 @@ const char *mirFoldStatic(MirModule *m, MirTypeId id, Expr *init, MirConstant *o
                           MirStaticTarget target, void *context);
 /** @brief Assemble a separate native program for all checked build-time calls. */
 bool mirLowerRunner(Arena *arena, TypeTable *tt, Module *m, Ctx *ctx, MirModule *unit, MirOrigins *origins);
-/** @brief Lower a checked module with optional placement comparison data. */
-bool mirLower(Arena *arena, TypeTable *tt, Module *m, const char *path, MirModule *unit, MirOrigins *origins, bool comparePlan);
+/** @brief Optionally restrict initial roots after validating all concrete bodies. */
+bool mirLowerProduct(Arena *arena, TypeTable *tt, Module *m, const char *path, MirModule *unit, MirOrigins *origins, bool rootsOnly);
 #endif

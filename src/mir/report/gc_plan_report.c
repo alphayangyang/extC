@@ -62,7 +62,7 @@ static void instruction(Report *r, GcPlan *p, GcBodyPlan *body, MirInst *i) {
                 i->data.upgrade ? "upgrade" : i->data.payload ? "payload" : "zero");
         if (i->data.payload) fprintf(out, " family=T%zu", i->data.payload);
         if (i->inputs.len && !i->data.upgrade) {
-            MirInst *n = *(MirInst **)vecAt(&i->inputs, 0);
+            MirInst *n = i->inputs.data[0];
             if (n->opcode == MIR_INT) fprintf(out, " count=%lld", (long long)n->data.integer);
             else fprintf(out, " count=v%zu", n->uid);
         }
@@ -82,8 +82,8 @@ static void instruction(Report *r, GcPlan *p, GcBodyPlan *body, MirInst *i) {
     if (row->effect) {
         ++r->effects;
         rule(r, "effect", row->effect);
-        if (i->opcode == MIR_UNKNOWN) fprintf(out, " reason=%s", i->name ? i->name : "-");
-        if (i->opcode == MIR_SYNC) fprintf(out, " sync=%s", mirSyncName(i->data.sync));
+        if (i->opcode == MIR_GAP) fprintf(out, " reason=%s", i->name ? i->name : "-");
+        if (mirProviderCall(i)) fprintf(out, " protocol=%s", providerMethod(i->data.provider)->name);
         if (i->value) fprintf(out, " from=v%zu", i->value->uid);
     }
     if (i->place.kind == MP_LOCAL || i->place.kind == MP_FIELD) fprintf(out, " place=%s", i->place.key);
@@ -99,7 +99,7 @@ static void instruction(Report *r, GcPlan *p, GcBodyPlan *body, MirInst *i) {
         else if (c->site->nonRetainingLeaves) fputs(" retain=none/closed-leaves", out);
         else if (c->target == MIR_TARGET_FOREIGN) fputs(" retain=exposed-closure", out);
         for (size_t k = 0; k < c->count; k++)
-            fprintf(out, " arg%zu=v%zu/access%x", k, (*(MirInst **)vecAt(&i->inputs,k))->uid,
+            fprintf(out, " arg%zu=v%zu/access%x", k, (i->inputs.data[k])->uid,
                     c->args[k].passing.observed);
         if (!body->storage->blocked) {
             MirArenaOperands o = body->storage->operands[i->uid];

@@ -1,0 +1,127 @@
+// Only freshly allocated words enter this module. Never publish a slice or a
+// non-atomic reference into the backing store, even for reads.
+@private fn readWord(p: slice<u64>, i: i64) -> u64 effects Addr=0 Cont=0 Trap=0 Thread=0 {
+    inline_c {
+        _Static_assert(__atomic_always_lock_free(8, 0), "target needs lock-free 64-bit atomics");
+        return __atomic_load_n(p_data + i, __ATOMIC_ACQUIRE);
+    }
+}
+
+@private fn writeWord(p: slice<u64>, i: i64, value: u64) -> void effects Addr=0 Cont=0 Trap=0 Thread=0 {
+    inline_c {
+        _Static_assert(__atomic_always_lock_free(8, 0), "target needs lock-free 64-bit atomics");
+        __atomic_store_n((uint64_t *)p_data + i, value, __ATOMIC_RELEASE);
+    }
+}
+
+@private fn addWord(p: slice<u64>, i: i64, delta: u64) -> u64 effects Addr=0 Cont=0 Trap=0 Thread=0 {
+    inline_c {
+        _Static_assert(__atomic_always_lock_free(8, 0), "target needs lock-free 64-bit atomics");
+        return __atomic_fetch_add((uint64_t *)p_data + i, delta, __ATOMIC_ACQ_REL);
+    }
+}
+
+@private fn swapWord(p: slice<u64>, i: i64, expected: u64, desired: u64) -> bool effects Addr=0 Cont=0 Trap=0 Thread=0 {
+    inline_c {
+        _Static_assert(__atomic_always_lock_free(8, 0), "target needs lock-free 64-bit atomics");
+        return __atomic_compare_exchange_n((uint64_t *)p_data + i, &expected, desired, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    }
+}
+
+struct words {
+    @private data: slice<u64>
+
+    @private fn index(self: ref words, i: i64) -> i64 {
+        if i < 0 || i >= self.data.len() { trap("atomic index out of range") }
+        return i
+    }
+    fn len(self: ref words) -> i64 { return self.data.len() }
+    fn load(self: ref words, i: i64) -> u64 { return readWord(self.data, self.index(i)) }
+    fn store(self: ref words, i: i64, value: u64) { writeWord(self.data, self.index(i), value) }
+    fn fetchAdd(self: ref words, i: i64, delta: u64) -> u64 { return addWord(self.data, self.index(i), delta) }
+    fn compareExchange(self: ref words, i: i64, expected: u64, desired: u64) -> bool {
+        return swapWord(self.data, self.index(i), expected, desired)
+    }
+}
+
+fn zeros(count: i64) -> words {
+    if count < 0 || count > 1152921504606846975 { trap("invalid atomic word count") }
+    var buf = new u64[count]
+    return words{data: buf}
+}
+
+// Cross the native boundary only once per snapshot. A record has exactly
+// one stamp and out.len() or value.len() words, validated by the typed caller.
+// Never memcpy a payload that can be modified concurrently.
+@private fn snapshot(p: slice<u64>, base: i64, out: mut slice<u64>) -> u64
+    effects Addr=0 Cont=0 Trap=0 Thread=0 {
+    inline_c {
+        _Static_assert(__atomic_always_lock_free(8, 0), "target needs lock-free 64-bit atomics");
+        const uint64_t *slot = p_data + base;
+        uint64_t v = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+        if (v & 1) return 1;
+        for (int64_t i = 0; i < out_len; ++i)
+            out_data[i] = __atomic_load_n(slot + 1 + i, __ATOMIC_ACQUIRE);
+        return __atomic_load_n(slot, __ATOMIC_ACQUIRE) == v ? v : 1;
+    }
+}
+
+@private fn publish(p: slice<u64>, base: i64, expected: u64, value: slice<u64>) -> bool
+    effects Addr=0 Cont=0 Trap=0 Thread=0 {
+    inline_c {
+        _Static_assert(__atomic_always_lock_free(8, 0), "target needs lock-free 64-bit atomics");
+        uint64_t *slot = (uint64_t *)p_data + base;
+        if (!__atomic_compare_exchange_n(slot, &expected, expected + 1, 0,
+                                         __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return false;
+        for (int64_t i = 0; i < value_len; ++i)
+            __atomic_store_n(slot + 1 + i, value_data[i], __ATOMIC_RELEASE);
+        __atomic_store_n(slot, expected + 2, __ATOMIC_RELEASE);
+        return true;
+    }
+}
+
+@private fn readLane(comptime n: i64, p: slice<u64>, base: i64, out: mut ref [n]u64) -> u64 {
+    return snapshot(p, base, out[..])
+}
+
+@private fn writeLane(comptime n: i64, p: slice<u64>, base: i64, v: u64, value: ref [n]u64) -> bool {
+    return publish(p, base, v, value[..])
+}
+
+// One sequence word followed by n atomic payload words per slot. A read or
+// conditional write makes one attempt. Contention never requires spinning.
+struct slots<T> {
+    @private data: slice<u64>
+    @private count: i64
+
+    fn len(self: ref slots<T>) -> i64 { return self.count }
+
+    @private fn base(self: ref slots<T>, i: i64) -> i64 {
+        if i < 0 || i >= self.count { trap("atomic slot out of range") }
+        return i * (T.len + 1)
+    }
+
+    // On conflict, leave out unchanged. Zero denotes a fresh, empty slot.
+    fn tryRead(self: ref slots<T>, i: i64, out: mut ref T) -> ?u64 {
+        let base = self.base(i)
+        var tmp: T
+        let stamp = readLane(T.len, self.data, base, ref tmp)
+        if (stamp & 1) != 0 { return none }
+        *out = tmp
+        return some(stamp)
+    }
+
+    // No user code, allocation or fallible operation in the publication path.
+    fn compareExchange(self: ref slots<T>, i: i64, version: u64, value: ref T) -> bool {
+        let base = self.base(i)
+        if (version & 1) != 0 || version == 18446744073709551614 { return false }
+        return writeLane(T.len, self.data, base, version, value)
+    }
+}
+
+fn records(count: i64, comptime n: i64) -> slots<[n]u64> {
+    comptime assert(n >= 1 && n <= 256, "atomic record width must be 1..256")
+    if count < 0 || count > 1152921504606846975 / (n + 1) { trap("invalid atomic record count") }
+    var buf = new u64[count * (n + 1)]
+    return {data: buf, count: count}
+}

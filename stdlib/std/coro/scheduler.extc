@@ -23,6 +23,8 @@
  *      `-1` = 处理了事件但没有新连接；`-2` = 超时。 */
 
 use std::sys::net
+use std::sys::io as sysio
+use std::time
 use std::loop as ltimers
 use std::loop
 use std::data::vector
@@ -32,7 +34,12 @@ struct row {
     h: coroutine<i64>
     done: bool
     started: bool
+    @private owned: bool             /* addSocket owns fd until finish */
     fd: i64
+    // Links are row indices, so vector growth cannot invalidate them.
+    @private earlier: i64
+    @private later: i64
+    @private deadline: i64
     mode: i64               /* 0 = 没登记 · 1 = 等可读 · 2 = 等可写（同一个 fd 会来回切） */
 }
 
@@ -50,6 +57,10 @@ const WAIT_FD_W: i64 = -4
 
 struct loop {
     @private ep: i64
+    @private opened: bool
+    @private idleNs: i64
+    @private first: i64
+    @private last: i64
     listener: i64
     live: i64
     timers: ltimers::timers
@@ -57,6 +68,10 @@ struct loop {
     pendingFd: i64          /* `yield WAIT_FD_W` 之前，协程把 fd 放这里 */
     /* `listener` 传 -1 就是"只驱动任务，不 accept"。 */
     fn init(self: mut ref loop, listener: i64) -> bool {
+        if self.opened { return false }
+        self.idleNs = 0
+        self.first = -1
+        self.last = -1
         self.listener = listener
         self.live = 0
         self.timers.init()
@@ -64,9 +79,28 @@ struct loop {
         self.pendingFd = -1
         self.ep = net::extc_epoll_new()
         if self.ep < 0 { return false }
+        self.opened = true
         /* listener **只注册一次**（从前每轮都 `epoll_ctl(ADD)` 一次 = 每轮一个白费的系统调用 ✗）*/
-        if listener >= 0 { net::extc_epoll_add(self.ep, listener, 1, -1) }
+        if listener >= 0 && net::extc_epoll_add(self.ep, listener, 1, -1) != 0 {
+            self.close()
+            return false
+        }
         return true
+    }
+
+    // One timeout per socket wait. Configure before admitting any tasks.
+    // Zero disables the queue. Uniform duration keeps deadlines in FIFO order.
+    fn socketTimeout(self: mut ref loop, ms: i64) -> bool {
+        if !self.opened || self.live != 0 || ms < 0 || ms > 2147483647 { return false }
+        self.idleNs = ms * 1000000
+        return true
+    }
+
+    // Close a successfully initialized poller. The listener remains borrowed.
+    fn close(self: mut ref loop) {
+        if self.opened { sysio::close(i32(self.ep)) }
+        self.opened = false
+        self.ep = -1
     }
 
     fn pendingTimers(self: ref loop) -> i64 { return self.timers.count() }
@@ -86,16 +120,29 @@ struct tasks<T> {
 
     /* 加一个任务：座位从 `freeq` 里 O(1) 拿（没有就长一行），并进 `runq` 等第一次推进。 */
     fn add(self: mut ref tasks<T>, s: mut ref loop, h: coroutine<i64>) -> bool {
+        return self.insert(s, h, -2)
+    }
+
+    // Transfer ownership of a nonblocking socket if insertion succeeds.
+    // Only pump() drives these rows. Requests 1/2 mean read/write. The
+    // coroutine receives 0 for readiness and a negative value for failure.
+    fn addSocket(self: mut ref tasks<T>, s: mut ref loop, fd: i64, h: coroutine<i64>) -> bool {
+        if fd < 0 { return false }
+        return self.insert(s, h, fd)
+    }
+
+    @private
+    fn insert(self: mut ref tasks<T>, s: mut ref loop, h: coroutine<i64>, fd: i64) -> bool {
         var i: i64 = -1
         if self.freeq.len() > 0 {
             var oi: option<i64> = self.freeq.pop()
             i = oi!                       /* 刚查过 len > 0 ✓ */
         }
         if i >= 0 {
-            let ok = self.rows.set(i, { h: h, done: false, started: false, fd: -2 })
+            let ok = self.rows.set(i, { h: h, done: false, started: false, owned: fd >= 0, fd: fd })
             if !ok { return false }
         } else {
-            self.rows.push({ h: h, done: false, started: false, fd: -2 })
+            self.rows.push({ h: h, done: false, started: false, owned: fd >= 0, fd: fd })
             i = self.rows.len() - 1
         }
         self.runq.push(i)
@@ -108,7 +155,7 @@ struct tasks<T> {
     /* 推进一个任务一步（脚本化驱动用）：返回它是否还活着。 */
     fn step(self: mut ref tasks<T>, s: mut ref loop, i: i64) -> bool {
         var rs = self.rows.viewMut()
-        if rs[i].done { return false }     /* 结束过的句柄过期，再驱动会 trap（规则②）*/
+        if rs[i].done || rs[i].owned { return false }     /* 结束过的句柄过期，再驱动会 trap（规则②）*/
         if !rs[i].started {
             rs[i].started = true
             if !rs[i].h.next() { self.finish(s, i)  return false }
@@ -117,6 +164,52 @@ struct tasks<T> {
         var req: i64 = rs[i].h.value()     /* 挂起时留下的请求（**读在 send 之前**）*/
         if !rs[i].h.send(req) { self.finish(s, i)  return false }
         return true
+    }
+
+    // The socket deadline queue is independent of explicit sleeps.
+    // Attaching, cancelling, refreshing, and popping one expiry are O(1).
+    @private
+    fn unlinkWait(self: mut ref tasks<T>, s: mut ref loop, i: i64) {
+        var rs = self.rows.viewMut()
+        if rs[i].deadline == 0 { return }
+        let left = rs[i].earlier
+        let right = rs[i].later
+        if left < 0 { s.first = right } else { rs[left].later = right }
+        if right < 0 { s.last = left } else { rs[right].earlier = left }
+        rs[i].deadline = 0
+    }
+
+    @private
+    fn startWait(self: mut ref tasks<T>, s: mut ref loop, i: i64) {
+        var rs = self.rows.viewMut()
+        let now = loop::now()
+        if now > 9223372036854775807 - s.idleNs { rs[i].deadline = 9223372036854775807 }
+        else { rs[i].deadline = now + s.idleNs }
+        rs[i].earlier = s.last
+        rs[i].later = -1
+        if s.last < 0 { s.first = i } else { rs[s.last].later = i }
+        s.last = i
+    }
+
+    @private
+    fn driveSocket(self: mut ref tasks<T>, s: mut ref loop, i: i64, status: i64) {
+        var rs = self.rows.viewMut()
+        if s.idleNs > 0 { self.unlinkWait(s, i) }
+        if !rs[i].started {
+            rs[i].started = true
+            if !rs[i].h.next() { self.finish(s, i)  return }
+        } else if !rs[i].h.send(status) { self.finish(s, i)  return }
+        let mode = rs[i].h.value()
+        if status < 0 || (mode != 1 && mode != 2) { self.finish(s, i)  return }
+        if rs[i].mode != mode {
+            if net::extc_epoll_arm(s.ep, rs[i].fd, 2 - mode, i) != 0 {
+                rs[i].h.send(-1)
+                self.finish(s, i)
+                return
+            }
+            rs[i].mode = mode
+        }
+        if s.idleNs > 0 { self.startWait(s, i) }
     }
 
     /* 推进一行，直到它**挂起在一个正请求上**（= 注册进 epoll 等事件）或结束。
@@ -128,6 +221,7 @@ struct tasks<T> {
     fn resumeRow(self: mut ref tasks<T>, s: mut ref loop, i: i64, ready: bool) {
         var rs = self.rows.viewMut()
         if rs[i].done { return }
+        if rs[i].owned { self.driveSocket(s, i, 0)  return }
         if ready {
             if !rs[i].h.send(rs[i].h.value()) { self.finish(s, i)  return }
         }
@@ -178,17 +272,29 @@ struct tasks<T> {
         var rs = self.rows.viewMut()
         if rs[i].done { return }
         rs[i].done = true
-        s.timers.cancel(i)
+        if rs[i].owned {
+            if rs[i].deadline != 0 { self.unlinkWait(s, i) }
+            sysio::close(i32(rs[i].fd))
+            rs[i].owned = false
+        } else { s.timers.cancel(i) }
         rs[i].fd = -2
         rs[i].mode = 0
         self.freeq.push(i)
         s.live = s.live - 1
     }
 
+    // Teardown after an event source error. No O(n) scan on the hot path.
+    fn closeSockets(self: mut ref tasks<T>, s: mut ref loop) {
+        while self.acceptq.len() > 0 { sysio::close(i32(self.acceptq.pop()!)) }
+        for i in 0..self.rows.len() {
+            if self.rows.get(i)!.owned { self.finish(s, i) }
+        }
+    }
+
     /* 脚本化的"事件源"：按 order 里的下标依次推进；返回还剩几个活任务。 */
     fn runScripted(self: mut ref tasks<T>, s: mut ref loop, order: slice<i64>) -> i64 {
         var k: i64 = 0
-        while k < order.len {
+        while k < order.len() {
             var i: i64 = order[k]
             if i >= 0 && i < self.rows.len() { self.step(s, i) }
             k = k + 1
@@ -206,7 +312,6 @@ struct tasks<T> {
         }
         var waitMs: i64 = timeout_ms
         if waitMs < 0 { waitMs = 0 }          /* 负超时 = 不阻塞 */
-        waitMs = s.timers.timeoutMs(loop::now(), waitMs)
         if s.ep < 0 { return -2 }
 
         /* ① runq：要立刻推进的行。一个行可能连着推进多次（`yield 负数` = 别等，再来一轮）*/
@@ -223,10 +328,25 @@ struct tasks<T> {
         /* ② 等**一批**就绪（listener 在 `init` 里注册过一次，tag = -1）。
          * 从前是"每次一个 tag"、靠运行时里的 static 环形队列 —— 那条隐藏状态让一个进程
          * 只能有一个循环。现在缓冲在这里（栈上 32 个），多实例、可重入、容量自己定。 */
+        // runq can have installed an earlier timer or the very first wait.
+        let before = loop::now()
+        waitMs = s.timers.timeoutMs(before, waitMs)
+        if s.first >= 0 {
+            let remaining = time::remainingMs(self.rows.get(s.first)!.deadline, before)
+            if remaining < waitMs { waitMs = remaining }
+        }
         var tags: [32]i64
         let n: i64 = net::extc_epoll_wait_into(s.ep, tags[..].data, 32, waitMs)
         if n < 0 { return -3 }                /* 出错 */
         /* 超时（n == 0）**不能提前返回**：超时正是定时等待到期的时刻 */
+        // Expiry wins ties. A finished row ignores the rest of this batch.
+        // New sockets are assigned rows only after pump returns.
+        let after = loop::now()
+        var expired: i64 = 0
+        while s.first >= 0 && self.rows.get(s.first)!.deadline <= after {
+            self.driveSocket(s, s.first, -2)
+            expired += 1
+        }
         var accepted: i64 = -1
         var k: i64 = 0
         while k < n {
@@ -257,7 +377,7 @@ struct tasks<T> {
             if due[d] >= 0 && due[d] < self.rows.len() { self.resumeRow(s, due[d], true) }
             d = d + 1
         }
-        if n == 0 && nd == 0 { return -2 }   /* 既没就绪也没到期 = 真的超时 */
+        if n == 0 && nd == 0 && expired == 0 { return -2 }   /* 既没就绪也没到期 = 真的超时 */
         return accepted
     }
 
@@ -265,7 +385,7 @@ struct tasks<T> {
     fn runEpoll(self: mut ref tasks<T>, s: mut ref loop, timeout_ms: i64) -> i64 {
         while s.live > 0 {
             var r: i64 = self.pump(s, timeout_ms)
-            if r == -2 && s.timers.count() == 0 { break }
+            if r == -3 || (r == -2 && s.timers.count() == 0 && s.first < 0) { break }
         }
         return s.live
     }

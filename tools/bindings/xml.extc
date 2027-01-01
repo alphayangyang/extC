@@ -1,0 +1,47 @@
+// Full UTF-8 documents, no DTD. Returned values survive document release.
+@private extern!("resource") fn extcXmlParse(p: ?ref u8, n: i64) -> ?mut ref void effects Addr=0 Cont=0 Ret=0
+@private extern!("resource") fn extcXmlFree(p: mut ref void) -> void effects Addr=0 Cont=0 Trap=0
+@private extern!("resource") fn extcXmlSelect(p: mut ref void, path: ?ref u8, n: i64, index: i64, attr: ?ref u8, len: i64, size: mut ref i64) -> ?mut ref void effects Addr=0 Cont=0 Ret=0
+@private extern!("resource") fn extcXmlCopy(p: ref void, out: ?mut ref u8, n: i64) -> void effects Addr=0 Cont=0
+@private extern!("resource") fn extcXmlRelease(p: mut ref void) -> void effects Addr=0 Cont=0 Trap=0
+
+@private @noCopy
+struct content {
+    @private handle: mut ref void
+    @private @release(now)
+    fn dispose(self: mut ref content) { extcXmlRelease(self.handle) }
+}
+
+@noCopy
+struct document {
+    @private handle: mut ref void
+    @private @release(now)
+    fn dispose(self: mut ref document) { extcXmlFree(self.handle) }
+
+    @private
+    fn read(self: ref document, path: slice<u8>, index: i64, attr: slice<u8>) -> ?slice<u8> {
+        var n: i64 = 0
+        var p = extcXmlSelect(self.handle, path.data, path.len(), index, attr.data, attr.len(), ref n)
+        if p == null { return none }
+        let result = content{handle:p}
+        if n == 0 { return some("") }
+        var out: mut slice<u8> = new u8[n]
+        extcXmlCopy(result.handle, out.data, n)
+        return some(out[..])
+    }
+
+    fn text(self: ref document, path: slice<u8>, index: i64 = 0) -> ?slice<u8> {
+        return self.read(path, index, "")
+    }
+
+    fn attribute(self: ref document, path: slice<u8>, name: slice<u8>, index: i64 = 0) -> ?slice<u8> {
+        if name.len() == 0 { return none }
+        return self.read(path, index, name)
+    }
+}
+
+fn parse(input: slice<u8>) -> ?document {
+    var p = extcXmlParse(input.data, input.len())
+    if p == null { return none }
+    return some(document{handle:p})
+}

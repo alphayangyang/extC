@@ -1,0 +1,79 @@
+/** @file forge.extc
+ * @brief Describe synchronous C calls in a trusted extC binding recipe.
+ *
+ * A recipe exports fn bindings(b: mut ref forge::bindings). The author runs
+ * extc bind --generate explicitly. Only its validated data and generated
+ * sources are part of a consumer's build.
+ */
+
+struct bindings {
+    // Freeze bytes, never a view into the host's address space.
+    @private bytes: [65536]u8
+    @private used: i64
+
+    fn view(self: ref bindings) -> slice<u8> { return self.bytes[..self.used] }
+
+    @private fn emit(self: mut ref bindings, value: slice<u8>) {
+        if value.len() > self.bytes.len() - self.used {
+            trap("binding plan exceeds 65536 bytes")
+        }
+        for i in 0..value.len() {
+            self.bytes[self.used] = value[i]
+            self.used += 1
+        }
+    }
+
+    @private fn field(self: mut ref bindings, key: slice<u8>, value: slice<u8>) {
+        // Every public field is an identifier, header, or argument list.
+        for c in value {
+            if c < 32 || c > 126 || c == '"' || c == '\\' {
+                trap("invalid character in binding field")
+            }
+        }
+        self.emit(key)
+        self.emit(" = \"")
+        self.emit(value)
+        self.emit("\"\n")
+    }
+
+    fn library(self: mut ref bindings, module: slice<u8>, header: slice<u8>) {
+        if self.used != 0 { trap("declare one library before adding bindings") }
+        self.emit("schema = 3\n")
+        self.field("header", header)
+        self.field("module", module)
+    }
+
+    fn owner(self: mut ref bindings, name: slice<u8>, ctype: slice<u8>, drop: slice<u8>,
+             status: slice<u8> = "", statusType: slice<u8> = "int",
+             erasedDrop: bool = false, dropResult: slice<u8> = "void") {
+        if self.used == 0 { trap("declare the library before adding an owner") }
+        for c in name {
+            if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_') {
+                trap("invalid owner name")
+            }
+        }
+        self.emit("\n[owners.")
+        self.emit(name)
+        self.emit("]\n")
+        self.field("ctype", ctype)
+        self.field("drop", drop)
+        if status.len() != 0 { self.field("status", status) }
+        if statusType != "int" { self.field("status_type", statusType) }
+        if erasedDrop { self.emit("erased_drop = true\n") }
+        if dropResult != "void" { self.field("drop_result", dropResult) }
+    }
+
+    fn call(self: mut ref bindings, name: slice<u8>, symbol: slice<u8>,
+            args: slice<u8> = "", result: slice<u8> = "void",
+            receiver: slice<u8> = "", isMacro: bool = false, success: i32 = 0) {
+        if self.used == 0 { trap("declare the library before adding a call") }
+        self.emit("\n[[calls]]\n")
+        self.field("name", name)
+        self.field("symbol", symbol)
+        if receiver.len() != 0 { self.field("receiver", receiver) }
+        if args.len() != 0 { self.field("args", args) }
+        if result != "void" { self.field("result", result) }
+        if success != 0 { self.emit(f"success = {success}\n") }
+        if isMacro { self.emit("macro = true\n") }
+    }
+}

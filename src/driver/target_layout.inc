@@ -31,6 +31,7 @@ static bool layoutNumbers(Arena *a, const char *path, int64_t *values, size_t co
 }
 
 static bool measureTarget(TypeTable *tt, Ctx *ctx, DataLayout *shape) {
+    forgeFactsUncached(ctx->editor);
     Arena *a = tt->arena;
     MirModule m;
     mirInitModule(&m, a);
@@ -60,9 +61,24 @@ static bool measureTarget(TypeTable *tt, Ctx *ctx, DataLayout *shape) {
     if (!hostTemp(dir, sizeof dir, "layout") || !hostTempDir(dir)) return false;
     char *input = arenaPrintf(a, "%s/layout.c", dir);
     char *object = arenaPrintf(a, "%s/layout.o", dir);
-    char *args[] = {(char *)productCompiler(), "-std=c11", "-c", input, "-o", object, NULL};
+    Vec args;
+    vecInit(&args, a, sizeof(char *));
+    *(char **)vecPush(&args) = (char *)tt->native->target;
+    appendArguments(&args, &tt->native->compileFlags);
+    /* An LTO container need not contain the bytes of its constants. */
+    for (size_t i = 1; i < args.len; ++i) {
+        if (!strncmp(*(char **)vecAt(&args, i), "-flto", 5)) {
+            *(char **)vecPush(&args) = "-fno-lto";
+            break;
+        }
+    }
+    *(char **)vecPush(&args) = "-c";
+    *(char **)vecPush(&args) = input;
+    *(char **)vecPush(&args) = "-o";
+    *(char **)vecPush(&args) = object;
+    *(char **)vecPush(&args) = NULL;
     int64_t *values = arenaAlloc(a, (n + 2) * sizeof *values);
-    bool ok = writeFile(input, bufCstr(&src), src.len) && !runCmd(args) &&
+    bool ok = writeFile(input, bufCstr(&src), src.len) && !runCmd((char **)args.data) &&
               layoutNumbers(a, object, values, n + 2);
     unlink(input);
     unlink(object);

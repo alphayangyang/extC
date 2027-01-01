@@ -14,14 +14,68 @@
 use std::sys::net as sysnet
 use std::hash::digest
 use std::text::string
+use std::text::ops
 use std::sys::io as sysio
 
 /* 一对已连接的 AF_UNIX 套接字（写进 `out[0]`/`out[1]`）。 */
-fn sockPair(out: mut slice<i64>) -> i64 { return sysnet::extc_sock_pair(out.data) }
+fn sockPair(out: mut slice<i64>) -> i64 {
+    if out.len() < 2 { return -1 }
+    return sysnet::extc_sock_pair(out.data)
+}
 
 fn accept(listener: i64) -> i64 { return sysnet::extc_sock_accept(listener) }
-fn read(fd: i64, buf: mut slice<u8>) -> i64 { return sysnet::extc_sock_read(fd, buf.data, buf.len) }
-fn write(fd: i64, buf: slice<u8>) -> i64 { return sysnet::extc_sock_write(fd, buf.data, buf.len) }
+fn read(fd: i64, buf: mut slice<u8>) -> i64 { return sysnet::extc_sock_read(fd, buf.data, buf.len()) }
+fn write(fd: i64, buf: slice<u8>) -> i64 { return sysnet::extc_sock_write(fd, buf.data, buf.len()) }
+
+// A zero byte read into a nonempty buffer is EOF. wouldBlock means retry
+// after readiness (or an OS timeout on a blocking socket). No retained loan.
+type socketError = | wouldBlock | failed | timedOut
+
+@private @inline
+fn transfer(n: i64) -> result<i64, socketError> {
+    if n >= 0 { return success(n) }
+    if n == -1000 { return failure(socketError.wouldBlock) }
+    return failure(socketError.failed)
+}
+
+@inline
+fn tryRead(fd: i64, dst: mut slice<u8>) -> result<i64, socketError> {
+    if dst.len() == 0 { return success(i64(0)) }
+    return transfer(sysnet::extc_sock_read_why(fd, dst.data, dst.len()))
+}
+
+@inline
+fn tryWrite(fd: i64, src: slice<u8>) -> result<i64, socketError> {
+    if src.len() == 0 { return success(i64(0)) }
+    return transfer(sysnet::extc_sock_write_why(fd, src.data, src.len()))
+}
+
+// Adopt exactly one owned descriptor. A zero-initialized owner is empty.
+// Do not adopt a borrowed descriptor or close the borrowed fd separately.
+@noCopy
+struct socket {
+    @private handle: i32
+    @private open: bool
+
+    fn fd(self: ref socket) -> i64 {
+        if !self.open { return -1 }
+        return i64(self.handle)
+    }
+
+    fn close(self: mut ref socket) -> bool {
+        if !self.open { return true }
+        self.open = false
+        return sysio::close(self.handle) == 0
+    }
+
+    @private @release(now)
+    fn dispose(self: mut ref socket) { self.close() }
+}
+
+fn adopt(fd: i64) -> socket {
+    return socket{handle:i32(fd), open:fd >= 0 && fd <= 2147483647}
+}
+
 fn nonblock(fd: i64) -> i64 { return sysnet::extc_sock_nonblock(fd) }
 fn nodelay(fd: i64) -> i64 { return sysnet::extc_sock_nodelay(fd) }
 fn shutdownWr(fd: i64) -> i64 { return sysnet::extc_sock_shutdown_wr(fd) }
@@ -35,12 +89,12 @@ fn tcpListen(port: i64, backlog: i64) -> i64 { return sysnet::extc_tcp_listen(po
 fn tcpListenShared(port: i64, backlog: i64) -> i64 { return sysnet::extc_tcp_listen_shared(port, backlog) }
 
 fn tcpConnectTo(ip: slice<u8>, port: i64) -> i64 {
-    return sysnet::extc_tcp_connect_to(ip.data, ip.len, port)
+    return sysnet::extc_tcp_connect_to(ip.data, ip.len(), port)
 }
 
 /* 主机名 → IPv4（写进 `out`，返回**点数**；失败负数）。 */
 fn dnsLookup(host: slice<u8>, out: mut slice<u8>) -> i64 {
-    return sysnet::extc_dns_lookup(host.data, host.len, out.data, out.len)
+    return sysnet::extc_dns_lookup(host.data, host.len(), out.data, out.len())
 }
 
 /* 把 `addr`（形如 "1.2.3.4" 或 "localhost"）解析成一个 IPv4 字面量。 */
@@ -49,7 +103,7 @@ fn resolve(addr: slice<u8>, out: mut slice<u8>) -> i64 {
     if n >= 1 { return n }
     /* 已经是字面量：原样拷过去（`dnsLookup` 只接受主机名） */
     var i: i64 = 0
-    while i < addr.len && i < out.len {
+    while i < addr.len() && i < out.len() {
         out[i] = addr[i]
         i = i + 1
     }
@@ -80,7 +134,7 @@ fn resolve(addr: slice<u8>, out: mut slice<u8>) -> i64 {
  *     var out: mut slice<u8> = new u8[4096]
  *     var at: i64 = net::beginResponse(out, 0, 200)
  *     at = net::putHeader(out, at, "Content-Type", "text/plain; charset=utf-8")
- *     at = net::putHeaderI64(out, at, "Content-Length", body.len)
+ *     at = net::putHeaderI64(out, at, "Content-Length", body.len())
  *     at = net::endHeaders(out, at)
  */
 
@@ -88,12 +142,12 @@ fn resolve(addr: slice<u8>, out: mut slice<u8>) -> i64 {
 
 @private
 fn findSub(hay: slice<u8>, from: i64, needle: slice<u8>) -> i64 {
-    if needle.len == 0 { return from }
+    if needle.len() == 0 { return from }
     var i: i64 = from
-    while i + needle.len <= hay.len {
+    while i + needle.len() <= hay.len() {
         var j: i64 = 0
         var hit: bool = true
-        while j < needle.len {
+        while j < needle.len() {
             if hay[i + j] != needle[j] { hit = false  break }
             j = j + 1
         }
@@ -103,23 +157,9 @@ fn findSub(hay: slice<u8>, from: i64, needle: slice<u8>) -> i64 {
     return -1
 }
 
-@private
-fn lower(c: u8) -> u8 {
-    if c >= u8(65) && c <= u8(90) { return c + u8(32) }
-    return c
-}
-
-/* 头名比较：**大小写不敏感**（HTTP 的头名本来就是 ✓）。也导出 —— 调用者常要自己比 ✓ */
-@private
-fn eqCI(a: slice<u8>, b: slice<u8>) -> bool {
-    if a.len != b.len { return false }
-    var i: i64 = 0
-    while i < a.len {
-        if lower(a[i]) != lower(b[i]) { return false }
-        i = i + 1
-    }
-    return true
-}
+/** @brief Compare header names bytewise with ASCII case folding. */
+@inline
+fn eqCI(a: slice<u8>, b: slice<u8>) -> bool { return a.eqIgnoreAsciiCase(b) }
 
 @private
 fn isSpace(c: u8) -> bool { return c == u8(32) || c == u8(9) }
@@ -155,27 +195,22 @@ fn headerEnd(raw: slice<u8>) -> i64 {
     return i + 4
 }
 
-/* 头**块**结束（不含末尾空行）——`headers` 字段用这个 ✓。 */
-@private
-fn headerBlockEnd(raw: slice<u8>) -> i64 { return findSub(raw, 0, "\r\n\r\n") }
-
 /* 解析一个请求。**只切视图，不校验语义**（状态码那类判断留给调用者 ✓）。 */
 fn parseRequest(raw: slice<u8>) -> request {
     var r: request = request { method: raw[..0], target: raw[..0], version: raw[..0],
                                headers: raw[..0], body: raw[..0], complete: false }
-    var end: i64 = headerEnd(raw)
-    if end < 0 { return r }                       /* 头还没齐 ⇒ complete = false ✓ */
+    let end = headerEnd(raw)
+    if end < 0 { return r }
+    let eol = findSub(raw, 0, "\r\n")
+    let sp1 = findSub(raw, 0, " ")
+    if sp1 <= 0 || sp1 >= eol { return r }
+    let sp2 = findSub(raw, sp1 + 1, " ")
+    if sp2 <= sp1 + 1 || sp2 + 1 >= eol { return r }
     r.complete = true
-    var sp1: i64 = findSub(raw, 0, " ")
-    if sp1 < 0 { return r }
-    var sp2: i64 = findSub(raw, sp1 + 1, " ")
-    if sp2 < 0 { return r }
-    var eol: i64 = findSub(raw, 0, "\r\n")
-    if eol < 0 { eol = end }
     r.method = raw[..sp1]
     r.target = raw[sp1 + 1..sp2]
     r.version = raw[sp2 + 1..eol]
-    r.headers = raw[eol + 2..headerBlockEnd(raw)]
+    if eol + 2 <= end - 4 { r.headers = raw[eol + 2..end - 4] }
     r.body = raw[end..]
     return r
 }
@@ -186,9 +221,9 @@ fn parseRequest(raw: slice<u8>) -> request {
  * （实测 `borrowed from depth 3`：赋值之后来源就说不清了 ✗）。 */
 fn headerOf(hdrs: slice<u8>, name: slice<u8>) -> option<slice<u8>> {
     var p: i64 = 0
-    while p < hdrs.len {
+    while p < hdrs.len() {
         var eol: i64 = findSub(hdrs, p, "\r\n")
-        if eol < 0 { eol = hdrs.len }
+        if eol < 0 { eol = hdrs.len() }
         var colon: i64 = findSub(hdrs, p, ":")
         if colon > p && colon < eol {
             var vs: i64 = colon + 1
@@ -197,7 +232,7 @@ fn headerOf(hdrs: slice<u8>, name: slice<u8>) -> option<slice<u8>> {
             while ve > vs && isSpace(hdrs[ve - 1]) { ve = ve - 1 }
             if eqCI(hdrs[p..colon], name) { return some(hdrs[vs..ve]) }
         }
-        if eol >= hdrs.len { break }
+        if eol >= hdrs.len() { break }
         p = eol + 2
     }
     return none
@@ -208,12 +243,14 @@ fn contentLength(hdrs: slice<u8>) -> i64 {
     match headerOf(hdrs, "Content-Length") {
         none => { return -1 }
         some(s) => {
-            if s.len == 0 { return -1 }
+            if s.len() == 0 { return -1 }
             var n: i64 = 0
             var i: i64 = 0
-            while i < s.len {
+            while i < s.len() {
                 if s[i] < u8(48) || s[i] > u8(57) { return -1 }
-                n = n * 10 + (i64(s[i]) - 48)
+                let digit = i64(s[i]) - 48
+                if n > (9223372036854775807 - digit) / 10 { return -1 }
+                n = n * 10 + digit
                 i = i + 1
             }
             return n
@@ -234,14 +271,14 @@ fn queryOf(target: slice<u8>, name: slice<u8>) -> option<slice<u8>> {
     var q: i64 = findSub(target, 0, "?")
     if q < 0 { return none }
     var p: i64 = q + 1
-    while p <= target.len {
+    while p <= target.len() {
         var amp: i64 = findSub(target, p, "&")
-        if amp < 0 { amp = target.len }
+        if amp < 0 { amp = target.len() }
         var eq: i64 = findSub(target, p, "=")
         if eq > p && eq < amp {
             if eqCI(target[p..eq], name) { return some(target[eq + 1..amp]) }
         }
-        if amp >= target.len { break }
+        if amp >= target.len() { break }
         p = amp + 1
     }
     return none
@@ -260,10 +297,10 @@ fn hexVal(c: u8) -> u8 {
 fn decode(src: slice<u8>, dst: mut slice<u8>) -> i64 {
     var i: i64 = 0
     var o: i64 = 0
-    while i < src.len {
+    while i < src.len() {
         var c: u8 = src[i]
         if c == u8(37) {                                   /* '%' */
-            if i + 2 >= src.len { return -1 }
+            if i + 2 >= src.len() { return -1 }
             var hi: u8 = hexVal(src[i + 1])
             var lo: u8 = hexVal(src[i + 2])
             if hi == u8(255) || lo == u8(255) { return -1 }
@@ -275,7 +312,7 @@ fn decode(src: slice<u8>, dst: mut slice<u8>) -> i64 {
         } else {
             i = i + 1
         }
-        if o >= dst.len { return -1 }
+        if o >= dst.len() { return -1 }
         dst[o] = c
         o = o + 1
     }
@@ -335,7 +372,7 @@ fn parseResponse(raw: slice<u8>) -> response {
     var eol: i64 = findSub(raw, 0, "\r\n")
     if eol < 0 { eol = end }
     var sp1: i64 = findSub(raw, 0, " ")
-    if sp1 < 0 { return r }
+    if sp1 < 0 || sp1 >= eol { r.complete = false  return r }
     r.version = raw[..sp1]
     var codeEnd: i64 = sp1 + 4
     if codeEnd > eol { codeEnd = eol }
@@ -348,7 +385,7 @@ fn parseResponse(raw: slice<u8>) -> response {
     }
     r.status = code
     if i + 1 <= eol { r.reason = raw[i + 1..eol] }
-    r.headers = raw[eol + 2..headerBlockEnd(raw)]
+    if eol + 2 <= end - 4 { r.headers = raw[eol + 2..end - 4] }
     r.body = raw[end..]
     return r
 }
@@ -359,11 +396,11 @@ fn parseResponse(raw: slice<u8>) -> response {
 @private
 fn putBytes(out: mut slice<u8>, at: i64, s: slice<u8>) -> i64 {
     var i: i64 = 0
-    while i < s.len {
+    while i < s.len() {
         out[at + i] = s[i]
         i = i + 1
     }
-    return at + s.len
+    return at + s.len()
 }
 
 @private
@@ -463,7 +500,8 @@ fn shiftToFront(buf: mut slice<u8>, from: i64, n: i64) {
  */
 struct conn {
     fd: i64
-    rest: i64          /* 缓冲区开头还剩多少字节没被上一条响应消费（keep-alive ✓）*/
+    rest: i64          // Keep the same input buffer between calls.
+    @private offset: i64  // Compact only after the caller consumes its views.
 
     /* 打开一条连接：解析域名 + 连接 + 设收发超时（`timeoutMs` 0 = 不设 ✓）。 */
     fn open(host: slice<u8>, port: i64, timeoutMs: i64) -> ?conn {
@@ -489,8 +527,8 @@ struct conn {
     /* 把一整片写完（阻塞 socket ⇒ 写不动就重试 ✓）。 */
     fn send(self: mut ref conn, raw: slice<u8>) -> bool {
         var off: i64 = 0
-        while off < raw.len {
-            var w: i64 = extc_sock_write_from(self.fd, raw.data, off, raw.len - off)
+        while off < raw.len() {
+            var w: i64 = extc_sock_write_from(self.fd, raw.data, off, raw.len() - off)
             if w <= 0 { return false }
             off = off + w
         }
@@ -499,11 +537,13 @@ struct conn {
 
     /* 读一个响应进 `buf`（返回的切片都指向 `buf` ✓）。`complete` 为假 ⇒ 头没读齐 ✗。 */
     fn readResponse(self: mut ref conn, buf: mut slice<u8>) -> response {
-        var have: i64 = self.rest                        /* 残字节已经在开头 ✓ */
+        var have: i64 = self.rest
+        if have > 0 { shiftToFront(buf, self.offset, have) }
+        self.offset = 0
         var end: i64 = headerEnd(buf[..have])
         while end < 0 {
-            if have >= buf.len { break }                 /* 缓冲满了头还没齐 ⇒ 放弃 ✓ */
-            var n: i64 = extc_sock_read(self.fd, buf.data, buf.len - have)
+            if have >= buf.len() { break }                 /* 缓冲满了头还没齐 ⇒ 放弃 ✓ */
+            var n: i64 = tryRead(self.fd, buf[have..]) ?? -1
             if n <= 0 { break }
             have = have + n
             end = headerEnd(buf[..have])
@@ -523,30 +563,33 @@ struct conn {
             self.rest = 0
             return parseResponse(buf[..have])
         }
+        if cl > buf.len() - end {
+            self.rest = 0
+            r.complete = false
+            return r
+        }
         var total: i64 = end + cl
         while have < total {
-            if have >= buf.len { break }                 /* 装不下 ⇒ 调用者换大缓冲 ✓ */
-            var n2: i64 = extc_sock_read(self.fd, buf.data, buf.len - have)
+            if have >= buf.len() { break }                 /* 装不下 ⇒ 调用者换大缓冲 ✓ */
+            var n2: i64 = tryRead(self.fd, buf[have..]) ?? -1
             if n2 <= 0 { break }
             have = have + n2
         }
-        r = parseResponse(buf[..have])
-        /* 读完整了 ⇒ 多余的字节挪到开头（keep-alive 的下一条响应可能已经在缓冲里 ✓）*/
-        if have >= total {
-            var left: i64 = have - total
-            if left > 0 { shiftToFront(buf, total, left) }
-            self.rest = left
-        } else {
+        if have < total {
             self.rest = 0
+            r.complete = false
+            return r
         }
-        return r
+        self.rest = have - total
+        self.offset = total
+        return parseResponse(buf[..total])
     }
 
     /* 发一个请求并读回响应（`extraHeaders` 原样追加 ✓ —— QQBot 的 `Authorization: Bot …` 走这里 ✓）。 */
     fn exchange(self: mut ref conn, method: slice<u8>, host: slice<u8>, path: slice<u8>, extraHeaders: slice<u8>, body: slice<u8>, out: mut slice<u8>, buf: mut slice<u8>, keepAlive: bool) -> response {
-        var at: i64 = beginRequest(out, 0, method, host, path, extraHeaders, body.len, keepAlive)
+        var at: i64 = beginRequest(out, 0, method, host, path, extraHeaders, body.len(), keepAlive)
         if !self.send(out[..at]) { return parseResponse(buf[..0]) }
-        if body.len > 0 && !self.send(body) { return parseResponse(buf[..0]) }
+        if body.len() > 0 && !self.send(body) { return parseResponse(buf[..0]) }
         return self.readResponse(buf)
     }
 
@@ -652,20 +695,20 @@ let wsGuid: slice<u8> = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 /* 握手应答：`base64(SHA1(key + wsGuid))`。`key` 是客户端发来的 `Sec-WebSocket-Key`。 */
 fn acceptFor(key: slice<u8>, out: mut slice<u8>) -> i64 {
-    if key.len + wsGuid.len > 256 { return -1 }
+    if key.len() + wsGuid.len() > 256 { return -1 }
     var cat: [256]u8
     var i: i64 = 0
-    while i < key.len {
+    while i < key.len() {
         cat[i] = key[i]
         i = i + 1
     }
     var j: i64 = 0
-    while j < wsGuid.len {
-        cat[key.len + j] = wsGuid[j]
+    while j < wsGuid.len() {
+        cat[key.len() + j] = wsGuid[j]
         j = j + 1
     }
     var digest: [20]u8
-    if !digest::sha1.sum(cat[0..key.len + wsGuid.len], digest[..]) { return -1 }
+    if !digest::sha1.sum(cat[0..key.len() + wsGuid.len()], digest[..]) { return -1 }
     return string::encode(digest[..], out)
 }
 
@@ -673,13 +716,13 @@ fn acceptFor(key: slice<u8>, out: mut slice<u8>) -> i64 {
 /* 追加一段到缓冲；缓冲不够给 -1。 */
 @private
 fn pAppend(out: mut slice<u8>, o: i64, seg: slice<u8>) -> i64 {
-    if o + seg.len > out.len { return -1 }
+    if o + seg.len() > out.len() { return -1 }
     var k: i64 = 0
-    while k < seg.len {
+    while k < seg.len() {
         out[o + k] = seg[k]
         k = k + 1
     }
-    return o + seg.len
+    return o + seg.len()
 }
 
 /* 客户端升级请求（已含结尾空行）。返回写入长度；缓冲不够 -1。 */
@@ -701,13 +744,13 @@ fn requestInto(host: slice<u8>, path: slice<u8>, key: slice<u8>, out: mut slice<
 
 /* 编码一个帧（客户端：**总是带掩码**）。`mask` 必须是 4 字节。返回写入长度。 */
 fn frameInto(op: i64, fin: bool, payload: slice<u8>, mask: slice<u8>, out: mut slice<u8>) -> i64 {
-    if !((op >= 0 && op <= 2) || (op >= 8 && op <= 10)) || mask.len != 4 { return -1 }
-    let n: i64 = payload.len
+    if !((op >= 0 && op <= 2) || (op >= 8 && op <= 10)) || mask.len() != 4 { return -1 }
+    let n: i64 = payload.len()
     if op >= 8 && (n > 125 || !fin) { return -1 }
     var h: i64 = 2 + 4
     if n >= 126 && n <= 65535 { h = h + 2 }
     else if n > 65535 { h = h + 8 }
-    if out.len < h + n { return -1 }
+    if out.len() < h + n { return -1 }
     if fin { out[0] = u8(128 + i32(op)) } else { out[0] = u8(i32(op)) }
     var p: i64 = 2
     if n < 126 {
@@ -753,7 +796,7 @@ fn pPow2(e: i64) -> i64 {
 
 /* 帧头长度：**0 = 数据还不够**（增量解析）、**-1 = 协议错**、否则是头字节数。 */
 fn hdrLen(buf: slice<u8>) -> i64 {
-    if buf.len < 2 { return 0 }
+    if buf.len() < 2 { return 0 }
     let b0: i64 = i64(buf[0])
     let b1: i64 = i64(buf[1])
     let op: i64 = b0 % 16
@@ -765,16 +808,16 @@ fn hdrLen(buf: slice<u8>) -> i64 {
     let len7: i64 = b1 % 128
     if len7 == 126 {
         h = h + 2
-        if buf.len < h { return 0 }
+        if buf.len() < h { return 0 }
         let e: i64 = i64(buf[2]) * 256 + i64(buf[3])
         if e < 126 { return -1 }                       /* 非最短编码：拒绝 */
     } else if len7 == 127 {
         h = h + 8
-        if buf.len < h { return 0 }
+        if buf.len() < h { return 0 }
         if i64(buf[2]) / 128 != 0 { return -1 }   /* 最高位必须为 0 */
     }
     if masked { h = h + 4 }
-    if buf.len < h { return 0 }
+    if buf.len() < h { return 0 }
     return h
 }
 
@@ -808,7 +851,7 @@ fn maskAt(buf: slice<u8>) -> i64 {
 /* 就地解掩码（客户端发的帧用它还原；服务端的帧没有掩码，不用调）。 */
 fn unmask(payload: mut slice<u8>, mask: slice<u8>) -> void {
     var i: i64 = 0
-    while i < payload.len {
+    while i < payload.len() {
         payload[i] = u8(i32(payload[i]) ^ i32(mask[i % 4]))
         i = i + 1
     }

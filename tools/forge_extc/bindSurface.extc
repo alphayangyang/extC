@@ -1,0 +1,190 @@
+// Derive the public API from the same compiler facts as a normal query.
+// This also works for installed modules whose source predates this Forge.
+use bindUtil as b
+use bindJson as j
+use bindRun
+use config
+use facts
+use host
+use pkgtypes as t
+use select
+use std::io
+use std::text::ops
+use std::text::string
+
+struct member {
+    kind:slice<u8>
+    name:slice<u8>
+    signature:slice<u8>
+    owner:slice<u8>
+
+    fn json(self:ref member)->slice<u8> {
+        var fields=b::table<slice<u8>>()
+        fields.put("kind",config::quote(self.kind))
+        fields.put("name",config::quote(self.name))
+        fields.put("signature",config::quote(self.signature))
+        if self.kind=="method" || self.kind=="field" {fields.put("owner",config::quote(self.owner))}
+        return j::object(ref fields)
+    }
+}
+struct module {
+    name:slice<u8>
+    api:b::rows<member>
+}
+struct visible {origin:slice<u8>,name:slice<u8>,facade:slice<u8>}
+fn moduleOf(name:slice<u8>)->module {return {name:name,api:b::list<member>()}}
+fn publicType(group:slice<u8>,name:slice<u8>,exports:slice<visible>)->slice<u8> {
+    for e in exports {if e.origin==group && e.name==name {return e.facade}}
+    return group
+}
+fn prettify(text:slice<u8>,exports:slice<visible>)->slice<u8> {
+    var out=string::withCap(text.len())
+    var i:i64=0
+    while i<text.len() {
+        if !b::part(text[i]) {out.push(text[i]) i+=1 continue}
+        let start=i
+        while i<text.len() && b::part(text[i]) {i+=1}
+        let group=text[start..i]
+        if i+2<text.len() && text[i..i+2]=="::" && b::part(text[i+2]) {
+            let token=i+2
+            i=token
+            while i<text.len() && b::part(text[i]) {i+=1}
+            out.append(publicType(group,text[token..i],exports))
+            out.append(text[token-2..i])
+        } else {out.append(group)}
+    }
+    let transformed=out.snapshot()
+    if !transformed.contains("option<") {return transformed}
+    out.clear()
+    i=0
+    while i<transformed.len() {
+        if transformed[i..].startsWith("option<") && (i==0 || !b::part(transformed[i-1])) {
+            var end=i+7
+            while end<transformed.len() && (b::part(transformed[end]) || transformed[end]==58) {end+=1}
+            if end>i+7 && end<transformed.len() && transformed[end]==62 {
+                out.push(63)
+                out.append(transformed[i+7..end])
+                i=end+1
+                continue
+            }
+        }
+        out.push(transformed[i])
+        i+=1
+    }
+    return out.snapshot()
+}
+
+fn signature(kind:slice<u8>,name:slice<u8>,detail:slice<u8>,lines:slice<slice<u8>>,idx:i64)->slice<u8> {
+    let line=lines[idx].trim()
+    if kind=="struct" {
+        var attr:slice<u8>=""
+        if idx>0 && lines[idx-1].trim()=="@noCopy" {attr="@noCopy "}
+        else if line.startsWith("@frozen ") {attr="@frozen "}
+        return f"{attr}struct {name}".snapshot()
+    }
+    if kind=="field" || kind=="global" {
+        if kind=="global" && line.startsWith(f"const {name}:") {return line}
+        return f"{name}: {detail}".snapshot()
+    }
+    if kind=="type" {
+        var out=string::from(line)
+        for tail in lines[idx+1..] {
+            if !tail.trimStart().startsWith("|") {break}
+            out.push(32)
+            out.append(tail.trim())
+        }
+        return out.snapshot()
+    }
+    return detail
+}
+
+fn factsFor(work:slice<u8>,compiler:slice<u8>,entry:slice<u8>)->?slice<u8> {
+    let manifest=host::absolute(work,"manifest")
+    let argv=[compiler,"--forge-facts","--record",manifest,"--no-cache",entry]
+    let res=bindRun::capture(work,argv[..],"",120)?
+    if res.err!="" {io::stderr.print(res.err)}
+    if res.code==0 {return some(res.out)}
+    var errors=b::words()
+    var stream=facts::scan(res.out)
+    while errors.n<5 {
+        let doc=stream.next() ?? break
+        if facts::text(ref doc,"kind")=="diagnostic" {
+            let msg=facts::text(ref doc,"message")
+            errors.push(if msg=="" {facts::text(ref doc,"detail")} else {msg})
+        }
+    }
+    b::fail(host::join("invalid binding surface: ",b::join(errors.values(),"\n")))
+    return none
+}
+
+fn project(work:slice<u8>,compiler:slice<u8>,modules:mut slice<module>,files:slice<t::file>)->bool {
+    if compiler=="" {return b::fail("use the extc executable for --api")}
+    var members=b::table<i64>()
+    var imports=string::withCap(256)
+    for i in 0..modules.len() {
+        let name=modules[i].name
+        if members.has(name) {return b::fail("duplicate module in the selected profiles")}
+        members.put(name,i)
+        imports.append(f"use {name}\n")
+    }
+    imports.append("fn main() {}\n")
+    var sources=b::table<slice<slice<u8>>>()
+    for file in files {
+        if !file.name.endsWith(".extc") {continue}
+        let path=host::absolute(work,file.name)
+        if b::base(file.name)!=file.name || sources.has(path) {
+            return b::fail(host::join("duplicate imported module ",b::stem(file.name)))
+        }
+        if !host::publish(path,file.data) {return b::fail(f"cannot stage {file.name}")}
+        var lines=b::words()
+        for line in file.data.pieces("\n") {lines.push(line)}
+        sources.put(path,lines.values())
+    }
+    var main:slice<u8>="preview.extc"
+    while sources.has(host::absolute(work,main)) {main=host::join("_",main)}
+    let entry=host::absolute(work,main)
+    if !host::publish(entry,imports.view()) {return b::fail("cannot stage preview entry")}
+    let bytes=factsFor(work,compiler,entry) ?? return false
+    var rows=facts::scan(bytes)
+    var exports=b::list<visible>()
+    while true {
+        let raw=rows.row() ?? break
+        if !raw.contains("reexport") {continue}
+        let fact=rows.decode(raw)
+        if facts::text(ref fact,"kind")!="reexport" {continue}
+        let facade=facts::text(ref fact,"site.path")
+        let origin=facts::text(ref fact,"definition.path")
+        let modName=b::stem(facade)
+        if sources.has(facade) && sources.has(origin) && members.has(modName) {
+            exports.push(visible{origin:b::stem(origin),facade:modName,name:facts::text(ref fact,"name")})
+        }
+    }
+    rows.pos=0
+    while true {
+        let raw=rows.row() ?? break
+        if select::nonApiRow(raw) {continue}
+        let fact=rows.decode(raw)
+        let kind=facts::text(ref fact,"kind")
+        if !select::api(kind) || !facts::yes(ref fact,"declaration") || facts::yes(ref fact,"private") {continue}
+        let path=facts::text(ref fact,"site.path")
+        let lines=sources.get(path) ?? continue
+        let line=facts::number(ref fact,"site.line")-1
+        if line<0 || line>=lines.len() {return b::fail("invalid declaration location in compiler facts")}
+        let name=facts::text(ref fact,"name")
+        let rawOwner=facts::text(ref fact,"owner")
+        let owner=rawOwner.afterLast("$") ?? rawOwner
+        let scope=if kind=="method" || kind=="field" {owner} else {name}
+        let detail=prettify(facts::text(ref fact,"detail"),exports.values())
+        let sig=signature(kind,name,detail,lines,line)
+        let item=member{kind:kind,name:name,owner:owner,signature:sig}
+        let stem=b::stem(path)
+        if let some(index)=members.get(stem) {modules[index].api.push(item)}
+        for edge in exports.values() {
+            if edge.origin==stem && edge.name==scope {
+                let index=members.get(edge.facade) ?? continue
+                modules[index].api.push(item)
+            }
+        }
+    }
+    return true
+}

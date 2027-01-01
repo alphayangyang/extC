@@ -5,11 +5,12 @@
 #include "analysis.h"
 #include "typelayer.h"
 #include "derived.h"
+#include "sha256.h"
 
-_Static_assert(MIR_HOME == ARENA_HOME, "home placement must agree with Plan");
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdint.h>
 
 /* Temporary checked identities. Only numeric type and family ids survive. */
 typedef struct Source {
@@ -27,7 +28,19 @@ typedef struct Source {
     unsigned layoutDepth;
     struct Source *lexical; /* generic instance surrounding a closure literal */
     struct Source *parent; /* first edge that queued this body */
+    size_t ordinal; /* index in the append-only declaration vector */
+    struct Source *sibling; /* next specialization of the same source template */
 } Source;
+
+typedef struct {
+    FuncDef *key;
+    Source *first, *last;
+} Family;
+
+typedef struct {
+    Family *slots;
+    size_t capacity, indexed;
+} FamilyIndex;
 
 /** @brief Resolve a checked type in the active specialization before selecting a MIR
  * representation. */
@@ -46,13 +59,29 @@ typedef struct {
     Type *type;
     MirRegionId scope;
     MirInst *pending; /* evaluated operand before its enclosing expression takes ownership */
+    bool stage; /* A lent pipeline owner still needs its activity end. */
 } OwnedLocal;
+
+/* Lowering-only product. An external owner has one stable place. An acquired
+ * product can instead own disjoint locals, each with ordinary MIR liveness.
+ * The frame and its component table never exist in the generated program. */
+typedef struct StageInput {
+    struct StageInput *outer, *forwarded;
+    const char *key;
+    MirPlace place;
+    MirPlace *parts;
+    const MirRecord *layout;
+    bool external, alias;
+    bool *referenced; /* parallel to acquired component owners */
+    size_t mark, end, remaining;
+} StageInput;
 
 typedef struct MatchBorrow {
     const char *owner;
     Vec *bindings;
     struct MatchBorrow *parent;
     MirTypeId slotType;
+    MirTypeId borrowedRecord; /* containing record of a borrowed resource variant */
 } MatchBorrow;
 
 typedef struct {
@@ -68,6 +97,8 @@ typedef struct {
     Vec ended; /* bindings that can become inactive before scope exit */
     Vec owned; /* OwnedLocal, in declaration order */
     Vec reserved; /* local binding keys for partial initialization */
+    StageInput *inputs;
+    Expr *ownStage; /* the enclosing destination requires an owned pipeline result */
     MatchBorrow *matched;
     struct Dynamic *dynamic;
     Arena *arena;
@@ -80,10 +111,12 @@ typedef struct {
     Expr *evaluating; /* the one site currently expanded by the host entry */
     Vec *staticOrigins; /* declaration identities parallel to globals during lowering */
     Vec *sources;
+    FamilyIndex *families;
     Source *instance;
     Vec *definitions; /* uid - firstUid -> defining block, reused between bodies */
     SourceSpan span;
     size_t firstUid;
+    struct LowerProof *proof;
     MirBlock *current;
     MirBlock *again, *done;
 } Builder;
@@ -100,14 +133,13 @@ static MirBlock *block(Builder *b, size_t scope) {
 
 /** @brief Append an instruction to the current block and register its module-wide identity and
  * source origin. */
-static MirInst *emit(Builder *b, MirOp op, int line, const char *name) {
-    MirInst *i = arenaAllocZero(b->arena, sizeof *i);
+static MirInst *registerInst(Builder *b, MirInst *i, MirCode op, int line, const char *name) {
     i->opcode = op;
+    if (mirOperation(op) == MIR_COMPUTE) i->math = mirMath(name, op);
     i->uid = b->origins->lines.len;
     *(MirBlock **)vecPush(b->definitions) = b->current;
     *(int *)vecPush(&b->origins->lines) = line;
     *(SourceSpan *)vecPush(&b->origins->spans) = b->span;
-    if (b->origins->comparePlan) *(int *)vecPush(&b->origins->levels) = 0;
     *(MirUseOrigin *)vecPush(&b->origins->uses) = (MirUseOrigin){0};
     i->name = name;
     i->id = b->current->code.len;
@@ -115,27 +147,14 @@ static MirInst *emit(Builder *b, MirOp op, int line, const char *name) {
     return i;
 }
 
+/** @brief Allocate an ordinary, initially empty MIR instruction. */
+static MirInst *emit(Builder *b, MirCode op, int line, const char *name) {
+    return registerInst(b, arenaAllocZero(b->arena, sizeof(MirInst)), op, line, name);
+}
+
 /** @brief Index source syntax by instruction even when block order differs from uid order. */
 static MirUseOrigin *useOrigin(Builder *b, MirInst *i) {
     return vecAt(&b->origins->uses, i->uid);
-}
-
-typedef enum { OBSERVE_ALLOC, OBSERVE_CALL, OBSERVE_HOME } Observation;
-
-/** @brief Record the caller's home for a synthetic instruction when comparing placement plans.
- *
- * Synthetic instructions have no source Plan. Only the comparison
- * report needs a conventional home for them.
- */
-static void observeHome(Builder *b, MirInst *i) {
-    if (b->origins->comparePlan) *(int *)vecAt(&b->origins->levels, i->uid) = MIR_HOME;
-}
-
-/** @brief Attach the requested placement observation only for the optional plan comparison. */
-static void placement(Builder *b, MirInst *i, Expr *e, Observation kind) {
-    if (b->origins->comparePlan)
-        *(int *)vecAt(&b->origins->levels, i->uid) = kind == OBSERVE_HOME ? MIR_HOME :
-            kind == OBSERVE_ALLOC ? planArenaLevel(e) : planArenaArg(e);
 }
 
 /** @brief Prefer the resolved binding identity and fall back to the identifier spelling when
@@ -220,7 +239,7 @@ static bool resetsOnDrop(Builder *b, MirTypeId id, Expr *target) {
     if (requiresValue(b, target->type, target, DERIVE_ZERO)) return false;
     MirValueCapabilities caps = mirClassifyValue(b->moduleIR, id);
     return caps.empty == MIR_PROTOCOL_DECLARED ||
-           (caps.emptyOp != MIR_UNKNOWN && (caps.empty == MIR_PROTOCOL_TRIVIAL ||
+           (caps.emptyOp != MIR_GAP && (caps.empty == MIR_PROTOCOL_TRIVIAL ||
                                             caps.empty == MIR_PROTOCOL_DERIVED));
 }
 
@@ -304,13 +323,6 @@ static MirTypeId lowerType(MirModule *m, Source *instance, Type *t) {
         d.fixedLayout = t->sdef && t->sdef->frozen;
         d.hiddenRepresentation = t->sdef && t->sdef->derived && t->sdef->derived->sealed;
         d.name = t->name;
-        if (t->sdef && (!strcmp(t->name, "io$ostream") || !strcmp(t->name, "io$errStream"))) {
-            for (size_t j = 0; j < t->sdef->methods.len; j++) {
-                FuncDef *method = *(FuncDef **)vecAt(&t->sdef->methods, j);
-                if (planDeclaredOutput(method)) { d.kind = MT_STREAM; break; }
-            }
-            if (d.kind == MT_STREAM) break;
-        }
         if (ttIsViewType(t)) {
             d.writable = t->mut;
             Type *item = concrete(instance, *(Type **)vecAt(&t->targs, 0));
@@ -346,6 +358,7 @@ static MirTypeId lowerType(MirModule *m, Source *instance, Type *t) {
         d.kind = MT_ARRAY;
         d.element = lowerType(m, instance, t->inner);
         d.length = t->asize;
+        args = &t->targs; /* optional compile-time index type, no stored metadata */
         break;
     case TY_FN:
         d.kind = MT_FUNCTION;
@@ -363,7 +376,17 @@ static MirTypeId lowerType(MirModule *m, Source *instance, Type *t) {
     size_t before = m->types.len;
     MirTypeId id = mirInternType(m, d);
     unsigned flags = 0;
+    ProviderFamily family = PROVIDER_DATA;
     if (d.kind == MT_RECORD && t->sdef) {
+        /* Use an identity assigned by method synthesis. A spelling or a
+         * compatible user record cannot grant ownership privileges. */
+        if (t->kind == TY_GENERIC && t->targs.len == 1) {
+            for (size_t j = 0; j < t->sdef->methods.len; ++j) {
+                FuncDef *method = *(FuncDef **)vecAt(&t->sdef->methods, j);
+                const ProviderMethod *binding = providerMethod(planProvider(method));
+                if (binding) { family = binding->role; break; }
+            }
+        }
         if (t->sdef->copyMethod) flags |= MIR_VALUE_COPY;
         if (t->sdef->cloneMethod) flags |= MIR_VALUE_CLONE;
         if (t->sdef->releaseMethod) flags |= MIR_VALUE_RELEASE;
@@ -373,7 +396,8 @@ static MirTypeId lowerType(MirModule *m, Source *instance, Type *t) {
         if (t->sdef->takeMethod) flags |= MIR_VALUE_TAKE;
         if (t->sdef->swapMethod) flags |= MIR_VALUE_SWAP;
         if (t->sdef->noCopy) flags |= MIR_VALUE_EXCLUSIVE;
-        if (isProtoType(t, "snapshot", 1)) flags |= MIR_VALUE_RELEASE | MIR_VALUE_CLONE;
+        if (providerHas(family, PF_RELEASE)) flags |= MIR_VALUE_RELEASE;
+        if (providerHas(family, PF_CLONE)) flags |= MIR_VALUE_CLONE;
     }
     unsigned declared = flags;
     if (d.kind == MT_ARRAY && d.element)
@@ -389,7 +413,7 @@ static MirTypeId lowerType(MirModule *m, Source *instance, Type *t) {
         Source owner = {.tt = instance->tt, .owner = t->kind == TY_GENERIC ? t : NULL,
                         .query = instance->query, .layoutDepth = instance->layoutDepth + 1};
         Vec *fields = &t->sdef->fields;
-        bool sync = isProtoType(t, "chan", 1) || isProtoType(t, "shared", 1);
+        bool sync = providerHas(family, PF_STATE);
         size_t count = fields->len + sync;
         MirField *members = count ? arenaAlloc(m->arena, count * sizeof *members) : NULL;
         for (size_t k = 0; k < fields->len; k++) {
@@ -404,12 +428,9 @@ static MirTypeId lowerType(MirModule *m, Source *instance, Type *t) {
         }
         if (mirDefineRecord(m, id, members, count)) {
             MirRecord *record = vecAt(&m->records, id);
-            if (t->kind == TY_STRUCT && !strcmp(t->name, "domain")) record->role = MIR_ROLE_DOMAIN;
-            if (t->kind == TY_STRUCT && !strcmp(t->name, "unit")) record->role = MIR_ROLE_UNIT;
-            if (isProtoType(t, "task", 1)) record->role = MIR_ROLE_TASK;
-            if (isProtoType(t, "chan", 1)) record->role = MIR_ROLE_CHANNEL;
-            if (isProtoType(t, "shared", 1)) record->role = MIR_ROLE_SHARED;
-            if (isProtoType(t, "snapshot", 1)) record->role = MIR_ROLE_SNAPSHOT;
+            if (t->kind == TY_STRUCT && !strcmp(t->name, "domain")) record->role = PROVIDER_DOMAIN;
+            if (t->kind == TY_STRUCT && !strcmp(t->name, "unit")) record->role = PROVIDER_UNIT;
+            if (family != PROVIDER_DATA) record->role = family;
             /* A checked inline backing belongs to its containing position.
              * Record declared contracts even when the method is not called here. */
             bool *arrays = NULL;
@@ -524,11 +545,13 @@ static void finishArgument(Builder *b, Expr *source, MirInst *arg, bool converte
 static MirPlace snapshot(Builder *b, MirInst *v, int line);
 static void releaseValue(Builder *b, Type *t, MirPlace p, int line, MirRegionId scope, bool enqueue);
 
+static void retireLocal(Builder *b, OwnedLocal slot, int line, bool temporary);
+
 /** @brief Only the expression that acquired a temporary may retire it. */
 static void finishReceivers(Builder *b, size_t start, int line) {
     while (b->temporaries.len > start) {
         OwnedLocal *tmp = vecAt(&b->temporaries, b->temporaries.len - 1);
-        releaseValue(b, tmp->type, tmp->place, line, 0, false);
+        retireLocal(b, *tmp, line, true);
         b->temporaries.len--;
     }
 }
@@ -546,6 +569,7 @@ static bool matchBorrow(Builder *b, const char *key, bool owner) {
 static MirInst *carry(Builder *b, MirInst *v, int line);
 
 static MirInst *rawExpr(Builder *b, Expr *e);
+static MirInst *functionValue(Builder *b, Expr *e, FuncDef *f, bool empty);
 static MirInst *constructOption(Builder *b, Expr *e, const Construction *p);
 static MirInst *boxDynamic(Builder *b, MirTypeId family, Type *type, MirInst *value, int line);
 static const MirDecl *dispatchDecl(Builder *b, Expr *e, MirTypeId family);
@@ -566,13 +590,18 @@ static MirInst *exprForUse(Builder *b, Expr *e, bool immediateUse) {
     MirInst *v = rawExpr(b, e);
     b->span = saved;
     if (!b->current || !v) {
-        b->temporaries.len = start;
+        if (b->current) finishReceivers(b, start, e->line);
+        else b->temporaries.len = start;
         return NULL; /* a block with no normal successor, or a void continuation */
     }
     if (e->kind == EX_NEW && planNewAsBuffer(e))
         v->typeId = lowerType(b->moduleIR, b->instance, planAssocOwner(e));
-    else if ((e->kind != EX_LAMBDA || !planLamFnPtr(e)) && !(v->opcode == MIR_BINARY && v->typeId))
-        v->typeId = lowerType(b->moduleIR, b->instance, e->type);
+    else if ((e->kind != EX_LAMBDA || !planLamFnPtr(e)) && !(v->opcode == MIR_BINARY && v->typeId)) {
+        /* A generic method may have no expression type until specialization.
+         * Preserve the concrete signature already selected for its receiver. */
+        MirTypeId type = lowerType(b->moduleIR, b->instance, e->type);
+        if (type || !mirProviderCall(v)) v->typeId = type;
+    }
     if (!v->typeId && v->opcode == MIR_LOAD && v->place.kind == MP_LOCAL) {
         for (size_t j = 0; j < b->fn->params.len; j++) {
             MirParam *p = vecAt(&b->fn->params, j);
@@ -593,6 +622,16 @@ static MirInst *exprForUse(Builder *b, Expr *e, bool immediateUse) {
         return v;
     }
     v = carry(b, v, e->line);
+    /* Materialize only this use as a code pointer. The source expression
+     * was evaluated normally, including calls, bounds and ownership checks. */
+    if (e->kind != EX_LAMBDA && planLamFnPtr(e)) {
+        Type *t = concrete(b->instance, e->type);
+        StructDef *sd = t && t->kind == TY_STRUCT ? t->sdef : NULL;
+        if (!sd || !anLamSig(sd) || sd->fields.len || sd->methods.len != 1)
+            return emit(b, MIR_GAP, e->line, "capturing-function-pointer");
+        finishReceivers(b, start, e->line);
+        return functionValue(b, e, *(FuncDef **)vecAt(&sd->methods, 0), true);
+    }
     if (e->fromMethod) {
         MirInst *result = hookCall(b, concrete(b->instance, e->fromTarget), e->fromMethod, e->line, v, NULL);
         finishArgument(b, e, v, false);
@@ -628,9 +667,11 @@ static MirInst *exprForUse(Builder *b, Expr *e, bool immediateUse) {
          * The enclosing expression owns the pending cleanups. A stored
          * view still expires with its temporary owner. */
         const MirType *type = mirType(b->moduleIR, v->typeId);
-        if (e->kind == EX_REF || (useOrigin(b, v)->form == MIR_FROM_PLACE &&
+        if ((e->pipeStage && !immediateUse && type &&
+             (mirIsView(type) || type->kind == MT_REF || mirBorrowedAggregate(b->moduleIR, v->typeId))) ||
+            e->kind == EX_REF || (useOrigin(b, v)->form == MIR_FROM_PLACE &&
             (mirValueObligations(b->moduleIR, v->typeId).effective & MIR_VALUE_RELEASE)))
-            emit(b, MIR_UNKNOWN, e->line, "borrowed-temporary");
+            emit(b, MIR_GAP, e->line, "borrowed-temporary");
         else if (immediateUse && !e->isSpawn &&
                  (mirIsView(type) || (type && type->kind == MT_REF) || mirBorrowedAggregate(b->moduleIR, v->typeId))) {
             /* Standard string construction copies the bytes into fresh storage.
@@ -675,7 +716,7 @@ static MirPlace saveAcross(Builder *b, MirInst *v, MirBlock *def, int line) {
      * transitions last, including when several operands cross this edge. */
     while (save->id) {
         MirInst *prev = *(MirInst **)vecAt(&def->code, save->id - 1);
-        if (prev->opcode != MIR_ARENA_ENTER && prev->opcode != MIR_ARENA_EXIT) break;
+        if (!mirScopeChange(prev)) break;
         *(MirInst **)vecAt(&def->code, save->id) = prev;
         prev->id = save->id--;
         *(MirInst **)vecAt(&def->code, save->id) = save;
@@ -723,7 +764,7 @@ static void carryInputs(Builder *b, Vec *inputs, int line) {
 }
 
 /** @brief Emit a typed place operation and attach its base, projection and access metadata. */
-static MirInst *accessPlace(Builder *b, MirOp op, int line, MirPlace p, MirTypeId typeId) {
+static MirInst *accessPlace(Builder *b, MirCode op, int line, MirPlace p, MirTypeId typeId) {
     p.base = carry(b, p.base, line);
     p.subscript = carry(b, p.subscript, line);
     MirInst *i = emit(b, op, line, NULL);
@@ -804,7 +845,7 @@ static MirPlace staticPlace(Builder *b, PlanStaticBinding binding) {
                    .line = top ? top->line : localSlot->line,
                    .typeId = lowerType(m, b->instance, type)};
     Expr *init = top ? top->init : localSlot->u.var.init;
-    int build = top && top->isComptime ? planCtBinding(top) : -1;
+    int build = planCtBinding(top);
     if (build >= 0) {
         if (m->runnerSlots) {
             g.writable = true;
@@ -815,9 +856,16 @@ static MirPlace staticPlace(Builder *b, PlanStaticBinding binding) {
             g.packedBytes = planCtResult(build, &g.byteCount);
         }
     }
-    const char *error = build < 0 ? mirFoldStatic(m, g.typeId, init, &g.initial, staticTarget, b) : NULL;
+    const char *error = NULL;
+    if (top && top->moduleBits) {
+        size_t n = (size_t)top->ann->asize;
+        MirConstant *items = arenaAlloc(m->arena, n * sizeof *items);
+        for (size_t i = 0; i < n; i++)
+            items[i] = (MirConstant){.kind=MC_BITS, .bits=top->moduleBits[i]};
+        g.initial = (MirConstant){.kind=MC_ARRAY, .childCount=n, .children=items};
+    } else if (build < 0) error = mirFoldStatic(m, g.typeId, init, &g.initial, staticTarget, b);
     if (error) {
-        emit(b, MIR_UNKNOWN, g.line, arenaPrintf(m->arena, "static-initializer %s: %s", g.name, error));
+        emit(b, MIR_GAP, g.line, arenaPrintf(m->arena, "static-initializer %s: %s", g.name, error));
         return (MirPlace){0};
     }
     const char *name = top ? top->modName : b->instance->func->modName;
@@ -856,11 +904,70 @@ static bool assertionOnPlace(Expr *e) {
 static MirPlace unwrapPlace(Builder *b, Expr *e);
 static MirPlace lowerPlace(Builder *b, Expr *e);
 
+/** @brief Evaluate a projection receiver once. An update uses the same
+ * storage for every inherited field, including a subscript or call base. */
+static MirInst *projectionBase(Builder *b, Expr *obj, Type *t, bool address) {
+    MirInst *base;
+    if (t->kind == TY_REF) base = expr(b, obj);
+    else if ((obj->kind == EX_CALL || obj->kind == EX_ASSOC || obj->stageValue) && obj != b->evaluating && planCtSite(obj) >= 0) {
+        /* Constant data has a place. Copying a whole table for one lookup can
+         * exceed the target stack even when its backing data is static. */
+        MirPlace root = buildPlace(b, planCtSite(obj));
+        base = accessPlace(b, MIR_ADDR, obj->line, root, addressType(b, t, root));
+        base->isRef = true;
+    }
+    else if (obj->kind == EX_DEREF) base = expr(b, obj->u.deref.operand);
+    else if (obj->kind == EX_IDENT || obj->kind == EX_FIELD || obj->kind == EX_INDEX || assertionOnPlace(obj)) {
+        MirPlace root = lowerPlace(b, obj);
+        if (!root.kind) return NULL;
+        base = accessPlace(b, MIR_ADDR, obj->line, root, addressType(b, t, root));
+        base->isRef = true;
+    } else {
+        base = expr(b, obj);
+        if (!base) return NULL;
+        bool release = mirValueObligations(b->moduleIR, base->typeId).effective & MIR_VALUE_RELEASE;
+        if (release || address) {
+            MirPlace slot = snapshot(b, base, obj->line);
+            if (release) *(OwnedLocal *)vecPush(&b->temporaries) =
+                (OwnedLocal){slot, t, b->current->scope, NULL, false};
+            base = accessPlace(b, MIR_ADDR, obj->line, slot, addressType(b, t, slot));
+            base->isRef = true;
+        }
+    }
+    return base;
+}
+
+/** @brief Resolve only checked lexical names, including the hidden base
+ * of a component projection. A component is never looked up by ordinal
+ * outside the product selected by its own lexical binder. */
+static StageInput *stageSource(Builder *b, Expr *e, MirPlace *place) {
+    if (!b->inputs) return NULL;
+    if (!e || (e->tupleProjection && e->kind != EX_FIELD)) return NULL;
+    Expr *base = e->tupleProjection ? e->u.field.obj : e;
+    if (base->kind != EX_IDENT) return NULL;
+    const char *key = binding(base);
+    for (StageInput *s = b->inputs; s; s = s->outer) {
+        if (strcmp(s->key, key)) continue;
+        if (e->tupleProjection && s->parts) {
+            size_t k = mirFieldIndex(s->layout, e->u.field.name);
+            if (k == SIZE_MAX) return NULL;
+            *place = s->parts[k];
+        } else if (!e->tupleProjection && s->place.kind) {
+            *place = s->place;
+            if (place->base) place->base = carry(b, place->base, e->line);
+        } else return NULL;
+        return s;
+    }
+    return NULL;
+}
+
 /** @brief Give projections of rvalues a local owner only when an address is
  * required. A payload with no reference fields has no source of its own.
  * An address into that value must describe storage, not the references
  * contained in the value. Ordinary field reads can use the value directly. */
 static MirPlace projectPlace(Builder *b, Expr *e, bool address) {
+    MirPlace bound;
+    if (stageSource(b, e, &bound)) return bound;
     if (e->kind == EX_SIGN) return unwrapPlace(b, e);
     if (e->kind == EX_IDENT) {
         bool address = false;
@@ -910,34 +1017,25 @@ static MirPlace projectPlace(Builder *b, Expr *e, bool address) {
     }
     if (indexed && (!container || container->kind != TY_ARRAY || planCallee(e)))
         return (MirPlace){0};
-    MirInst *base;
-    if (t->kind == TY_REF) base = expr(b, obj);
-    else if ((obj->kind == EX_CALL || obj->kind == EX_ASSOC) && obj != b->evaluating && planCtSite(obj) >= 0) {
-        /* Constant data has a place. Copying a whole table for one lookup can
-         * exceed the target stack even when its backing data is static. */
-        MirPlace root = buildPlace(b, planCtSite(obj));
-        base = accessPlace(b, MIR_ADDR, obj->line, root, addressType(b, t, root));
-        base->isRef = true;
-    }
-    else if (obj->kind == EX_DEREF) base = expr(b, obj->u.deref.operand);
-    else if (obj->kind == EX_IDENT || obj->kind == EX_FIELD || obj->kind == EX_INDEX || assertionOnPlace(obj)) {
-        MirPlace root = lowerPlace(b, obj);
-        if (!root.kind) return (MirPlace){0};
-        base = accessPlace(b, MIR_ADDR, obj->line, root, addressType(b, t, root));
-        base->isRef = true;
-    } else {
-        base = expr(b, obj);
-        bool release = mirValueObligations(b->moduleIR, base->typeId).effective & MIR_VALUE_RELEASE;
-        if (release || address) {
-            MirPlace slot = snapshot(b, base, obj->line);
-            if (release) *(OwnedLocal *)vecPush(&b->temporaries) =
-                (OwnedLocal){slot, t, b->current->scope, NULL};
-            base = accessPlace(b, MIR_ADDR, obj->line, slot, addressType(b, t, slot));
-            base->isRef = true;
+    MirInst *base = projectionBase(b, obj, t, address);
+    if (!base) return (MirPlace){0};
+    if (!indexed) return (MirPlace){MP_FIELD, {.key = e->u.field.name}, base, NULL};
+    Expr *index = e->u.index.index;
+    MirInst *sub = NULL;
+    Type *domain = ttArrayDomain(container);
+    /* A literal variant is a proven offset. Reuse the normal integer path
+     * so initialization, alias and bounds proofs all see the same place.
+     * Dynamic indices already carry their ordinal as the native tag. */
+    if (domain && index->kind == EX_ENUMVAL && !index->u.enumval.args.len && !index->stageValue) {
+        const MirEnum *layout = mirEnum(b->moduleIR, lowerType(b->moduleIR, b->instance, domain));
+        size_t offset = mirVariantIndex(layout, index->u.enumval.variant);
+        if (offset != SIZE_MAX) {
+            sub = emit(b, MIR_INT, index->line, NULL);
+            sub->typeId = mirInternType(b->moduleIR, (MirType){.kind = MT_BUILTIN, .name = "i64"});
+            sub->data.integer = (int64_t)offset;
         }
     }
-    if (!indexed) return (MirPlace){MP_FIELD, {.key = e->u.field.name}, base, NULL};
-    MirInst *sub = expr(b, e->u.index.index);
+    if (!sub) sub = expr(b, index);
     return (MirPlace){MP_INDEX, {.key = NULL}, carry(b, base, obj->line), sub};
 }
 
@@ -946,6 +1044,7 @@ static MirPlace lowerPlace(Builder *b, Expr *e) {
     return projectPlace(b, e, true);
 }
 
+static MirInst *copyPlace(Builder *b, Type *t, MirPlace p, int line, bool clone);
 static Type *memberType(Builder *b, Type *t, FieldDef *field);
 static MirInst *zeroValue(Builder *b, Type *source, int line);
 
@@ -972,12 +1071,12 @@ static MirInst *singletonView(Builder *b, Expr *e, MirTypeId id) {
         FieldInit *field = *(FieldInit **)vecAt(&e->u.lit.inits, j);
         if (!strcmp(field->name, "data")) base = expr(b, field->value);
         else if (!strcmp(field->name, "len")) count = expr(b, field->value);
-        else return emit(b, MIR_UNKNOWN, e->line, "view-field");
+        else return emit(b, MIR_GAP, e->line, "view-field");
     }
     const MirType *ptr = base ? mirType(b->moduleIR, base->typeId) : NULL;
     if (!ptr || !count || ptr->kind != MT_REF || ptr->nullable || ptr->element != mirType(b->moduleIR, id)->element ||
         mirShape(b->moduleIR, ptr->element) != MIR_PLAIN || mirValueObligations(b->moduleIR, ptr->element).effective)
-        return emit(b, MIR_UNKNOWN, e->line, "view-literal");
+        return emit(b, MIR_GAP, e->line, "view-literal");
     base = carry(b, base, e->line);
     count = carry(b, count, e->line);
     MirInst *zero = emit(b, MIR_INT, e->line, NULL);
@@ -985,10 +1084,9 @@ static MirInst *singletonView(Builder *b, Expr *e, MirTypeId id) {
     MirInst *view = emit(b, MIR_VIEW, e->line, NULL);
     view->data.singleton = true;
     view->typeId = id;
-    vecInit(&view->inputs, b->arena, sizeof(MirInst *));
-    *(MirInst **)vecPush(&view->inputs) = base;
-    *(MirInst **)vecPush(&view->inputs) = zero;
-    *(MirInst **)vecPush(&view->inputs) = count;
+    mirAppendInput(b->arena, &view->inputs, base);
+    mirAppendInput(b->arena, &view->inputs, zero);
+    mirAppendInput(b->arena, &view->inputs, count);
     return view;
 }
 
@@ -1000,11 +1098,19 @@ static bool borrowedSource(Builder *b, MirInst *value);
 static void pendingOperand(Builder *b, Expr *source, MirInst *v) {
     if (!(mirValueObligations(b->moduleIR, v->typeId).effective & MIR_VALUE_RELEASE) || borrowedSource(b, v)) return;
     Type *t = concrete(b->instance, source->fromTarget ? source->fromTarget : source->type);
-    *(OwnedLocal *)vecPush(&b->owned) = (OwnedLocal){{0}, t, b->current->scope, v};
+    *(OwnedLocal *)vecPush(&b->owned) = (OwnedLocal){{0}, t, b->current->scope, v, false};
 }
 
 static MirInst *fillArray(Builder *b, Type *t, MirTypeId id, MirInst *initial,
                           MirInst *src, bool clone, int line);
+
+/** @brief Records, arrays and variants all own their operands. Until the
+ * aggregate commits, an early exit must release each transferred value. */
+static MirInst *aggregateOperand(Builder *b, Expr *item) {
+    MirInst *v = item->prefix == PREFIX_MOVE ? moveValue(b, item) : ownedExpr(b, item, false);
+    pendingOperand(b, item, v);
+    return v;
+}
 
 /** @brief Build the aggregate from left to right and transfer partial ownership only on completion. */
 static MirInst *makeAggregate(Builder *b, Expr *e) {
@@ -1012,20 +1118,18 @@ static MirInst *makeAggregate(Builder *b, Expr *e) {
     const MirType *t = mirType(b->moduleIR, id);
     if (e->kind == EX_ARRAYLIT) {
         if (!t || t->kind != MT_ARRAY || mirShape(b->moduleIR, id) == MIR_OPAQUE)
-            return emit(b, MIR_UNKNOWN, e->line, "aggregate-array");
+            return emit(b, MIR_GAP, e->line, "aggregate-array");
         Vec items;
         vecInit(&items, b->arena, sizeof(MirInst *));
         size_t mark = b->owned.len;
         for (size_t k = 0; k < e->u.arraylit.elems.len; k++) {
             Expr *item = *(Expr **)vecAt(&e->u.arraylit.elems, k);
-            MirInst *v = ownedExpr(b, item, false);
-            *(MirInst **)vecPush(&items) = v;
-            pendingOperand(b, item, v);
+            *(MirInst **)vecPush(&items) = aggregateOperand(b, item);
         }
         b->owned.len = mark;
         carryInputs(b, &items, e->line);
         MirInst *array = emit(b, MIR_AGGREGATE, e->line, NULL);
-        array->inputs = items;
+        array->inputs = mirFreezeInputs(items);
         array->typeId = id;
         Type *actual = concrete(b->instance, e->type);
         if (items.len < (size_t)actual->asize) {
@@ -1033,47 +1137,36 @@ static MirInst *makeAggregate(Builder *b, Expr *e) {
             MirValueCapabilities caps = mirClassifyValue(b->moduleIR, elem);
             if (caps.obligations.effective & MIR_VALUE_EMPTY)
                 return fillArray(b, actual, id, array, NULL, false, e->line);
-            if (caps.emptyOp == MIR_UNKNOWN)
-                return emit(b, MIR_UNKNOWN, e->line, "array-element-default");
+            if (caps.emptyOp == MIR_GAP)
+                return emit(b, MIR_GAP, e->line, "array-element-default");
         }
         return array;
-    }
-    /* The stream representation is its sole fd field. An ostream method
-     * returns {fd: self.fd} to continue the output chain. */
-    if (t && t->kind == MT_STREAM && e->u.lit.inits.len == 1) {
-        FieldInit *fi = *(FieldInit **)vecAt(&e->u.lit.inits,0);
-        Expr *v = fi->value;
-        if (!strcmp(fi->name,"fd") && v->kind == EX_FIELD && !strcmp(v->u.field.name,"fd")) {
-            MirInst *self = expr(b,v->u.field.obj);
-            const MirType *ref = mirType(b->moduleIR,self->typeId);
-            if (ref && ref->kind == MT_REF && ref->element == id)
-                return accessPlace(b,MIR_LOAD,e->line,(MirPlace){.kind = MP_DEREF, .base = self},id);
-            return emit(b,MIR_UNKNOWN,e->line,"stream-receiver");
-        }
     }
     if (mirIsView(t)) return singletonView(b, e, id);
     if (!mirRecord(b->moduleIR, id) ||
         (mirShape(b->moduleIR, id) == MIR_OPAQUE && !mirChainField(b->moduleIR, id)))
-        return emit(b, MIR_UNKNOWN, e->line, "aggregate-record");
+        return emit(b, MIR_GAP, e->line, "aggregate-record");
     /* T can be opaque when this literal is checked in a generic body. At
      * lowering the layout is concrete, so require a real default for every
      * omitted field and remember supplied members in one pass. */
     size_t members = mirRecord(b->moduleIR, id)->count;
+    size_t explicitCount = e->u.lit.inits.len;
+    FieldInit *last = explicitCount ? *(FieldInit **)vecAt(&e->u.lit.inits, explicitCount - 1) : NULL;
+    Expr *update = last && last->update ? last->value : NULL;
+    if (update) explicitCount--;
     bool *given = NULL;
-    if (e->u.lit.inits.len < members &&
+    if (update || (explicitCount < members &&
         ((mirValueObligations(b->moduleIR, id).effective & (MIR_VALUE_EMPTY | MIR_VALUE_RESOURCE)) ||
-         mirNeedsInit(b->moduleIR, id)))
+         mirNeedsInit(b->moduleIR, id))))
         given = arenaAllocZero(b->arena, members * sizeof *given);
     MirInst *record = emit(b, MIR_AGGREGATE, e->line, NULL);
     record->typeId = id;
     MirBlock *start = b->current;
     MirPlace partial = {0};
     size_t mark = b->owned.len;
-    for (size_t k = 0; k < e->u.lit.inits.len; k++) {
+    for (size_t k = 0; k < explicitCount; k++) {
         FieldInit *fi = *(FieldInit **)vecAt(&e->u.lit.inits, k);
-        MirInst *v = e->u.lit.derived && fi->value->prefix == PREFIX_MOVE ?
-                     moveValue(b, fi->value) : ownedExpr(b, fi->value, false);
-        pendingOperand(b, fi->value, v);
+        MirInst *v = aggregateOperand(b, fi->value);
         /* A fallible initializer can split every field into a new block.
          * Spilling the entire partially built record on every split takes
          * quadratic space. Reuse its first private slot for plain records.
@@ -1087,33 +1180,50 @@ static MirInst *makeAggregate(Builder *b, Expr *e) {
         MirPlace p = {MP_FIELD, {.key = fi->name}, base, NULL};
         const MirRecord *layout = mirRecord(b->moduleIR, id);
         size_t j = mirFieldIndex(layout, fi->name);
-        if (j == SIZE_MAX) return emit(b, MIR_UNKNOWN, e->line, "aggregate-field");
+        if (j == SIZE_MAX) return emit(b, MIR_GAP, e->line, "aggregate-field");
         if (given) given[j] = true;
         MirInst *store = accessPlace(b, MIR_STORE, e->line, p, layout->fields[j].type);
         store->value = v;
         useOrigin(b, store)->store = MIR_USE_FIELD;
         store->isRef = borrowedField(b->moduleIR, store->typeId);
     }
+    /* An early exit from the base still owns the explicit operands. A
+     * temporary base stays alive until its last member has been copied. */
+    MirInst *source = NULL;
+    if (update) {
+        Type *tbase = concrete(b->instance, update->type);
+        source = projectionBase(b, update, tbase, false);
+        if (!source) return emit(b, MIR_GAP, update->line, "record-update-base");
+    }
     b->owned.len = mark;
     if (given) {
         Type *owner = concrete(b->instance, e->type);
-        if (!owner || !owner->sdef) return emit(b, MIR_UNKNOWN, e->line, "aggregate-record");
+        if (!owner || !owner->sdef) return emit(b, MIR_GAP, e->line, "aggregate-record");
         for (size_t j = 0; j < owner->sdef->fields.len; j++) {
             if (given[j]) continue;
             MirTypeId member = mirRecord(b->moduleIR, id)->fields[j].type;
             unsigned obligations = mirValueObligations(b->moduleIR, member).effective;
-            if (!(obligations & MIR_VALUE_EMPTY)) {
+            if (!source && !(obligations & MIR_VALUE_EMPTY)) {
                 if (mirNeedsInit(b->moduleIR, member) || ((obligations & MIR_VALUE_RESOURCE) &&
-                    mirClassifyValue(b->moduleIR, member).emptyOp == MIR_UNKNOWN))
-                    return emit(b, MIR_UNKNOWN, e->line, "member-empty");
+                    mirClassifyValue(b->moduleIR, member).emptyOp == MIR_GAP))
+                    return emit(b, MIR_GAP, e->line, "member-empty");
                 continue;
             }
             FieldDef *field = *(FieldDef **)vecAt(&owner->sdef->fields, j);
             Type *ft = memberType(b, owner, field);
-            MirInst *v = zeroValue(b, ft, e->line);
-            if (!v) return emit(b, MIR_UNKNOWN, e->line, "member-empty");
-            record = carry(b, record, e->line);
-            MirPlace p = {MP_FIELD, {.key = field->name}, record, NULL};
+            MirInst *v;
+            if (source) {
+                source = carry(b, source, update->line);
+                MirPlace from = {MP_FIELD, {.key = field->name}, source, NULL};
+                v = copyPlace(b, ft, from, update->line, false);
+                if (v->opcode == MIR_LOAD) useOrigin(b, v)->form = MIR_FROM_PLACE;
+            } else {
+                v = zeroValue(b, ft, e->line);
+                if (!v) return emit(b, MIR_GAP, e->line, "member-empty");
+            }
+            if (!partial.kind) record = carry(b, record, e->line);
+            MirInst *base = partial.kind ? placeAddress(b, partial, id, e->line, true) : record;
+            MirPlace p = {MP_FIELD, {.key = field->name}, base, NULL};
             MirInst *store = accessPlace(b, MIR_STORE, e->line, p, member);
             store->value = v;
             store->isRef = borrowedField(b->moduleIR, member);
@@ -1159,10 +1269,18 @@ static MirDecl *declare(MirModule *m, Source *source, size_t family) {
             Param *arg = *(Param **)vecAt(&f->params, j);
             names[j] = arg->cname ? arg->cname : arg->name;
         }
+        /* Freestanding code admits only the standard machine module's
+         * compiler intrinsics. A user module or -fallow-c does not opt in. */
+        const char *file = f->srcPath;
+        if (f->cBody && file)
+            for (const char *p = file; *p; ++p)
+                if (*p == '/' || *p == '\\') file = p + 1;
         *boundary = (MirBoundary){.library = f->externLib, .body = f->cBody, .exported = f->isExport,
             .sourceFile = f->srcPath, .line = f->cBody ? f->cBodyLine : f->line, .symbol = cBodyBaseName(f), .parameters = names,
             .specified = f->hasEffects, .freshResult = f->extRetFresh, .ownedResult = f->extOwned, .ends = f->extEnds,
             .noTrap = f->extNoTrap,
+            .machineLeaf = f->cBody && file && planIsStdlib(f) && !strcmp(file, "machine.extc"),
+            .untrackedInput = (f->isExtern || f->cBody) && !planIsStdlib(f),
             .addresses = f->extAddrMask, .contents = f->extContMask, .thread = f->extThreadMask};
         d->boundary = boundary;
     }
@@ -1186,7 +1304,7 @@ static MirDecl *declare(MirModule *m, Source *source, size_t family) {
         Type *arg = concrete(source, *(Type **)vecAt(types, j));
         if (arg && arg->kind == TY_VALUE) {
             if (!inst->values) inst->values = arenaAllocZero(m->arena, types->len * sizeof *inst->values);
-            inst->values[j] = (MirValueArgument){.present = true, .number = arg->number};
+            inst->values[j] = (MirValueArgument){.present = true, .bytes = arg->staticBytes != NULL, .number = arg->number};
             arg = arg->inner;
         }
         *(MirTypeId *)vecPush(&inst->arguments) = lowerType(m, source, arg);
@@ -1210,19 +1328,51 @@ static FuncDef *familyOf(FuncDef *f) {
     return planTemplate(f) ? planTemplate(f) : f;
 }
 
-/** @brief Find the earliest source of this family before the limit, or return the limit for its
- * first instance. */
-static size_t familyId(Vec *sources, FuncDef *f, size_t limit) {
-    for (size_t j = 0; j < limit; j++)
-        if (familyOf((*(Source **)vecAt(sources, j))->func) == familyOf(f)) return j;
-    return limit;
+/** @brief Probe by template identity. The table never governs declaration
+ * order, including when a generic template first appears through a callee. */
+static Family *familySlot(FamilyIndex *index, FuncDef *key) {
+    size_t mask = index->capacity - 1;
+    uintptr_t h = (uintptr_t)key;
+    size_t slot = ((h >> 3) ^ (h >> 13)) & mask;
+    while (index->slots[slot].first && index->slots[slot].key != key)
+        slot = (slot + 1) & mask;
+    return &index->slots[slot];
+}
+
+/** @brief Index each newly queued declaration once, including synthetic ones.
+ * Sources are arena objects. The vector containing their pointers may move.
+ * The first matching ordinal remains the family ID in serialized MIR. */
+static Source *familyHead(FamilyIndex *index, Vec *sources, FuncDef *f) {
+    if (sources->len > index->capacity / 2) {
+        size_t capacity = index->capacity ? index->capacity : 32;
+        while (sources->len > capacity / 2) capacity *= 2;
+        FamilyIndex grown = {.slots = arenaAllocZero(sources->arena, capacity * sizeof(Family)),
+                             .capacity = capacity, .indexed = index->indexed};
+        for (size_t i = 0; i < index->capacity; ++i) {
+            Family *old = &index->slots[i];
+            if (old->first) *familySlot(&grown, old->key) = *old;
+        }
+        *index = grown;
+    }
+    while (index->indexed < sources->len) {
+        Source *next = *(Source **)vecAt(sources, index->indexed++);
+        FuncDef *key = familyOf(next->func);
+        Family *family = familySlot(index, key);
+        if (family->last) family->last->sibling = next;
+        else {
+            family->key = key;
+            family->first = next;
+        }
+        family->last = next;
+    }
+    return index->capacity ? familySlot(index, familyOf(f))->first : NULL;
 }
 
 /** @brief Retain the function, concrete receiver and type environment needed for later
  * declaration and body passes. */
 static Source *addSource(Vec *sources, Arena *arena, TypeTable *tt, FuncDef *f, Type *owner) {
     Source *s = arenaAlloc(arena, sizeof *s);
-    *s = (Source){.tt = tt, .func = f, .owner = owner};
+    *s = (Source){.tt = tt, .func = f, .owner = owner, .ordinal = sources->len};
     *(Source **)vecPush(sources) = s;
     return s;
 }
@@ -1245,11 +1395,11 @@ static const MirDecl *resolveDecl(Builder *b, FuncDef *f, Type *owner) {
             }
         }
     }
-    size_t family = familyId(b->sources, f, b->sources->len);
-    for (size_t j = family; j < b->sources->len; j++) {
-        Source *s = *(Source **)vecAt(b->sources, j);
+    Source *first = familyHead(b->families, b->sources, f);
+    size_t family = first ? first->ordinal : b->sources->len;
+    for (Source *s = first; s; s = s->sibling) {
         if (!s->methodTypes.len && !s->resume && !s->cleanup && !s->display && !s->dispatch && !s->primitive && s->func == f &&
-            s->owner == owner && s->lexical == lexical) return mirDecl(b->moduleIR, j);
+            s->owner == owner && s->lexical == lexical) return mirDecl(b->moduleIR, s->ordinal);
     }
     Source *s = addSource(b->sources, b->arena, b->instance->tt, f, owner);
     s->lexical = lexical;
@@ -1270,13 +1420,13 @@ static const MirDecl *methodInstance(Builder *b, Expr *call, FuncDef *f, Type *o
         if (!arg || ttHasParam(arg)) return resolveDecl(b,f,owner);
         *(Type **)vecPush(&args) = arg;
     }
-    size_t family = familyId(b->sources,f,b->sources->len);
-    for (size_t j = family; j < b->sources->len; ++j) {
-        Source *s = *(Source **)vecAt(b->sources,j);
+    Source *first = familyHead(b->families, b->sources, f);
+    size_t family = first ? first->ordinal : b->sources->len;
+    for (Source *s = first; s; s = s->sibling) {
         if (s->func != f || s->owner != owner || s->methodTypes.len != args.len) continue;
         size_t k = 0;
         while (k < args.len && ttEquals(*(Type **)vecAt(&args,k),*(Type **)vecAt(&s->methodTypes,k))) ++k;
-        if (k == args.len) return mirDecl(b->moduleIR,j);
+        if (k == args.len) return mirDecl(b->moduleIR, s->ordinal);
     }
     Source *s = addSource(b->sources,b->arena,b->instance->tt,f,owner);
     s->methodTypes = args;
@@ -1335,15 +1485,13 @@ static const MirDecl *primitiveDecl(Builder *b, Expr *e, Vec *args) {
 /** @brief Protocol calls use the same direct edges as ordinary Native procedures. */
 static MirInst *nativeCall(Builder *b, const MirDecl *d, int line, size_t n, MirInst **inputs) {
     if (!d || d->parameterTypes.len != n)
-        return emit(b, MIR_UNKNOWN, line, "protocol-signature");
+        return emit(b, MIR_GAP, line, "protocol-signature");
     MirInst *call = emit(b, MIR_CALL, line, d->name);
     call->typeId = d->returnType;
-    vecInit(&call->inputs, b->arena, sizeof(MirInst *));
-    for (size_t j = 0; j < n; ++j) *(MirInst **)vecPush(&call->inputs) = inputs[j];
+    for (size_t j = 0; j < n; ++j) mirAppendInput(b->arena, &call->inputs, inputs[j]);
     call->callId = b->moduleIR->calls.len;
     *(MirCallSite *)vecPush(&b->moduleIR->calls) = (MirCallSite){
         .uid = call->uid, .caller = b->fn->id, .declId = d->id, .abi = d->abi, .kind = MIR_CALL_DIRECT};
-    observeHome(b, call);
     return call;
 }
 
@@ -1392,7 +1540,6 @@ static void releaseEnum(Builder *b, Type *t, MirPlace p, MirTypeId id, int line,
 static void jump(Builder *b, MirBlock *to, int line);
 static void end(Builder *b, MirTerm term, int line, MirInst *v, MirBlock *yes, MirBlock *no);
 static MirInst *nativeBinary(Builder *b, int line, const char *op, MirInst *left, MirInst *right);
-static MirInst *copyPlace(Builder *b, Type *t, MirPlace p, int line, bool clone);
 
 typedef struct {
     MirPlace counter;
@@ -1475,7 +1622,7 @@ static MirInst *fillArray(Builder *b, Type *t, MirTypeId id, MirInst *initial,
     MirInst *dst = placeAddress(b, slot, elem, line, true);
     MirPlace from = {MP_INDEX, {.key = NULL}, src, loop.index};
     MirInst *v = src ? copyPlace(b, t->inner, from, line, clone) : zeroValue(b, t->inner, line);
-    if (!v) v = emit(b, MIR_UNKNOWN, line, "array-element-default");
+    if (!v) v = emit(b, MIR_GAP, line, "array-element-default");
     MirInst *store = accessPlace(b, MIR_STORE, line, (MirPlace){.kind = MP_DEREF, .base = dst}, elem);
     store->isRef = borrowedField(b->moduleIR, elem);
     store->value = v;
@@ -1509,7 +1656,7 @@ static MirInst *initializeMembers(Builder *b, MirInst *dest, MirInst *index,
         if (!(mirValueObligations(b->moduleIR, member).effective & MIR_VALUE_EMPTY)) continue;
         FieldDef *field = *(FieldDef **)vecAt(&owner->sdef->fields, j);
         Type *child = memberType(b, owner, field);
-        if (!index && mirDefaultOperation(b->moduleIR, member) == MIR_UNKNOWN) {
+        if (!index && mirDefaultOperation(b->moduleIR, member) == MIR_GAP) {
             MirPlace target = {.kind = MP_FIELD, .key = field->name, .base = dest};
             MirInst *base = placeAddress(b, target, member, line, true);
             if (!initializeMembers(b, base, NULL, child, member, line)) return NULL;
@@ -1544,12 +1691,12 @@ static MirInst *initializeSlice(Builder *b, MirInst *allocation, Type *type, Mir
     MirPlace length = {.kind = MP_FIELD, .key = "len", .base = allocation};
     MirInst *bound = accessPlace(b, MIR_LOAD, line, length, i64);
     ElementLoop loop = elements(b, 0, 0, false, line, bound);
-    if (mirDefaultOperation(b->moduleIR, element) == MIR_UNKNOWN) {
+    if (mirDefaultOperation(b->moduleIR, element) == MIR_GAP) {
         if (!initializeMembers(b, allocation, loop.index, type, element, line))
-            emit(b, MIR_UNKNOWN, line, "array-element-default");
+            emit(b, MIR_GAP, line, "array-element-default");
     } else {
         MirInst *value = zeroValue(b, type, line);
-        if (!value) value = emit(b, MIR_UNKNOWN, line, "array-element-default");
+        if (!value) value = emit(b, MIR_GAP, line, "array-element-default");
         MirPlace slot = {.kind = MP_INDEX, .base = allocation, .subscript = loop.index};
         MirInst *store = accessPlace(b, MIR_STORE, line, slot, element);
         store->value = value;
@@ -1561,13 +1708,16 @@ static MirInst *initializeSlice(Builder *b, MirInst *allocation, Type *type, Mir
 }
 
 /** @brief One typed operation for explicit, derived and implicit snapshot uses. */
-static MirInst *syncInst(Builder *b, MirSync op, int line, MirTypeId result, MirInst *self, MirInst *arg) {
-    MirInst *i = emit(b, MIR_SYNC, line, NULL);
-    i->data.sync = op;
+static MirInst *providerInst(Builder *b, ProviderId op, int line, MirTypeId result, MirInst *self, MirInst *arg) {
+    MirInst *i = emit(b, MIR_CALL, line, providerMethod(op)->name);
+    i->data.provider = op;
+    i->callId = b->moduleIR->calls.len;
+    *(MirCallSite *)vecPush(&b->moduleIR->calls) = (MirCallSite){
+        .caller = b->fn->id, .uid = i->uid, .kind = MIR_CALL_INTRINSIC, .declId = SIZE_MAX
+    };
     i->typeId = result;
-    vecInit(&i->inputs, b->arena, sizeof(MirInst *));
-    *(MirInst **)vecPush(&i->inputs) = self;
-    if (arg) *(MirInst **)vecPush(&i->inputs) = arg;
+    mirAppendInput(b->arena, &i->inputs, self);
+    if (arg) mirAppendInput(b->arena, &i->inputs, arg);
     return i;
 }
 
@@ -1576,9 +1726,9 @@ static MirInst *copyPlace(Builder *b, Type *t, MirPlace p, int line, bool clone)
     MirTypeId id = lowerType(b->moduleIR, b->instance, t);
     MirValueCapabilities caps = mirClassifyValue(b->moduleIR, id);
     StructDef *sd = t->kind == TY_STRUCT || t->kind == TY_GENERIC ? t->sdef : NULL;
-    if (clone && mirHandleElement(b->moduleIR, id, MIR_ROLE_SNAPSHOT)) {
+    if (clone && mirCapabilityElement(b->moduleIR, id, PF_CLONE)) {
         MirInst *addr = placeAddress(b, p, id, line, false);
-        return syncInst(b, MIR_SNAPSHOT_CLONE, line, id, addr, NULL);
+        return providerInst(b, mirOwnerHook(b->moduleIR, id, PH_CLONE), line, id, addr, NULL);
     }
     FuncDef *hook = !sd ? NULL : clone ? sd->cloneMethod : sd->copyMethod;
     if (hook) {
@@ -1612,12 +1762,12 @@ static MirInst *copyPlace(Builder *b, Type *t, MirPlace p, int line, bool clone)
         carryInputs(b, &elements, line);
         MirInst *array = emit(b, MIR_AGGREGATE, line, NULL);
         array->typeId = id;
-        array->inputs = elements;
+        array->inputs = mirFreezeInputs(elements);
         return array;
     }
     if ((clone ? caps.clone : caps.copy) != MIR_PROTOCOL_DERIVED || !sd ||
         mirShape(b->moduleIR, id) == MIR_OPAQUE || (caps.obligations.declared & MIR_VALUE_RELEASE))
-        return emit(b, MIR_UNKNOWN, line, "missing-copy-protocol");
+        return emit(b, MIR_GAP, line, "missing-copy-protocol");
     MirInst *src = placeAddress(b, p, id, line, false);
     MirInst *out = emit(b, MIR_AGGREGATE, line, NULL);
     out->typeId = id;
@@ -1634,8 +1784,61 @@ static MirInst *copyPlace(Builder *b, Type *t, MirPlace p, int line, bool clone)
     return out;
 }
 
+static MirBlock *whenActive(Builder *b, const char *name, int line);
+
+/** @brief A mixed product has a whole-value loan in addition to its
+ * component owners. Transferring any component invalidates that loan.
+ * Transferring the product discharges all of its components on this edge.
+ * Activity analysis folds tests with a unique incoming state. */
+static void endStagePlace(Builder *b, const char *key, int line, bool once) {
+    bool seen = mayEnd(b, key);
+    if (!seen) *(const char **)vecPush(&b->ended) = key;
+    MirBlock *skip = once && seen ? whenActive(b, key, line) : NULL;
+    useOrigin(b, emit(b, MIR_END, line, key))->form = MIR_FROM_MOVE;
+    if (skip) {
+        jump(b, skip, line);
+        b->current = skip;
+    }
+}
+
 /** @brief Borrowed call arguments bypass implicit construction. */
 static MirInst *ownedExpr(Builder *b, Expr *e, bool returning) {
+    if (e && e->pipeStage) {
+        Expr *saved = b->ownStage;
+        b->ownStage = e;
+        MirInst *v = expr(b, e);
+        b->ownStage = saved;
+        return v;
+    }
+    if (e && (e->pipeUse || e->tupleProjection) && !e->fromMethod) {
+        MirPlace part;
+        StageInput *s = stageSource(b, e, &part);
+        MirTypeId id = lowerType(b->moduleIR, b->instance, e->type);
+        if (!s && e->tupleProjection && (mirValueObligations(b->moduleIR, id).effective & MIR_VALUE_RESOURCE)) {
+            StageInput *whole = stageSource(b, e->u.field.obj, &part);
+            if (whole && !whole->external)
+                return emit(b, MIR_GAP, e->line, "pipeline-overlap");
+        }
+        if (s && !s->external && (mirValueObligations(b->moduleIR, id).effective & MIR_VALUE_RESOURCE)) {
+            SourceSpan saved = b->span;
+            b->span = e->span;
+            StageInput *home = s->forwarded ? s->forwarded : s;
+            if (home->parts && home->place.kind) {
+                if (strcmp(home->place.key, part.key)) {
+                    endStagePlace(b, home->place.key, e->line, true);
+                } else {
+                    for (size_t k = 0; k < home->layout->count; ++k)
+                        if (mirValueObligations(b->moduleIR, home->layout->fields[k].type).effective & MIR_VALUE_RESOURCE)
+                            endStagePlace(b, home->parts[k].key, e->line, false);
+                }
+            }
+            MirInst *v = accessPlace(b, MIR_LOAD, e->line, part, id);
+            useOrigin(b, v)->form = MIR_FROM_RESULT;
+            endStagePlace(b, part.key, e->line, false);
+            b->span = saved;
+            return v;
+        }
+    }
     if (!e || e->fromMethod || consumeRepresentation(e) || (e->kind != EX_IDENT && e->kind != EX_FIELD &&
         e->kind != EX_INDEX && e->kind != EX_DEREF)) return expr(b, e);
     Type *t = concrete(b->instance, e->type);
@@ -1643,7 +1846,7 @@ static MirInst *ownedExpr(Builder *b, Expr *e, bool returning) {
     if (!(mirValueObligations(b->moduleIR, id).effective & MIR_VALUE_COPY)) return expr(b, e);
     size_t start = b->temporaries.len;
     MirPlace p = lowerPlace(b, e);
-    if (!p.kind) return emit(b, MIR_UNKNOWN, e->line, "copy-place");
+    if (!p.kind) return emit(b, MIR_GAP, e->line, "copy-place");
     if (returning && p.kind == MP_LOCAL && !matchBorrow(b, p.key, false)) {
         bool param = false;
         for (size_t n = 0; n < b->fn->params.len; n++)
@@ -1662,10 +1865,13 @@ static MirInst *ownedExpr(Builder *b, Expr *e, bool returning) {
 /** @brief A take input is already an explicitly transferred value. Forward
  * it once or let its own scope retire it. No ordinary local gets this rule. */
 static MirInst *delivery(Builder *b, Expr *e) {
-    if (e->kind == EX_IDENT && !e->fromMethod && b->fn->decl->incomingBindings) {
+    if (e->prefix == PREFIX_MOVE) return moveValue(b, e);
+    const MirDecl *owner = b->instance->resume ?
+        mirDecl(b->moduleIR, b->instance->parent->ordinal) : b->fn->decl;
+    if (e->kind == EX_IDENT && !e->pipeUse && !e->fromMethod && owner->incomingBindings) {
         FuncDef *f = b->instance->func;
         for (size_t k = 0; k < f->params.len; k++) {
-            if (!mirReceives(b->moduleIR, b->fn->decl, k)) continue;
+            if (!mirReceives(b->moduleIR, owner, k)) continue;
             Param *p = *(Param **)vecAt(&f->params, k);
             const char *key = p->cname ? p->cname : p->name;
             if (strcmp(key, binding(e))) continue;
@@ -1694,10 +1900,10 @@ static void releaseValue(Builder *b, Type *t, MirPlace p, int line, MirRegionId 
     MirTypeId id = lowerType(b->moduleIR, b->instance, t);
     unsigned flags = mirValueObligations(b->moduleIR, id).effective;
     if (!(flags & MIR_VALUE_RELEASE) || (enqueue && !(flags & MIR_VALUE_DEFER))) return;
-    if (mirHandleElement(b->moduleIR, id, MIR_ROLE_SNAPSHOT)) {
+    if (mirCapabilityElement(b->moduleIR, id, PF_RELEASE)) {
         MirInst *addr = placeAddress(b, p, id, line, true);
         MirTypeId unit = mirInternType(b->moduleIR, (MirType){.kind = MT_VOID, .name = "void"});
-        syncInst(b, MIR_SNAPSHOT_RELEASE, line, unit, addr, NULL);
+        providerInst(b, mirOwnerHook(b->moduleIR, id, PH_RELEASE), line, unit, addr, NULL);
         return;
     }
     if (mirEnum(b->moduleIR, id)) {
@@ -1722,7 +1928,7 @@ static void releaseValue(Builder *b, Type *t, MirPlace p, int line, MirRegionId 
         return;
     }
     if (mirShape(b->moduleIR, id) == MIR_OPAQUE || !t->sdef) {
-        emit(b, MIR_UNKNOWN, line, "release-layout");
+        emit(b, MIR_GAP, line, "release-layout");
         return;
     }
     StructDef *sd = t->sdef;
@@ -1765,7 +1971,7 @@ static void finishArgument(Builder *b, Expr *source, MirInst *arg, bool converte
     if (!(mirValueObligations(b->moduleIR, arg->typeId).effective & MIR_VALUE_RELEASE)) return;
     if (borrowedSource(b, arg)) return;
     if (!converted && arg->opcode == MIR_LOAD && source->prefix == PREFIX_NONE &&
-        source->kind != EX_MATCH && source->kind != EX_COALESCE) return;
+        !source->pipeStage && source->kind != EX_MATCH && source->kind != EX_COALESCE) return;
     Type *t = concrete(b->instance, converted && source->fromTarget ? source->fromTarget : source->type);
     releaseValue(b, t, snapshot(b, arg, source->line), source->line, 0, false);
 }
@@ -1779,10 +1985,60 @@ static MirRegionId ownerScope(Builder *b, const char *key) {
     return 0;
 }
 
+/** @brief A mutable parameter borrows an initialized record. Replacing a
+ * value field leaves the caller's cleanup obligation on exactly the same
+ * slot. Only the displaced value is ours to retire, synchronously. Never
+ * infer a caller deadline or follow another reference, index or payload. */
+static bool borrowedReplacement(Builder *b, Expr *dst, MirTypeId id) {
+    if (mirValueObligations(b->moduleIR, id).effective & MIR_VALUE_DEFER) return false;
+    while (dst && dst->kind == EX_FIELD) {
+        dst = dst->u.field.obj;
+        Type *type = concrete(b->instance, dst->type);
+        if (!type) return false;
+        if (type->kind != TY_REF) continue;
+        if (!type->mut || dst->kind != EX_IDENT || matchBorrow(b, binding(dst), true)) return false;
+        for (size_t j = 0; j < b->fn->params.len; ++j) {
+            MirParam *param = vecAt(&b->fn->params, j);
+            if (param->kind == MIR_PARAM_REF && !strcmp(param->binding, binding(dst))) return true;
+        }
+        return false;
+    }
+    return false;
+}
+
+/** @brief Without a disjointness proof, another mutable path through the
+ * same enclosing value may also replace a borrowed variant. Bound work on
+ * large type DAGs and retain the restriction when the budget is exhausted. */
+static bool coversOwner(MirModule *m, MirTypeId id, MirTypeId owner, unsigned *budget) {
+    if (id == owner || !*budget) return true;
+    --*budget;
+    const MirType *type = mirType(m, id);
+    if (type && (type->kind == MT_REF || mirIsView(type)))
+        return type->writable && coversOwner(m, type->element, owner, budget);
+    if (type && type->kind == MT_ARRAY) return coversOwner(m, type->element, owner, budget);
+    const MirEnum *e = mirEnum(m, id);
+    for (size_t j = 0; e && j < e->count; ++j)
+        for (size_t k = 0; k < e->variants[j].count; ++k)
+            if (coversOwner(m, e->variants[j].payloadTypes[k], owner, budget)) return true;
+    const MirRecord *r = mirRecord(m, id);
+    if (!r) return false;
+    for (size_t j = 0; j < r->count; ++j)
+        if (coversOwner(m, r->fields[j].type, owner, budget)) return true;
+    return false;
+}
+
+/** @brief A method specialized on both type argument lists already has
+ * a concrete self. Shared bodies still need a separate receiver binding. */
+static bool needsCallOwner(FuncDef *f) {
+    if (!f || !f->owner || !f->owner->typeParams.len) return false;
+    FuncDef *tmpl = planTemplate(f);
+    return !(f->stagedBody && tmpl && tmpl->typeParams.len);
+}
+
 /** @brief Recover a fully instantiated generic receiver for a method, operator or associated
  * call. */
 static Type *callOwner(Builder *b, Expr *e, FuncDef *f) {
-    if (!f || !f->owner || !f->owner->typeParams.len) return NULL;
+    if (!needsCallOwner(f)) return NULL;
     Type *t = e->kind == EX_METHOD ? e->u.method.recv->type :
               e->kind == EX_BIN ? e->u.bin.left->type : planAssocOwner(e);
     t = concrete(b->instance, t);
@@ -1866,10 +2122,10 @@ static MirInst *lowerArgument(Builder *b, Expr *r, const MirDecl *decl, size_t i
     if (!self || self->kind != MT_REF || t->kind == TY_REF) return exprForUse(b, r, true);
     MirType actual = *self;
     MirPlace p;
-    if ((r->kind == EX_IDENT && !planOutput(r)) || r->kind == EX_FIELD ||
+    if (r->kind == EX_IDENT || r->kind == EX_FIELD ||
         r->kind == EX_DEREF || r->kind == EX_INDEX) {
         p = lowerPlace(b, r);
-        if (!p.kind) return emit(b, MIR_UNKNOWN, r->line, "receiver-address");
+        if (!p.kind) return emit(b, MIR_GAP, r->line, "receiver-address");
         actual.element = lowerType(b->moduleIR, b->instance, t);
     } else {
         MirInst *value = exprForUse(b, r, true);
@@ -1879,7 +2135,7 @@ static MirInst *lowerArgument(Builder *b, Expr *r, const MirDecl *decl, size_t i
         store->declaration = true;
         store->value = value;
         if (mirValueObligations(b->moduleIR, value->typeId).effective & MIR_VALUE_RELEASE)
-            *(OwnedLocal *)vecPush(&b->temporaries) = (OwnedLocal){p, t, b->current->scope, NULL};
+            *(OwnedLocal *)vecPush(&b->temporaries) = (OwnedLocal){p, t, b->current->scope, NULL, false};
     }
     /* Address the storage as declared. Read-only coercions apply at the
      * call boundary and must not change a local slot's identity. */
@@ -1894,8 +2150,6 @@ static MirInst *lowerArgument(Builder *b, Expr *r, const MirDecl *decl, size_t i
  * operation. */
 static MirOutput libraryOutput(FuncDef *f) {
     switch (planDeclaredOutput(f)) {
-    case OUTPUT_COUT: return MIR_IO_OUT;
-    case OUTPUT_CERR: return MIR_IO_ERR;
     case OUTPUT_BYTES: return MIR_IO_BYTES;
     case OUTPUT_FLUSH_COUT: return MIR_IO_FLUSH;
     default: return MIR_IO_NONE;
@@ -1907,9 +2161,8 @@ static MirInst *nativeBinary(Builder *b, int line, const char *op, MirInst *left
     left = carry(b, left, line);
     MirInst *i = emit(b, MIR_BINARY, line, op);
     i->data.uncheckedBinary = b->instance->func->isUnchecked;
-    vecInit(&i->inputs, b->arena, sizeof(MirInst *));
-    *(MirInst **)vecPush(&i->inputs) = left;
-    *(MirInst **)vecPush(&i->inputs) = right;
+    mirAppendInput(b->arena, &i->inputs, left);
+    mirAppendInput(b->arena, &i->inputs, right);
     return i;
 }
 
@@ -1923,7 +2176,7 @@ static MirInst *variantValue(Builder *b, MirTypeId id, const char *name, Vec arg
     const MirEnum *layout = mirEnum(b->moduleIR, id);
     size_t tag = mirVariantIndex(layout, name);
     if (tag == SIZE_MAX || layout->variants[tag].count != args.len)
-        return emit(b, MIR_UNKNOWN, line, "enumval");
+        return emit(b, MIR_GAP, line, "enumval");
     carryInputs(b, &args, line);
     for (size_t k = 0; k < args.len; k++) {
         MirInst **arg = vecAt(&args, k);
@@ -1931,16 +2184,15 @@ static MirInst *variantValue(Builder *b, MirTypeId id, const char *name, Vec arg
         if (mirPayloadAccepts(b->moduleIR, want, (*arg)->typeId)) continue;
         const MirType *from = mirType(b->moduleIR, (*arg)->typeId);
         if (!from || from->kind != MT_BUILTIN || mirType(b->moduleIR, want)->kind != MT_BUILTIN)
-            return emit(b, MIR_UNKNOWN, line, "enumval");
+            return emit(b, MIR_GAP, line, "enumval");
         MirInst *cast = emit(b, MIR_CAST, line, NULL);
         cast->typeId = want;
-        vecInit(&cast->inputs, b->arena, sizeof(MirInst *));
-        *(MirInst **)vecPush(&cast->inputs) = *arg;
+        mirAppendInput(b->arena, &cast->inputs, *arg);
         *arg = cast;
     }
     MirInst *value = emit(b, MIR_VARIANT, line, name);
     value->typeId = id;
-    value->inputs = args;
+    value->inputs = mirFreezeInputs(args);
     return value;
 }
 
@@ -1952,15 +2204,15 @@ static MirInst *variantRead(Builder *b, MirInst *subject, const MirVariant *v,
     i->typeId = test ? mirInternType(b->moduleIR, (MirType){.kind = MT_BUILTIN, .name = "bool"})
                      : v->payloadTypes[field];
     i->data.payloadIndex = field;
-    vecInit(&i->inputs, b->arena, sizeof(MirInst *));
-    *(MirInst **)vecPush(&i->inputs) = subject;
+    mirAppendInput(b->arena, &i->inputs, subject);
     return i;
 }
 
 static MirInst *displayArguments(Builder *b, Expr *call, Vec *actuals, PlanOutput output);
 static bool streamInterpolation(Builder *b, Expr *call, Vec *args, PlanOutput role, MirInst **result);
+static FuncDef *interpolationAppend(Builder *b, FuncDef *f);
+static bool batchInterpolation(Builder *b, Expr *s, Expr *call, MirInst **result);
 static MirInst *renderBytes(Builder *b, Type *t, FuncDef *f, MirInst *self, int line);
-static MirInst *formatted(Builder *b, int line, MirInst *v);
 static void displayFailure(Builder *b, Type *t, MirInst *value, int line);
 
 static MirInst *logicalValue(Builder *b, Expr *e);
@@ -1978,8 +2230,8 @@ static MirInst *derivedEquality(Builder *b, Expr *e, Type *type);
 static MirInst *functionValue(Builder *b, Expr *e, FuncDef *f, bool empty) {
     MirModule *m = b->moduleIR;
     const MirDecl *d = resolveDecl(b, f, NULL);
-    if (!d || (empty && !d->parameterTypes.len)) return emit(b, MIR_UNKNOWN, e->line, "function-target");
-    if (d->incomingBindings) return emit(b, MIR_UNKNOWN, e->line, "take-function-signature");
+    if (!d || (empty && !d->parameterTypes.len)) return emit(b, MIR_GAP, e->line, "function-target");
+    if (d->incomingBindings) return emit(b, MIR_GAP, e->line, "take-function-signature");
     MirDecl *target = *(MirDecl **)vecAt(&m->declarations, d->id);
     target->addressed = true;
     target->emptyEnvironment = empty;
@@ -2015,7 +2267,7 @@ static MirInst *rawExpr(Builder *b, Expr *e) {
         if (!b->current || !source) return NULL;
         const MirRecord *record = mirRecord(b->moduleIR, source->typeId);
         if (!record || record->count != 1 || borrowedSource(b, source))
-            return emit(b, MIR_UNKNOWN, e->line, "implicit-construction");
+            return emit(b, MIR_GAP, e->line, "implicit-construction");
         MirPlace p = {MP_FIELD, {.key = record->fields[0].name}, source, NULL};
         return accessPlace(b, MIR_LOAD, e->line, p, record->fields[0].type);
     }
@@ -2049,7 +2301,7 @@ static MirInst *rawExpr(Builder *b, Expr *e) {
             return i;
         }
     }
-    if ((e->kind == EX_CALL || e->kind == EX_ASSOC || e->kind == EX_SIGN) && e != b->evaluating) {
+    if ((e->kind == EX_CALL || e->kind == EX_ASSOC || e->kind == EX_SIGN || e->stageValue) && e != b->evaluating) {
         int build = planCtSite(e);
         if (build >= 0) {
             MirPlace p = buildPlace(b, build);
@@ -2058,7 +2310,7 @@ static MirInst *rawExpr(Builder *b, Expr *e) {
         }
     }
     /*@@all-kinds*/ /* Keep every new expression visible in migration reports,
-                      * including forms that currently lower to MIR_UNKNOWN. */
+                      * including forms that currently lower to MIR_GAP. */
     switch (e->kind) {
     case EX_NULL: return emit(b, MIR_NULL, e->line, NULL);
     case EX_INT:
@@ -2085,12 +2337,11 @@ static MirInst *rawExpr(Builder *b, Expr *e) {
             (operand->type && operand->type->kind == TY_REF && (ttIs(e->type, "u64") || ttIs(e->type, "i64"))));
         if (!pointer && (!e->type || concrete(b->instance, e->type)->kind != TY_BUILTIN || !operand->type ||
             concrete(b->instance, operand->type)->kind != TY_BUILTIN || planCallee(e) || planNeedOp(e)))
-            return emit(b, MIR_UNKNOWN, e->line, "unary-or-cast");
+            return emit(b, MIR_GAP, e->line, "unary-or-cast");
         MirInst *v = expr(b, operand);
         if (!cast && !strcmp(e->u.un.op, "+")) return v;
         i = emit(b, cast ? MIR_CAST : MIR_UNARY, e->line, cast ? NULL : e->u.un.op);
-        vecInit(&i->inputs, b->arena, sizeof(MirInst *));
-        *(MirInst **)vecPush(&i->inputs) = v;
+        mirAppendInput(b->arena, &i->inputs, v);
         if (cast) {
             i->data.checkedCast = !b->instance->func->isUnchecked && planConvCheck(e);
             Type *to = concrete(b->instance, e->type), *from = concrete(b->instance, operand->type);
@@ -2110,7 +2361,7 @@ static MirInst *rawExpr(Builder *b, Expr *e) {
             Vec *args = &b->instance->func->targs;
             Type *arg = pos < args->len ? *(Type **)vecAt(args, pos) : NULL;
             if (!arg || (arg->kind != TY_VALUE && arg->kind != TY_ARRAY))
-                return emit(b, MIR_UNKNOWN, e->line, "unbound-static-value");
+                return emit(b, MIR_GAP, e->line, "unbound-static-value");
             if (arg->kind == TY_VALUE && ttIs(arg->inner, "bool")) {
                 i = emit(b, MIR_BOOL, e->line, NULL);
                 i->data.boolean = arg->number != 0;
@@ -2120,24 +2371,18 @@ static MirInst *rawExpr(Builder *b, Expr *e) {
             i->data.integer = arg->kind == TY_VALUE ? arg->number : arg->asize;
             return i;
         }
-        if (e->kind == EX_IDENT && planOutput(e)) {
-            bool newline = planOutput(e) == OUTPUT_ENDL;
-            i = emit(b, newline ? MIR_STRING : MIR_SCALAR, e->line, binding(e));
-            if (newline) i->data.string = "\\n";
-            else i->data.integer = planOutput(e) == OUTPUT_COUT ? 1 : 2;
-            return i;
-        }
         bool address = e->kind == EX_REF;
         MirPlace p;
         /* Reading a reference member of a value uses the record snapshot.
          * A write or an explicit borrow must still address the actual slot. */
         MirTypeId owner = e->kind == EX_FIELD ? lowerType(b->moduleIR, b->instance, e->u.field.obj->type) : 0;
-        if (mirIsView(mirType(b->moduleIR, owner)) ||
+        if (stageSource(b, e, &p)) { /* stable input already selected */ }
+        else if (mirIsView(mirType(b->moduleIR, owner)) ||
             (mirShape(b->moduleIR, owner) == MIR_REFS && e->u.field.obj->kind != EX_DEREF &&
              borrowedField(b->moduleIR, lowerType(b->moduleIR, b->instance, e->type)))) {
             p = (MirPlace){MP_FIELD, {.key = e->u.field.name}, exprForUse(b, e->u.field.obj, true), NULL};
         } else p = projectPlace(b, address ? e->u.ref.operand : e, address);
-        if (!p.kind) return emit(b, MIR_UNKNOWN, e->line, "unsupported-place");
+        if (!p.kind) return emit(b, MIR_GAP, e->line, "unsupported-place");
         Type *valueType = concrete(b->instance, e->type);
         i = accessPlace(b, address ? MIR_ADDR : MIR_LOAD, e->line, p, lowerType(b->moduleIR, b->instance, valueType));
         i->isRef = address || (p.kind != MP_LOCAL && valueType && valueType->kind == TY_REF) ||
@@ -2146,7 +2391,7 @@ static MirInst *rawExpr(Builder *b, Expr *e) {
             (valueType->kind != TY_BUILTIN && valueType->kind != TY_REF && valueType->kind != TY_FN &&
              !i->isRef && mirShape(b->moduleIR, i->typeId) != MIR_PLAIN &&
              !(p.kind == MP_INDEX && mirViewElement(b->moduleIR, i->typeId)))))
-            return emit(b, MIR_UNKNOWN, e->line, "aggregate-load");
+            return emit(b, MIR_GAP, e->line, "aggregate-load");
         return i;
     }
     case EX_NEW: {
@@ -2156,33 +2401,31 @@ static MirInst *rawExpr(Builder *b, Expr *e) {
             if (planNewAsBuffer(e)) {
                 FuncDef *f = planCallee(e);
                 const MirDecl *d = resolveDecl(b, f, callOwner(b, e, f));
-                if (!d || d->parameterTypes.len != 1) return emit(b, MIR_UNKNOWN, e->line, "storage-constructor");
+                if (!d || d->parameterTypes.len != 1) return emit(b, MIR_GAP, e->line, "storage-constructor");
                 MirInst *call = emit(b, MIR_CALL, e->line, d->name);
                 call->typeId = d->returnType;
-                vecInit(&call->inputs, b->arena, sizeof(MirInst *));
-                *(MirInst **)vecPush(&call->inputs) = count;
+                mirAppendInput(b->arena, &call->inputs, count);
                 recordCall(b, call, e, d, MIR_IO_NONE);
-                placement(b, call, e, OBSERVE_ALLOC);
                 return call;
             }
             MirTypeId result = lowerType(b->moduleIR, b->instance, e->type);
             if (!mirArrayAllocation(b->moduleIR, result, count->typeId))
-                return emit(b, MIR_UNKNOWN, e->line, "array-initialization");
+                return emit(b, MIR_GAP, e->line, "array-initialization");
         }
         MirInst *init = NULL;
         Type *result = concrete(b->instance, e->type);
         MirTypeId ref = lowerType(b->moduleIR, b->instance, result);
         bool nonempty = !count || count->opcode != MIR_INT || count->data.integer;
         if (nonempty && requiresValue(b, e->u.new_.type, e, DERIVE_ZERO))
-            return emit(b, MIR_UNKNOWN, e->line, "allocation-requires-authorized-default");
+            return emit(b, MIR_GAP, e->line, "allocation-requires-authorized-default");
         const MirType *layout = mirType(b->moduleIR, ref);
         MirTypeId element = layout ? layout->element : 0;
         unsigned flags = mirValueObligations(b->moduleIR, element).effective;
-        bool partial = !count && (flags & MIR_VALUE_EMPTY) && mirDefaultOperation(b->moduleIR, element) == MIR_UNKNOWN;
+        bool partial = !count && (flags & MIR_VALUE_EMPTY) && mirDefaultOperation(b->moduleIR, element) == MIR_GAP;
         if (!count && !partial && result && result->kind == TY_REF && (flags & (MIR_VALUE_RELEASE | MIR_VALUE_EMPTY))) {
             if (flags & MIR_VALUE_RELEASE) cleanupDecl(b, result->inner, element);
             init = zeroValue(b, result->inner, e->line);
-            if (!init) return emit(b, MIR_UNKNOWN, e->line, "allocation-requires-empty");
+            if (!init) return emit(b, MIR_GAP, e->line, "allocation-requires-empty");
         }
         i = emit(b, MIR_ALLOC, e->line, e->u.new_.type ? e->u.new_.type->name : e->u.new_.typeName);
         i->typeId = ref;
@@ -2193,15 +2436,13 @@ static MirInst *rawExpr(Builder *b, Expr *e) {
             store->isRef = borrowedField(b->moduleIR, init->typeId);
         }
         if (count) {
-            vecInit(&i->inputs, b->arena, sizeof(MirInst *));
-            *(MirInst **)vecPush(&i->inputs) = count;
+            mirAppendInput(b->arena, &i->inputs, count);
         }
-        placement(b, i, e, OBSERVE_ALLOC);
         /* Reuse attaches to this exact storage site. A constructor loop
          * may return a carried slice descriptor instead of MIR_ALLOC. */
         if (anReuse(e)) {
             if (flags & (MIR_VALUE_DROP | MIR_VALUE_RELEASE))
-                emit(b, MIR_UNKNOWN, e->line, "overwrite-resource");
+                emit(b, MIR_GAP, e->line, "overwrite-resource");
             else i->data.reuse = true;
         }
         if (count && nonempty && (flags & MIR_VALUE_EMPTY))
@@ -2210,12 +2451,16 @@ static MirInst *rawExpr(Builder *b, Expr *e) {
             if (!(flags & (MIR_VALUE_DROP | MIR_VALUE_RELEASE)))
                 i = initializeMembers(b, i, NULL, e->u.new_.type, element, e->line);
             else i = NULL;
-            if (!i) return emit(b, MIR_UNKNOWN, e->line, "allocation-requires-empty");
+            if (!i) return emit(b, MIR_GAP, e->line, "allocation-requires-empty");
         }
         return i;
     }
     case EX_BIN: {
         if (shortCircuit(e)) return logicalValue(b, e);
+        if (e->formatPart == FSTR_APPEND) {
+            MirInst *v = NULL;
+            if (batchInterpolation(b, e, NULL, &v)) return v;
+        }
         Type *receiver = concrete(b->instance, e->u.bin.left->type);
         if (receiver && isEqualityOp(e->u.bin.op) &&
             ((receiver->kind == TY_ANY && !planAnyTo(e->u.bin.left)) ||
@@ -2251,6 +2496,7 @@ static MirInst *rawExpr(Builder *b, Expr *e) {
             }
         }
         if (f) {
+            if (e->formatPart == FSTR_APPEND) f = interpolationAppend(b, f);
             const MirDecl *decl = resolveDecl(b, f, callOwner(b, e, f));
             MirInst *left = lowerArgument(b, e->u.bin.left, decl, 0);
             size_t mark = b->owned.len;
@@ -2270,13 +2516,10 @@ static MirInst *rawExpr(Builder *b, Expr *e) {
             b->owned.len = mark;
             left = carry(b, left, e->line);
             MirOutput sink = libraryOutput(f);
-            if (sink == MIR_IO_OUT || sink == MIR_IO_ERR) right = formatted(b, e->line, right);
             i = emit(b, MIR_CALL, e->line, decl->name);
-            vecInit(&i->inputs, b->arena, sizeof(MirInst *));
-            *(MirInst **)vecPush(&i->inputs) = left;
-            *(MirInst **)vecPush(&i->inputs) = right;
+            mirAppendInput(b->arena, &i->inputs, left);
+            mirAppendInput(b->arena, &i->inputs, right);
             recordCall(b, i, e, decl, sink);
-            placement(b, i, e, OBSERVE_CALL);
             finishArgument(b, e->u.bin.right, right, true);
             finishArgument(b, e->u.bin.left, left, true);
             /* A declared != already returns the requested comparison.
@@ -2285,8 +2528,7 @@ static MirInst *rawExpr(Builder *b, Expr *e) {
                 i->typeId = decl->returnType;
                 i = carry(b, i, e->line);
                 MirInst *negate = emit(b, MIR_UNARY, e->line, "!");
-                vecInit(&negate->inputs, b->arena, sizeof(MirInst *));
-                *(MirInst **)vecPush(&negate->inputs) = i;
+                mirAppendInput(b->arena, &negate->inputs, i);
                 return negate;
             }
             return i;
@@ -2315,23 +2557,23 @@ static MirInst *rawExpr(Builder *b, Expr *e) {
                 }
             }
         }
-        return emit(b, MIR_UNKNOWN, e->line, arenaPrintf(b->arena, "operator:%s", e->u.bin.op));
+        return emit(b, MIR_GAP, e->line, arenaPrintf(b->arena, "operator:%s", e->u.bin.op));
     }
     case EX_LAMBDA: {
         if (planLamFnPtr(e)) {
             StructDef *sd = e->u.lambda.sdef;
             if (!sd || sd->methods.len != 1 || sd->fields.len)
-                return emit(b, MIR_UNKNOWN, e->line, "capturing-function-pointer");
+                return emit(b, MIR_GAP, e->line, "capturing-function-pointer");
             return functionValue(b, e, *(FuncDef **)vecAt(&sd->methods, 0), true);
         }
         MirTypeId id = lowerType(b->moduleIR, b->instance, e->type);
         const MirRecord *layout = mirRecord(b->moduleIR, id);
         if (!layout || layout->count != e->u.lambda.inits.len)
-            return emit(b, MIR_UNKNOWN, e->line, "closure-layout");
+            return emit(b, MIR_GAP, e->line, "closure-layout");
         StructDef *sd = e->u.lambda.sdef;
         const MirDecl *entry = sd && sd->methods.len == 1 ?
             resolveDecl(b, *(FuncDef **)vecAt(&sd->methods, 0), NULL) : NULL;
-        if (!entry) return emit(b, MIR_UNKNOWN, e->line, "closure-entry");
+        if (!entry) return emit(b, MIR_GAP, e->line, "closure-entry");
         MirInst *env = emit(b, MIR_ENV, e->line, "closure");
         env->data.function = entry->id + 1;
         env->typeId = id;
@@ -2375,25 +2617,22 @@ static MirInst *rawExpr(Builder *b, Expr *e) {
         if (!f) f = instanceMethod(b, e);
         PlanPadKind pad = e->kind == EX_METHOD && !strcmp(e->u.method.name,"__extc_pad") ?
                           planPadKind(e) : PLAN_PAD_NONE;
-        if (pad && pad <= PLAN_PAD_UINT) {
-            static const char *const names[] = {"", "padText", "padInt", "padF", "padUInt"};
-            f = findMethod(ttBase(concrete(b->instance,e->u.method.recv->type)),names[pad]);
-        }
         if (f && (f->resourceProtocol & RP_RELEASE))
-            return emit(b, MIR_UNKNOWN, e->line, "manual-release");
+            return emit(b, MIR_GAP, e->line, "manual-release");
         Type *owner = callOwner(b, e, f);
         MirTypeId family = e->kind == EX_METHOD && e->dynTrait ?
             mirInternType(b->moduleIR, (MirType){.kind = MT_DYNAMIC, .name = e->dynTrait}) : 0;
         if (planDynCall(e))
             family = mirInternType(b->moduleIR, (MirType){.kind = MT_ANY, .name = "any"});
-        if (f && planTaskProto(f) == 1 && e->kind == EX_METHOD) {
+        const ProviderMethod *provider = f ? providerMethod(planProvider(f)) : NULL;
+        if (provider && (provider->hook == PH_COMPLETE || provider->hook == PH_POLL) && e->kind == EX_METHOD) {
             MirInst *task = expr(b, e->u.method.recv);
             if (!b->current) return NULL;
-            if (!task) return emit(b, MIR_UNKNOWN, e->line, "task-receiver");
-            MirInst *wait = emit(b, MIR_AWAIT, e->line, NULL);
-            vecInit(&wait->inputs, b->arena, sizeof(MirInst *));
-            *(MirInst **)vecPush(&wait->inputs) = task;
-            return wait;
+            if (!task) return emit(b, MIR_GAP, e->line, "task-receiver");
+            MirTypeId result = provider->result == PT_BOOL
+                ? mirInternType(b->moduleIR, (MirType){.kind = MT_BUILTIN, .name = "bool"})
+                : mirCapabilityElement(b->moduleIR, task->typeId, PF_COMPLETION);
+            return providerInst(b, planProvider(f), e->line, result, task, NULL);
         }
         int proto = f ? planCoroProto(f) : 0;
         if (proto && e->kind == EX_METHOD)
@@ -2408,11 +2647,11 @@ static MirInst *rawExpr(Builder *b, Expr *e) {
             if (!b->current || !self) return NULL;
             return renderBytes(b, ttBase(concrete(b->instance, source->type)), f, self, e->line);
         }
-        if (f && (planChanProto(f) || planCellProto(f) || planSnapProto(f)))
+        if (provider)
             return syncCall(b, e, decl, actuals, f);
         if (e->isSpawn && decl && (mirValueObligations(b->moduleIR, decl->returnType).effective & MIR_VALUE_RELEASE)) {
             Type *task = concrete(b->instance, e->type);
-            if (!task || task->targs.len != 1) return emit(b, MIR_UNKNOWN, e->line, "task-result");
+            if (!task || task->targs.len != 1) return emit(b, MIR_GAP, e->line, "task-result");
             cleanupDecl(b, *(Type **)vecAt(&task->targs, 0), decl->returnType);
         }
         MirInst *calleeValue = e->kind == EX_CALL && planCallViaFn(e) ? expr(b, e->u.call.callee) : NULL;
@@ -2434,7 +2673,12 @@ static MirInst *rawExpr(Builder *b, Expr *e) {
                 lower->typeId = mirInternType(b->moduleIR, (MirType){.kind = MT_BUILTIN, .name = "i64"});
             }
         }
-        for (size_t j = worker ? 1 : 0; j < actuals->len; j++) {
+        /* Evaluate in lexical order. A label only selects an input slot
+         * for the resulting SSA value, never an extra run-time operation. */
+        if (e->argOrder)
+            for (size_t j = 0; j < actuals->len; j++) *(MirInst **)vecPush(&args) = NULL;
+        for (size_t step = worker ? 1 : 0; step < actuals->len; step++) {
+            size_t j = e->argOrder ? e->argOrder[step] : step;
             Expr *source = *(Expr **)vecAt(actuals, j);
             /* Keep the byte extent alive as an input, including across
              * branches in the following element-count expression. */
@@ -2450,7 +2694,8 @@ static MirInst *rawExpr(Builder *b, Expr *e) {
                 (mirValueObligations(b->moduleIR, arg->typeId).effective & MIR_VALUE_RELEASE))
                 cleanupDecl(b, concrete(b->instance, source->type), arg->typeId);
             pendingOperand(b, source, arg);
-            *(MirInst **)vecPush(&args) = arg;
+            if (e->argOrder) *(MirInst **)vecAt(&args, j + (recv != NULL)) = arg;
+            else *(MirInst **)vecPush(&args) = arg;
         }
         b->owned.len = mark;
         calleeValue = carry(b, calleeValue, e->line);
@@ -2470,14 +2715,13 @@ static MirInst *rawExpr(Builder *b, Expr *e) {
                 v[3] = precision;
                 args.len++;
             }
-            if (args.len != decl->parameterTypes.len) return emit(b,MIR_UNKNOWN,e->line,"pad-signature");
+            if (args.len != decl->parameterTypes.len) return emit(b,MIR_GAP,e->line,"pad-signature");
             for (size_t n = 1; n < args.len; ++n) {
                 MirTypeId want = ((const MirTypeId *)decl->parameterTypes.data)[n];
                 if (want == v[n]->typeId || mirIsView(mirType(b->moduleIR,want))) continue;
                 MirInst *cast = emit(b,MIR_CAST,e->line,NULL);
                 cast->typeId = want;
-                vecInit(&cast->inputs,b->arena,sizeof(MirInst *));
-                *(MirInst **)vecPush(&cast->inputs) = v[n];
+                mirAppendInput(b->arena, &cast->inputs, v[n]);
                 v[n] = cast;
             }
         }
@@ -2495,14 +2739,19 @@ static MirInst *rawExpr(Builder *b, Expr *e) {
         /* A payload read from an indexed resource slot is borrowed. Until
          * disjointness is known, do not lend its storage to a mutating call. */
         for (MatchBorrow *borrow = b->matched; borrow; borrow = borrow->parent) {
-            if (!borrow->slotType) continue;
+            if (!borrow->slotType && !borrow->borrowedRecord) continue;
             for (size_t n = 0; n < args.len; n++) {
                 MirTypeId id = (*(MirInst **)vecAt(&args, n))->typeId;
                 const MirType *t = mirType(b->moduleIR, id);
-                if (t && ((mirIsView(t) && t->element == borrow->slotType) ||
+                unsigned budget = 128;
+                if (borrow->borrowedRecord && t &&
+                    (t->kind == MT_REF || mirIsView(t) || mirBorrowedAggregate(b->moduleIR, id)) &&
+                    coversOwner(b->moduleIR, id, borrow->borrowedRecord, &budget))
+                    return emit(b, MIR_GAP, e->line, "active-payload-borrow");
+                if (borrow->slotType && t && ((mirIsView(t) && t->element == borrow->slotType) ||
                           mirBorrowedAggregate(b->moduleIR, id) ||
                           (t->kind == MT_REF && mirBorrowedAggregate(b->moduleIR, t->element))))
-                    return emit(b, MIR_UNKNOWN, e->line, "active-slot-borrow");
+                    return emit(b, MIR_GAP, e->line, "active-slot-borrow");
             }
         }
         if (!decl && e->kind == EX_GENCALL && planPrimitive(e) == PRIM_WEAK_UPGRADE) {
@@ -2510,17 +2759,16 @@ static MirInst *rawExpr(Builder *b, Expr *e) {
              * the result Arena, so ordinary placement must see the site. */
             i = emit(b, MIR_ALLOC, e->line, "weakUpgrade");
             i->data.upgrade = true;
-            i->inputs = args;
+            i->inputs = mirFreezeInputs(args);
             return i;
         }
         if (!decl && e->kind == EX_GENCALL && planPrimitive(e) == PRIM_ALLOC) {
             /* An explicit count on a reference allocation is in elements.
              * A public slice additionally carries its upper bound. */
             if (requiresValue(b, *(Type **)vecAt(&e->u.gencall.targs, 0), e, DERIVE_STORAGE))
-                return emit(b, MIR_UNKNOWN, e->line, "allocation-requires-authorized-default");
+                return emit(b, MIR_GAP, e->line, "allocation-requires-authorized-default");
             i = emit(b, MIR_ALLOC, e->line, "counted");
-            i->inputs = args;
-            placement(b, i, e, OBSERVE_ALLOC);
+            i->inputs = mirFreezeInputs(args);
             return i;
         }
         if (!decl && e->kind == EX_GENCALL && planPrimitive(e))
@@ -2531,29 +2779,25 @@ static MirInst *rawExpr(Builder *b, Expr *e) {
              (decl->primitive == PRIM_FLOAT_BITS && args.len == 1))) {
             MirInst *value = emit(b, args.len == 2 ? MIR_BINARY : MIR_UNARY, e->line,
                                   primitiveName(decl->primitive));
-            value->inputs = args;
+            value->inputs = mirFreezeInputs(args);
             return value;
         }
         if (decl && decl->primitive == PRIM_SINGLE && !args.len && !calleeValue)
             return zeroValue(b, e->type, e->line);
         MirOutput sink = libraryOutput(f);
-        if ((sink == MIR_IO_OUT || sink == MIR_IO_ERR) && args.len == 2) {
-            MirInst **value = vecAt(&args, 1);
-            *value = formatted(b, e->line, *value);
-        }
         i = emit(b, MIR_CALL, e->line, decl ? decl->name : callLabel(b, e));
-        i->inputs = args;
+        i->inputs = mirFreezeInputs(args);
         i->calleeValue = calleeValue;
         recordCall(b, i, e, decl, sink);
-        placement(b, i, e, worker || planDynCall(e) ? OBSERVE_HOME : OBSERVE_CALL);
         if (e->type && e->type->kind == TY_NEVER) return i;
         if (!planParWorker(e)) {
             /* Only the formatted value can own temporary storage. The
              * remaining pad inputs are parser literals reordered above. */
             for (size_t n = pad && actuals->len ? 1 : actuals->len; n; n--) {
-                Expr *source = *(Expr **)vecAt(actuals, n - 1);
-                MirInst *arg = *(MirInst **)vecAt(&args, n - 1 + (recv != NULL));
-                if (!mirReceives(b->moduleIR, decl, n - 1 + (recv != NULL)))
+                size_t j = e->argOrder ? e->argOrder[n - 1] : n - 1;
+                Expr *source = *(Expr **)vecAt(actuals, j);
+                MirInst *arg = *(MirInst **)vecAt(&args, j + (recv != NULL));
+                if (!mirReceives(b->moduleIR, decl, j + (recv != NULL)))
                     finishArgument(b, source, arg, true);
             }
             if (recv && concrete(b->instance, e->u.method.recv->type)->kind != TY_REF)
@@ -2567,11 +2811,11 @@ static MirInst *rawExpr(Builder *b, Expr *e) {
         MirTypeId result = lowerType(b->moduleIR, b->instance, e->type);
         const MirType *view = mirType(b->moduleIR, result);
         if (!src || !mirIsView(view) || !mirViewElement(b->moduleIR, view->element))
-            return emit(b, MIR_UNKNOWN, e->line, "slice");
+            return emit(b, MIR_GAP, e->line, "slice");
         MirInst *base;
         if (src->kind == TY_ARRAY) {
             MirPlace place = lowerPlace(b, obj);
-            if (!place.kind) return emit(b, MIR_UNKNOWN, e->line, "slice-place");
+            if (!place.kind) return emit(b, MIR_GAP, e->line, "slice-place");
             base = accessPlace(b, MIR_ADDR, obj->line, place, addressType(b, src, place));
             base->isRef = true;
         } else if (src->kind == TY_REF && !src->nullable && ttIsViewType(src->inner)) {
@@ -2579,7 +2823,7 @@ static MirInst *rawExpr(Builder *b, Expr *e) {
         } else if (ttIsViewType(src) ||
                    (src->kind == TY_REF && !src->nullable && src->inner->kind == TY_ARRAY)) {
             base = exprForUse(b, obj, true);
-        } else return emit(b, MIR_UNKNOWN, e->line, "slice");
+        } else return emit(b, MIR_GAP, e->line, "slice");
         MirInst *lo = expr(b, e->u.slice.lo);
         if (!lo) {
             lo = emit(b, MIR_INT, e->line, NULL);
@@ -2589,24 +2833,21 @@ static MirInst *rawExpr(Builder *b, Expr *e) {
         base = carry(b, base, e->line);
         lo = carry(b, lo, e->line);
         i = emit(b, MIR_VIEW, e->line, NULL);
-        vecInit(&i->inputs, b->arena, sizeof(MirInst *));
-        *(MirInst **)vecPush(&i->inputs) = base;
-        *(MirInst **)vecPush(&i->inputs) = lo;
-        if (hi) *(MirInst **)vecPush(&i->inputs) = hi;
+        mirAppendInput(b->arena, &i->inputs, base);
+        mirAppendInput(b->arena, &i->inputs, lo);
+        if (hi) mirAppendInput(b->arena, &i->inputs, hi);
         return i;
     }
     case EX_TRY: case EX_SIGN: return unwrapValue(b, e);
     case EX_ENUMVAL: {
         MirTypeId id = lowerType(b->moduleIR, b->instance, e->type);
-        if (!mirEnum(b->moduleIR, id)) return emit(b, MIR_UNKNOWN, e->line, "enumval");
+        if (!mirEnum(b->moduleIR, id)) return emit(b, MIR_GAP, e->line, "enumval");
         Vec args;
         vecInit(&args, b->arena, sizeof(MirInst *));
         size_t mark = b->owned.len;
         for (size_t j = 0; j < e->u.enumval.args.len; j++) {
             Expr *arg = *(Expr **)vecAt(&e->u.enumval.args, j);
-            MirInst *v = ownedExpr(b, arg, false);
-            pendingOperand(b, arg, v);
-            *(MirInst **)vecPush(&args) = v;
+            *(MirInst **)vecPush(&args) = aggregateOperand(b, arg);
         }
         b->owned.len = mark;
         return variantValue(b, id, e->u.enumval.variant, args, e->line);
@@ -2624,7 +2865,7 @@ static MirInst *rawExpr(Builder *b, Expr *e) {
         MirRegionId group = mirEnclosingGroup(b->fn, b->current->scope, MIR_GROUP_DOMAIN);
         MirInst *handle = expr(b, e->u.ext_.call);
         if (!b->current) return NULL;
-        if (!group || !handle) return emit(b, MIR_UNKNOWN, e->line, "domain-task");
+        if (!group || !handle) return emit(b, MIR_GAP, e->line, "domain-task");
         const MirDecl *driver = coroutineDriver(b, handle->typeId, 8, e->line);
         MirInst *enrol = protocolCall(b, driver, e->line, handle, NULL);
         if (enrol->opcode == MIR_CALL)
@@ -2632,7 +2873,7 @@ static MirInst *rawExpr(Builder *b, Expr *e) {
         return enrol;
     }
     case EX_SPLICE: /* a generator may never reach the value IR */
-    default: return emit(b, MIR_UNKNOWN, e->line, "expression");
+    default: return emit(b, MIR_GAP, e->line, "expression");
     }
 }
 
@@ -2657,15 +2898,32 @@ static MirBlock *whenActive(Builder *b, const char *name, int line) {
     return p->no;
 }
 
+/** @brief Keep the same end and activity test when an owner outlives
+ * its stage to lend a view to a synchronous consumer. */
+static void retireLocal(Builder *b, OwnedLocal slot, int line, bool temporary) {
+    MirPlace p = slot.pending ? snapshot(b, slot.pending, line) : slot.place;
+    bool end = !slot.pending && (!temporary || slot.stage);
+    MirBlock *skip = end && mayEnd(b, p.key) ? whenActive(b, p.key, line) : NULL;
+    /* A mixed product's whole-value loan has no second release hook. */
+    if (slot.type) releaseValue(b, slot.type, p, line, 0, false);
+    if (end) emit(b, MIR_END, line, p.key);
+    if (skip) {
+        jump(b, skip, line);
+        b->current = skip;
+    }
+}
+
 /** @brief Seal the current block with a terminator and its value and successor edges. */
 static void end(Builder *b, MirTerm term, int line, MirInst *v, MirBlock *yes, MirBlock *no) {
     MirBlock *p = b->current;
-    if (term == MIR_RETURN && b->fn->decl->resumes && !v) {
+    /* Yield returns control while its locals are still observable. */
+    bool finalReturn = term == MIR_RETURN && !yes && !no;
+    if (finalReturn && b->fn->decl->resumes && !v) {
         v = emit(b, MIR_BOOL, line, NULL);
         v->typeId = b->fn->decl->returnType;
     }
     /* Materialize the default status before unwinding, like an explicit return 0. */
-    if (term == MIR_RETURN && !v && !b->instance->func->owner &&
+    if (finalReturn && !v && !b->instance->func->owner &&
         !strcmp(b->instance->func->name, "main")) {
         const MirType *ret = mirType(b->moduleIR, b->fn->decl->returnType);
         if (ret && ret->kind == MT_BUILTIN && !strcmp(ret->name, "i32")) {
@@ -2677,13 +2935,15 @@ static void end(Builder *b, MirTerm term, int line, MirInst *v, MirBlock *yes, M
      * are explicit at the end of the predecessor, after computing a return. */
     size_t dest = yes ? yes->scope : 0;
     if (dest > p->scope) {
-        emit(b, MIR_ARENA_ENTER, line, NULL)->data.arenaId = dest;
+        MirInst *entry = emit(b, MIR_SCOPE_EVENT, line, NULL);
+        entry->data.phase = MS_ENTER;
+        entry->data.arenaId = dest;
     } else {
         /* A terminal single-payload constructor can forward a whole local.
          * There is no later argument which could still observe its owner. */
-        MirInst *out = term == MIR_RETURN ? v : NULL;
+        MirInst *out = finalReturn ? v : NULL;
         if (out && out->opcode == MIR_VARIANT && out->inputs.len == 1)
-            out = *(MirInst **)out->inputs.data;
+            out = out->inputs.data[0];
         const char *returned = out && out->opcode == MIR_LOAD && out->place.kind == MP_LOCAL &&
             useOrigin(b, out)->form == MIR_FROM_LOCAL ? out->place.key : NULL;
         if (returned && out != v) useOrigin(b, out)->form = MIR_FROM_RETURN;
@@ -2692,14 +2952,17 @@ static void end(Builder *b, MirTerm term, int line, MirInst *v, MirBlock *yes, M
              * local resource until its own cleanup runs. Stop those calls
              * before releasing locals, including on nonlocal exits. */
             if (mirGroup(b->fn, s)) {
-                MirInst *wait = emit(b, MIR_QUIESCE, line, NULL);
+                MirInst *wait = emit(b, MIR_SCOPE_EVENT, line, NULL);
+                wait->data.phase = MS_DRAIN;
                 wait->data.arenaId = s;
                 wait->data.cancel = mirGroup(b->fn, s) == MIR_GROUP_NURSERY ?
-                    (term == MIR_RETURN || b->leavingLoop) : b->cancelling;
+                    (finalReturn || b->leavingLoop) : b->cancelling;
             } else if (b->owned.len || b->temporaries.len) {
                 for (size_t t = 1; t < b->moduleIR->types.len; t++) {
                     if (mirType(b->moduleIR, t)->kind != MT_COROUTINE) continue;
-                    emit(b, MIR_QUIESCE, line, NULL)->data.arenaId = s;
+                    MirInst *drain = emit(b, MIR_SCOPE_EVENT, line, NULL);
+                    drain->data.phase = MS_DRAIN;
+                    drain->data.arenaId = s;
                     break;
                 }
             }
@@ -2710,19 +2973,11 @@ static void end(Builder *b, MirTerm term, int line, MirInst *v, MirBlock *yes, M
                     emit(b, MIR_END, line, returned);
                     continue;
                 }
-                MirPlace place = slot->pending ? snapshot(b, slot->pending, line) : slot->place;
-                MirBlock *skip = !slot->pending && mayEnd(b, place.key) ?
-                    whenActive(b, place.key, line) : NULL;
-                releaseValue(b, slot->type, place, line, 0, false);
-                if (!slot->pending) emit(b, MIR_END, line, place.key);
-                if (skip) {
-                    jump(b, skip, line);
-                    b->current = skip;
-                }
+                retireLocal(b, *slot, line, false);
             }
             for (size_t n = b->temporaries.len; n; n--) {
                 OwnedLocal *tmp = vecAt(&b->temporaries, n - 1);
-                if (tmp->scope == s) releaseValue(b, tmp->type, tmp->place, line, 0, false);
+                if (tmp->scope == s) retireLocal(b, *tmp, line, true);
             }
             /* Tag dispatch may have split the cleanup into several blocks. */
             p = b->current;
@@ -2739,7 +2994,7 @@ static void end(Builder *b, MirTerm term, int line, MirInst *v, MirBlock *yes, M
                 p->line = line;
                 p->yes = next;
             }
-            emit(b, MIR_ARENA_EXIT, line, NULL)->data.arenaId = s;
+            emit(b, MIR_SCOPE_EVENT, line, NULL)->data.arenaId = s;
             if (p->term == MIR_JUMP) b->current = p = p->yes;
         }
     }
@@ -2881,16 +3136,21 @@ static MirInst *moveValue(Builder *b, Expr *e) {
     MirInst *v = expr(b, src);
     if (src->kind != EX_IDENT) {
         if (!borrowedSource(b, v)) return v;
-        return emit(b, MIR_UNKNOWN, e->line, "move-source");
+        return emit(b, MIR_GAP, e->line, "move-source");
     }
     if (v->opcode != MIR_LOAD || v->place.kind != MP_LOCAL ||
         useOrigin(b, v)->form != MIR_FROM_LOCAL || matchBorrow(b, v->place.key, true))
-        return emit(b, MIR_UNKNOWN, e->line, "move-source");
+        return emit(b, MIR_GAP, e->line, "move-source");
     if (captureCell(b, v->place.key) || b->fn->decl->yieldType ||
         mirType(b->moduleIR, v->typeId)->kind == MT_COROUTINE)
-        return emit(b, MIR_UNKNOWN, e->line, "move-source");
+        return emit(b, MIR_GAP, e->line, "move-source");
     useOrigin(b, v)->form = MIR_FROM_MOVE;
-    useOrigin(b, emit(b, MIR_END, e->line, v->place.key))->form = MIR_FROM_MOVE;
+    SourceSpan saved = b->span;
+    if (e->span.end) b->span = e->span;
+    MirUseOrigin *end = useOrigin(b, emit(b, MIR_END, e->line, v->place.key));
+    b->span = saved;
+    end->form = MIR_FROM_MOVE;
+    end->checkBorrow = planMoveBorrowCheck(e);
     return v;
 }
 
@@ -2908,7 +3168,7 @@ static MirInst *unwrapValue(Builder *b, Expr *e) {
     bool pointer = t && t->kind == TY_REF && t->nullable;
     size_t tag = mirVariantIndex(layout, option ? "some" : "success");
     if (!pointer && ((!option && !result) || tag == SIZE_MAX || layout->variants[tag].count != 1))
-        return emit(b, MIR_UNKNOWN, line, "unwrap-layout");
+        return emit(b, MIR_GAP, line, "unwrap-layout");
     const MirVariant *success = pointer ? NULL : &layout->variants[tag];
     bool borrowed = borrowedSource(b, value);
     if (propagate || e->u.sign.literal || (!b->fn->decl->unchecked && !e->u.sign.vouched)) {
@@ -2937,7 +3197,7 @@ static MirInst *unwrapValue(Builder *b, Expr *e) {
                 if (result) {
                     size_t miss = mirVariantIndex(layout, "failure");
                     if (miss == SIZE_MAX || layout->variants[miss].count != 1)
-                        err = emit(b, MIR_UNKNOWN, line, "error-layout");
+                        err = emit(b, MIR_GAP, line, "error-layout");
                     else err = deliverPayload(b, t, carry(b, value, line), &layout->variants[miss], line, borrowed);
                 }
                 failure = rewrap(b, ret, option ? "none" : "failure", err, line);
@@ -3021,7 +3281,7 @@ static void comparePlaces(Builder *b, Type *t, MirPlace left, MirPlace right, Mi
     if (t->kind == TY_ENUM && !cmpIsNative(t)) {
         const MirEnum *layout = mirEnum(m, id);
         if (!layout) {
-            emit(b, MIR_UNKNOWN, line, "equality-layout");
+            emit(b, MIR_GAP, line, "equality-layout");
             return;
         }
         left = snapshot(b, accessPlace(b, MIR_LOAD, line, left, id), line);
@@ -3056,7 +3316,7 @@ static void comparePlaces(Builder *b, Type *t, MirPlace left, MirPlace right, Mi
         FuncDef *op = findOp(b->instance->tt, ttBase(t), "==", t, NULL);
         const MirDecl *d = op ? resolveDecl(b, op, t->kind == TY_GENERIC ? t : NULL) : NULL;
         if (!d || d->parameterTypes.len != 2) {
-            emit(b, MIR_UNKNOWN, line, "equality-method");
+            emit(b, MIR_GAP, line, "equality-method");
             return;
         }
         const MirTypeId *types = (const MirTypeId *)d->parameterTypes.data;
@@ -3200,10 +3460,10 @@ static MirInst *coalesceValue(Builder *b, Expr *e) {
                           isProtoType(t, "result", 2) ? "success" : NULL;
         size_t tag = mirVariantIndex(layout, key);
         if (tag == SIZE_MAX || layout->variants[tag].count != 1)
-            return emit(b, MIR_UNKNOWN, e->line, "coalesce");
+            return emit(b, MIR_GAP, e->line, "coalesce");
         success = &layout->variants[tag];
     } else if (!t || t->kind != TY_REF || !t->nullable)
-        return emit(b, MIR_UNKNOWN, e->line, "coalesce");
+        return emit(b, MIR_GAP, e->line, "coalesce");
 
     MirInst *value = subject->prefix == PREFIX_MOVE ? moveValue(b, subject) : expr(b, subject);
     if (success) return variantFallback(b, e, t, value, success);
@@ -3223,12 +3483,12 @@ static MirInst *coalesceValue(Builder *b, Expr *e) {
  * A source type gives access to user constructors. Synthetic coroutine
  * placeholders have no source type, so only proven raw defaults apply.
  */
-static MirInst *materializeEmpty(Builder *b, Type *t, MirTypeId id, MirOp op, int line) {
+static MirInst *materializeEmpty(Builder *b, Type *t, MirTypeId id, MirCode op, int line) {
     if (!t && (op == MIR_CALL || op == MIR_AGGREGATE)) {
         if (!mirZeroRecord(b->moduleIR, id) && !mirZeroArray(b->moduleIR, id)) return NULL;
         op = MIR_AGGREGATE;
     }
-    if (op == MIR_UNKNOWN || op == MIR_CALL) return NULL;
+    if (op == MIR_GAP || op == MIR_CALL) return NULL;
     if (op == MIR_VARIANT) {
         const MirVariant *first = &mirEnum(b->moduleIR, id)->variants[0];
         Vec args;
@@ -3269,7 +3529,7 @@ static MirInst *zeroValue(Builder *b, Type *source, int line) {
             carryInputs(b, &args, line);
             MirInst *array = emit(b, MIR_AGGREGATE, line, NULL);
             array->typeId = id;
-            array->inputs = args;
+            array->inputs = mirFreezeInputs(args);
             return array;
         }
         MirInst *out = emit(b, MIR_AGGREGATE, line, NULL);
@@ -3315,7 +3575,7 @@ static void swapPlaces(Builder *b, Type *t, MirPlace left, MirPlace right, int l
     if (caps.swap == MIR_PROTOCOL_DECLARED) {
         hookCall(b, t, t->sdef->swapMethod, line, a, z);
     } else if (caps.swap != MIR_PROTOCOL_DERIVED || mirShape(b->moduleIR, id) != MIR_PLAIN) {
-        emit(b, MIR_UNKNOWN, line, "swap-member-layout");
+        emit(b, MIR_GAP, line, "swap-member-layout");
     } else if (t->kind == TY_ARRAY && t->asize > 0) {
         if (loopElements(t)) {
             ElementLoop loop = beginElements(b, 0, t->asize, false, line);
@@ -3337,29 +3597,29 @@ static void swapPlaces(Builder *b, Type *t, MirPlace left, MirPlace right, int l
             swapPlaces(b, memberType(b, t, field), (MirPlace){MP_FIELD, {.key = field->name}, a, NULL},
                        (MirPlace){MP_FIELD, {.key = field->name}, z, NULL}, line);
         }
-    } else emit(b, MIR_UNKNOWN, line, "swap-member-layout");
+    } else emit(b, MIR_GAP, line, "swap-member-layout");
 }
 
 static MirInst *takePlace(Builder *b, Expr *e, MirPlace p, MirTypeId id, MirValueCapabilities caps);
 
 /** @brief Snapshot before resetting the source with its typed empty value. */
 static MirInst *explicitTransfer(Builder *b, Expr *e) {
-    if (e->prefix == PREFIX_MOVE) return emit(b, MIR_UNKNOWN, e->line, "move-position");
+    if (e->prefix == PREFIX_MOVE) return emit(b, MIR_GAP, e->line, "move-position");
     Expr *src = e->u.un.operand;
     bool clone = e->prefix == PREFIX_CLONE;
     MirTypeId id = lowerType(b->moduleIR, b->instance, src->type);
     MirValueCapabilities caps = mirClassifyValue(b->moduleIR, id);
     bool reset = e->prefix == PREFIX_TAKE || e->prefix == PREFIX_SWAP_INIT;
     if ((!clone && !reset) || !transferRoot(b, src))
-        return emit(b, MIR_UNKNOWN, e->line, "unsupported-explicit-transfer");
+        return emit(b, MIR_GAP, e->line, "unsupported-explicit-transfer");
     if (reset && matchBorrow(b, binding(transferRoot(b, src)), true))
-        return emit(b, MIR_UNKNOWN, e->line, "active-payload-borrow");
+        return emit(b, MIR_GAP, e->line, "active-payload-borrow");
     if (reset && caps.localSwapOnly && src->kind != EX_IDENT)
-        return emit(b, MIR_UNKNOWN, e->line, "take-local-required");
+        return emit(b, MIR_GAP, e->line, "take-local-required");
     if (reset && caps.take != MIR_PROTOCOL_DERIVED && caps.take != MIR_PROTOCOL_DECLARED)
-        return emit(b, MIR_UNKNOWN, e->line, "take-capability");
+        return emit(b, MIR_GAP, e->line, "take-capability");
     MirPlace p = freezeTransfer(b, src, lowerPlace(b, src));
-    if (!p.kind) return emit(b, MIR_UNKNOWN, e->line, "transfer-place");
+    if (!p.kind) return emit(b, MIR_GAP, e->line, "transfer-place");
     Type *t = concrete(b->instance, src->type);
     if (clone) return copyPlace(b, t, p, e->line, true);
     return takePlace(b, e, p, id, caps);
@@ -3374,9 +3634,9 @@ static MirInst *takePlace(Builder *b, Expr *e, MirPlace p, MirTypeId id, MirValu
         useOrigin(b, result)->form = MIR_FROM_TAKE;
         return result;
     }
-    if (requiresValue(b, t, e, DERIVE_ZERO)) return emit(b, MIR_UNKNOWN, e->line, "take-requires-authorized-default");
+    if (requiresValue(b, t, e, DERIVE_ZERO)) return emit(b, MIR_GAP, e->line, "take-requires-authorized-default");
     MirInst *empty = zeroValue(b, t, e->line);
-    if (!empty) return emit(b, MIR_UNKNOWN, e->line, "transfer-empty");
+    if (!empty) return emit(b, MIR_GAP, e->line, "transfer-empty");
     MirInst *v;
     if (caps.swap == MIR_PROTOCOL_DECLARED || caps.swap == MIR_PROTOCOL_DERIVED) {
         MirPlace tmp = snapshot(b, empty, e->line);
@@ -3394,31 +3654,31 @@ static MirInst *takePlace(Builder *b, Expr *e, MirPlace p, MirTypeId id, MirValu
 static void exchange(Builder *b, Expr *dst, MirPlace left, Expr *src, MirTypeId id, int line) {
     MirValueCapabilities caps = mirClassifyValue(b->moduleIR, id);
     if (caps.swap != MIR_PROTOCOL_TRIVIAL && caps.swap != MIR_PROTOCOL_DECLARED && caps.swap != MIR_PROTOCOL_DERIVED) {
-        emit(b, MIR_UNKNOWN, line, "swap-capability");
+        emit(b, MIR_GAP, line, "swap-capability");
         return;
     }
     if (!transferRoot(b, dst) || !transferRoot(b, src) ||
         id != lowerType(b->moduleIR, b->instance, src->type) ||
         (caps.localSwapOnly && (dst->kind != EX_IDENT || src->kind != EX_IDENT || left.kind != MP_LOCAL))) {
-        emit(b, MIR_UNKNOWN, line, "swap-requires-stable-same-type");
+        emit(b, MIR_GAP, line, "swap-requires-stable-same-type");
         return;
     }
     if (matchBorrow(b, binding(transferRoot(b, dst)), true) ||
         matchBorrow(b, binding(transferRoot(b, src)), true)) {
-        emit(b, MIR_UNKNOWN, line, "active-payload-borrow");
+        emit(b, MIR_GAP, line, "active-payload-borrow");
         return;
     }
     left = freezeTransfer(b, dst, left);
     MirPlace right = freezeTransfer(b, src, lowerPlace(b, src));
     if (!right.kind || (caps.localSwapOnly && right.kind != MP_LOCAL)) {
-        emit(b, MIR_UNKNOWN, line, "swap-place");
+        emit(b, MIR_GAP, line, "swap-place");
         return;
     }
     left.base = carry(b, left.base, line);
     if (caps.swap != MIR_PROTOCOL_TRIVIAL) {
         Type *t = concrete(b->instance, dst->type);
         if (left.kind != MP_LOCAL || right.kind != MP_LOCAL) {
-            emit(b, MIR_UNKNOWN, line, "custom-swap-alias");
+            emit(b, MIR_GAP, line, "custom-swap-alias");
             return;
         }
         if (!strcmp(left.key, right.key)) return;
@@ -3441,7 +3701,7 @@ static void exchange(Builder *b, Expr *dst, MirPlace left, Expr *src, MirTypeId 
 static MirInst *compoundValue(Builder *b, Stmt *s, MirPlace p, MirTypeId id, FuncDef *op) {
     Expr *bin = s->u.assign.opExpr;
     const MirDecl *d = resolveDecl(b, op, callOwner(b, bin, op));
-    if (!d || d->parameterTypes.len != 2) return emit(b, MIR_UNKNOWN, s->line, "operator-signature");
+    if (!d || d->parameterTypes.len != 2) return emit(b, MIR_GAP, s->line, "operator-signature");
     MirTypeId self = *(const MirTypeId *)d->parameterTypes.data;
     bool ref = mirType(b->moduleIR, self)->kind == MT_REF;
     MirInst *left = accessPlace(b, ref ? MIR_ADDR : MIR_LOAD, s->line, p, ref ? self : id);
@@ -3451,11 +3711,9 @@ static MirInst *compoundValue(Builder *b, Stmt *s, MirPlace p, MirTypeId id, Fun
     left = carry(b, left, s->line);
     MirInst *value = emit(b, MIR_CALL, s->line, d->name);
     value->typeId = d->returnType;
-    vecInit(&value->inputs, b->arena, sizeof(MirInst *));
-    *(MirInst **)vecPush(&value->inputs) = left;
-    *(MirInst **)vecPush(&value->inputs) = right;
+    mirAppendInput(b->arena, &value->inputs, left);
+    mirAppendInput(b->arena, &value->inputs, right);
     recordCall(b, value, bin, d, MIR_IO_NONE);
-    placement(b, value, bin, OBSERVE_CALL);
     finishArgument(b, s->u.assign.value, right, true);
     finishReceivers(b, start, s->line);
     return carry(b, value, s->line);
@@ -3509,9 +3767,188 @@ static Join valueJoin(Builder *b, Type *type) {
     return beginJoin(b, t && t->kind != TY_VOID ? lowerType(b->moduleIR, b->instance, t) : 0);
 }
 
+typedef struct {
+    AstVisit visit;
+    const char *key;
+    bool *slotsUsed, whole, projected;
+    size_t arity;
+} WholeUse;
+
+/** @brief Record exactly which lexical input is read. A projection's
+ * synthetic base is not a separate use of the whole product. */
+static bool scanProduct(void *ctx, Expr *e) {
+    WholeUse *scan = ctx;
+    if (e->pipeUse && e->kind == EX_IDENT && !strcmp(binding(e), scan->key)) scan->whole = true;
+    if (e->pipeUse && e->kind == EX_FIELD && e->tupleProjection && e->pipeSlot && e->pipeSlot <= scan->arity &&
+        !strcmp(binding(e->u.field.obj), scan->key)) {
+        scan->slotsUsed[e->pipeSlot - 1] = true;
+        scan->projected = true;
+        return true;
+    }
+    return astWalkExprChildren(e, &scan->visit);
+}
+
+/** @brief Save a completed input, registering cleanup before any subsequent
+ * operand may exit. Values carried between blocks use the existing MIR moves. */
+static MirPlace stageLocal(Builder *b, Type *t, MirInst *v, int line, const char *key) {
+    MirPlace p = local(key);
+    MirInst *store = accessPlace(b, MIR_STORE, line, p, v->typeId);
+    store->declaration = true;
+    store->value = v;
+    store->isRef = t->kind == TY_REF;
+    useOrigin(b, store)->store = MIR_USE_INIT;
+    if (mirValueObligations(b->moduleIR, v->typeId).effective & MIR_VALUE_RELEASE)
+        *(OwnedLocal *)vecPush(&b->owned) = (OwnedLocal){p, t, b->current->scope, NULL, true};
+    return p;
+}
+
+/** @brief A non-consuming operand may borrow a resource which already has
+ * storage. Owned results and explicit transfers retain their own cleanup. */
+static bool inputPlace(Expr *init) {
+    return !init->fromMethod && !consumeRepresentation(init) &&
+        (init->kind == EX_IDENT || init->kind == EX_FIELD || init->kind == EX_INDEX || init->kind == EX_DEREF);
+}
+
+/** @brief Evaluate a projected place once, before later operands can run. */
+static bool borrowInput(Builder *b, StageInput *s, Expr *init, MirTypeId id) {
+    s->external = true;
+    s->place = lowerPlace(b, init);
+    if (!s->place.kind) return false;
+    if (s->place.kind != MP_LOCAL && s->place.kind != MP_GLOBAL) {
+        MirInst *addr = placeAddress(b, s->place, id, init->line, false);
+        s->place = (MirPlace){.kind = MP_DEREF, .base = addr};
+    }
+    return true;
+}
+
+/** @brief Bind a stable loan or acquire the input before checking any successor. */
+static bool openInput(Builder *b, StageInput *s, Stmt *input, Expr *tail) {
+    Expr *init = input->u.var.init;
+    Type *t = concrete(b->instance, input->type);
+    MirTypeId id = lowerType(b->moduleIR, b->instance, t);
+    bool resource = mirValueObligations(b->moduleIR, id).effective & MIR_VALUE_RESOURCE;
+    s->key = planCName(input) ? planCName(input) : input->u.var.name;
+    s->outer = b->inputs;
+    s->remaining = input->unpackArity;
+    s->mark = b->owned.len;
+    MirPlace previous;
+    StageInput *prior = stageSource(b, init, &previous);
+    bool forward = prior && !prior->external && resource && (init->pipeUse || init->tupleProjection);
+    if (forward && !input->unpackArity && !ttIsTuple(t)) {
+        /* The left side of a nested stage names a still-live slot. Reuse
+         * its identity. Only an owning use, never a read, ends that slot. */
+        s->alias = true;
+        s->forwarded = prior->forwarded ? prior->forwarded : prior;
+        s->place = previous;
+    } else if (resource && !forward && inputPlace(init)) {
+        if (!borrowInput(b,s,init,id)) return false;
+    } else {
+        MirInst *v = init->prefix == PREFIX_MOVE ? moveValue(b, init) :
+                     forward ? ownedExpr(b, init, false) : exprForUse(b, init, true);
+        if (!v || !b->current) return false;
+        WholeUse scan = {.visit.expr = scanProduct, .key = s->key};
+        scan.visit.ctx = &scan;
+        if (resource && ttIsTuple(t)) {
+            scan.arity = t->targs.len;
+            scan.slotsUsed = arenaAllocZero(b->arena, scan.arity * sizeof *scan.slotsUsed);
+            if (tail) scanProduct(&scan, tail);
+        }
+        if (resource && borrowedSource(b, v)) {
+            if (v->opcode != MIR_LOAD) return false;
+            s->external = true;
+            s->place = v->place;
+        } else if (resource && ttIsTuple(t) && (!scan.whole || scan.projected)) {
+            s->layout = mirRecord(b->moduleIR, id);
+            if (!s->layout || s->layout->count != t->targs.len) return false;
+            s->parts = arenaAllocZero(b->arena, t->targs.len * sizeof *s->parts);
+            if (scan.whole) {
+                /* Preserve a stable address for whole reads. Only the
+                 * independent components below are release owners. */
+                s->place = local(s->key);
+                MirInst *store = accessPlace(b, MIR_STORE, input->line, s->place, id);
+                store->declaration = true;
+                store->value = v;
+                useOrigin(b, store)->store = MIR_USE_INIT;
+                *(OwnedLocal *)vecPush(&b->owned) = (OwnedLocal){s->place, NULL, b->current->scope, NULL, true};
+            } else s->referenced = scan.slotsUsed;
+            for (size_t k = 0; k < t->targs.len; ++k) {
+                Type *part = *(Type **)vecAt(&t->targs, k);
+                const char *field = s->layout->fields[k].name;
+                MirPlace projection = {MP_FIELD, {.key = field}, v, NULL};
+                MirInst *item = accessPlace(b, MIR_LOAD, init->line, projection, s->layout->fields[k].type);
+                useOrigin(b, item)->form = MIR_FROM_RESULT;
+                /* Compress the use mask to the subset with a release hook. */
+                if (s->referenced) s->referenced[b->owned.len - s->mark] = scan.slotsUsed[k];
+                s->parts[k] = stageLocal(b, part, item, input->line,
+                                         arenaPrintf(b->arena, "%s%s", s->key, field));
+            }
+        } else s->place = stageLocal(b, t, v, input->line, s->key);
+    }
+    if (resource && !s->external && !s->alias) {
+        if (s->place.kind)
+            *(MirBindingOrigin *)vecPush(&b->origins->bindings) =
+                (MirBindingOrigin){b->fn->id, s->place.key, "pipeline input `$`"};
+        if (s->parts) for (size_t k = 0; k < t->targs.len; ++k)
+            *(MirBindingOrigin *)vecPush(&b->origins->bindings) =
+                (MirBindingOrigin){b->fn->id, s->parts[k].key, arenaPrintf(b->arena, "component `$%zu`", k + 1)};
+    }
+    s->end = b->owned.len;
+    b->inputs = s;
+    return true;
+}
+
+/** @brief Retire the still active components in reverse construction order.
+ * An escaping edge already runs end() over this same ownership stack. */
+static MirInst *closeInput(Builder *b, StageInput *s, MirInst *v, Expr *tail, int line) {
+    b->inputs = s->outer;
+    const MirType *out = v ? mirType(b->moduleIR, v->typeId) : NULL;
+    const MirRecord *record = v ? mirRecord(b->moduleIR, v->typeId) : NULL;
+    /* A lexical block stores its result in a join, even when the tail is
+     * a literal with static storage and cannot borrow any stage owner. */
+    while (tail && tail->kind == EX_BLOCK) tail = tail->u.block_.tail;
+    bool lends = out && (!tail || tail->kind != EX_STR) && v->opcode != MIR_STRING && !(record && record->ownsStorage) &&
+        (mirIsView(out) || out->kind == MT_REF || mirBorrowedAggregate(b->moduleIR, v->typeId));
+    for (size_t n = s->end; b->current && n > s->mark; --n)
+        if (!lends || (s->referenced && !s->referenced[n - 1 - s->mark]))
+            retireLocal(b, *(OwnedLocal *)vecAt(&b->owned, n - 1), line, false);
+    /* Preserve construction order when extending a loan. Both normal use
+     * and early exits unwind this list in reverse, testing only owners that
+     * a reachable path may have transferred. */
+    if (b->current && lends) {
+        for (size_t n = s->mark; n < s->end; ++n)
+            if (!s->referenced || s->referenced[n - s->mark])
+                *(OwnedLocal *)vecPush(&b->temporaries) = *(OwnedLocal *)vecAt(&b->owned, n);
+    }
+    if (s->end < b->owned.len && s->end != s->mark)
+        memmove(vecAt(&b->owned, s->mark), vecAt(&b->owned, s->end),
+                (b->owned.len - s->end) * sizeof(OwnedLocal));
+    b->owned.len -= s->end - s->mark;
+    return b->current && v ? carry(b, v, line) : NULL;
+}
+
+/** @brief Lower one expression stage without introducing an Arena or call. */
+static MirInst *pipeline(Builder *b, Expr *e) {
+    Stmt *input = *(Stmt **)vecAt(&e->u.block_.body->u.block.stmts, 0);
+    Expr *tail = e->u.block_.tail;
+    StageInput *frame = arenaAllocZero(b->arena, sizeof *frame);
+    if (!openInput(b, frame, input, tail))
+        return b->current ? emit(b, MIR_GAP, e->line, "pipeline-input") : NULL;
+    MirTypeId id = lowerType(b->moduleIR, b->instance, tail->type);
+    bool resource = mirValueObligations(b->moduleIR, id).effective & MIR_VALUE_RESOURCE;
+    MirPlace p;
+    StageInput *direct = stageSource(b, tail, &p);
+    bool deliver = resource && (b->ownStage == e || (direct == frame && !frame->external && !frame->alias));
+    MirInst *result = deliver ? ownedExpr(b, tail, false) : exprForUse(b, tail, true);
+    return closeInput(b, frame, result, tail, e->line);
+}
+
 /** @brief A block is a logical Arena. Store its result before unwinding the scope,
  * so that the normal continuation observes only the fully evaluated value. */
 static MirInst *branchValue(Builder *b, Expr *e) {
+    /* A stage is a lexical binding in the current expression. There is no
+     * runtime block, branch, Arena or extra call. Fix the input before any
+     * explicit argument (including reordered labelled arguments) is evaluated. */
+    if (e->pipeStage) return pipeline(b, e);
     Join join = valueJoin(b, e->type);
     if (e->kind == EX_IF) {
         MirBlock *yes = block(b, b->current->scope);
@@ -3523,6 +3960,7 @@ static MirInst *branchValue(Builder *b, Expr *e) {
         joinArm(b, join, ownedExpr(b, e->u.if_.elseValue, false), e->u.if_.elseValue->line);
     } else {
         size_t mark = b->owned.len;
+        StageInput *inputs = b->inputs;
         enterBlock(b, e->line);
         Vec *statements = &e->u.block_.body->u.block.stmts;
         for (size_t j = 0; b->current && j < statements->len; j++)
@@ -3532,6 +3970,7 @@ static MirInst *branchValue(Builder *b, Expr *e) {
             MirInst *v = tail ? ownedExpr(b, tail, false) : NULL;
             joinArm(b, join, v, tail ? tail->line : e->line);
         }
+        b->inputs = inputs;
         b->owned.len = mark;
     }
     return resumeJoin(b, join, e->line);
@@ -3547,7 +3986,7 @@ static MirInst *lowerMatch(Builder *b, Expr *subjectExpr, Vec *arms, Type *resul
     const MirType *key = mirType(b->moduleIR, id);
     const char *keyName = key ? (key->nominal ? key->nominal : key->name) : NULL;
     while (domain && (!keyName || strcmp(domain->keyType, keyName))) domain = domain->next;
-    if ((!layout && !domain) || !arms->len) return emit(b, MIR_UNKNOWN, line, "match");
+    if ((!layout && !domain) || !arms->len) return emit(b, MIR_GAP, line, "match");
     bool consume = subjectExpr->prefix == PREFIX_MOVE;
     MirInst *value = consume ? moveValue(b, subjectExpr) : expr(b, subjectExpr);
     if (domain && domain->kind == MATCH_BYTES) {
@@ -3585,7 +4024,7 @@ static MirInst *lowerMatch(Builder *b, Expr *subjectExpr, Vec *arms, Type *resul
         size_t tag = domain ? SIZE_MAX : mirVariantIndex(layout, arm->variant);
         const MirVariant *v = tag == SIZE_MAX ? NULL : &layout->variants[tag];
         if (domain ? arm->binds.len != 0 : arm->wildcard ? (j + 1 != arms->len || arm->binds.len) : (!v || arm->binds.len != v->count)) {
-            return emit(b, MIR_UNKNOWN, arm->line, "match");
+            return emit(b, MIR_GAP, arm->line, "match");
         }
         if (!domain && j + 1 < arms->len) {
             if (!arm->patterns.len) next = variantArm(b, slot, id, v, arm->line);
@@ -3594,7 +4033,7 @@ static MirInst *lowerMatch(Builder *b, Expr *subjectExpr, Vec *arms, Type *resul
                 for (size_t k = 0; k < arm->patterns.len; k++) {
                     PatternAtom *atom = vecAt(&arm->patterns, k);
                     size_t index = mirVariantIndex(layout, atom->variant);
-                    if (index == SIZE_MAX) return emit(b, MIR_UNKNOWN, arm->line, "match");
+                    if (index == SIZE_MAX) return emit(b, MIR_GAP, arm->line, "match");
                     MirInst *item = accessPlace(b, MIR_LOAD, arm->line, slot, id);
                     MirInst *test = variantRead(b, item, layout->variants + index, SIZE_MAX, arm->line);
                     next = block(b, scope);
@@ -3607,10 +4046,17 @@ static MirInst *lowerMatch(Builder *b, Expr *subjectExpr, Vec *arms, Type *resul
         if (result || temporary || consume) enterBlock(b, arm->line);
         size_t ownedStart = b->owned.len;
         if (temporary && (!consume || arm->wildcard))
-            *(OwnedLocal *)vecPush(&b->owned) = (OwnedLocal){slot, subjectType, b->current->scope, NULL};
-        MatchBorrow borrow = {subjectExpr->kind == EX_IDENT ? binding(subjectExpr) : NULL,
-                              &arm->binds, b->matched,
-                              subjectExpr->kind == EX_INDEX && mirSlotPayload(b->moduleIR, id) ? id : 0};
+            *(OwnedLocal *)vecPush(&b->owned) = (OwnedLocal){slot, subjectType, b->current->scope, NULL, false};
+        Expr *root = subjectExpr;
+        while (root->kind == EX_FIELD) root = root->u.field.obj;
+        MatchBorrow borrow = {.owner = root->kind == EX_IDENT ? binding(root) : NULL,
+                              .bindings = &arm->binds, .parent = b->matched,
+                              .slotType = subjectExpr->kind == EX_INDEX && mirSlotPayload(b->moduleIR, id) ? id : 0};
+        if (subjectExpr->kind == EX_FIELD && (flags & MIR_VALUE_RESOURCE)) {
+            Type *container = concrete(b->instance, subjectExpr->u.field.obj->type);
+            if (container && container->kind == TY_REF) container = container->inner;
+            borrow.borrowedRecord = lowerType(b->moduleIR, b->instance, container);
+        }
         if (arm->binds.len) {
             MirInst *subject = accessPlace(b, MIR_LOAD, arm->line, slot, id);
             for (size_t k = 0; k < arm->binds.len; k++) {
@@ -3619,7 +4065,7 @@ static MirInst *lowerMatch(Builder *b, Expr *subjectExpr, Vec *arms, Type *resul
                 if (!consume && (obligations & MIR_VALUE_RESOURCE)) b->matched = &borrow;
                 if (consume && (obligations & MIR_VALUE_RELEASE)) {
                     Type *type = payloadType(b->instance, subjectType, tag, k);
-                    *(OwnedLocal *)vecPush(&b->owned) = (OwnedLocal){local(key), type, b->current->scope, NULL};
+                    *(OwnedLocal *)vecPush(&b->owned) = (OwnedLocal){local(key), type, b->current->scope, NULL, false};
                 }
                 MirInst *item = variantRead(b, subject, v, k, arm->line);
                 MirInst *bind = accessPlace(b, MIR_STORE, arm->line, local(key), item->typeId);
@@ -3669,7 +4115,7 @@ static void receiveInputs(Builder *b) {
         slot->value = src;
         slot->declaration = true;
         *(OwnedLocal *)vecPush(&b->owned) = (OwnedLocal){
-            dst, concrete(b->instance, p->type), b->current->scope, NULL};
+            dst, concrete(b->instance, p->type), b->current->scope, NULL, false};
         if (!mayEnd(b, dst.key)) *(const char **)vecPush(&b->ended) = dst.key;
     }
 }
@@ -3691,7 +4137,6 @@ static bool bindCaptureCell(Builder *b, const char *name, MirTypeId id, MirInst 
     cell->slot = arenaPrintf(b->arena, "$capture.%s", name);
     MirInst *ptr = emit(b, MIR_ALLOC, line, "capture");
     ptr->typeId = cell->pointer;
-    observeHome(b, ptr);
     MirInst *init = accessPlace(b, MIR_STORE, line, (MirPlace){.kind = MP_DEREF, .base = ptr}, id);
     init->value = value;
     useOrigin(b, init)->store = MIR_USE_INIT;
@@ -3727,9 +4172,25 @@ static bool directInitialization(Builder *b, Expr *target, MirTypeId id) {
 static void stmt(Builder *b, Stmt *s) {
     SourceSpan saved = b->span;
     if (s && s->span.end) b->span = s->span;
-    stmtCore(b, s);
+    /* Patterns arrive in preorder. Bind their subject once and finish
+     * the group as soon as all children have been delivered. A discarded
+     * borrowed component needs no operation, an acquired one is still
+     * pending on the group and is retired by closeInput. */
+    if (b->current && s && s->unpackArity) {
+        StageInput *frame = arenaAllocZero(b->arena, sizeof *frame);
+        if (!openInput(b, frame, s, NULL) && b->current)
+            emit(b, MIR_GAP, s->line, "tuple-input");
+    } else {
+        if (!s || !s->unpackDiscard) stmtCore(b, s);
+        if (s && s->unpackSlot) {
+            while (b->inputs && b->inputs->remaining && !--b->inputs->remaining)
+                closeInput(b, b->inputs, NULL, NULL, s->line);
+        }
+    }
     b->span = saved;
 }
+
+#include "lower_cache.inc"
 
 /** @brief Emit a reachable statement and advance or close the current control-flow
  * continuation. */
@@ -3742,6 +4203,7 @@ static void stmtCore(Builder *b, Stmt *s) {
     case ST_NURSERY:
     case ST_DOMAIN:
     case ST_BLOCK: {
+        StageInput *inputs = b->inputs;
         size_t ownedStart = b->owned.len;
         MirInst *policy = NULL;
         bool nursery = s->kind == ST_NURSERY;
@@ -3757,8 +4219,7 @@ static void stmtCore(Builder *b, Stmt *s) {
             *(MirGroup *)vecPush(&b->fn->groups) = (MirGroup){b->current->scope, MIR_GROUP_NURSERY};
         if (policy) {
             MirInst *open = *(MirInst **)vecAt(&from->code, from->code.len - 1);
-            vecInit(&open->inputs, b->arena, sizeof(MirInst *));
-            *(MirInst **)vecPush(&open->inputs) = policy;
+            mirAppendInput(b->arena, &open->inputs, policy);
             *(MirGroup *)vecPush(&b->fn->groups) = (MirGroup){b->current->scope, MIR_GROUP_DOMAIN};
         }
         if (s == b->instance->func->body) {
@@ -3778,7 +4239,8 @@ static void stmtCore(Builder *b, Stmt *s) {
                      *(Stmt **)vecAt(&s->u.block.stmts, s->u.block.stmts.len - 1) != step))
             step = NULL;
         if (step) b->again = block(b, b->current->scope);
-        for (size_t j = 0; j < s->u.block.stmts.len; j++) {
+        size_t first = b->proof && s == b->instance->func->body ? replayPrefix(b, s) : 0;
+        for (size_t j = first; j < s->u.block.stmts.len; j++) {
             Stmt *child = *(Stmt **)vecAt(&s->u.block.stmts, j);
             if (step && child == step) {
                 jump(b, b->again, child->line);
@@ -3792,16 +4254,29 @@ static void stmtCore(Builder *b, Stmt *s) {
             jump(b, out, s->line);
             b->current = out;
         }
+        b->inputs = inputs;
         b->owned.len = ownedStart;
         break;
     }
     case ST_VAR: {
         if (s->u.var.isGlobal) {
             if (!staticPlace(b, (PlanStaticBinding){.blockSlot = s}).kind)
-                emit(b, MIR_UNKNOWN, s->line, "static-declaration");
+                emit(b, MIR_GAP, s->line, "static-declaration");
             break;
         }
         Expr *init = s->u.var.init;
+        if (s->macroInput && init && inputPlace(init)) {
+            MirTypeId id = lowerType(b->moduleIR, b->instance, s->type);
+            if ((mirValueObligations(b->moduleIR, id).effective & MIR_VALUE_RESOURCE) &&
+                id == lowerType(b->moduleIR, b->instance, init->type)) {
+                StageInput *frame = arenaAllocZero(b->arena, sizeof *frame);
+                frame->key = planCName(s) ? planCName(s) : s->u.var.name;
+                frame->outer = b->inputs;
+                if (borrowInput(b,frame,init,id)) b->inputs = frame;
+                else if (b->current) emit(b, MIR_GAP, s->line, "static-argument-place");
+                break;
+            }
+        }
         MirInst *v = init && init->prefix == PREFIX_MOVE ? moveValue(b, init) : ownedExpr(b, init, false);
         bool delayed = false, restricted = false;
         if (!s->u.var.init && !s->u.var.overwrite) {
@@ -3819,7 +4294,7 @@ static void stmtCore(Builder *b, Stmt *s) {
             if (!delayed) v = zeroValue(b, s->type, s->line);
         }
         if (!v && !delayed)
-            emit(b, MIR_UNKNOWN, s->line, "declaration");
+            emit(b, MIR_GAP, s->line, "declaration");
         else {
             MirPlace p = local(planCName(s) ? planCName(s) : s->u.var.name);
             if (!delayed && s->type && b->cells.len &&
@@ -3851,7 +4326,7 @@ static void stmtCore(Builder *b, Stmt *s) {
             if (obligations & MIR_VALUE_RELEASE) {
                 Type *owner = concrete(b->instance, s->type);
                 if (delayed && !mayEnd(b, p.key)) *(const char **)vecPush(&b->ended) = p.key;
-                *(OwnedLocal *)vecPush(&b->owned) = (OwnedLocal){p, owner, scope, NULL};
+                *(OwnedLocal *)vecPush(&b->owned) = (OwnedLocal){p, owner, scope, NULL, false};
             }
             useOrigin(b, i)->store = MIR_USE_INIT;
             i->isRef = s->type && concrete(b->instance, s->type)->kind == TY_REF;
@@ -3863,7 +4338,7 @@ static void stmtCore(Builder *b, Stmt *s) {
                 if ((r && !r->nominalWrapper) || t->kind == MT_ARRAY) {
                     MirInst *base = placeAddress(b, p, i->typeId, s->line, true);
                     if (!initializeMembers(b, base, NULL, s->type, i->typeId, s->line))
-                        emit(b, MIR_UNKNOWN, s->line, "member-empty");
+                        emit(b, MIR_GAP, s->line, "member-empty");
                 }
             }
         }
@@ -3881,18 +4356,22 @@ static void stmtCore(Builder *b, Stmt *s) {
         }
         MirPlace p = lowerPlace(b, t);
         if (!p.kind) {
-            emit(b, MIR_UNKNOWN, s->line, "assignment-place");
+            emit(b, MIR_GAP, s->line, "assignment-place");
             break;
         }
         FuncDef *method = op ? compoundMethod(b, s) : NULL;
         if (op && !method && (!isCompoundOp(op) || !ttIsNumeric(concrete(b->instance, t->type)) ||
                               !ttIsNumeric(concrete(b->instance, s->u.assign.value->type)))) {
-            emit(b, MIR_UNKNOWN, s->line, "compound-assignment");
+            emit(b, MIR_GAP, s->line, "compound-assignment");
             break;
         }
         Expr *targetRoot = transferRoot(b, t);
-        if (targetRoot && matchBorrow(b, binding(targetRoot), true)) {
-            emit(b, MIR_UNKNOWN, s->line, "active-payload-borrow");
+        /* Writing a scalar sibling cannot displace a live variant. Keep
+         * the prohibition for the binding itself and every owning field. */
+        const MirType *targetType = mirType(b->moduleIR, id);
+        bool scalarField = p.kind == MP_FIELD && targetType && targetType->kind == MT_BUILTIN;
+        if (targetRoot && matchBorrow(b, binding(targetRoot), !scalarField)) {
+            emit(b, MIR_GAP, s->line, "active-payload-borrow");
             break;
         }
         if (rhs->prefix == PREFIX_SWAP_UPDATE) {
@@ -3904,7 +4383,7 @@ static void stmtCore(Builder *b, Stmt *s) {
             Expr *src = rhs->u.un.operand;
             Expr *left = transferRoot(b, t), *right = transferRoot(b, src);
             if (!left || !right) {
-                emit(b, MIR_UNKNOWN, s->line, "take-overlap");
+                emit(b, MIR_GAP, s->line, "take-overlap");
                 break;
             }
             p = freezeTransfer(b, t, p);
@@ -3920,12 +4399,12 @@ static void stmtCore(Builder *b, Stmt *s) {
                         p.kind != MP_DEREF || caps.localSwapOnly ||
                         (caps.take != MIR_PROTOCOL_DECLARED && caps.take != MIR_PROTOCOL_DERIVED) ||
                         id != lowerType(b->moduleIR, b->instance, src->type)) {
-                        emit(b, MIR_UNKNOWN, s->line, "take-overlap");
+                        emit(b, MIR_GAP, s->line, "take-overlap");
                         break;
                     }
                     MirPlace q = freezeTransfer(b, src, lowerPlace(b, src));
                     if (q.kind != MP_DEREF) {
-                        emit(b, MIR_UNKNOWN, s->line, "take-overlap");
+                        emit(b, MIR_GAP, s->line, "take-overlap");
                         break;
                     }
                     MirInst *x = p.base->place.subscript, *y = q.base->place.subscript;
@@ -3961,15 +4440,26 @@ static void stmtCore(Builder *b, Stmt *s) {
             if (slot) cleanupDecl(b, payloadType(b->instance, choice, 1, 0), slot);
             for (MatchBorrow *borrow = b->matched; borrow; borrow = borrow->parent)
                 if (borrow->slotType == id) {
-                    emit(b, MIR_UNKNOWN, s->line, "active-slot-borrow");
+                    emit(b, MIR_GAP, s->line, "active-slot-borrow");
                     return;
                 }
             deadline = scope;
         } else if (managed) {
+            for (MatchBorrow *borrow = b->matched; borrow; borrow = borrow->parent) {
+                if (!borrow->borrowedRecord || p.kind != MP_FIELD || !p.base) continue;
+                const MirType *base = mirType(b->moduleIR, p.base->typeId);
+                unsigned budget = 128;
+                if (base && coversOwner(b->moduleIR, base->kind == MT_REF ? base->element :
+                                       p.base->typeId, borrow->borrowedRecord, &budget)) {
+                    emit(b, MIR_GAP, s->line, "active-payload-borrow");
+                    return;
+                }
+            }
             Expr *root = transferRoot(b, t);
             deadline = root ? ownerScope(b, binding(root)) : 0;
-            if (!deadline && p.kind != MP_GLOBAL) {
-                emit(b, MIR_UNKNOWN, s->line, "release-owner");
+            if (!deadline && p.kind != MP_GLOBAL &&
+                !(p.kind == MP_FIELD && borrowedReplacement(b, t, id))) {
+                emit(b, MIR_GAP, s->line, "release-owner");
                 break;
             }
             p = freezeTransfer(b, t, p);
@@ -3977,7 +4467,7 @@ static void stmtCore(Builder *b, Stmt *s) {
         if (rhs->prefix == PREFIX_MOVE && !op && p.kind == MP_LOCAL) {
             Expr *src = rhs->u.un.operand;
             if (src->kind == EX_IDENT && !strcmp(p.key, binding(src))) {
-                emit(b, MIR_UNKNOWN, rhs->line, "move-overlap");
+                emit(b, MIR_GAP, rhs->line, "move-overlap");
                 break;
             }
             taken = moveValue(b, rhs);
@@ -4032,10 +4522,10 @@ static void stmtCore(Builder *b, Stmt *s) {
             i->isRef = true;
         } else if (p.kind != MP_LOCAL && p.kind != MP_GLOBAL) {
             if (mirIsView(mirType(b->moduleIR, i->typeId)))
-                emit(b, MIR_UNKNOWN, s->line, "view-store");
+                emit(b, MIR_GAP, s->line, "view-store");
             else if (mirEnumRefs(b->moduleIR, i->typeId) ||
                      mirShape(b->moduleIR, i->typeId) == MIR_REFS || mirChainField(b->moduleIR, i->typeId))
-                emit(b, MIR_UNKNOWN, s->line, "aggregate-store");
+                emit(b, MIR_GAP, s->line, "aggregate-store");
         }
         break;
     }
@@ -4084,7 +4574,7 @@ static void stmtCore(Builder *b, Stmt *s) {
             jump(b, s->kind == ST_BREAK ? b->done : b->again, s->line);
             b->leavingLoop = false;
         }
-        else emit(b, MIR_UNKNOWN, s->line, "control");
+        else emit(b, MIR_GAP, s->line, "control");
         break;
     case ST_RETURN: {
         Expr *ret = s->u.ret.value;
@@ -4094,7 +4584,11 @@ static void stmtCore(Builder *b, Stmt *s) {
             Type *outer = concrete(b->instance, b->instance->func->ret);
             v = rewrap(b, b->fn->decl->returnType, isProtoType(outer, "option", 1) ? "some" : "success", v, s->line);
         }
-        if (v && mirType(b->moduleIR, v->typeId) && mirType(b->moduleIR, v->typeId)->kind == MT_NEVER)
+        /* A void expression still runs before cleanup. Its instruction
+         * stays in the block and contributes no return operand. */
+        const MirType *type = v ? mirType(b->moduleIR, v->typeId) : NULL;
+        if (type && type->kind == MT_VOID && v->typeId == b->fn->decl->returnType) v = NULL;
+        if (type && type->kind == MT_NEVER)
             terminate(b, MIR_DIVERGE, s->line, NULL);
         else end(b, MIR_RETURN, s->line, v, NULL, NULL);
         break;
@@ -4128,28 +4622,62 @@ static void stmtCore(Builder *b, Stmt *s) {
             emit(b, MIR_END, s->line, key);
             break;
         }
-        if (!ownerScope(b, key)) emit(b, MIR_UNKNOWN, s->line, "drop-requires-local-owner");
-        else if (matchBorrow(b, key, true)) emit(b, MIR_UNKNOWN, s->line, "active-payload-borrow");
+        if (!ownerScope(b, key)) emit(b, MIR_GAP, s->line, "drop-requires-local-owner");
+        else if (matchBorrow(b, key, true)) emit(b, MIR_GAP, s->line, "active-payload-borrow");
         else {
             releaseValue(b, concrete(b->instance, target->type), local(key), s->line, 0, false);
             emit(b, MIR_END, s->line, key);
             if (resetsOnDrop(b, id, target)) {
                 MirInst *empty = zeroValue(b, target->type, s->line);
-                if (!empty) emit(b, MIR_UNKNOWN, s->line, "drop-empty");
+                if (!empty) emit(b, MIR_GAP, s->line, "drop-empty");
                 else accessPlace(b, MIR_STORE, s->line, local(key), id)->value = empty;
             }
         }
         break;
     }
-    default: emit(b, MIR_UNKNOWN, s->line, "statement"); break;
+    default: emit(b, MIR_GAP, s->line, "statement"); break;
     }
 }
 
 /** @brief Follow synthetic workers and lambda owners back to the enclosing source file. */
 static const char *sourceFile(FuncDef *f) {
     if (f && planParOwner(f)) f = planParOwner(f);
-    while (f && f->owner && anLamChecked(f)) f = planLamScope(f->owner);
+    while (f && f->owner && anLamChecked(f)) {
+        /* A module initializer's comptime closure has no enclosing
+         * function. Its checker context still names the defining module. */
+        FuncDef *scope = planLamScope(f->owner);
+        if (!scope) return f->ctx ? f->ctx->path : f->srcPath;
+        f = scope;
+    }
     return f ? f->srcPath : NULL;
+}
+
+/** @brief Does a specialization key name an anonymous product? Follow only
+ * type arguments, not declarations or recursively referenced field layouts. */
+static bool queryTuple(Type *t) {
+    if (!t) return false;
+    if (ttIsTuple(t)) return true;
+    if (t->kind == TY_ARRAY || t->kind == TY_REF) return queryTuple(t->inner);
+    if (t->kind != TY_GENERIC && t->kind != TY_ENUM && t->kind != TY_FN) return false;
+    if (t->kind == TY_FN && queryTuple(t->ret)) return true;
+    Vec *args = t->kind == TY_FN ? &t->params : &t->targs;
+    for (size_t i = 0; i < args->len; ++i)
+        if (queryTuple(*(Type **)vecAt(args, i))) return true;
+    return false;
+}
+
+/** @brief Keep query spellings separate from MIR instance keys. Ordinary
+ * specializations retain their established names. */
+static void queryOrigin(MirOrigins *origins, Source *s, size_t id, Arena *arena) {
+    if (!s->func->ctx || !s->func->ctx->editor) return;
+    bool product = queryTuple(s->owner);
+    for (size_t i = 0; !product && i < s->func->targs.len; ++i)
+        product = queryTuple(*(Type **)vecAt(&s->func->targs, i));
+    if (!product) return;
+    FuncDef *f = familyOf(s->func);
+    const char *name = f->owner ? arenaPrintf(arena, "%s.%s", f->owner->name, f->name) : f->name;
+    while (origins->queryNames.len < id) *(const char **)vecPush(&origins->queryNames) = NULL;
+    *(const char **)vecPush(&origins->queryNames) = name;
 }
 
 /** @brief Classify a parameter for the MIR calling convention from its checked source type. */
@@ -4239,7 +4767,7 @@ static bool lowerRunnerEntry(Builder *b, MirBuildRequest *requests) {
 /** @brief Link the runner's single-entry computations in dependency order.
  * Each one publishes to its original global slot. Product references, line
  * numbers and transport ids remain independent of execution order. */
-static bool linkRequests(Ctx *ctx, MirModule *m, MirBuildRequest *jobs) {
+static bool linkRequests(Ctx *ctx, MirModule *m, MirOrigins *origins, MirBuildRequest *jobs) {
     size_t n = m->runnerSlots;
     size_t *writers = arenaAlloc(m->arena, sizeof(size_t) * m->globals.len);
     for (size_t k = 0; k < m->globals.len; k++) {
@@ -4256,10 +4784,12 @@ static bool linkRequests(Ctx *ctx, MirModule *m, MirBuildRequest *jobs) {
         return false;
     }
     MirBody *entry = vecAt(&m->bodies, 0);
+    origins->runnerSites = arenaAllocZero(m->arena, entry->blocks.len * sizeof(size_t));
     MirBlock *previous = *(MirBlock **)vecAt(&entry->blocks, jobs[0].first - 1);
     MirBlock *done = jobs[n - 1].exit->yes;
     for (size_t j = 0; j < n; j++) {
         MirBuildRequest *job = &jobs[order[j]];
+        origins->runnerSites[job->first] = order[j] + 1;
         previous->yes = *(MirBlock **)vecAt(&entry->blocks, job->first);
         previous = job->exit;
     }
@@ -4268,6 +4798,60 @@ static bool linkRequests(Ctx *ctx, MirModule *m, MirBuildRequest *jobs) {
 }
 
 #include "direct_callback.inc"
+
+/** @brief Instantiate a verified conditional loan, retaining each separate exit. */
+static const unsigned char *importLoan(Builder *b, const unsigned char *pc) {
+    MirParam *param = vecAt(&b->fn->params, pc[1]-1);
+    MirInst *v = accessPlace(b, MIR_LOAD, 1, local(param->binding), param->typeId);
+    useOrigin(b, v)->form = MIR_FROM_PARAM;
+    if (*pc == 'r') {
+        v->isRef = true;
+        end(b, MIR_RETURN, 1, v, NULL, NULL);
+        return pc+3;
+    }
+    MirBlock *yes = block(b, b->current->scope);
+    MirBlock *no = block(b, b->current->scope);
+    end(b, MIR_BRANCH, 1, v, yes, no);
+    b->current = yes;
+    pc = importLoan(b, pc+3);
+    b->current = no;
+    return importLoan(b, pc);
+}
+
+#include "sdk_body.inc"
+
+/** @brief Relocate validated local operand numbers into this MIR arena.
+ * The normal verifier, analyses, and GC planner consume the resulting CFG. */
+static void importLinear(Builder *b, const unsigned char *program) {
+    MirInst *values[126];
+    unsigned count = *program++;
+    enterBlock(b, 1);
+    MirTypeId type = b->fn->decl->returnType;
+    if (*program == 'n') {
+        MirTypeId item = mirType(b->moduleIR, type)->element;
+        MirInst *v = emit(b, MIR_ALLOC, 1, "i64");
+        v->typeId = mirInternType(b->moduleIR, (MirType){.kind=MT_REF, .element=item, .writable=true});
+        useOrigin(b, v)->form = MIR_FROM_RESULT;
+        end(b, MIR_RETURN, 1, v, NULL, NULL);
+        return;
+    }
+    if (*program == 'r' || *program == '?') {
+        importLoan(b, program);
+        return;
+    }
+    for (unsigned i = 0; i < count; i++, program += 3) {
+        unsigned x = program[1]-1;
+        if (program[0] == 'p') {
+            MirParam *param = vecAt(&b->fn->params, x);
+            values[i] = accessPlace(b, MIR_LOAD, 1, local(param->binding), type);
+        } else {
+            const char *op = program[0] == '+' ? "+" : program[0] == '-' ? "-" : "*";
+            values[i] = nativeBinary(b, 1, op, values[x], values[program[2]-1]);
+            values[i]->typeId = type;
+        }
+    }
+    end(b, MIR_RETURN, 1, values[count-1], NULL, NULL);
+}
 
 /** @brief Lower concrete bodies and close over their actual dependencies. */
 static bool lowerBodies(Arena *arena, MirModule *unit, MirOrigins *origins, Vec sources,
@@ -4290,11 +4874,13 @@ static bool lowerBodies(Arena *arena, MirModule *unit, MirOrigins *origins, Vec 
     vecInit(&origins->uses, arena, sizeof(MirUseOrigin));
     vecInit(&origins->spans, arena, sizeof(SourceSpan));
     vecInit(&origins->declarations, arena, sizeof(SourceSpan));
+    vecInit(&origins->queryNames, arena, sizeof(const char *));
     vecInit(&definitions, arena, sizeof(MirBlock *));
+    FamilyIndex families = {0};
     size_t bodyCount = sources.len;
     for (size_t j = 0; j < bodyCount; j++) {
         Source *s = *(Source **)vecAt(&sources, j);
-        mirAddBody(unit, declare(unit, s, familyId(&sources, s->func, j)));
+        mirAddBody(unit, declare(unit, s, familyHead(&families, &sources, s->func)->ordinal));
     }
     for (size_t j = 0; j < unit->bodies.len; j++) {
         MirBody *fn = vecAt(&unit->bodies, j);
@@ -4304,9 +4890,13 @@ static bool lowerBodies(Arena *arena, MirModule *unit, MirOrigins *origins, Vec 
         size_t firstCall = unit->calls.len;
         fn->declarationLine = f->line;
         *(SourceSpan *)vecPush(&origins->declarations) = f->nameSpan;
-        *(const char **)vecPush(&origins->files) = sourceFile(f);
+        queryOrigin(origins, source, j, arena);
+        /* Every emitted body needs a printable origin for runtime checks,
+         * including synthetic helpers with no source declaration. */
+        const char *file = sourceFile(f);
+        *(const char **)vecPush(&origins->files) = file ? file : path ? path : "<generated>";
         Builder b = {.dynamic = &dynamic, .staticOrigins = &staticOrigins, .arena = arena,
-                     .moduleIR = unit, .fn = fn, .origins = origins, .sources = &sources, .instance = source};
+                     .moduleIR = unit, .fn = fn, .origins = origins, .sources = &sources, .families = &families, .instance = source};
         definitions.len = 0;
         vecInit(&b.temporaries, arena, sizeof(OwnedLocal));
         vecInit(&b.owned, arena, sizeof(OwnedLocal));
@@ -4362,12 +4952,23 @@ static bool lowerBodies(Arena *arena, MirModule *unit, MirOrigins *origins, Vec 
             vecInit(&b.cells, arena, sizeof(CaptureCell));
             EndScan scan = {{scanEndExpr, scanEndStmt, NULL}, &b};
             scan.children.ctx = &scan;
-            scanEndStmt(&scan, f->body);
+            if (!runner && source->tt && source->tt->lowerCache)
+                b.proof = lowerProof(&b);
+            if (!b.proof) scanEndStmt(&scan, f->body);
+            const unsigned char *proof=sdkProof(source->tt,f);
             if (fn->decl->yieldType) coroutineConstructor(&b);
-            else stmt(&b, f->body);
+            else if (f->moduleProgram) importLinear(&b, f->moduleProgram);
+            else if (!proof || !sdkReplayBody(&b,proof)) {
+                /* A publication round trip must exercise every sealed body.
+                 * Ordinary clients may lower ineligible bodies from syntax. */
+                if (proof && f->ctx->sdkLowered && f->ctx->sdkMirSize) return false;
+                stmt(&b, f->body);
+            }
+            if (b.proof && !b.proof->hit) recordPrefix(&b);
             planLeaveFunc();
             if (source->owner) planLeaveInst();
             if (b.current) end(&b, MIR_RETURN, f->body->line, NULL, NULL, NULL);
+            if (proof && f->ctx->sdkLowered) sdkRecordBody(&b,proof);
 
         }
 
@@ -4396,9 +4997,8 @@ static bool lowerBodies(Arena *arena, MirModule *unit, MirOrigins *origins, Vec 
             }
             FuncDef *dep = next->func;
             if (!dep->body || !sourceFile(dep) || (!concreteFunction(dep) && !next->methodTypes.len) ||
-                (dep->owner && dep->owner->typeParams.len && !next->owner) ||
-                planCoroProto(dep) || planTaskProto(dep) || planChanProto(dep) ||
-                planCellProto(dep) || planSnapProto(dep)) continue;
+                (needsCallOwner(dep) && !next->owner) ||
+                planCoroProto(dep) || planProvider(dep)) continue;
             /* Existing instances were skipped above. Count only fresh
              * specializations of this template on the discovery path. */
             next->parent = source;
@@ -4426,7 +5026,7 @@ static bool lowerBodies(Arena *arena, MirModule *unit, MirOrigins *origins, Vec 
         const MirBoundary *c = mirDecl(unit, k)->boundary;
         if (!c || !c->body) continue;
         Source *source = *(Source **)vecAt(&sources, k);
-        Builder b = {.arena = arena, .moduleIR = unit, .sources = &sources, .instance = source};
+        Builder b = {.arena = arena, .moduleIR = unit, .sources = &sources, .families = &families, .instance = source};
         for (size_t h = 0; h < module->funcs.len; h++) {
             FuncDef *helper = *(FuncDef **)vecAt(&module->funcs, h);
             if (!helper->cBody || (runner && !planIsStdlib(helper))) continue;
@@ -4434,7 +5034,7 @@ static bool lowerBodies(Arena *arena, MirModule *unit, MirOrigins *origins, Vec 
             if (strstr(c->body, tag)) resolveDecl(&b, helper, NULL);
         }
     }
-    if (runner && !linkRequests(runner, unit, jobs)) return false;
+    if (runner && !linkRequests(runner, unit, origins, jobs)) return false;
     unit->instructionCount = origins->lines.len;
     if (!mirVerify(unit)) return false;
     return runner || !resolveCallbacks(unit) || mirVerify(unit);
@@ -4444,13 +5044,12 @@ static bool lowerBodies(Arena *arena, MirModule *unit, MirOrigins *origins, Vec 
 bool mirLowerRunner(Arena *arena, TypeTable *tt, Module *m, Ctx *ctx,
                     MirModule *unit, MirOrigins *origins) {
     mirInitModule(unit, arena);
+    unit->providers = tt->providers;
     const char *path = ctx->path;
-    origins->comparePlan = false;
     unit->runnerSlots = (size_t)planCtCount();
     if (!unit->runnerSlots) return false;
     vecInit(&origins->files, arena, sizeof(const char *));
     vecInit(&origins->lines, arena, sizeof(int));
-    vecInit(&origins->levels, arena, sizeof(int));
     Vec sources;
     vecInit(&sources, arena, sizeof(Source *));
     FuncDef *entry = astRunnerMain(arena, path ? path : "<build>");
@@ -4460,12 +5059,11 @@ bool mirLowerRunner(Arena *arena, TypeTable *tt, Module *m, Ctx *ctx,
 
 /** @brief Lower the checked module and concrete instances into typed MIR, keeping origins
  * separate from instructions. */
-bool mirLower(Arena *arena, TypeTable *tt, Module *m, const char *path, MirModule *unit, MirOrigins *origins, bool comparePlan) {
-    origins->comparePlan = comparePlan;
+bool mirLowerProduct(Arena *arena, TypeTable *tt, Module *m, const char *path, MirModule *unit, MirOrigins *origins, bool rootsOnly) {
     mirInitModule(unit, arena);
+    unit->providers = tt->providers;
     vecInit(&origins->files, arena, sizeof(const char *));
     vecInit(&origins->lines, arena, sizeof(int));
-    vecInit(&origins->levels, arena, sizeof(int));
     Vec sources;
     vecInit(&sources, arena, sizeof(Source *));
     /* Assign ids before lowering calls, including forward and mutual calls. */
@@ -4473,10 +5071,12 @@ bool mirLower(Arena *arena, TypeTable *tt, Module *m, const char *path, MirModul
         FuncDef *f = *(FuncDef **)vecAt(&m->funcs, j);
         if (f->isComptime || !f->body || !f->srcPath || !concreteFunction(f)) continue;
         /* C callers cannot appear in the extC call graph. */
-        if (!f->isModuleEntry && !f->isExport && strcmp(f->srcPath, path)) continue;
+        if (!f->isModuleEntry && !f->isExport && strcmp(f->srcPath, path) &&
+            !(f->ctx && f->ctx->sdkLowered && sdkProof(tt,f))) continue;
+        if (rootsOnly && !f->isModuleEntry && !f->isExport && strcmp(f->name, "main")) continue;
         addSource(&sources, arena, tt, f, NULL);
     }
-    for (size_t j = 0; j < m->structs.len; j++) {
+    for (size_t j = 0; !rootsOnly && j < m->structs.len; j++) {
         StructDef *sd = *(StructDef **)vecAt(&m->structs, j);
         if (sd->typeParams.len) continue;
         for (size_t k = 0; k < sd->methods.len; k++) {

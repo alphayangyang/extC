@@ -1,0 +1,488 @@
+// Shared read-only document for Forge manifests, contracts and compiler output.
+// Indices into a flat store keep nodes cheap to pass around and avoid cycles.
+// A view never outlives its backing store. The parser freezes all links once.
+use host
+use std::text::string
+use std::text::utf8
+use std::json as js
+
+struct row {
+    key:slice<u8>
+    kind:i32
+    value:slice<u8>
+    first:i64
+    last:i64
+    next:i64
+    count:i64
+    declared:bool
+    closed:bool
+    group:bool
+}
+
+struct node {
+    key:slice<u8>
+    kind:i32
+    value:slice<u8>
+    store:slice<row>
+    index:i64
+
+    fn at(self:ref node,i:i64)->node {
+        if i==0 {return {key:"",value:"",store:self.store[..0]}}
+        let r=self.store[i]
+        return {key:r.key,kind:r.kind,value:r.value,store:self.store,index:i}
+    }
+
+    fn get(self:ref node,k:slice<u8>)->node {
+        if self.kind==1 {
+            var pos=self.store[self.index].first
+            while pos!=0 {
+                if self.store[pos].key==k {return self.at(pos)}
+                pos=self.store[pos].next
+            }
+        }
+        return self.at(0)
+    }
+    fn has(self:ref node,k:slice<u8>)->bool {return self.get(k).kind!=0}
+    fn str(self:ref node,k:slice<u8>)->slice<u8> {
+        let child=self.get(k)
+        return if child.kind==3 {child.value} else {""}
+    }
+    fn count(self:ref node)->i64 {
+        if self.index==0 {return 0}
+        return self.store[self.index].count
+    }
+    // A cursor borrows the document. Only indexed consumers need children().
+    @inline
+    fn iter(self:ref node)->entries {
+        return {owner:*self,pos:0}
+    }
+    fn children(self:ref node)->slice<node> {
+        var out:mut slice<node> = new node[self.count()]
+        if self.index==0 {return out}
+        var pos=self.store[self.index].first
+        for i in 0..out.len() {
+            out[i]=self.at(pos)
+            pos=self.store[pos].next
+        }
+        return out
+    }
+    fn names(self:ref node,k:slice<u8>)->slice<slice<u8>> {
+        let list=self.get(k)
+        if list.kind!=2 {return new slice<u8>[0]}
+        var out:mut slice<slice<u8>> = new slice<u8>[list.count()]
+        var pos=self.store[list.index].first
+        for i in 0..out.len() {
+            if self.store[pos].kind!=3 {return out[..0]}
+            out[i]=self.store[pos].value
+            pos=self.store[pos].next
+        }
+        return out
+    }
+}
+
+struct entries {
+    owner:node
+    pos:i64
+    @inline
+    fn next(self:mut ref entries)->bool {
+        if self.owner.index==0 {return false}
+        if self.pos==0 {self.pos=self.owner.store[self.owner.index].first}
+        else {self.pos=self.owner.store[self.pos].next}
+        return self.pos!=0
+    }
+    @inline
+    fn value(self:ref entries)->node {return self.owner.at(self.pos)}
+}
+
+fn empty()->node {return {key:"",value:"",store:new row[0]}}
+
+fn quote(s:slice<u8>)->slice<u8> {
+    var out=string::withCap(s.len()+2)
+    out.push(34)
+    let hex="0123456789abcdef"
+    var mark:i64=0
+    for i in 0..s.len() {
+        let c=s[i]
+        if c>31 && c!=127 && c!=34 && c!=92 {continue}
+        out.append(s[mark..i])
+        mark=i+1
+        match c {
+            34=>{out.append("\\\"")}
+            92=>{out.append("\\\\")}
+            8=>{out.append("\\b")}
+            9=>{out.append("\\t")}
+            10=>{out.append("\\n")}
+            12=>{out.append("\\f")}
+            13=>{out.append("\\r")}
+            _=>{out.append("\\u00") out.push(hex[c/16]) out.push(hex[c%16])}
+        }
+    }
+    out.append(s[mark..])
+    out.push(34)
+    return out.snapshot()
+}
+
+struct reader {
+    data:slice<u8>
+    pos:i64
+    rows:mut slice<row>
+    used:i64
+    section:i64
+
+    fn add(self:mut ref reader,parent:i64,key:slice<u8>,kind:i32,value:slice<u8>)->i64 {
+        let idx=self.used+1
+        if idx>=self.rows.len() {
+            var next:mut slice<row> = new row[self.rows.len()*2]
+            for i in 1..idx {next[i]=self.rows[i]}
+            self.rows=next
+        }
+        self.used=idx
+        self.rows[idx]=row{key:key,kind:kind,value:value}
+        if parent>0 {
+            let old=self.rows[parent].last
+            if old==0 {self.rows[parent].first=idx}
+            else {self.rows[old].next=idx}
+            self.rows[parent].last=idx
+            self.rows[parent].count+=1
+        }
+        return idx
+    }
+
+    fn lookup(self:ref reader,parent:i64,k:slice<u8>)->i64 {
+        var pos=self.rows[parent].first
+        while pos!=0 {
+            if self.rows[pos].key==k {return pos}
+            pos=self.rows[pos].next
+        }
+        return 0
+    }
+
+    fn peek(self:ref reader)->u8 {
+        if self.pos>=self.data.len() {return 0}
+        return self.data[self.pos]
+    }
+    fn eat(self:mut ref reader,c:u8)->bool {
+        if self.peek()!=c {return false}
+        self.pos+=1
+        return true
+    }
+    fn spaces(self:mut ref reader) {
+        while self.peek()==32 || self.peek()==9 {self.pos+=1}
+    }
+    fn newline(self:mut ref reader)->bool {
+        if self.eat(10) {return true}
+        if self.peek()==13 && self.pos+1<self.data.len() && self.data[self.pos+1]==10 {
+            self.pos+=2
+            return true
+        }
+        return false
+    }
+    fn skip(self:mut ref reader) {
+        while true {
+            self.spaces()
+            if self.eat(35) {
+                while self.pos<self.data.len() && self.peek()!=10 && self.peek()!=13 {self.pos+=1}
+            }
+            if !self.newline() {break}
+        }
+    }
+}
+
+fn makeReader(input:slice<u8>,capacity:i64)->reader {
+    return {data:input,rows:new row[capacity]}
+}
+
+fn root(store:slice<row>)->node {
+    return {store:store,index:1,kind:store[1].kind,key:"",value:store[1].value}
+}
+
+fn digit(b:u8)->i64 {
+    if b>=48 && b<=57 {return i64(b)-48}
+    if b>=65 && b<=70 {return i64(b)-55}
+    if b>=97 && b<=102 {return i64(b)-87}
+    return -1
+}
+
+fn unicode(p:mut ref reader,count:i64,out:mut ref string)->bool {
+    var cp:i64=0
+    for i in 0..count {
+        let v=digit(p.peek())
+        if v<0 {return false}
+        cp=cp*16+v
+        p.pos+=1
+    }
+    if cp>1114111 || (cp>=55296 && cp<=57343) {return false}
+    if cp<128 {out.push(u8(cp)) return true}
+    if cp<2048 {out.push(u8(192+cp/64))}
+    else {
+        if cp<65536 {out.push(u8(224+cp/4096))}
+        else {out.push(u8(240+cp/262144)) out.push(u8(128+cp/4096%64))}
+        out.push(u8(128+cp/64%64))
+    }
+    out.push(u8(128+cp%64))
+    return true
+}
+
+fn quoted(p:mut ref reader,allowLines:bool)->?slice<u8> {
+    let q=p.peek()
+    if q!=34 && q!=39 {return none}
+    p.pos+=1
+    let multi=allowLines && p.pos+1<p.data.len() && p.data[p.pos]==q && p.data[p.pos+1]==q
+    if multi {p.pos+=2 p.newline()}
+    var out:string
+    var start=p.pos
+    while p.pos<p.data.len() {
+        let b=p.peek()
+        if b==q {
+            let end=p.pos
+            p.pos+=1
+            if multi {
+                if !p.eat(q) || !p.eat(q) {continue}
+                if p.eat(q) {p.eat(q)}
+            }
+            let last=if multi {p.pos-3} else {end}
+            if out.len()==0 {return some(p.data[start..last])}
+            out.append(p.data[start..last])
+            return some(out.snapshot())
+        }
+        if multi && (b==10 || b==13) {
+            out.append(p.data[start..p.pos])
+            if !p.newline() {return none}
+            out.push(10)
+            start=p.pos
+            continue
+        }
+        if (b<32 && b!=9) || b==127 {return none}
+        p.pos+=1
+        if q!=34 || b!=92 {continue}
+        out.append(p.data[start..p.pos-1])
+        if multi {
+            p.spaces()
+            if p.newline() {
+                p.spaces()
+                while p.newline() {p.spaces()}
+                start=p.pos
+                continue
+            }
+        }
+        let esc=p.peek()
+        p.pos+=1
+        match esc {
+            34 | 92=>{out.push(esc)}
+            98=>{out.push(8)}
+            102=>{out.push(12)}
+            110=>{out.push(10)}
+            114=>{out.push(13)}
+            116=>{out.push(9)}
+            117=>{if !unicode(p,4,ref out) {return none}}
+            85=>{if !unicode(p,8,ref out) {return none}}
+            _=>{return none}
+        }
+        start=p.pos
+    }
+    return none
+}
+fn keyPart(p:mut ref reader)->?slice<u8> {
+    p.spaces()
+    if p.peek()==34 || p.peek()==39 {return quoted(p,false)}
+    let mark=p.pos
+    while true {
+        let b=p.peek()
+        if (b>=65 && b<=90) || (b>=97 && b<=122) || (b>=48 && b<=57) || b==45 || b==95 {p.pos+=1}
+        else {break}
+    }
+    if mark==p.pos {return none}
+    return some(p.data[mark..p.pos])
+}
+
+// Decimal values are retained as slices. Convert the other TOML integer
+// spellings once so consumers cannot disagree about a schema/version number.
+fn integer(raw:slice<u8>)->?slice<u8> {
+    var base:u64=10
+    var i:i64=0
+    let neg=raw.len()>0 && raw[0]==45
+    if neg || (raw.len()>0 && raw[0]==43) {i+=1}
+    if i==0 && raw.len()>2 && raw[0]==48 {
+        base=u64(match raw[1] {120=>16,111=>8,98=>2,_=>10})
+        if base!=10 {i=2}
+    }
+    if i==raw.len() || (base==10 && raw[i]==48 && i+1<raw.len()) {return none}
+    var limit:u64=9223372036854775807
+    if neg {limit+=1}
+    var n:u64=0
+    var canonical=base==10 && i==0
+    var need=true
+    while i<raw.len() {
+        let b=raw[i]
+        i+=1
+        if b==95 && !need {need=true canonical=false continue}
+        let v=digit(b)
+        if v<0 || u64(v)>=base || n>(limit-u64(v))/base {return none}
+        n=n*base+u64(v)
+        need=false
+    }
+    if need {return none}
+    if canonical {return some(raw)}
+    var text=string::withCap(24)
+    if neg && n!=0 {text.push(45)}
+    text.appendU64(n)
+    return some(text.snapshot())
+}
+
+fn path(p:mut ref reader,parent:i64,header:bool,array:bool,depth:i64)->bool {
+    var at=parent
+    while true {
+        let k=keyPart(p) ?? return false
+        p.spaces()
+        let sub=p.eat(46)
+        var id=p.lookup(at,k)
+        if !sub && !header {
+            if id!=0 || !p.eat(61) {return false}
+            p.spaces()
+            return value(p,at,k,depth)
+        }
+        if !sub && array {
+            if id==0 {
+                id=p.add(at,k,2,"")
+                p.rows[id].group=true
+            }
+            if !p.rows[id].group {return false}
+            p.section=p.add(id,"",1,"")
+            return true
+        }
+        if id==0 {id=p.add(at,k,1,"")}
+        if sub && header && p.rows[id].group {id=p.rows[id].last}
+        if p.rows[id].kind!=1 || p.rows[id].closed {return false}
+        if !sub {
+            if p.rows[id].declared {return false}
+            p.rows[id].declared=true
+            p.section=id
+            return true
+        }
+        if !header {p.rows[id].declared=true}
+        at=id
+    }
+}
+
+fn value(p:mut ref reader,parent:i64,k:slice<u8>,depth:i64)->bool {
+    if depth>128 {return false}
+    if p.eat(91) {
+        let list=p.add(parent,k,2,"")
+        p.skip()
+        while !p.eat(93) {
+            if !value(p,list,"",depth+1) {return false}
+            p.skip()
+            if p.eat(93) {break}
+            if !p.eat(44) {return false}
+            p.skip()
+        }
+        return true
+    }
+    if p.eat(123) {
+        let table=p.add(parent,k,1,"")
+        p.spaces()
+        if !p.eat(125) {
+            while true {
+                if !path(p,table,false,false,depth+1) {return false}
+                p.spaces()
+                if p.eat(125) {break}
+                if !p.eat(44) {return false}
+            }
+        }
+        p.rows[table].closed=true
+        return true
+    }
+    if p.peek()==34 || p.peek()==39 {
+        let data=quoted(p,true) ?? return false
+        p.add(parent,k,3,data)
+        return true
+    }
+    let start=p.pos
+    while p.pos<p.data.len() {
+        let c=p.peek()
+        if c<=32 || c==35 || c==44 || c==93 || c==125 {break}
+        p.pos+=1
+    }
+    let raw=p.data[start..p.pos]
+    if raw=="true" || raw=="false" {p.add(parent,k,5,raw)}
+    else {
+        let number=integer(raw) ?? return false
+        p.add(parent,k,4,number)
+    }
+    return true
+}
+
+fn parse(data:slice<u8>)->?node {
+    var start:i64=0
+    return parseAt(data,ref start)
+}
+
+// Remember the start of the declaration. Count lines only on the error path.
+fn parseAt(data:slice<u8>,start:mut ref i64)->?node {
+    *start=0
+    if !utf8::valid(data) {return none}
+    for c in data {if (c<32 && c!=9 && c!=10 && c!=13) || c==127 {return none}}
+    var p=makeReader(data,32)
+    p.section=p.add(0,"",1,"")
+    p.skip()
+    while p.pos<data.len() {
+        *start=p.pos
+        if p.eat(91) {
+            let array=p.eat(91)
+            if !path(ref p,1,true,array,0) || !p.eat(93) || (array && !p.eat(93)) {return none}
+        } else {
+            let section=p.section
+            if !path(ref p,section,false,false,0) {return none}
+        }
+        p.spaces()
+        if p.pos<data.len() && p.peek()!=35 && p.peek()!=13 && p.peek()!=10 {return none}
+        p.skip()
+    }
+    return some(root(p.rows))
+}
+
+fn read(file:slice<u8>)->?node {
+    return parse(host::load(file,0)?)
+}
+
+fn decode(v:js::value)->slice<u8> {
+    if v.isBool() {return if v.truth() {"true"} else {"false"}}
+    if v.isNull() {return "null"}
+    if !v.escaped() {return v.raw()}
+    var scratch:mut slice<u8> = new u8[v.raw().len()]
+    return v.str(scratch)
+}
+
+fn insertJson(p:mut ref reader,parent:i64,k:slice<u8>,v:js::value)->bool {
+    if !v.isArray() && !v.isObject() {
+        var kind:i32=6
+        if v.isString() {kind=3}
+        else if v.isNumber() {kind=4}
+        else if v.isBool() {kind=5}
+        p.add(parent,k,kind,decode(v))
+        return true
+    }
+    let id=p.add(parent,k,if v.isArray() {2} else {1},"")
+    var it=v.children()
+    while true {
+        var key:slice<u8>=""
+        if let some(field)=it.key() {key=decode(field)}
+        let child=it.next() ?? break
+        if !insertJson(p,id,key,child) {return false}
+    }
+    return true
+}
+
+fn json(data:slice<u8>)->?node {
+    var size:i64=4
+    for b in data {
+        if b==44 || b==58 || b==91 || b==123 {size+=1}
+    }
+    var buf:mut slice<js::node> = new js::node[size]
+    let status=js::parse(data,buf)
+    if !js::isOk(status) {return none}
+    let doc=js::doc::of(data,buf,status)
+    var p=makeReader(data,size)
+    if !insertJson(ref p,0,"",doc.root()) {return none}
+    return some(root(p.rows))
+}

@@ -1,0 +1,211 @@
+// The host-independent wire format describes the checked adapter, not the SDK.
+// Only identifier tokens and validated signed decimal constants reach emitters.
+use host
+use std::text::split as textSplit
+use std::text::ops as text
+use std::text::string
+
+struct rule {
+    owner:slice<u8>
+    name:slice<u8>
+    symbol:slice<u8>
+    mode:slice<u8>
+    result:slice<u8>
+    ok:slice<u8>
+    done:slice<u8>
+    args:slice<slice<u8>>
+}
+
+struct plan {
+    package:slice<u8>
+    rules:slice<rule>
+}
+
+// Each space and terminating LF contributes exactly one field. All
+// rules share a single backing array of views into the original file.
+fn fields(row:slice<u8>,storage:mut slice<slice<u8>>)->?slice<slice<u8>> {
+    var n:i64=0
+    for field in row.pieces(" ") {
+        if n==storage.len() {return none}
+        storage[n]=field
+        n+=1
+    }
+    return some(storage[..n])
+}
+
+fn identifier(s:slice<u8>)->bool {
+    if s.len()==0 || s.len()>240 {return false}
+    for i in 0..s.len() {
+        let b=s[i]
+        if b>=65 && b<=90 || b>=97 && b<=122 {continue}
+        if i==0 || (b!=95 && (b<48 || b>57)) {return false}
+        if b==95 && s[i-1]==95 {return false}
+    }
+    return true
+}
+
+fn publicName(s:slice<u8>)->bool {
+    if !identifier(s) {return false}
+    return match s {
+        "alignas" | "alignof" | "and" | "and_eq" | "as" | "asm"=>false,
+        "async" | "auto" | "await" | "become" | "bitand" | "bitor"=>false,
+        "bool" | "box" | "break" | "case" | "catch" | "char"=>false,
+        "char8_t" | "char16_t" | "char32_t" | "class" | "co_await" | "co_return"=>false,
+        "co_yield" | "compl" | "concept" | "const" | "consteval" | "constexpr"=>false,
+        "constinit" | "const_cast" | "continue" | "crate" | "decltype" | "default"=>false,
+        "delete" | "do" | "double" | "dyn" | "dynamic_cast" | "else"=>false,
+        "enum" | "explicit" | "export" | "extern" | "false" | "final"=>false,
+        "float" | "fn" | "for" | "friend" | "gen" | "goto"=>false,
+        "if" | "impl" | "import" | "in" | "inline" | "int"=>false,
+        "let" | "long" | "loop" | "macro" | "match" | "mod"=>false,
+        "module" | "move" | "mut" | "mutable" | "namespace" | "new"=>false,
+        "noexcept" | "not" | "not_eq" | "nullptr" | "operator" | "or"=>false,
+        "or_eq" | "override" | "priv" | "protected" | "pub" | "public"=>false,
+        "ref" | "register" | "reinterpret_cast" | "requires" | "return" | "self"=>false,
+        "Self" | "short" | "signed" | "sizeof" | "static" | "static_assert"=>false,
+        "static_cast" | "struct" | "super" | "switch" | "template" | "this"=>false,
+        "thread_local" | "throw" | "trait" | "true" | "try" | "typedef"=>false,
+        "type" | "typeid" | "typename" | "typeof" | "union" | "unsafe"=>false,
+        "unsigned" | "use" | "using" | "core" | "c_void" | "i32"=>false,
+        "i64" | "u32" | "u64" | "f32" | "f64" | "u8"=>false,
+        "i8" | "u16" | "i16" | "u128" | "i128" | "usize"=>false,
+        "isize" | "virtual" | "void" | "volatile" | "where" | "while"=>false,
+        "xor" | "xor_eq" | "yield" | "abstract" | "offsetof" | "unsized"=>false,
+        "private" | "macro_rules" | "std" | "detail" | "resource_error" | "error"=>false,
+        "handle" | "held" | "close" | "finish" | "isOpen" | "release_raw"=>false,
+        "Drop" | "Result" | "Option" | "Some" | "None" | "Ok"=>false,
+        "Err"=>false,
+        _=>true
+    }
+}
+
+fn code(s:slice<u8>)->bool {
+    if s.len()==0 || s.len()>11 {return false}
+    let magnitude=s.stripPrefix("-") ?? s
+    let negative=magnitude.len()!=s.len()
+    if magnitude.len()==0 || (magnitude[0]==48 && (magnitude.len()>1 || negative)) {return false}
+    let n=text::digits(u32,magnitude) ?? return false
+    return i64(n)<=i64(2147483647)+(if negative {1} else {0})
+}
+
+fn lookup(p:ref plan,name:slice<u8>)->i64 {
+    for i in 0..p.rules.len() {
+        let r=p.rules[i]
+        if r.mode=="owner" && r.owner==name {return i}
+    }
+    return -1
+}
+
+fn opening(r:ref rule)->bool {return r.mode=="acquire" || r.mode=="factory"}
+fn direct(r:ref rule)->bool {return r.mode=="direct" || r.mode=="factory"}
+fn buffer(t:slice<u8>)->bool {
+    return t=="bytes" || t=="cstr" || t=="text" || t=="copy-blob" || t=="out"
+}
+fn scalar(t:slice<u8>)->bool {
+    return t=="i32" || t=="u32" || t=="size" || t=="f32" || t=="f64"
+}
+
+fn validCall(r:ref rule,owner:ref rule)->bool {
+    let child=owner.name!="-"
+    if direct(r)!=(owner.result=="void") || r.args.len()>64 {return false}
+    if r.mode=="acquire" {
+        if r.result!="pointer" && r.result!="owned" {return false}
+    } else if r.mode=="method" {
+        if r.result!="int" && r.result!="status" && r.result!="void" && r.result!="count" &&
+           r.result!="copy-bytes" && r.result!="copy-cstr" && r.result!="branch" {return false}
+        if r.result=="branch" && r.ok==r.done {return false}
+    } else if r.mode=="factory" {
+        if r.result!="pointer" || child {return false}
+    } else if r.mode!="direct" || (!scalar(r.result) && r.result!="void") {return false}
+    var receivers:i64=0
+    var parents:i64=0
+    var held:i64=0
+    var outputs:i64=0
+    for tag in r.args {
+        if tag=="self" {receivers+=1}
+        else if tag=="parent" {parents+=1}
+        else if tag=="held" {held+=1}
+        else if direct(r) {if !scalar(tag) {return false}}
+        else if tag=="out" {outputs+=1}
+        else if tag!="i32" && tag!="index" && !buffer(tag) {return false}
+    }
+    if held>1 || (held>0 && (!child || opening(r))) {return false}
+    if (r.result=="copy-cstr" || r.result=="copy-bytes") && outputs!=1 {return false}
+    if opening(r) {return receivers==0 && parents==(if child {1} else {0}) && outputs==0}
+    return receivers==1 && parents==0
+}
+
+// Reject incomplete or ambiguous graphs before producing any language output.
+fn validate(p:ref plan)->bool {
+    for i in 0..p.rules.len() {
+        let r=p.rules[i]
+        if !publicName(r.owner) || !identifier(r.symbol) || !code(r.ok) || !code(r.done) {return false}
+        if r.mode=="owner" {
+            if lookup(p,r.owner)!=i || (r.result!="status" && r.result!="void") {return false}
+            if r.name!="-" {
+                let parent=lookup(p,r.name)
+                if parent<0 || parent>=i || p.rules[parent].name!="-" || p.rules[parent].result!="status" {return false}
+            }
+            var found=false
+            for c in p.rules {if c.owner==r.owner && opening(ref c) {found=true}}
+            if !found {return false}
+        } else {
+            let j=lookup(p,r.owner)
+            if j<0 || j>=i || !publicName(r.name) || lookup(p,r.name)>=0 {return false}
+            let own=p.rules[j]
+            if !validCall(ref r,ref own) {return false}
+        }
+        for k in 0..i {
+            let c=p.rules[k]
+            if c.symbol==r.symbol {return false}
+            if r.mode!="owner" && c.mode!="owner" && r.name==c.name && receiver(p,ref c)==receiver(p,ref r) {return false}
+        }
+    }
+    return true
+}
+
+fn receiver(p:ref plan,r:ref rule)->slice<u8> {
+    if opening(r) {
+        let parent=p.rules[lookup(p,r.owner)].name
+        if parent!="-" {return parent}
+    }
+    return r.owner
+}
+
+fn load(dir:slice<u8>)->?plan {
+    let data=host::load(host::join(dir,"/interface.abi"),0) ?? return none
+    if data.len()<5 || data.len()>1048576 || data[data.len()-1]!=10 {return none}
+    var lines:i64=0
+    var total:i64=0
+    for b in data {
+        if b==10 {lines+=1}
+        if b==10 || b==32 {total+=1}
+    }
+    if lines<3 || lines>2049 {return none}
+    // Five header fields, then at most eight fixed fields and 64 args.
+    if total>5+(lines-1)*72 {return none}
+    var storage=new slice<u8>[total]
+    let header=data.splitOnce("\n")?
+    let head=fields(header.before,storage)?
+    if head.len()!=5 || head[0]!="forge-abi" || head[1]!="1" || !publicName(head[2]) {return none}
+    if head[3].len()!=64 || head[4].len()!=64 || head[3]!=host::digest(host::join(dir,"/contract.toml"),1) ||
+       head[4]!=host::digest(host::join(dir,"/adapter.c"),1) {return none}
+    var rules:mut slice<rule> = new rule[lines-1]
+    var i:i64=0
+    var pos=head.len()
+    for line in header.after[..header.after.len()-1].splitByte(10) {
+        let columns=fields(line.bytes,storage[pos..])?
+        pos+=columns.len()
+        if columns.len()==6 && columns[0]=="owner" {
+            rules[i]=rule{owner:columns[1],name:columns[2],symbol:columns[3],mode:"owner",
+                result:columns[4],ok:columns[5],done:"0",args:columns[6..]}
+        } else if columns.len()>=8 && columns[0]=="call" && columns[4]!="owner" {
+            rules[i]=rule{owner:columns[1],name:columns[2],symbol:columns[3],mode:columns[4],
+                result:columns[5],ok:columns[6],done:columns[7],args:columns[8..]}
+        } else {return none}
+        i+=1
+    }
+    let p=plan{package:head[2],rules:rules}
+    if !validate(ref p) {return none}
+    return some(p)
+}

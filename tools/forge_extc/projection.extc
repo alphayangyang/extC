@@ -1,0 +1,174 @@
+// Schema 4. A closed lexical read has no public native handle or child pointer.
+// Contracts are input, including when edited after review. Re-check the grammar,
+// path, signedness and function types independently of header discovery.
+use bindUtil as b
+use calls
+use config
+use host
+use std::text::string
+use std::text::ops
+
+struct step {symbol:slice<u8>,ctype:slice<u8>,args:slice<slice<u8>>}
+struct spec {
+    module:slice<u8>
+    header:slice<u8>
+    acquire:slice<u8>
+    drop:slice<u8>
+    ctype:slice<u8>
+    dropArg:slice<u8>
+    args:slice<slice<u8>>
+    steps:slice<step>
+    result:slice<u8>
+}
+struct output {source:slice<u8>,adapter:slice<u8>}
+
+fn args(row:config::node)->?slice<slice<u8>> {
+    let a=row.get("args")
+    if a.kind!=2 || a.count()>3 {return none}
+    for item in a {if item.kind!=3 {return none}}
+    return some(row.names("args"))
+}
+fn record(s:slice<u8>)->bool {
+    return calls::ident(s.stripPrefix("struct ") ?? s)
+}
+fn ptr(t:slice<u8>)->bool {
+    let base=(t.stripSuffix("*") ?? return false).trim()
+    return record(base.stripPrefix("const ") ?? base)
+}
+fn number(s:slice<u8>)->bool {
+    return b::ident(s) || match s {
+        "unsigned int"|"long long"|"unsigned long"|"long long int"|"long int"|"unsigned long long"|"unsigned long int"|"unsigned long long int"=>true,
+        _=>false
+    }
+}
+fn fromDoc(doc:config::node)->?spec {
+    if doc.get("schema").kind!=4 || doc.get("schema").value!="4" || doc.count()!=10 {return none}
+    let module=doc.str("module")
+    let header=doc.str("header")
+    let open=doc.str("acquire")
+    let close=doc.str("drop")
+    let owner=doc.str("ctype")
+    let release=doc.str("drop_arg")
+    let result=doc.str("result")
+    if !b::publicName(module) || !b::validHeader(header) || !calls::ident(open) || !calls::ident(close) ||
+       open==close || !record(owner) || !ptr(release) {return none}
+    if !match result {"i32"|"u32"|"i64"|"u64"|"size"|"bool"=>true,_=>false} {return none}
+    let init=args(doc)?
+    if init.len()>0 && init[0]!="const char *" || init.len()>1 && init[1]!="size_t" ||
+       init.len()>2 && !number(init[2]) {return none}
+    let rows=doc.get("step")
+    if rows.kind!=2 || rows.count()<1 || rows.count()>16 {return none}
+    var steps=b::list<step>()
+    for row in rows {
+        let sym=row.str("symbol")
+        let ty=row.str("ctype")
+        let a=args(row)?
+        if row.kind!=1 || row.count()!=3 || !calls::ident(sym) || sym==open || sym==close ||
+           a.len()<1 || a.len()>2 || !ptr(a[0]) || a.len()==2 && a[1]!="const char *" {return none}
+        if steps.n+1==rows.count() {
+            if !number(ty) {return none}
+        } else if !ptr(ty) {return none}
+        steps.push(step{symbol:sym,ctype:ty,args:a})
+    }
+    return some(spec{module:module,header:header,acquire:open,drop:close,ctype:owner,dropArg:release,args:init,
+        steps:steps.values(),result:result})
+}
+
+fn prototype(dst:mut ref string,sym:slice<u8>,ty:slice<u8>,args:slice<slice<u8>>) {
+    let params=if args.len()==0 {"void"} else {b::join(args,", ")}
+    dst.append(f"#ifdef {sym}\n#error expected a function, found a macro\n#endif\n")
+    dst.append(f"_Static_assert(_Generic(&{sym}, {ty} (*)({params}):1, default:0), \"prototype of {sym}\");\n")
+}
+fn accepts(dst:mut ref string,actual:slice<u8>,formal:slice<u8>) {
+    // Allow adding const but never stripping it, including through typedefs.
+    let base=(actual.stripSuffix("*") ?? "").trim()
+    let plain=base.stripPrefix("const ") ?? base
+    dst.append(f"_Static_assert(_Generic(({actual})0, {formal}:1, default:0) || _Generic((const {plain} *)0, {formal}:1, default:0), \"borrow type mismatch\");\n")
+}
+fn checks(s:ref spec,abi:slice<u8>,dst:mut ref string) {
+    var prev=f"{s.ctype} *".snapshot()
+    prototype(dst,s.acquire,prev,s.args)
+    if s.args.len()==3 {
+        dst.append(f"_Static_assert(_Generic(({s.args[2]})0, unsigned int:1, default:0), \"flags type\");\n")
+    }
+    let arg=[s.dropArg]
+    prototype(dst,s.drop,"void",arg[..])
+    accepts(dst,prev,s.dropArg)
+    for part in s.steps {
+        prototype(dst,part.symbol,part.ctype,part.args)
+        accepts(dst,prev,part.args[0])
+        prev=part.ctype
+    }
+    let result=if s.result=="size" {"size_t"} else {abi}
+    if s.result=="size" {dst.append("_Static_assert(SIZE_MAX <= UINT64_MAX, \"size_t too wide\");\n")}
+    dst.append(f"_Static_assert(_Generic(({prev})0, {result}:1, default:0), \"scalar type mismatch\");\n")
+}
+struct arguments {
+    params:b::rows<slice<u8>>
+    abi:b::rows<slice<u8>>
+    decl:b::rows<slice<u8>>
+    call:b::rows<slice<u8>>
+    locals:string
+    setup:string
+    clean:string
+    fn input(self:mut ref arguments,name:slice<u8>,cstr:bool) {
+        self.params.push(f"{name}: slice<u8>".snapshot())
+        self.abi.push(f"const uint8_t *@{name}, int64_t @n_{name}".snapshot())
+        self.decl.push(f"{name}: ?ref u8, n_{name}: i64".snapshot())
+        self.call.push(f"{name}.data, {name}.len()".snapshot())
+        let n=f"@n_{name}"
+        self.setup.append(f"    if ({n} < 0 || (uint64_t){n} >= SIZE_MAX || ({n} && !@{name})) goto @finish;\n")
+        if !cstr {return}
+        self.locals.append(f"    char @buf_{name}[256], *@str_{name} = @buf_{name};\n")
+        self.setup.append(f"    if ({n} && memchr(@{name}, 0, (size_t){n})) goto @finish;\n")
+        self.setup.append(f"    if ({n} >= 256 && !(@str_{name} = malloc((size_t){n} + 1))) goto @finish;\n")
+        self.setup.append(f"    if ({n}) memcpy(@str_{name}, @{name}, (size_t){n});\n    @str_{name}[{n}] = 0;\n")
+        self.clean.append(f"    if (@str_{name} != @buf_{name}) free(@str_{name});\n")
+    }
+}
+
+fn render(s:ref spec)->output {
+    let prefix=f"extcAbi{s.module.len()}_{s.module}_query"
+    let (_,abi,ext)=calls::types(s.result)
+    var dst=f"#include <{s.header}>\n#include <stdint.h>\n#include <string.h>\n#include <stdlib.h>\n#include <stddef.h>\n"
+    checks(s,abi,ref dst)
+    var a=arguments{params:b::words(),abi:b::words(),decl:b::words(),call:b::words()}
+    let inputs=s.args.len()
+    if inputs!=0 {a.input("input",inputs==1)}
+    var read:string
+    var keys:i64=0
+    for i in 0..s.steps.len() {
+        let st=s.steps[i]
+        var arg=f"@p{i}"
+        if st.args.len()==2 {
+            a.input(f"key{keys}",true)
+            arg.append(f", @str_key{keys}")
+            keys+=1
+        }
+        if i+1==s.steps.len() {
+            read.append(f"    *@out = {st.symbol}({arg});\n    @ok = 1;\n")
+        } else {
+            read.append(f"    {st.ctype} @p{i+1} = {st.symbol}({arg});\n    if (!@p{i+1}) goto @release;\n")
+        }
+    }
+    let init=match inputs {
+        0=>"",1=>"@str_input",2=>"@input ? (const char *)@input : \"\", (size_t)@n_input",
+        _=>"@input ? (const char *)@input : \"\", (size_t)@n_input, 0"
+    }
+    a.abi.push(f"{abi} *@out".snapshot())
+    a.decl.push(f"out: mut ref {ext}".snapshot())
+    a.call.push("ref value")
+    let signature=b::join(a.abi.values(),", ")
+    dst.append(f"/* forge:observer */\nint32_t {prefix}({signature}) {{\n    int32_t @ok = 0;\n{a.locals}{a.setup}")
+    dst.append(f"    {s.ctype} *@p0 = {s.acquire}({init});\n    if (!@p0) goto @finish;\n{read}")
+    if s.steps.len()>1 {dst.append("@release:\n")}
+    dst.append(f"    {s.drop}(@p0);\n@finish:\n{a.clean}    return @ok;\n}}\n")
+    let decl=b::join(a.decl.values(),", ")
+    let params=b::join(a.params.values(),", ")
+    let actual=b::join(a.call.values(),", ")
+    let zero=if s.result=="bool" {"false"} else {"0"}
+    var code=f"@private extern!(\"resource\") fn {prefix}({decl}) -> i32 effects Addr=0 Cont=0\n"
+    code.append(f"@inline\nfn query({params}) -> ?{ext} {{\n    var value: {ext} = {zero}\n")
+    code.append(f"    if {prefix}({actual}) == 0 {{ return none }}\n    return some(value)\n}}\n")
+    return output{adapter:b::queryC(ref dst),source:code.snapshot()}
+}

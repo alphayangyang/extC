@@ -1,6 +1,8 @@
 /** @file word.extc
  * @brief 无符号字和双字运算。双字按低字、高字的顺序排列，与宿主字节序无关。
  */
+pub use std::num::integer::{gcd, isqrt}
+
 @private
 @builtin
 fn extcMulFull64(a: u64, b: u64) -> pair effects noeffects
@@ -44,6 +46,14 @@ fn subBorrow(a: u64, b: u64, borrow: bool) -> step {
 @inline
 fn mulFull(a: u64, b: u64) -> pair {
     return extcMulFull64(a, b)
+}
+
+/** @brief 乘积超出 u64 时返回 none，零乘数合法。 */
+@inline
+fn tryMul(a: u64, b: u64) -> ?u64 {
+    let product = mulFull(a, b)
+    if product.hi != 0 { return none }
+    return some(product.lo)
 }
 
 /** @brief 双字相加，丢弃第 128 位以上的进位。 */

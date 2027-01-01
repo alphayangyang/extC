@@ -1,0 +1,91 @@
+// The same package layout used by the locked project resolver.
+use host
+use std::io
+
+extern!("query") fn fqStage(p:mut ref u8,n:i64)->i32 effects Addr=0 Cont=0
+extern!("query") fn fqInstall(p:ref u8,n:i64,q:ref u8,m:i64)->i32 effects Addr=0 Cont=0
+extern!("query") fn fqDiscard(p:ref u8,n:i64)->void effects Addr=0 Cont=0
+
+fn valid(name:slice<u8>)->bool {
+    if name.len()==0 {return false}
+    for i in 0..name.len() {
+        let c=name[i]
+        if c>=48 && c<=57 || c>=65 && c<=90 || c>=97 && c<=122 || c==95 {continue}
+        if i==0 || !(c==43 || c==45 || c==46) {return false}
+    }
+    return true
+}
+
+fn content(file:slice<u8>,name:slice<u8>,bare:bool)->slice<u8> {
+    return match file {
+        "/packages.toml"=>host::join(host::join("[project]\nname = \"",name),
+                                      "\"\n\n[build]\nentry = \"src/main.extc\"\n"),
+        "/src/main.extc"=>if bare { "fn main() {}\n" } else { "fn main() { println(\"Hello, extC!\") }\n" },
+        "/src/math.extc"=>"fn square(x:i32)->i32 { return x*x }\n",
+        "/tests/square.extc"=>"use math\nfn main()->i32 { return math::square(9) - 81 }\n",
+        "/bench/square.extc"=>"use math\nfn main() {\n    var i:i32=0\n    var n:i64=0\n    while i<10000 { n+=i64(math::square(i)) i+=1 }\n    println(n)\n}\n",
+        "/.gitignore"=>"/build/\n",
+        "/extc.lock"=>"# extc.lock —— extpkg 生成，不要手改。用 extpkg fetch 更新。\nversion = 1\n",
+        _=>""
+    }
+}
+
+fn project(dir:slice<u8>,bare:bool)->slice<u8> {
+    let cwd=host::location(0)
+    if cwd.len()==0 || dir.len()==0 {return "expected a project directory"}
+    let path=host::absolute(cwd,dir)
+    if host::exists(path,0) {return host::join(path," already exists")}
+    var cut=path.len()
+    while cut>0 && path[cut-1]!=47 {cut-=1}
+    let name=path[cut..]
+    if !valid(name) {return host::join("invalid package name ",name)}
+    let prefix=host::join(path[..cut],".extc-new-XXXXXX")
+    var stage:mut slice<u8> = new u8[prefix.len()]
+    for i in 0..prefix.len() {stage[i]=prefix[i]}
+    if fqStage(stage.data,stage.len())==0 {return "cannot create project directory"}
+    // The first four files are a complete, buildable project.
+    let template=["/packages.toml","/src/main.extc","/.gitignore","/extc.lock",
+                  "/src/math.extc","/tests/square.extc","/bench/square.extc"]
+    let files=if bare {template[..4]} else {template[..]}
+    var ok=true
+    for file in files {
+        if !host::projectFile(host::join(stage,file),content(file,name,bare)) {ok=false break}
+    }
+    if ok && fqInstall(stage.data,stage.len(),path.data,path.len())!=0 {
+        println("created ",path)
+        return ""
+    }
+    for file in files {
+        let item=host::join(stage,file)
+        fqDiscard(item.data,item.len())
+    }
+    for folder in ["/src","/tests","/bench",""] {
+        let item=host::join(stage,folder)
+        fqDiscard(item.data,item.len())
+    }
+    return "cannot publish project directory"
+}
+
+fn run(args:slice<slice<u8>>)->i32 {
+    var bare=false
+    var dir:slice<u8>=""
+    for arg in args[3..] {
+        if arg=="--help" || arg=="-h" {
+            println("extc new [--bare] DIRECTORY")
+            println("  --bare  Skip the sample module, tests and benchmark.")
+            return 0
+        }
+        if arg=="--bare" {bare=true continue}
+        if dir.len()!=0 || arg.len()==0 || arg[0]==45 {
+            io::stderr.println("usage: extc new [--bare] DIRECTORY")
+            return 2
+        }
+        dir=arg
+    }
+    if dir.len()==0 {io::stderr.println("usage: extc new [--bare] DIRECTORY") return 2}
+    let err=project(dir,bare)
+    if err.len()==0 {return 0}
+    io::stderr.print("extc: ")
+    io::stderr.println(err)
+    return 2
+}

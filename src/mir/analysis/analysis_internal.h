@@ -4,6 +4,7 @@
 
 struct MirAnalyses {
     MirModule *moduleIR;
+    struct MirReuse *reuse; /* optional Forge-only procedure snapshot */
     MirOrigins *origins;
     size_t revision;
     MirFacts *facts;
@@ -21,6 +22,8 @@ struct MirAnalyses {
     MirActivity **activity;
     MirSuspension **suspension;
     MirExecution **execution;
+    MirCompletionOutcomes *outcomes; /* allocated on the first conditional proof */
+    MirSet *completed; /* formal leaf slots discharged on every normal return */
     MirBorrow **borrows;
     MirStorage *storage;
     MirValueCapabilities **valueCaps;
@@ -31,7 +34,92 @@ struct MirAnalyses {
     MirReclamation *reclamation;
 };
 
-/* Diagnostic plan. Every pointer is borrowed from one checked revision. */
+typedef struct MirLoanRanges MirLoanRanges;
+/** @brief Index stable local bindings on the first apparent overlap in a body. */
+MirLoanRanges *mirLoanRanges(MirModule *m, MirBody *fn);
+/** @brief Prove two accesses disjoint for the entire lifetime of a task group. */
+bool mirLoansSeparate(const MirLoanRanges *r, MirRegionId group, const MirInst *a, const MirInst *b);
+
+/* A verified wrapper's address and its single dependent storage range. */
+typedef struct {
+    const MirInst *view;
+    const char *field;
+    MirSet slot;
+} MirLoanCarrier;
+
+/** @brief Recover the two origins of an exclusively borrowed user wrapper. */
+MirLoanCarrier mirLoanCarrier(MirAnalyses *a, MirBody *fn, const MirInst *arg);
+
+/* Structural limits for one function and a single flow-state row. */
+enum { MIR_FLOW_MAX_CELLS = 8 * 1024 * 1024, MIR_FLOW_MAX_NAMES = 65536 };
+
+/** @brief Classify a local trap using only the supplied guards and proofs. */
+unsigned mirLocalTrapReasons(MirModule *m, const MirValidity *access, MirInst *i, MirCheckProof proven);
+/** @brief Determine whether a previous snapshot passed validation for this target. */
+bool mirHasPrior(const MirAnalyses *a);
+/** @brief Distinguish a current scalar-only validation from replayed facts. */
+void mirRecordScalarCheck(MirAnalyses *a);
+
+/* Local results are positional within the checked function. Returned records
+ * never contain a prior-revision pointer or a module-wide temporary UID. */
+/** @brief Replay exact integer folds at current body-local positions. */
+bool mirReplayFold(MirAnalyses *a, MirBody *fn);
+/** @brief Tell the pass manager whether replay changed this body. */
+bool mirFoldReplayedChange(MirAnalyses *a, MirBodyId id);
+/** @brief Save one exact fold with its local instruction ordinal. */
+void mirRecordFold(MirAnalyses *a, MirBody *fn, size_t ordinal, int64_t value);
+/** @brief Rebind a closed return proof to the current blocks and source lines. */
+bool mirReplayReturns(MirAnalyses *a, MirBody *fn, MirControl *out, MirBlockControl *blocks);
+/** @brief Encode return witnesses and terminal calls from the fixed point. */
+void mirRecordReturns(MirAnalyses *a, const MirControl *all, const size_t *witness);
+/** @brief Restore global access flags only for a closed call graph. */
+bool mirReplayEffects(MirAnalyses *a, MirBodyId id, MirGlobalEffects *e, unsigned char *access);
+/** @brief Save final global access rows for all freshly solved bodies. */
+void mirRecordEffects(MirAnalyses *a, const MirGlobalEffects *all);
+/** @brief Restore proven range and guard bits for this optimization phase. */
+bool mirReplayRanges(MirAnalyses *a, MirBody *fn, MirCheckProof *proofs);
+/** @brief Query guard reuse separately before and after constant folding. */
+bool mirRangesReused(MirAnalyses *a, MirBodyId id);
+/** @brief Save local proofs before validity-sensitive reads are considered. */
+void mirRecordRanges(MirAnalyses *a, MirBody *fn, const MirCheckProof *proofs);
+
+/* GC fixed points use local bindings and body-local temporary ordinals.
+ * Rebind all canonical sets into this revision's pool before verification. */
+/** @brief Rebuild live sets in the current pool after matching the root layout. */
+bool mirReplayRoots(MirAnalyses *a, MirBody *fn, bool plan, MirSetPool *pool, size_t width,
+                    const Buf *layout, MirSet *sets, size_t count);
+/** @brief Save live sets with shared tails and body-local temporary IDs. */
+void mirRecordRoots(MirAnalyses *a, MirBody *fn, bool plan, size_t width, const Buf *layout,
+                    const MirSet *sets, size_t count);
+
+/** @brief A pass-by-pass record of the borrow paths visible to callers. */
+typedef struct { const size_t *wave; size_t width; } MirFieldWaves;
+/** @brief Restore field paths with their original fixed-point discovery rounds. */
+void mirReplayFields(MirAnalyses *a, MirBodyId id, size_t limit,
+                     const char ***fields, MirFieldWaves *waves);
+/** @brief Append paths discovered in one round or discard an incomplete table. */
+void mirRecordFields(MirAnalyses *a, MirBodyId id, size_t wave, size_t before,
+                     size_t after, const char **fields);
+
+/* Compare the actual caller-local graphs after all target substitutions. */
+/** @brief Restore per-exit reachability after comparing current heap graphs. */
+bool mirReplayEscapes(MirAnalyses *a, MirBody *fn, const MirFacts *f, MirRegion *sites,
+                      MirRegionExit *exits, Buf *key);
+/** @brief Save exit-specific parameter and return closures. */
+void mirRecordEscapes(MirAnalyses *a, MirBody *fn, const MirFacts *f,
+                      const MirRegionExit *exits, Buf *key);
+/** @brief Check the full unpropagated graph before applying a lifetime solution. */
+bool mirReplayLifetimes(MirAnalyses *a, MirBody *fn, const MirFacts *f, MirRequirement *q, Buf *key);
+/** @brief Save the fixed point before choosing concrete storage. */
+void mirRecordLifetimes(MirAnalyses *a, MirBody *fn, const MirFacts *f,
+                        const MirRequirement *q, Buf *key);
+
+/** @brief Reuse owner liveness only under identical alias and cleanup facts. */
+bool mirReplayOwners(MirAnalyses *a, MirBody *fn, Vec *names, MirActivity *out, Buf *key);
+/** @brief Encode successful activity tests and guarded owner names. */
+void mirRecordOwners(MirAnalyses *a, MirBody *fn, Vec *names, MirActivity *out, Buf *key);
+
+/* Reclamation plan. Every pointer is borrowed from one checked revision. */
 typedef enum {
     GP_SKIP, GP_SCALAR, GP_DELETE, GP_STATIC, GP_EMPTY,
     GP_SLOT, GP_STACK, GP_GLOBAL, GP_PROJECT, GP_BACKING, GP_READ,
@@ -66,7 +154,7 @@ typedef struct {
     const MirValidity *validity;
 } GcBodyPlan;
 
-typedef struct {
+typedef struct GcPlan {
     MirAnalyses *analysis;
     size_t revision;
     MirSetPool *pool;
@@ -76,8 +164,10 @@ typedef struct {
     GcRule *layouts; /* descriptor recipe keyed by concrete MIR type */
 } GcPlan;
 
-/** @brief Build a diagnostic GC plan tied to this analysis instance and revision. */
+/** @brief Build a GC plan tied to this analysis instance and revision. */
 GcPlan *mirGcPlan(MirAnalyses *a);
+/** @brief Project the fixed-point layout rules onto plain sum types. */
+const bool *mirGcScalarSums(MirModule *m);
 /** @brief Reject stale plans or inconsistencies in layouts, bindings and instruction obligations. */
 bool mirVerifyGcPlan(MirAnalyses *a, const GcPlan *plan);
 /** @brief Find an instruction's local binding ordinal, or SIZE_MAX if it names none. */
@@ -99,6 +189,11 @@ void mirInferLocalBounds(MirAnalyses *a, MirBody *fn, MirReclamation *gc, const 
 MirGcTier mirRefineTier(MirAnalyses *a, MirReclamation *gc);
 /** @brief Select reclamation requirements across the closed module. */
 MirReclamation *mirInferReclamation(MirAnalyses *a);
+/** @brief Decide lexical, explicit lifetime and tracing obligations per site. */
+void mirPlanJoint(MirAnalyses *a, MirReclamation *r);
+/** @brief Prove a single issue or an anchored batch per physical home. */
+MirGcRoute mirBatchRoute(MirAnalyses *a, MirBody *fn, const MirStorage *s, MirInst *site,
+                         MirBlock *start, MirArenaArg home, bool *seen, MirBlock **todo);
 /** @brief Compute cost, recursion and call-site advice for every concrete body. */
 MirInlineAdvice *mirInferInlining(MirAnalyses *a);
 
@@ -116,12 +211,14 @@ MirSet mirSubstituteSites(MirSet mask, const MirSet *args, MirSet fresh);
 MirSet mirBindingSources(MirAnalyses *a, const MirFacts *f, MirInst *store);
 /** @brief Check local address escapes against solved binding and holder lifetimes. */
 MirBorrow *mirCheckBorrow(MirAnalyses *a, MirBody *fn, const MirConstraints *solution);
-/** @brief Solve storage requirements for known regions independently of comparison data. */
+/** @brief Solve per-site lifetime constraints using the reached bindings and region exits. */
 MirConstraints *mirSolveConstraints(MirAnalyses *a, MirBody *fn, const MirRegions *r);
 /** @brief Ordered effects shared by the call summary and flow analysis. */
 unsigned mirOutputEffects(MirOutput output);
 /** @brief Read/write/retain modes of one verified storage primitive operand. */
 unsigned mirPrimitiveAccess(Primitive op, size_t k);
+/** @brief Derive the required argument permissions of a typed provider call. */
+unsigned mirProviderAccess(MirModule *m, const MirInst *i, size_t k);
 /** @brief Derive ordered external effects and possible shared access from a C boundary. */
 unsigned mirForeignEffects(const MirBoundary *b);
 /** @brief Interpret operand permissions and retention masks at a C call site. */
@@ -141,7 +238,7 @@ bool mirFixedInteger(MirModule *m, const MirInst *i, int64_t *value);
 /** @brief Bound a small signed expression without assuming any incoming local facts. */
 bool mirIntegerUpper(MirModule *m, MirBlock *b, const MirInst *value, int64_t *upper);
 /** @brief Record proven integer bounds and arithmetic guards by instruction id. */
-void mirProveRanges(MirModule *m, MirCheckProof *safe, Arena *scratch);
+void mirProveRanges(MirAnalyses *a, MirCheckProof *safe, Arena *scratch);
 /** @brief Incoming edge count plus both origins when at most two edges reach a block. */
 typedef struct {
     MirBlock *first, *second;
@@ -151,7 +248,7 @@ typedef struct {
 /** @brief Build a per-block predecessor table in caller-provided scratch space. */
 MirIncoming *mirPredecessors(Arena *arena, MirBody *fn);
 /** @brief Solve normal exits and reachable continuations without querying heap flow. */
-MirControl *mirInferReturns(MirModule *m);
+MirControl *mirInferReturns(MirAnalyses *a);
 /** @brief Complete the cached control summaries with local checks and transitive traps. */
 void mirInferControl(MirAnalyses *a);
 /** @brief Select the physical operand for one symbolic allocation need. */
@@ -163,7 +260,7 @@ MirStorage *mirInferStorage(MirAnalyses *a);
 /** @brief Propagate Arena and parameter demands to a fixed point over mapped calls. */
 MirCapabilities *mirInferCapabilities(MirAnalyses *a);
 /** @brief Solve heap flow over normal continuations and populate per-instruction provenance. */
-MirFacts *mirSolve(MirModule *unit, MirOrigins *origins, MirProvenance *values, const MirControl *returns);
+MirFacts *mirSolve(MirAnalyses *a);
 /** @brief Compute region use and escape sets separately for each normal exit. */
 MirRegions *mirInferRegions(MirAnalyses *a, MirBody *fn, const MirFacts *facts);
 /** @brief Collect explanatory retention witnesses within the traversal budget. */

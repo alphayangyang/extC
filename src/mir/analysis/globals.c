@@ -24,9 +24,9 @@ static void collect(MirAnalyses *a, MirBody *fn, MirGlobalEffects *e, unsigned c
                 else {
                     const MirBoundary *c = mirForeign(m, i);
                     if (c) e->threadUnsafe |= !c->specified || c->thread;
-                    else if (!mirMemoryOp(m, i)) e->unknown = true;
+                    else if (!mirProviderCall(i) && !mirMemoryOp(m, i)) e->unknown = true;
                 }
-            } else if (i->opcode == MIR_UNKNOWN) e->unknown = true;
+            } else if (i->opcode == MIR_GAP) e->unknown = true;
             if (i == c->stop) break;
         }
     }
@@ -50,7 +50,12 @@ MirGlobalEffects *mirInferGlobals(MirAnalyses *a) {
     }
     for (size_t j = 0; j < count; j++) {
         all[j].access = rows + width * j;
-        collect(a, vecAt(&m->bodies, j), &all[j], rows + width * j, callers);
+        /* Closed summaries are already fixed points. Dirty callers still
+         * register their incoming edges, so cached callees seed fresh rows. */
+        if (a->reuse && mirReplayEffects(a, j, &all[j], rows + width * j)) continue;
+        MirBody *fn = vecAt(&m->bodies, j);
+        if (fn->closedScalar && !m->revision && !fn->decl->threadUnsafe) continue;
+        collect(a, fn, &all[j], rows + width * j, callers);
     }
     size_t n = count;
     while (n) {
@@ -76,5 +81,6 @@ MirGlobalEffects *mirInferGlobals(MirAnalyses *a) {
             work[n++] = caller;
         }
     }
+    if (a->reuse) mirRecordEffects(a, all);
     return all;
 }

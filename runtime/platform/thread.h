@@ -4,6 +4,14 @@
 #include <stdbool.h>
 #ifndef EXTC_THREAD_STACK
 #define EXTC_THREAD_STACK (8u * 1024 * 1024)
+#define EXTC_STACK_FIELD
+#define EXTC_STACK_SIZE(t) EXTC_THREAD_STACK
+#else
+/* A host override may be an expression. Evaluate it once, before publishing
+ * the launch record, and use the same size for the worker's recursion guard. */
+#define EXTC_STACK_FIELD size_t stack_size;
+#define EXTC_STACK_SIZE(t) ((t)->stack_size = EXTC_THREAD_STACK)
+#define EXTC_CUSTOM_THREAD_STACK 1
 #endif
 #if defined(__GNUC__) || defined(__clang__)
 #define EXTC_SYNC static inline __attribute__((unused))
@@ -40,6 +48,7 @@ EXTC_SYNC int64_t extc_cpu_count(void) {
 }
 typedef struct {
     HANDLE handle;
+    EXTC_STACK_FIELD
     void *(*run)(void *);
     void *arg;
 } ExtcThread;
@@ -51,7 +60,7 @@ static unsigned __stdcall extc_thread_entry(void *p) {
 EXTC_SYNC int extc_thread_start(ExtcThread *t, void *(*run)(void *), void *arg) {
     t->run = run;
     t->arg = arg;
-    t->handle = (HANDLE)_beginthreadex(NULL, EXTC_THREAD_STACK, extc_thread_entry, t,
+    t->handle = (HANDLE)_beginthreadex(NULL, EXTC_STACK_SIZE(t), extc_thread_entry, t,
                                       STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
     return !t->handle;
 }
@@ -66,7 +75,7 @@ EXTC_SYNC void extc_thread_join(ExtcThread *t) {
 #include <unistd.h>
 typedef pthread_mutex_t ExtcMutex;
 typedef pthread_cond_t ExtcCond;
-typedef pthread_t ExtcThread;
+typedef struct { pthread_t handle; EXTC_STACK_FIELD } ExtcThread;
 EXTC_SYNC int extc_mutex_init(ExtcMutex *m) { return pthread_mutex_init(m, NULL); }
 EXTC_SYNC void extc_mutex_destroy(ExtcMutex *m) { pthread_mutex_destroy(m); }
 EXTC_SYNC void extc_mutex_lock(ExtcMutex *m) { pthread_mutex_lock(m); }
@@ -90,13 +99,15 @@ EXTC_SYNC int extc_thread_start(ExtcThread *t, void *(*run)(void *), void *arg) 
     pthread_attr_t attr;
     int rc = pthread_attr_init(&attr);
     if (rc) return rc;
-    rc = pthread_attr_setstacksize(&attr, EXTC_THREAD_STACK);
-    if (!rc) rc = pthread_create(t, &attr, run, arg);
+    rc = pthread_attr_setstacksize(&attr, EXTC_STACK_SIZE(t));
+    if (!rc) rc = pthread_create(&t->handle, &attr, run, arg);
     pthread_attr_destroy(&attr);
     return rc;
 }
 EXTC_SYNC void extc_thread_join(ExtcThread *t) {
-    if (pthread_join(*t, NULL)) abort();
+    if (pthread_join(t->handle, NULL)) abort();
 }
 #endif
 #undef EXTC_SYNC
+#undef EXTC_STACK_FIELD
+#undef EXTC_STACK_SIZE

@@ -23,55 +23,26 @@ void mcFrameAliases(Buf *out, const MirSuspension *frame, const MirStorage *stor
     }
 }
 
-/** @brief Closing an unstarted procedure performs no work. A suspended
- * procedure has a cleanup continuation for the precise suspension point. */
-void mcFrameResume(Buf *out, MirBody *fn, const MirControl *control) {
+/** @brief Only transferred inputs require a close path before the first
+ * resume. Each suspension has its own precise cleanup continuation. */
+void mcFrameResume(Buf *out, MirBody *fn, const MirSuspension *frame) {
     bufPrintf(out, "    Frame%zu *state = x0->activation;\n", fn->id);
     bufPuts(out, "    if (!state) return false;\n");
     if (!fn->decl->unchecked)
         bufPuts(out, "    if (state->busy) trap_text(\"coroutine\", 0, \"reentrant resume\");\n");
-    bufPuts(out, "    state->busy = true;\n    switch (state->pc) {\n"
+    bufPuts(out, "    state->busy = true;\n    switch (state->pc) {\n");
+    bufPuts(out, fn->decl->closeUnstarted ? "    case 0: goto b0;\n" :
                  "    case 0: if (x2) goto finished; goto b0;\n");
-    for (size_t k = 0; k < fn->blocks.len; k++) {
-        MirBlock *b = *(MirBlock **)vecAt(&fn->blocks, k);
-        if (b->term != MIR_SUSPEND || !control->blocks[k].reached || control->blocks[k].stop) continue;
-        bufPrintf(out, "    case %zu: if (x2) goto b%zu; goto b%zu;\n", k+1, b->no->id, b->yes->id);
+    for (size_t k = 0; k < frame->pointCount; k++) {
+        const MirContinuation *p = &frame->points[k];
+        bufPrintf(out, "    case %zu: if (x2) goto b%zu; goto b%zu;\n", mirReturnState(p->from), p->close->id, p->resume->id);
     }
     if (!fn->decl->unchecked)
         bufPuts(out, "    default: trap_text(\"coroutine\", 0, \"invalid continuation\");\n");
     bufPuts(out, "    }\n");
 }
 
-/* Cancellation has no caller-supplied owner. Permit owner parameters
- * only when no path from any close continuation ever consumes one. */
-/** @brief Generate cleanup for a coroutine local. */
-static bool localClose(MirModule *m, MirBody *fn, const MirStorage *storage) {
-    if (storage->blocked) return false;
-    bool *close = arenaAllocZero(m->arena,fn->blocks.len * sizeof *close);
-    for (size_t j = 0; j < fn->blocks.len; ++j) {
-        MirBlock *b = *(MirBlock **)vecAt(&fn->blocks,j);
-        if (b->term == MIR_SUSPEND) close[b->no->id] = true;
-    }
-    bool changed;
-    do {
-        changed = false;
-        for (size_t j = 0; j < fn->blocks.len; ++j) {
-            if (!close[j]) continue;
-            MirBlock *b = *(MirBlock **)vecAt(&fn->blocks,j);
-            for (size_t k = 0; k < b->code.len; ++k) {
-                MirInst *i = *(MirInst **)vecAt(&b->code,k);
-                MirArenaOperands row = storage->operands[i->uid];
-                for (size_t n = 0; n < row.count; ++n)
-                    if (row.args[n].ownerSlot) return false;
-            }
-            if (b->yes && !close[b->yes->id]) close[b->yes->id] = changed = true;
-            if (b->no && !close[b->no->id]) close[b->no->id] = changed = true;
-        }
-    } while (changed);
-    return true;
-}
-
-/** @brief Define native task storage and attach it to the logical owner.
+/** @brief Define native activation storage and attach it to the logical owner.
  * Completion unlinks the frame immediately. Aliases retain a small
  * environment with a cleared activation, so checking them never reads freed memory. */
 const char *mcEmitFrames(Buf *out, MirModule *m, const char **types, MirAnalyses *a, bool **queues) {
@@ -98,12 +69,13 @@ const char *mcEmitFrames(Buf *out, MirModule *m, const char **types, MirAnalyses
         const MirActivity *activity = mirActivity(a, j);
         const MirValidity *access = mirValidity(a, j);
         const MirTypeId *params = (const MirTypeId *)fn->decl->parameterTypes.data;
-        if (!frame || layout->home != SIZE_MAX || (layout->ownerHomes && !localClose(m,fn,storage)) || layout->reuse ||
+        if (!frame || layout->home != SIZE_MAX || (layout->ownerHomes && !mirLocalClose(m, fn, storage)) || layout->reuse ||
             mirAbiIndirect(layout, 0) || mirAbiIndirect(layout, 2))
             return arenaPrintf(m->arena, "%s: unsupported external frame storage", fn->decl->name);
         bufPrintf(out, "typedef struct { Live link; %s env; size_t pc; bool busy;\n", types[params[0]]);
         mcGroupLocals(out, fn, true);
         const MirReclamation *gc = mirReclamation(a);
+        if (gc->jointTypes) bufPuts(out, "    Arena roots;\n");
         if (gc->privateSlots) for (size_t k = 0; k < fn->blocks.len; ++k) {
             MirBlock *b = *(MirBlock **)vecAt(&fn->blocks, k);
             for (size_t l = 0; l < b->code.len; ++l) {
@@ -135,8 +107,14 @@ const char *mcEmitFrames(Buf *out, MirModule *m, const char **types, MirAnalyses
                        "    Frame%zu *s = extc_owned(1, sizeof *s, true);\n"
                        "    if (!s) trap_text(file, line, \"out of memory\");\n"
                        "    s->env = env; env->activation = s; ++extc_active_frames;\n"
-                       "    link_live(&a->frames, &s->link, cancel%zu);\n}\n",
+                       "    link_live(&a->frames, &s->link, cancel%zu);\n",
                   j, types[params[0]], j, j);
+        if (gc->jointTypes) for (MirSet p = frame->saved; p; p = p->rest) {
+            MirTypeId t = frame->bindings[p->id].type;
+            if (gc->jointTypes[t])
+                bufPrintf(out, "    j_watch(&s->roots, &s->slot%zu, 1, sizeof s->slot%zu, %zu, false);\n", p->id, p->id, t);
+        }
+        bufPuts(out, "}\n");
     }
     return NULL;
 }

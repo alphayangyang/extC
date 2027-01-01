@@ -1,0 +1,277 @@
+// Keep declaration validation separate from projection. Queries and locked
+// builds compare existing recipes without executing binders or target code.
+use abigen
+use bindCatalog as catalog
+use bindHeader
+use bindRun
+use bindUtil as b
+use config
+use pkgtypes as t
+use pkgstore as s
+use pkgNative as n
+use host
+use process
+use std::io
+use std::text::string
+use std::text::ops
+
+struct bundle {name:slice<u8> files:slice<t::file> prior:slice<t::file>}
+struct recipe {name:slice<u8> header:slice<u8> only:slice<slice<u8>>}
+fn find(items:slice<bundle>,name:slice<u8>)->?bundle {
+    for item in items {if item.name==name {return some(item)}}
+    return none
+}
+fn version(provider:slice<u8>,sdk:config::node)->slice<u8> {
+    if t::sdk(sdk) {return "local"}
+    if sdk.str("pkg-config")==provider || sdk.str("binding")==provider {return sdk.str("version")}
+    return ""
+}
+fn values(p:t::project,d:t::dep)->?recipe {
+    let spec=d.spec
+    let provider=t::value(spec,"provider",d.name)
+    let native=p.manifest.get("native")
+    let sdk=native.get(provider)
+    var headers=t::names(sdk,"headers")?
+    if spec.has("provider") {
+        if provider==d.name || native.has(d.name) || spec.has("module") || !t::plain(spec.str("header")) {
+            process::error(f"{d.name} needs a distinct native provider and its own header") return none
+        }
+        var h:mut slice<slice<u8>> = new slice<u8>[1]
+        h[0]=spec.str("header")
+        headers=h
+    }
+    let only=t::names(spec,"only")?
+    var valid=only.len()==1 && only[0]=="*"
+    if !valid && only.len()>0 {
+        let canonical=bindHeader::selection(b::join(only,","))?
+        valid=t::equal(only,canonical)
+    }
+    if d.kind!="system" || spec.has("contract") || sdk.has("binding") && provider==d.name || !valid ||
+        version(provider,sdk)!=d.version || headers.len()!=1 || !b::validHeader(headers[0]) {
+        process::error(f"{d.name} needs a matching system dependency, header and ordered import list") return none
+    }
+    let name=t::value(spec,"module",d.name)
+    if !bindHeader::identifier(name) {process::error(f"invalid module name {name}") return none}
+    return some(recipe{name:name,header:headers[0],only:only})
+}
+fn contract(p:t::project,d:t::dep)->?slice<u8> {
+    let path=t::local(p.root,d.spec.str("contract"))?
+    if process::kind(path)!=1 || !b::projectPath(p.root,path) {
+        process::error(f"expected a project-owned resource contract at {path}") return none
+    }
+    let sdk=p.manifest.get("native").get(d.name)
+    if d.kind!="system" || sdk.has("binding") {process::error("a resource needs an independent system dependency") return none}
+    let spec=t::load(path)?
+    let name=if spec.get("schema").value=="3" || spec.get("schema").value=="4" {t::value(spec,"module",d.name)} else {d.name}
+    if !bindHeader::identifier(name) {process::error("a resource needs a system dependency with a valid module name") return none}
+    let headers=t::names(sdk,"headers")?
+    if version(d.name,sdk)!=d.version || !t::has(headers,spec.str("header")) {
+        process::error(f"{d.name} needs matching [native] package, version and header") return none
+    }
+    return some(path)
+}
+fn info(d:t::dep)->?config::node {
+    let meta=host::absolute(d.dir,"extpkg.toml")
+    if process::kind(meta)==0 {return some(config::empty())}
+    let data=t::load(meta)?
+    let row=data.get("forge")
+    if row.kind!=0 && row.kind!=1 {process::error(f"invalid [forge] in {meta}") return none}
+    return some(row)
+}
+fn validate(p:t::project,installed:bool,restore:bool)->bool {
+    let groups=catalog::groups(p.root,p.manifest) ?? return false
+    var modules=b::words()
+    for d in p.deps {
+        let present=process::kind(d.dir)!=0
+        let check=installed && d.kind=="system" && (present || !restore)
+        if check && !present {return t::fail(f"missing binding {d.name}, restore with extc vendor --locked --offline")}
+        var saved=config::empty()
+        if d.kind=="system" && present {
+            saved=info(d) ?? return false
+            if saved.has("module") && !d.spec.has("only") {return t::fail(f"{d.name} needs a list of imports in [dependencies]")}
+            if saved.has("resource") && !d.spec.has("contract") {return t::fail(f"{d.name} needs a contract in [dependencies]")}
+            if saved.has("binding") && !p.manifest.get("native").get(d.name).has("binding") {
+                return t::fail(f"{d.name} binding differs from packages.toml")
+            }
+            if check {
+                for g in groups {
+                    if b::has(g.selected,d.name) && !catalog::installed(ref g,d.name,saved) {return false}
+                }
+            }
+        }
+        if d.spec.has("only") {
+            let r=values(p,d) ?? return false
+            if b::has(modules.values(),r.name) || r.name!=d.name && p.manifest.get("dependencies").has(r.name) {
+                return t::fail(f"duplicate imported module {r.name}")
+            }
+            modules.push(r.name)
+            if check && (saved.count()!=3 || saved.str("module")!=r.name || saved.str("header")!=r.header || !t::equal(saved.names("only"),r.only)) {
+                return t::fail(f"{d.name} imports differ from packages.toml, review then run extc lock --update {d.name}")
+            }
+        }
+        if d.spec.has("contract") {
+            let path=contract(p,d) ?? return false
+            if check && host::digest(path,1)!=host::digest(host::absolute(d.dir,"contract.toml"),1) {
+                return t::fail(f"{d.name} contract changed or missing, review then run extc lock --update {d.name}")
+            }
+        }
+    }
+    return true
+}
+fn inputs(p:t::project)->?slice<slice<u8>> {
+    var result=b::words()
+    for d in p.deps {
+        if d.spec.has("contract") {
+            let doc=t::load(contract(p,d)?)?
+            let prelude=catalog::prelude(doc.get("schema").value)
+            t::unique(ref result,host::join(prelude,n::includeLine(doc.str("header"))?))
+        }
+    }
+    let contexts=catalog::inputs(p.root,p.manifest)?
+    for body in contexts {t::unique(ref result,body)}
+    return some(result.values())
+}
+fn file(files:slice<t::file>,name:slice<u8>)->slice<u8> {
+    for item in files {if item.name==name {return item.data}}
+    return ""
+}
+fn resource(d:t::dep,data:slice<u8>,meta:slice<u8>)->?slice<t::file> {
+    let output=abigen::render(data,d.name,d.version) ?? {
+        process::error(f"invalid resource contract for {d.name}") return none
+    }
+    var files=b::list<t::file>()
+    files.push(t::file{name:host::join(output.module,".extc"),data:output.source})
+    files.push(t::file{name:"contract.toml",data:data})
+    files.push(t::file{name:"adapter.c",data:output.adapter})
+    files.push(t::file{name:"extpkg.toml",data:if meta=="" {output.manifest} else {meta}})
+    return some(files.values())
+}
+fn pinned(g:catalog::group,d:t::dep,files:slice<t::file>,old:slice<s::entry>)->?slice<t::file> {
+    let history=g.cat.profiles.get(d.name).names("previous")
+    if history.len()==0 {return some(files)}
+    if let some(e)=s::find(old,d.name) {
+        if s::same(s::identity(files),e.contents) {return some(files)}
+        for filename in history {
+            let bytes=g.cat.data(filename)?
+            let previous=resource(d,bytes,file(files,"extpkg.toml"))?
+            if file(previous,"adapter.c")==file(files,"adapter.c") && s::same(s::identity(previous),e.contents) {
+                return some(previous)
+            }
+        }
+    }
+    return some(files)
+}
+fn imports(p:t::project,d:t::dep,tool:t::compiler,flags:slice<slice<u8>>,added:bool)->?slice<t::file> {
+    let r=values(p,d)?
+    let projected=bindHeader::project(p.root,r.name,r.header,r.only,tool.cc,flags,false,"")?
+    if added && r.only.len()==1 && r.only[0]=="*" {
+        let count=projected.reports |> .filter($.reason=="") |> .fold(i64(0),$1+1)
+        let total=projected.reports.len()
+        io::stderr.println(f"{d.name}: imported {count} of {total} declarations, inspect skips with extc bind")
+    }
+    let ver=config::quote(d.version)
+    let header=config::quote(r.header)
+    let selection=t::array(r.only)
+    var meta=f"[package]\nname = \"{d.name}\"\nversion = {ver}\nsystem = true\n\n[forge]\nmodule = \"{r.name}\"\nheader = {header}\nonly = {selection}\n"
+    var files=b::list<t::file>()
+    files.push(t::file{name:host::join(r.name,".extc"),data:projected.source})
+    if projected.adapter!="" {
+        meta.append("\n[sources]\nc = [\"adapter.c\"]\n")
+        files.push(t::file{name:"adapter.c",data:projected.adapter})
+    }
+    files.push(t::file{name:"extpkg.toml",data:meta.snapshot()})
+    return some(files.values())
+}
+fn syntax(root:slice<u8>,cc:slice<u8>,flags:slice<slice<u8>>,files:slice<t::file>,checks:slice<u8>)->bool {
+    let code=file(files,"adapter.c")
+    if code=="" {return true}
+    let args=[cc]
+    let tail=["-std=c11","-fsyntax-only","-x","c","-"]
+    let argv=b::both(b::both(args[..],flags),tail[..])
+    if let some(_)=bindRun::run(root,argv,host::join(code,checks)) {return true}
+    return false
+}
+fn group(p:t::project,g:catalog::group,selected:slice<slice<u8>>)->?slice<catalog::bundle> {
+    var versions=b::words()
+    for name in selected {
+        let d=p.dependency(name)?
+        versions.push(d.version)
+    }
+    return catalog::render(ref g.cat,selected,versions.values())
+}
+fn profiles(p:t::project,native:t::native,tool:t::compiler,old:slice<s::entry>,adding:bool,update:slice<slice<u8>>,restore:bool)->?slice<bundle> {
+    let groups=catalog::groups(p.root,p.manifest)?
+    let flags=b::both(tool.flags,native.cflags)
+    var result=b::list<bundle>()
+    for g in groups {
+        var any=!restore
+        var existing=b::words()
+        for name in g.selected {
+            let d=p.dependency(name)?
+            if process::kind(d.dir)==0 {any=true}
+            if let some(_)=s::find(old,name) {existing.push(name)}
+        }
+        if !any {continue}
+        let current=group(p,g,g.selected)?
+        var previous:slice<catalog::bundle> = new catalog::bundle[0]
+        if adding && existing.n>0 && existing.n!=g.selected.len() {
+            if !g.cat.validate(existing.values()) {return none}
+            previous=group(p,g,existing.values())?
+        }
+        for item in current {
+            let d=p.dependency(item.name)?
+            if restore && process::kind(d.dir)!=0 {continue}
+            var files=item.files
+            if !t::has(update,d.name) {files=pinned(g,d,files,old)?}
+            if !syntax(p.root,tool.cc,flags,files,item.checks) {return none}
+            var prior=files[..0]
+            for prev in previous {if prev.name==item.name {prior=prev.files}}
+            result.push(bundle{name:item.name,files:files,prior:prior})
+        }
+    }
+    return some(result.values())
+}
+fn legacy(p:t::project,d:t::dep,tool:t::compiler,flags:slice<slice<u8>>)->bool {
+    let meta=info(d) ?? return false
+    if meta.kind==0 || meta.has("binding") || meta.has("resource") || meta.has("module") {return true}
+    let header=meta.str("header")
+    if !b::validHeader(header) {return t::fail(f"invalid header in {d.dir}/extpkg.toml")}
+    let only=t::names(meta,"only") ?? return false
+    let generated=bindHeader::project(p.root,d.name,header,only,tool.cc,flags,false,"") ?? return false
+    let path=host::absolute(d.dir,host::join(d.name,".extc"))
+    if generated.adapter!="" || host::digest(path,1)!=host::digest(generated.source,0) {
+        return t::fail(f"{d.name} ABI differs from its generated binding, review the declaration")
+    }
+    return true
+}
+fn generate(p:t::project,native:t::native,tool:t::compiler,old:slice<s::entry>,adding:bool,update:slice<slice<u8>>,restore:bool)->?slice<bundle> {
+    var items=b::list<bundle>()
+    items.extend(profiles(p,native,tool,old,adding,update,restore)?)
+    let flags=b::both(tool.flags,native.cflags)
+    for d in p.deps {
+        if d.kind!="system" || restore && process::kind(d.dir)!=0 {continue}
+        var files:slice<t::file> = new t::file[0]
+        if d.spec.has("only") {
+            var fresh=adding
+            if let some(_)=s::find(old,d.name) {fresh=false}
+            files=imports(p,d,tool,flags,fresh)?
+        } else if d.spec.has("contract") {
+            let bytes=host::load(contract(p,d)?,0)?
+            files=resource(d,bytes,"")?
+            if !syntax(p.root,tool.cc,flags,files,"") {return none}
+        } else {
+            if !restore && !legacy(p,d,tool,flags) {return none}
+            continue
+        }
+        items.push(bundle{name:d.name,files:files,prior:files[..0]})
+    }
+    var modules=b::words()
+    for item in items.values() {
+        for f in item.files {
+            if !f.name.endsWith(".extc") {continue}
+            if b::has(modules.values(),f.name) {process::error(f"duplicate imported module {f.name}") return none}
+            modules.push(f.name)
+        }
+    }
+    return some(items.values())
+}

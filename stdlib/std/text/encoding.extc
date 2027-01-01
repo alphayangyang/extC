@@ -1,0 +1,63 @@
+/** @file encoding.extc
+ * @brief Encode arbitrary bytes into a fresh, exactly sized ASCII slice.
+ */
+use std::io
+use std::text::string
+
+/** @brief Two lowercase hexadecimal digits per byte, without a prefix. */
+fn hex(src: slice<u8>) -> slice<u8> {
+    if src.isEmpty() { return "" }
+    if src.len() > io::I64_MAX / 2 { trap("hex: length overflow") }
+    let digits = "0123456789abcdef"
+    var out = new u8[src.len() * 2]
+    var at: i64 = 0
+    for b in src {
+        out[at] = digits[i64(b) / 16]
+        out[at + 1] = digits[i64(b) % 16]
+        at += 2
+    }
+    return out
+}
+
+/** @brief Standard padded Base64. Use string::encode to supply a buffer. */
+fn base64(src: slice<u8>) -> slice<u8> {
+    if src.isEmpty() { return "" }
+    var out = new u8[string::encodedLen(src.len())]
+    let n = string::encode(src, out)
+    if n != out.len() { trap("base64: inconsistent output size") }
+    return out
+}
+
+type hexError = | badDigit(i64) | oddLength(i64) | shortBuffer(i64)
+
+@private
+@inline
+fn nibble(c: u8) -> ?u8 {
+    if c >= '0' && c <= '9' { return some(c - '0') }
+    let lower = c | 32
+    if lower >= 'a' && lower <= 'f' { return some(lower - 'a' + 10) }
+    return none
+}
+
+/** @brief Decode hexadecimal pairs, reporting a zero-based source offset for bad digits.
+ * Capacity and odd length are checked before writing. A bad digit leaves a decoded prefix. */
+fn decodeHex(src: slice<u8>, out: mut slice<u8>) -> result<i64, hexError> {
+    if src.len() % 2 != 0 { return failure(hexError.oddLength(src.len() - 1)) }
+    let n = src.len() / 2
+    if out.len() < n { return failure(hexError.shortBuffer(n)) }
+    for i in 0..n {
+        let hi = nibble(src[2 * i]) ?? return failure(hexError.badDigit(2 * i))
+        let lo = nibble(src[2 * i + 1]) ?? return failure(hexError.badDigit(2 * i + 1))
+        out[i] = hi * 16 + lo
+    }
+    return success(n)
+}
+
+/** @brief Decode into new storage. See decodeHex to reuse a buffer. */
+fn unhex(src: slice<u8>) -> result<slice<u8>, hexError> {
+    if src.isEmpty() { return success("") }
+    if src.len() % 2 != 0 { return failure(hexError.oddLength(src.len() - 1)) }
+    var out = new u8[src.len() / 2]
+    let n = decodeHex(src, out)?
+    return success(out[..n])
+}

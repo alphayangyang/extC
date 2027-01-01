@@ -1,0 +1,29 @@
+// Synchronous lexical scopes. A guard's @release runs on structured exits.
+// Use these helpers only with infallible cleanup and commit operations.
+fn guarded<G>(take guard:G, body:macro()) {
+    body()
+}
+
+// The supplied guard owns rollback until commit() disarms it.
+// An early return (including return success), ?, break or continue skips commit.
+fn commitOnSuccess<G>(take guard:G, body:macro()) {
+    body()
+    guard.commit()
+}
+
+@private struct restore<T> {
+    slot:mut ref T
+    old:T
+    @release fn release(self:mut ref restore<T>) {
+        *self.slot = self.old
+    }
+}
+
+// For copyable values such as a layout parent ID. Snapshot and restore
+// both follow the ordinary copy protocol.
+fn withValue<T>(slot:mut ref T, value:T, body:macro()) {
+    let previous = *slot
+    let saved:restore<T> = restore{slot:slot,old:previous}
+    *slot = value
+    body()
+}

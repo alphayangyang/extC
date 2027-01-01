@@ -67,5 +67,5 @@ static bool parseBoundExpression(Parser *p, TypeBound **list, size_t position) {
 }
 
 static bool parseTypeBound(Parser *p, TypeBound **list, size_t position) {
-    return !p->ctx->mirTransfers || !accept(p, ":") || parseBoundExpression(p, list, position);
+    return !accept(p, ":") || parseBoundExpression(p, list, position);
 }

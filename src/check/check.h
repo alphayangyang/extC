@@ -24,10 +24,14 @@
  * @param arena  Arena that owns everything this pass allocates.
  * @param tt     Type table shared by the prelude and every module.
  * @param m      Module to check; it is already loaded and registered in `tt`.
- * @param legacyPlacement  Compute classic placement for C generation or comparison.
  * @return       `false` when an error was recorded in `ctx`.
  */
-bool checkModule(Ctx *ctx, Arena *arena, TypeTable *tt, Module *m, bool legacyPlacement);
+bool checkModule(Ctx *ctx, Arena *arena, TypeTable *tt, Module *m);
+
+/** @brief Load optional, compiler-specific procedure results for this module. */
+void checkProceduresBegin(TypeTable *tt, const char *data, size_t length, bool sdkOnly);
+/** @brief Return the next snapshot and a summary of work actually skipped. */
+const Buf *checkProceduresEnd(TypeTable *tt, Buf *summary);
 
 /**
  * @brief Turn off S1 element-chain fusion (the `--no-fuse` driver switch).

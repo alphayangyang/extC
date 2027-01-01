@@ -1,0 +1,79 @@
+use std::executor
+
+// Scoped, typed workers. Each map call drains before the next batch starts.
+// Jobs and results travel by value. The optional context stays with the caller.
+alias batch<J,R> = macro(slice<J>) -> mut slice<R>
+
+@private struct item<T> {
+    index: i64
+    value: T
+}
+
+@private fn perform<J,C>(job: J, ctx: ref C, id: i64, comptime R: type, comptime useState: bool) -> R {
+    comptime if useState { return job.run(ctx, id) }
+    else { return job.run() }
+}
+
+@private fn worker<C>(comptime J: type, comptime R: type, ctx: ref C, id: i64,
+                       comptime useState: bool, input: mut ref chan<item<J>>, output: mut ref chan<item<R>>) {
+    while true {
+        let next = input.recv() ?? return
+        let result: item<R> = {index: next.index, value: perform(next.value, ctx, id, R, useState)}
+        if !output.send(result) { return }
+    }
+}
+
+@private fn collect(comptime J: type, comptime R: type, jobs: slice<J>, width: i64,
+                    input: mut ref chan<item<J>>, output: mut ref chan<item<R>>) -> mut slice<R> {
+    var results = new R[jobs.len()]
+    var sent: i64 = 0
+    for i in 0..jobs.len() {
+        // Never submit more uncollected jobs than the reply ring can hold.
+        // Even if the consumer is descheduled, every active writer can finish.
+        while sent < jobs.len() && sent - i < width {
+            let request: item<J> = {index: sent, value: jobs[sent]}
+            if !input.send(request) { trap("pool submission interrupted") }
+            sent += 1
+        }
+        match output.recv() {
+            some(done) => { results[done.index] = done.value }
+            none => { trap("pool result interrupted") }
+        }
+    }
+    return results
+}
+
+@private fn serial<C>(comptime J: type, comptime R: type, jobs: slice<J>, ctx: ref C,
+                       comptime useState: bool) -> mut slice<R> {
+    var results = new R[jobs.len()]
+    for i in 0..jobs.len() { results[i] = perform(jobs[i], ctx, 0, R, useState) }
+    return results
+}
+
+@private fn dispatch<C>(comptime J: type, comptime R: type, comptime n: i64,
+                         ctx: ref C, comptime useState: bool, body: macro(batch<J,R>)) {
+    comptime assert(n > 0 && n <= 256, "pool width must be 1..256")
+    comptime if n == 1 {
+        body(macro(xs) { serial(J, R, xs, ctx, useState) })
+    } else {
+        var inbox = chan<item<J>>::withCap(n * 2)
+        var outbox = chan<item<R>>::withCap(n * 2)
+        executor::group() macro {
+            for w in 0..n { spawn worker(J, R, ctx, w, useState, ref inbox, ref outbox) }
+            body(macro(xs) { collect(J, R, xs, n * 2, ref inbox, ref outbox) })
+            inbox.close()
+        }
+    }
+}
+
+// J.run() -> R. A width of one runs on the caller without channels or threads.
+fn withPool(comptime J: type, comptime R: type, comptime n: i64, body: macro(batch<J,R>)) {
+    let empty: i64 = 0
+    dispatch(J, R, n, ref empty, false, body)
+}
+
+// J.run(context: ref C, workerId: i64) -> R. IDs are stable in [0, n).
+fn withContext<C>(comptime J: type, comptime R: type, comptime n: i64,
+                  ctx: ref C, body: macro(batch<J,R>)) {
+    dispatch(J, R, n, ctx, true, body)
+}

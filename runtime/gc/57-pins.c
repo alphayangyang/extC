@@ -54,7 +54,7 @@ static __attribute__((unused)) void extc_rc_pinEraseAt(size_t i) {
 }
 static __attribute__((unused)) int extc_rc_pinGrow(void) {
     size_t cap = extc_rc_pinCap ? extc_rc_pinCap * 2 : 128, mask = cap - 1;
-    ExtcRcPin *p = (ExtcRcPin *)calloc(cap, sizeof *p);
+    ExtcRcPin *p = (ExtcRcPin *)extc_rt_calloc(cap, sizeof *p);
     if (!p) return 0;   /* skip:pin-oom */
     for (size_t i = 0; i < extc_rc_pinCap; i++) {
         if (!extc_rc_pins[i].slot) continue;
@@ -69,7 +69,7 @@ static __attribute__((unused)) int extc_rc_pinGrow(void) {
 #endif
         p[h] = extc_rc_pins[i];
     }
-    free(extc_rc_pins);
+    extc_rt_free(extc_rc_pins);
     extc_rc_pins = p; extc_rc_pinCap = cap;
     return 1;
 }

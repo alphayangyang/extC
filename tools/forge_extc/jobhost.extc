@@ -1,0 +1,98 @@
+// Optional compiler protocol. Only a plain native Linux evaluator is eligible.
+// 77 leaves an opaque command untouched. 78 also invalidates its value cache.
+use host
+use jobdeps
+use jobutil as u
+use options
+use process
+use std::io
+use std::text::ops
+use std::text::string
+
+fn supported(path:slice<u8>)->bool {
+    if !path.startsWith("/usr/bin/") && !path.startsWith("/usr/lib/") {return false}
+    var name=u::file(path)
+    if let some(i)=name.rfind("-") {
+        if options::number(name[i+1..])>=0 {name=name[..i]}
+    }
+    if name=="gcc" || name=="clang" {return true}
+    let prefix=name.before("-linux-") ?? return false
+    let part=name.after("-linux-") ?? return false
+    let abi=part.before("-") ?? return false
+    let binary=part.after("-") ?? return false
+    if prefix=="" || abi=="" || binary!="gcc" && binary!="clang" {return false}
+    for b in prefix {if !(b>=97 && b<=122 || b>=48 && b<=57 || b==95) {return false}}
+    for b in abi {if !(b>=97 && b<=122 || b>=48 && b<=57) {return false}}
+    return true
+}
+
+fn headers(cwd:slice<u8>,file:slice<u8>,source:slice<u8>)->slice<u8> {
+    let data=host::load(file,0) ?? return ""
+    let paths=jobdeps::prerequisites(cwd,data,source,source) ?? return ""
+    var result=string::withCap(paths.len())
+    var previous:slice<u8>=""
+    for p in u::sorted(process::unpack(paths)) {
+        if p==previous {continue}
+        previous=p
+        if !p.startsWith("/") || !host::exists(p,1) {return ""}
+        for b in p {
+            if !(b>=65 && b<=90 || b>=97 && b<=122 || b>=48 && b<=57 ||
+                 b==95 || b==46 || b==43 || b==47 || b==45) {return ""}
+        }
+        let real=process::real(p)
+        if !real.startsWith("/usr/include/") && !real.startsWith("/usr/lib/") {return ""}
+        result.append(f"R\t{p}\n")
+    }
+    return result.snapshot()
+}
+
+fn build(cwd:slice<u8>,base:slice<u8>,dir:slice<u8>,found:slice<u8>,manifest:slice<u8>,
+         args:slice<slice<u8>>)->i32 {
+    let raw=f"{dir}/ct.i"
+    let obj=f"{dir}/ct.o"
+    let dep=f"{dir}/ct.d"
+    let source=args[7]
+    let executable=args[6]
+    let flags=host::join(u::packed(args[..5]),u::packed(args[8..]))
+    let preprocess=f"{flags}-E\0-P\0-MD\0-MF\0{dep}\0-MT\0ct\0{source}\0-o\0{raw}\0"
+    if process::exec(cwd,preprocess.view(),"","",0)!=0 {return 78}
+    let includes=headers(cwd,dep.view(),host::absolute(cwd,source))
+    if includes=="" {return 78}
+    let tool=host::digest(found,1)
+    let content=host::digest(raw.view(),1)
+    if tool=="" || content=="" {return 78}
+    let key=host::digest(f"host-object-2\0{cwd}\0{tool}\0{content}\0{flags}",0)
+    var token=u::load(base,key).str("token")
+    var state:slice<u8>="H"
+    if let some(data)=u::get(base,token) {
+        if !host::publish(obj.view(),data) {return 78}
+    } else {
+        state="B"
+        let compile=f"{flags}-c\0{raw}\0-o\0{obj}\0"
+        if process::exec(cwd,compile.view(),"","",0)!=0 {return 78}
+        token=u::put(base,host::load(obj.view(),0) ?? return 78)
+        if token=="" || !u::save(base,key,f"{{\"token\":\"{token}\"}}") {return 78}
+    }
+    // The current host libraries must be resolved even for an object hit.
+    let link=f"{flags}{obj}\0-o\0{executable}\0"
+    if process::exec(cwd,link.view(),"","",0)!=0 || !host::publish(manifest,includes) {return 78}
+    io::stdout.print(host::join(state,token))
+    return 0
+}
+
+fn run(argv:slice<slice<u8>>)->i32 {
+    if !u::platform().startsWith("Linux/") || argv.len()<9 || argv.len()>10 {return 77}
+    let args=argv[1..]
+    if args[1]!="-std=c11" || args[2]!="-O2" || args[3]!="-fwrapv" || args[4]!="-w" || args[5]!="-o" ||
+       args.len()>8 && args[8]!="-pthread" {return 77}
+    let cwd=host::location(0)
+    let found=process::find(cwd,args[0])
+    let base=host::env("EXTC_FORGE_HOST_DIR")
+    if !base.startsWith("/") || !supported(found) {return 77}
+    let dir=u::temporary(u::dir(host::absolute(cwd,args[7])))
+    if dir=="" {return 78}
+    let code=build(cwd,base,dir,found,argv[0],args)
+    for file in ["ct.d","ct.i","ct.o"] {u::discard(f"{dir}/{file}")}
+    u::discard(dir)
+    return code
+}

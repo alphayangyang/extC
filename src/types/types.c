@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include "types.h"
+#include "editor.h"
 
 #include <string.h>
 
@@ -34,10 +35,6 @@ bool ttIsBuiltinName(const char *name) {
         if (strcmp(BUILTIN_NAMES[i], name) == 0) return true;
     return false;
 }
-
-/* Render a type for a diagnostic; defined next to `ttRender` below, declared here because
- * `ttResolve` (which reports the shape errors of a `fn` type) needs it. */
-static const char *ttShow(TypeTable *tt, Type *t);
 
 /**
  * @brief Allocate a zero-initialized type node and record its kind and name.
@@ -67,10 +64,11 @@ TypeTable *ttNew(Arena *a, Module *m) {
     tt->arena = a;
     vecInit(&tt->builtins, a, sizeof(void *));
     vecInit(&tt->structs, a, sizeof(void *));
+    vecInit(&tt->tuples, a, sizeof(StructDef *));
     vecInit(&tt->enums, a, sizeof(void *));
     vecInit(&tt->sets, a, sizeof(TypeDef *));
+    vecInit(&tt->transparent, a, sizeof(TypeDef *));
     vecInit(&tt->aliases, a, sizeof(Alias));
-    vecInit(&tt->consts, a, sizeof(ConstVal));
     vecInit(&tt->stagedMethods, a, sizeof(MethodInstance));
     vecInit(&tt->instances, a, sizeof(void *));
     vecInit(&tt->enumInstances, a, sizeof(void *));
@@ -113,6 +111,10 @@ void ttRegister(TypeTable *tt, Module *m) {
     }
     for (size_t i = 0; i < m->types.len; i++) {
         TypeDef *td = *(TypeDef **)vecAt(&m->types, i);
+        if (td->aliasTarget) {
+            *(TypeDef **)vecPush(&tt->transparent) = td;
+            continue;
+        }
         if (td->members) {
             *(TypeDef **)vecPush(&tt->sets) = td;
             continue;
@@ -157,14 +159,31 @@ Type *ttError(TypeTable *tt) { return tt->tError; }
  * @return      The interned array type: equal length and element type yield the same pointer.
  */
 Type *ttArray(TypeTable *tt, int64_t n, Type *elem) {
+    return ttDomainArray(tt, n, elem, NULL);
+}
+
+/** @brief The sole optional type argument of an array is its enum domain.
+ * It is never stored as part of the array value. */
+Type *ttArrayDomain(Type *array) {
+    return array && array->kind == TY_ARRAY && array->targs.len ?
+           *(Type **)array->targs.data : NULL;
+}
+
+/** @brief Intern equal layouts separately when their index types differ. */
+Type *ttDomainArray(TypeTable *tt, int64_t n, Type *elem, Type *domain) {
     for (size_t i = 0; i < tt->instances.len; i++) {
         Type *c = *(Type **)vecAt(&tt->instances, i);
-        if (c->kind == TY_ARRAY && c->asize == n && ttEquals(c->inner, elem)) return c;
+        if (c->kind == TY_ARRAY && c->asize == n && ttEquals(c->inner, elem) &&
+            ttEquals(ttArrayDomain(c), domain)) return c;
     }
     Type *t = (Type *)arenaAllocZero(tt->arena, sizeof(Type));
     t->kind = TY_ARRAY;
     t->asize = n;
     t->inner = elem;
+    if (domain) {
+        vecInit(&t->targs, tt->arena, sizeof(Type *));
+        *(Type **)vecPush(&t->targs) = domain;
+    }
     t->name = ttMangle(tt, t);
     *(Type **)vecPush(&tt->instances) = t;
     return t;
@@ -196,69 +215,6 @@ Type *ttArraySym(TypeTable *tt, const char *lenParam, Type *elem) {
     t->name = ttMangle(tt, t);
     *(Type **)vecPush(&tt->instances) = t;
     return t;
-}
-
-/**
- * @brief Record one imported `const`'s value for a fixed array's length.
- *
- * The parser only knows the `use` path, and the loader only knows the other file: this table
- * is where the two meet. The key is the one the parser writes on the array node, so looking
- * it up later needs no scope of its own.
- *
- * @param tt     Type table.
- * @param key    `<full import path>::<name>`.
- * @param value  The `const`'s integer value.
- */
-void ttConstRegister(TypeTable *tt, const char *key, long long value) {
-    for (size_t i = 0; i < tt->consts.len; i++) {
-        ConstVal *c = (ConstVal *)vecAt(&tt->consts, i);
-        if (strcmp(c->key, key) == 0) return;   /* several importers, one value */
-    }
-    ConstVal *c = (ConstVal *)vecPush(&tt->consts);
-    c->key   = key;
-    c->value = value;
-}
-
-/**
- * @brief Look up one imported `const` by its exact key.
- *
- * @param tt   Type table.
- * @param key  `<full import path>::<name>`.
- * @return     A pointer into the table, or `NULL` when nothing was registered under the key.
- */
-const long long *ttConstFind(TypeTable *tt, const char *key) {
-    for (size_t i = 0; i < tt->consts.len; i++) {
-        ConstVal *c = (ConstVal *)vecAt(&tt->consts, i);
-        if (strcmp(c->key, key) == 0) return &c->value;
-    }
-    return NULL;
-}
-
-/**
- * @brief Look up an imported `const` by name alone, counting the matches.
- *
- * A length written as a plain name is unambiguous only when exactly one imported module
- * supplies it; the count is what lets the caller report the ambiguity instead of picking the
- * first match.
- *
- * @param tt     Type table.
- * @param name   The bare name.
- * @param value  Receives the value of the first match, when there is one.
- * @return       Number of matches: 0, 1, or more.
- */
-size_t ttConstFindByName(TypeTable *tt, const char *name, long long *value) {
-    size_t n = strlen(name);
-    size_t matches = 0;
-    for (size_t i = 0; i < tt->consts.len; i++) {
-        ConstVal *c = (ConstVal *)vecAt(&tt->consts, i);
-        size_t k = strlen(c->key);
-        if (k < n + 2) continue;
-        if (strcmp(c->key + (k - n), name) != 0) continue;
-        if (c->key[k - n - 1] != ':' || c->key[k - n - 2] != ':') continue;
-        if (matches == 0) *value = c->value;
-        matches++;
-    }
-    return matches;
 }
 
 /**
@@ -371,6 +327,33 @@ TypeDef *ttSetDefinition(TypeTable *tt, const char *name) {
     return NULL;
 }
 
+/** @brief Match a module-renamed alias without falling through to another scope. */
+static TypeDef *directAlias(TypeTable *tt, const char *name) {
+    for (size_t i = 0; i < tt->transparent.len; ++i) {
+        TypeDef *td = *(TypeDef **)vecAt(&tt->transparent, i);
+        if (tt->curModName && *tt->curModName && !td->modName) continue;
+        if (td->isPrivate && td->modName != tt->curModName) continue;
+        if (!strcmp(td->name, name)) return td;
+    }
+    return NULL;
+}
+
+/** @brief A local type hides any imported alias of the same name. */
+TypeDef *ttAliasDefinition(TypeTable *tt, const char *name) {
+    if (!name || !tt->transparent.len) return NULL;
+    TypeDef *td = directAlias(tt, name);
+    if (td) return td;
+    const char *resolved = ttTypeAlias(tt, name, NULL);
+    if (!resolved || ttFromNameFiltered(tt, name, tt->curModName && *tt->curModName)) return NULL;
+    return directAlias(tt, resolved);
+}
+
+/** @brief Expression lookup can only use names whose arguments are already fixed. */
+static Type *knownAlias(TypeTable *tt, const char *name) {
+    TypeDef *td = ttAliasDefinition(tt, name);
+    return td && !td->typeParams.len ? td->type : NULL;
+}
+
 /**
  * @brief `ttFromName`, in the scope the checker is currently in.
  *
@@ -380,8 +363,8 @@ TypeDef *ttSetDefinition(TypeTable *tt, const char *name) {
  * built-ins and prelude types by name) untouched.
  */
 Type *ttFromNameScoped(TypeTable *tt, const char *name) {
-    return ttFromNameFiltered(tt, name,
-                              tt->curModName != NULL && tt->curModName[0] != '\0');
+    Type *t = ttFromNameFiltered(tt, name, tt->curModName && *tt->curModName);
+    return t ? t : knownAlias(tt, name);
 }
 
 /**
@@ -391,7 +374,8 @@ Type *ttFromNameScoped(TypeTable *tt, const char *name) {
  * this behaviour, while the resolver (`ttResolve`) goes through `ttFromNameScoped`.
  */
 Type *ttFromName(TypeTable *tt, const char *name) {
-    return ttFromNameFiltered(tt, name, false);
+    Type *t = ttFromNameFiltered(tt, name, false);
+    return t ? t : knownAlias(tt, name);
 }
 
 /** @brief Use only the imports visible in the declaration being checked.
@@ -457,6 +441,111 @@ Type *ttResolveArguments(TypeTable *tt, Ctx *ctx, Type *t, Vec *params) {
     return application;
 }
 
+/** @brief A short chain such as pair<T,T> can double its expansion at
+ * each use. Bound the type tree that substitution and mangling would walk.
+ * Stop at nominal declarations, whose fields are not part of the spelling. */
+static bool aliasFits(Type *t, Vec *args, size_t *budget, unsigned depth) {
+    if (!t) return true;
+    if (t->kind == TY_PARAM && args && t->tpIndex >= 0 && (size_t)t->tpIndex < args->len)
+        return aliasFits(*(Type **)vecAt(args, t->tpIndex), NULL, budget, depth);
+    if (!*budget || depth > 256) return false;
+    --*budget;
+    if (!aliasFits(t->inner, args, budget, depth + 1) ||
+        !aliasFits(t->ret, args, budget, depth + 1)) return false;
+    Vec *items = t->kind == TY_FN ? &t->params : &t->targs;
+    for (size_t j = 0; j < items->len; ++j)
+        if (!aliasFits(*(Type **)vecAt(items, j), args, budget, depth + 1)) return false;
+    return true;
+}
+
+/** @brief Resolve a target once in the declaring module, with only its own
+ * type parameters visible. A reference is a real type constructor, so it
+ * cannot end a cycle of abbreviations that has no nominal anchor. */
+static Type *resolveAlias(TypeTable *tt, Ctx *ctx, TypeDef *td) {
+    if (td->type) return td->type;
+    Ctx *owner = td->ctx ? td->ctx : ctx;
+    if (td->resolvingAlias || tt->aliasDepth >= 64) {
+        ctxErrorAt(owner, td->line, td->nameSpan, NULL, td->resolvingAlias ?
+                   "cyclic type alias `%s`" : "type alias chain exceeds 64 levels at `%s`",
+                   td->srcName ? td->srcName : td->name);
+        return tt->tError;
+    }
+    const char *saved = tt->curModName;
+    tt->curModName = td->modName;
+    td->resolvingAlias = true;
+    ++tt->aliasDepth;
+    td->type = ttResolve(tt, owner, td->aliasTarget, td->line, &td->typeParams);
+    size_t budget = 65536;
+    if (!aliasFits(td->type, NULL, &budget, 0)) {
+        ctxErrorAt(owner, td->line, td->nameSpan, NULL, "excessive type alias expansion");
+        td->type = tt->tError;
+    }
+    --tt->aliasDepth;
+    td->resolvingAlias = false;
+    tt->curModName = saved;
+    return td->type;
+}
+
+/** @brief Diagnose unused aliases too. They never enter the enum or struct layout tables. */
+bool ttBindAliases(TypeTable *tt, Ctx *ctx) {
+    for (size_t i = 0; i < tt->transparent.len; ++i) {
+        TypeDef *td = *(TypeDef **)vecAt(&tt->transparent, i);
+        Ctx *owner = td->ctx ? td->ctx : ctx;
+        if (ttFromNameFiltered(tt, td->name, false)) {
+            ctxErrorAt(owner, td->line, td->nameSpan, NULL,
+                       "alias `%s` conflicts with an existing type", td->srcName ? td->srcName : td->name);
+            return false;
+        }
+        if (ttIsError(resolveAlias(tt, owner, td)) || owner->hasError) return false;
+    }
+    return true;
+}
+
+/** @brief Resolve arguments in the caller's scope, then substitute into the
+ * declaration's checked target. No type node or method table belongs to the alias. */
+static Type *applyAlias(TypeTable *tt, Ctx *ctx, TypeDef *td, Type *use, int line, Vec *params) {
+    if (td->typeParams.len != use->targs.len) {
+        ctxErrorAt(ctx, line, use->nameSpan, NULL, "alias `%s` expects %zu type argument(s), got %zu",
+                   td->srcName ? td->srcName : td->name, td->typeParams.len, use->targs.len);
+        return tt->tError;
+    }
+    Type *target = resolveAlias(tt, ctx, td);
+    if (ttIsError(target)) return target;
+    if (use->targs.len) {
+        Vec args;
+        vecInit(&args, tt->arena, sizeof(Type *));
+        for (size_t j = 0; j < use->targs.len; ++j) {
+            Type *arg = ttResolve(tt, ctx, *(Type **)vecAt(&use->targs, j), line, params);
+            if (ttIsError(arg)) return arg;
+            *(Type **)vecPush(&args) = arg;
+        }
+        size_t budget = 65536;
+        if (!aliasFits(target, &args, &budget, 0)) {
+            ctxErrorAt(ctx, line, use->nameSpan, NULL, "excessive type alias expansion");
+            return tt->tError;
+        }
+        bool tuple = ttIsTuple(target);
+        target = ttSubstitute(tt, target, &td->typeParams, &args);
+        if (tuple && ttIsError(target)) {
+            ctxErrorAt(ctx, line, use->nameSpan, "Use `unit` for an empty value.",
+                       "tuple elements must have a value type");
+            return target;
+        }
+        if (tt->checkTypeBounds) tt->checkTypeBounds(tt, ctx, target, line);
+    }
+    if (!use->mut) return target;
+    if (ttIsViewType(target)) return ttViewMut(tt, target, true);
+    if (target->kind == TY_REF) {
+        Type *ref = refLike(tt, target, target->inner);
+        ref->mut = true;
+        return ref;
+    }
+    ctxErrorAt(ctx, line, use->nameSpan, NULL, "`mut` cannot qualify `%s`", use->name);
+    return tt->tError;
+}
+
+static Type *resolveType(TypeTable *, Ctx *, Type *, int, Vec *);
+
 /**
  * @brief Resolve a type the parser built into an interned type.
  *
@@ -479,6 +568,73 @@ Type *ttResolveArguments(TypeTable *tt, Ctx *ctx, Type *t, Vec *params) {
  *                returned, so the caller keeps checking without producing cascading errors.
  */
 Type *ttResolve(TypeTable *tt, Ctx *ctx, Type *t, int line, Vec *params) {
+    Type *r = resolveType(tt, ctx, t, line, params);
+    if (ctx && ctx->editor && t && t->nameSpan.end && r) {
+        TypeDef *decl = t->kind == TY_UNRESOLVED ? ttAliasDefinition(tt, t->name) : NULL;
+        if (!decl) decl = r->edef;
+        if (!decl && !r->sdef) return r;
+        Ctx *home = decl ? decl->ctx : r->sdef->ctx;
+        SourceSpan span = decl ? decl->nameSpan : r->sdef->nameSpan;
+        const char *full = decl ? decl->name : r->sdef->name;
+        const char *base = strrchr(full, '$');
+        const char *name = base ? base + 1 : full;
+        ExtcLocation at = editorLocation(ctx, t->nameSpan, name);
+        ExtcLocation def = editorLocation(home, span, name);
+        if (at.path && def.path)
+            ctx->editor->emit(ctx->editor->user, &(ExtcFact){.kind=EC_USE, .site=at,
+                .definition=def, .name=name, .detail=name});
+    }
+    return r;
+}
+
+/** @brief Identify the compiler's private constructor, never a user record with similar fields. */
+bool ttIsTuple(Type *t) {
+    return t && t->kind == TY_GENERIC && t->sdef && t->sdef->type && t->sdef->type->tupleSyntax;
+}
+
+/** @brief Reuse ordinary record layout, substitution, transfer and GC handling.
+ * Keep these definitions out of module lookup and method registration. */
+static StructDef *tupleConstructor(TypeTable *tt, size_t count) {
+    for (size_t i = 0; i < tt->tuples.len; i++) {
+        StructDef *sd = *(StructDef **)vecAt(&tt->tuples, i);
+        if (sd->fields.len == count) return sd;
+    }
+    Arena *a = tt->arena;
+    StructDef *sd = arenaAllocZero(a, sizeof(*sd));
+    sd->name = arenaPrintf(a, "__extc_tuple%zu", count);
+    sd->reserved = true;
+    sd->type = mkType(a, TY_STRUCT, sd->name);
+    sd->type->sdef = sd;
+    sd->type->tupleSyntax = true;
+    vecInit(&sd->typeParams, a, sizeof(const char *));
+    vecInit(&sd->fields, a, sizeof(FieldDef *));
+    vecInit(&sd->methods, a, sizeof(FuncDef *));
+    vecInit(&sd->conversions, a, sizeof(FuncDef *));
+    for (size_t i = 0; i < count; i++) {
+        const char *param = arenaPrintf(a, "__extc_slot%zu", i + 1);
+        *(const char **)vecPush(&sd->typeParams) = param;
+        FieldDef *field = arenaAllocZero(a, sizeof(*field));
+        field->name = arenaPrintf(a, "_%zu", i + 1);
+        field->type = typeParam(a, param, (int)i);
+        *(FieldDef **)vecPush(&sd->fields) = field;
+    }
+    *(StructDef **)vecPush(&tt->tuples) = sd;
+    return sd;
+}
+
+/** @brief One shared product family per type table. The empty value uses unit. */
+Type *ttTuple(TypeTable *tt, Vec *args) {
+    if (!args || !args->len) return tt->tError;
+    for (size_t i = 0; i < args->len; i++) {
+        Type *arg = *(Type **)vecAt(args, i);
+        if (!arg || ttIsError(arg) || arg->kind == TY_VOID || arg->kind == TY_NEVER ||
+            arg->kind == TY_VALUE) return tt->tError;
+    }
+    return ttGeneric(tt, tupleConstructor(tt, args->len), args);
+}
+
+/** @brief Resolve one type node, passing nested references through ttResolve. */
+static Type *resolveType(TypeTable *tt, Ctx *ctx, Type *t, int line, Vec *params) {
     if (!t) return NULL;
 
     if (t->applicationLine) {
@@ -498,7 +654,27 @@ Type *ttResolve(TypeTable *tt, Ctx *ctx, Type *t, int line, Vec *params) {
 
     switch (t->kind) {
         case TY_UNRESOLVED: {
-            if (ctx && ctx->mirTransfers && t->name && !strcmp(t->name, "never")) {
+            if (t->tupleSyntax) {
+                if (t->mut) {
+                    ctxErrorAt(ctx, line, t->nameSpan, "Use a writable binding or `mut ref`.",
+                               "`mut` cannot qualify a tuple");
+                    return tt->tError;
+                }
+                Vec args;
+                vecInit(&args, tt->arena, sizeof(Type *));
+                for (size_t i = 0; i < t->targs.len; i++) {
+                    Type *part = *(Type **)vecAt(&t->targs, i);
+                    Type *arg = ttResolve(tt, ctx, part, line, params);
+                    if (ttIsError(arg)) return tt->tError;
+                    *(Type **)vecPush(&args) = arg;
+                }
+                Type *product = ttTuple(tt, &args);
+                if (ttIsError(product))
+                    ctxErrorAt(ctx, line, t->nameSpan, "Use `unit` for an empty value.",
+                               "tuple elements must have a value type");
+                return product;
+            }
+            if (ctx && t->name && !strcmp(t->name, "never")) {
                 ctxErrorAt(ctx, line, t->nameSpan, NULL, "`never` is only supported as a function result");
                 return tt->tError;
             }
@@ -516,6 +692,8 @@ Type *ttResolve(TypeTable *tt, Ctx *ctx, Type *t, int line, Vec *params) {
             /* Inside a module body the entry file's declarations are not in scope: without
              * the scope test a program declaring `struct buf` would capture the `buf` that
              * `std::data::vector` imported, and the library's own body would not resolve. */
+            TypeDef *alias = ttAliasDefinition(tt, t->name);
+            if (alias) return applyAlias(tt, ctx, alias, t, line, params);
             const char *nm0 = t->name;
             if (!ttFromNameScoped(tt, nm0)) {
                 int nHit;
@@ -561,6 +739,19 @@ Type *ttResolve(TypeTable *tt, Ctx *ctx, Type *t, int line, Vec *params) {
                     for (size_t i = 0; i < t->targs.len; i++)
                         *(Type **)vecPush(&eargs) =
                             ttResolve(tt, ctx, *(Type **)vecAt(&t->targs, i), line, params);
+                    /* ?R where R aliases a reference has the same nullable
+                     * pointer representation as ?ref T. option<R> stays explicit. */
+                    if (t->optionalSyntax && eargs.len == 1) {
+                        Type *inner = *(Type **)vecAt(&eargs, 0);
+                        Type *syntax = *(Type **)vecAt(&t->targs, 0);
+                        if (inner->kind == TY_REF && syntax->kind == TY_UNRESOLVED &&
+                            ttAliasDefinition(tt, syntax->name)) {
+                            Type *r = refLike(tt, inner, inner->inner);
+                            r->nullable = true;
+                            r->mut |= t->mut;
+                            return r;
+                        }
+                    }
                     Type *sum = ttEnumGeneric(tt, base->edef, &eargs);
                     if (base->edef->bounds && tt->checkTypeBounds) tt->checkTypeBounds(tt, ctx, sum, line);
                     return sum;
@@ -627,74 +818,18 @@ Type *ttResolve(TypeTable *tt, Ctx *ctx, Type *t, int line, Vec *params) {
             return refLike(tt, t, ttResolve(tt, ctx, t->inner, line, params));
         case TY_ARRAY: {
             Type *e = ttResolve(tt, ctx, t->inner, line, params);
-            if (e->kind == TY_PARAM && !ctx->mirTransfers) {
-                ctxError(ctx, line, 0,
-                         "The element type of a fixed array must be concrete "
-                         "(its size is part of the type).",
-                         "cannot make a fixed array of the type parameter `%s`", e->param);
-                return tt->tError;
-            }
-            /* An imported `const`: the parser wrote down which one it meant, and the loader
-             * registered every imported `const`'s value before the checker ran. This is the
-             * only place the two halves meet, which is why an unresolved key is an error here
-             * rather than a type with a symbolic length. */
-            if (t->asize == -2 && t->param) {
-                const long long *v = ttConstFind(tt, t->param);
-                if (!v && t->param[0] == '#') {
-                    ctxError(ctx, line, 0, NULL,
-                             "array length: this `const` does not have an integer constant initializer");
-                    return tt->tError;
-                }
-                if (!v) {
-                    ctxError(ctx, line, 0,
-                             "A fixed array's length is a number known before the program runs."
-                             " An imported `const` can supply it only when the module declares it"
-                             " with an integer type and an integer constant initializer, and the"
-                             " importing file lists it (`use mod::{N}` or `use mod::*`).",
-                             "array length: `%s` is not a `const` with an integer constant"
-                             " initializer in the module it is imported from", t->param);
-                    return tt->tError;
-                }
-                if (*v <= 0) {
-                    ctxError(ctx, line, 0, NULL,
-                             "array length must be positive, got %lld", (long long)*v);
-                    return tt->tError;
-                }
-                return ttArray(tt, *v, e);
-            }
-            if (t->asize == -3 && t->param) {
-                long long v = 0;
-                size_t matches = ttConstFindByName(tt, t->param, &v);
-                if (matches == 0) {
-                    ctxError(ctx, line, 0,
-                             "A fixed array's length is a number known before the program runs."
-                             " A plain name is in scope as a length only when an import lists it"
-                             " or opens the whole module (`use mod::{N}` / `use mod::*`).",
-                             "array length: no imported module declares a `const` named `%s`",
-                             t->param);
-                    return tt->tError;
-                }
-                if (matches > 1) {
-                    ctxError(ctx, line, 0,
-                             "Write the module the `const` comes from: `[mod::name]`.",
-                             "array length: `%s` is declared by more than one imported module",
-                             t->param);
-                    return tt->tError;
-                }
-                if (v <= 0) {
-                    ctxError(ctx, line, 0, NULL,
-                             "array length must be positive, got %lld", (long long)v);
-                    return tt->tError;
-                }
-                return ttArray(tt, v, e);
-            }
+            if (t->bound) return ttResolveBound(tt, t, e, params, NULL);
             if (t->asize < 0 && t->param) return ttArraySym(tt, t->param, e);
-            return ttArray(tt, t->asize, e);
+            return ttDomainArray(tt, t->asize, e, ttArrayDomain(t));
         }
         /* `fn(A, B) -> R` as the parser wrote it: resolve both halves, then intern through
          * `ttFn`. A name in scope resolves to a type parameter exactly as it does anywhere else,
          * so a template's callback type is `fn(T) -> T` and stays uninterned until instantiation. */
         case TY_FN: {
+            if (t->macroSignature) {
+                if (ctx) ctxError(ctx, line, 0, NULL, "macro parameters have no runtime representation");
+                return ttError(tt);
+            }
             Vec np;
             vecInit(&np, tt->arena, sizeof(void *));
             for (size_t i = 0; i < t->params.len; i++)
@@ -704,32 +839,14 @@ Type *ttResolve(TypeTable *tt, Ctx *ctx, Type *t, int line, Vec *params) {
 
             /* MIR builds a typed adapter for internal callback values.
              * Check foreign compatibility only when a value crosses that
-             * boundary. Legacy represents its callbacks as C signatures. */
-            if (ctx && ctx->mirTransfers) {
+             * boundary. */
+            if (ctx) {
                 if (fr->ret && fr->ret->kind == TY_NEVER)
                     ctxError(ctx, line, 0, NULL, "a function returning `never` requires a direct call");
                 for (size_t i = 0; i < fr->params.len; ++i) {
                     Type *pt = *(Type **)vecAt(&fr->params, i);
                     if (pt && (pt->kind == TY_VOID || pt->kind == TY_NEVER))
                         ctxError(ctx, line, 0, NULL, "`fn` argument %zu requires a value type", i+1);
-                }
-            } else if (!ttHasParam(fr)) {
-                if (!ttCrossesC(tt, ctx, fr->ret, true))
-                    ctxError(ctx, line, 0,
-                             "A C function can return `void`, a scalar, or a single pointer; anything"
-                             " else has no C-level representation here.",
-                             "`fn` return type `%s` cannot cross the C boundary",
-                             ttShow(tt, fr->ret));
-                for (size_t i = 0; i < fr->params.len; i++) {
-                    Type *pt = *(Type **)vecAt(&fr->params, i);
-                    if (ttCrossesC(tt, ctx, pt, false)) continue;
-                    ctxError(ctx, line, 0,
-                             "A C argument is one machine word: a scalar, a pointer, or a function"
-                             " pointer; a `slice<T>` becomes two C arguments (data + len), and a"
-                             " struct crosses by value only when its layout is promised (`@frozen`)."
-                             " Write the two arguments out (`s.data` / `s.len`) instead of one.",
-                             "`fn` argument %zu has type `%s`, which cannot cross the C boundary",
-                             i + 1, ttShow(tt, pt));
                 }
             }
             return fr;
@@ -780,6 +897,10 @@ const char *ttMangle(TypeTable *tt, Type *t) {
         case TY_REF:
             return arenaPrintf(tt->arena, "Ref_%s", ttMangle(tt, t->inner));
         case TY_ARRAY:
+            if (ttArrayDomain(t)) {
+                const char *index = ttMangle(tt, ttArrayDomain(t));
+                return arenaPrintf(tt->arena, "array_E%zu_%s_%s", strlen(index), index, ttMangle(tt, t->inner));
+            }
             if (t->asize < 0 && t->param)
                 return arenaPrintf(tt->arena, "array_P%s_%s", t->param,
                                    ttMangle(tt, t->inner));
@@ -790,13 +911,25 @@ const char *ttMangle(TypeTable *tt, Type *t) {
             bufInit(&b, tt->arena);
             bufPuts(&b, t->sdef->name);
             for (size_t i = 0; i < t->targs.len; i++) {
+                Type *arg = *(Type **)vecAt(&t->targs, i);
+                const char *name = ttMangle(tt, arg);
                 bufPutc(&b, '_');
-                bufPuts(&b, ttMangle(tt, *(Type **)vecAt(&t->targs, i)));
+                if (ttIsTuple(t))
+                    bufPrintf(&b, "%c%c%zu_", arg->mut ? 'm' : 'r', arg->nullable ? 'q' : 'n', strlen(name));
+                bufPuts(&b, name);
             }
             return bufCstr(&b);
         }
         case TY_PARAM: return t->param;
         case TY_VALUE:
+            if (t->staticBytes) {
+                Buf key;
+                bufInit(&key, tt->arena);
+                bufPuts(&key, "bytes_");
+                for (int64_t j = 0; j < t->number; ++j)
+                    bufPrintf(&key, "%02x", (unsigned)t->staticBytes[j]);
+                return bufCstr(&key);
+            }
             return arenaPrintf(tt->arena, "%s_%s%llu", t->inner->name,
                                t->number < 0 ? "neg" : "", (unsigned long long)
                                (t->number < 0 ? 0 - (uint64_t)t->number : (uint64_t)t->number));
@@ -850,7 +983,7 @@ bool ttHasParam(Type *t) {
      * unconditionally, because arrays do not go through `ttGeneric`'s "concrete only" rule.
      * Missing this case lets a **provisional** type into `tt->instances`, and from there into
      * the unit list, whose struct definition names an undefined `box_T`. */
-    if (t->kind == TY_ARRAY) return (t->param && t->asize < 0) || ttHasParam(t->inner);
+    if (t->kind == TY_ARRAY) return t->asize < 0 || ttHasParam(t->inner);
     /* A function type can carry a parameter through its signature (`fn(T) -> T` inside a
      * template), so both halves are inspected. Missing this would let a rule that depends on the
      * parameter be decided as if the signature were concrete. */
@@ -1122,7 +1255,9 @@ Type *ttSubstitute(TypeTable *tt, Type *t, Vec *params, Vec *args) {
             return refLike(tt, t, ttSubstitute(tt, t->inner, params, args));
         case TY_ARRAY: {
             Type *inner = ttSubstitute(tt, t->inner, params, args);
-            if (t->asize >= 0 || !t->param) return ttArray(tt, t->asize, inner);
+            if (t->bound) return ttResolveBound(tt, t, inner, params, args);
+            if (t->asize >= 0 || !t->param)
+                return ttDomainArray(tt, t->asize, inner, ttArrayDomain(t));
             /* The length is a `const` parameter: its argument is the array type the caller passed
              * (`[3]f64`), so the concrete length comes from there while the element type comes from
              * this type. A missing or non-array binding leaves the type symbolic, and the checker
@@ -1155,6 +1290,7 @@ Type *ttSubstitute(TypeTable *tt, Type *t, Vec *params, Vec *args) {
                 *(Type **)vecPush(&na) =
                     ttSubstitute(tt, *(Type **)vecAt(&t->targs, i), params, args);
             /* Writability travels with the substitution: `mut` is part of the type. */
+            if (ttIsTuple(t)) return ttTuple(tt, &na);
             return ttViewMut(tt, ttGeneric(tt, t->sdef, &na), t->mut);
         }
         /* An enum instance needs substituting too: it has kind `TY_ENUM` and not
@@ -1197,7 +1333,11 @@ bool ttEquals(Type *a, Type *b) {
     if (a == b) return true;
     if (!a || !b) return false;
     if (a->kind != b->kind) return false;
-    if (a->kind == TY_VALUE) return a->number == b->number && ttEquals(a->inner, b->inner);
+    if (a->kind == TY_VALUE) {
+        if (a->number != b->number || !ttEquals(a->inner, b->inner)) return false;
+        if (!a->staticBytes || !b->staticBytes) return a->staticBytes == b->staticBytes;
+        return !memcmp(a->staticBytes, b->staticBytes, (size_t)a->number);
+    }
 
     /* `dyn Trait` has no declaration site -- the parser builds it wherever it is written -- so it
      * belongs with the kinds below that are compared structurally rather than by interning. */
@@ -1211,7 +1351,7 @@ bool ttEquals(Type *a, Type *b) {
                ttEquals(a->inner, b->inner);
 
     if (a->kind == TY_ARRAY) {
-        if (a->asize != b->asize) return false;
+        if (a->asize != b->asize || !ttEquals(ttArrayDomain(a), ttArrayDomain(b))) return false;
         if (a->asize < 0) {
             if (!a->param || !b->param || strcmp(a->param, b->param) != 0) return false;
         }
@@ -1442,6 +1582,16 @@ bool ttCanWiden(Type *from, Type *to) {
  */
 void ttRender(Type *t, Buf *out) {
     if (!t) { bufPuts(out, "void"); return; }
+    if (ttIsTuple(t) || (t->kind == TY_UNRESOLVED && t->tupleSyntax)) {
+        bufPutc(out, '(');
+        for (size_t i = 0; i < t->targs.len; i++) {
+            if (i) bufPuts(out, ", ");
+            ttRender(*(Type **)vecAt(&t->targs, i), out);
+        }
+        if (t->targs.len == 1) bufPutc(out, ',');
+        bufPutc(out, ')');
+        return;
+    }
     switch (t->kind) {
         case TY_DYN:
             bufPuts(out, "dyn ");
@@ -1469,13 +1619,17 @@ void ttRender(Type *t, Buf *out) {
             return;
         case TY_ARRAY:
             bufPutc(out, '[');
-            if (t->asize < 0 && t->param) bufPuts(out, t->param);
+            if (ttArrayDomain(t)) ttRender(ttArrayDomain(t), out);
+            else if (t->asize < 0 && t->param) bufPuts(out, t->param);
             else bufPrintf(out, "%lld", (long long)t->asize);
             bufPutc(out, ']');
             ttRender(t->inner, out);
             return;
         case TY_PARAM: bufPuts(out, t->param); return;
-        case TY_VALUE: bufPrintf(out, "%lld", (long long)t->number); return;
+        case TY_VALUE:
+            if (t->staticBytes) bufPrintf(out, "<%lld bytes>", (long long)t->number);
+            else bufPrintf(out, "%lld", (long long)t->number);
+            return;
         case TY_NEVER: bufPuts(out, "never"); return;
         case TY_VOID:  bufPuts(out, "void"); return;
         case TY_ANY: bufPuts(out, "any"); return;
@@ -1518,20 +1672,6 @@ default: {
     }
 }
 
-/**
- * @brief Render a type into an arena string for diagnostics.
- *
- * @param tt  Type table, also used as the arena.
- * @param t   The type to render.
- * @return    The rendered result, stored in `tt`'s arena.
- */
-static const char *ttShow(TypeTable *tt, Type *t) {
-    Buf b;
-    bufInit(&b, tt->arena);
-    ttRender(t, &b);
-    return bufCstr(&b);
-}
-
 /** @brief Check callback signatures transitively even when nested inside a
  * record passed by value. A pointer to an opaque object is still one C
  * argument. Re-entering a record through a function pointer is finite. */
@@ -1547,7 +1687,7 @@ static bool cSlot(TypeTable *tt, Ctx *ctx, Vec *seen, Type *t, bool ret, bool me
     bool record = (t->kind == TY_STRUCT || t->kind == TY_GENERIC) && t->sdef;
     if (record && !member && !t->sdef->frozen) return false;
     if (!record && t->kind != TY_FN) return member;
-    if (record && (!ctx || !ctx->mirTransfers || ttIsViewType(t))) return true;
+    if (record && (!ctx || ttIsViewType(t))) return true;
     for (size_t i = 0; i < seen->len; ++i)
         if (*(Type **)vecAt(seen, i) == t) return true;
     *(Type **)vecPush(seen) = t;
@@ -1567,6 +1707,7 @@ static bool cSlot(TypeTable *tt, Ctx *ctx, Vec *seen, Type *t, bool ret, bool me
 
 /** @brief Verify a foreign parameter or result, including callbacks in nested aggregates. */
 bool ttCrossesC(TypeTable *tt, Ctx *ctx, Type *t, bool isReturn) {
+    if (ttTupleCPath(tt, ctx, t)) return false;
     Vec seen;
     vecInit(&seen, tt->arena, sizeof(Type *));
     return cSlot(tt, ctx, &seen, t, isReturn, false);

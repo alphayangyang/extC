@@ -1,0 +1,37 @@
+use std::forge
+
+fn draw(b: mut ref forge::bindings, name: slice<u8>, symbol: slice<u8>, args: slice<u8> = "") {
+    b.call(name, f"cairo_{symbol}", args, receiver:"context")
+}
+
+fn bindings(b: mut ref forge::bindings) {
+    b.library("cairo", "cairo.h")
+    b.owner("surface", "cairo_surface_t", "cairo_surface_destroy", "cairo_surface_status", "cairo_status_t")
+    b.owner("context", "cairo_t", "cairo_destroy", "cairo_status", "cairo_status_t")
+    b.owner("pattern", "cairo_pattern_t", "cairo_pattern_destroy", "cairo_pattern_status", "cairo_status_t")
+    b.call("imageSurface", "cairo_image_surface_create",
+           "_:value:cairo_format_t:CAIRO_FORMAT_RGB24 width:i32 height:i32", result:"surface")
+    b.call("context", "cairo_create", receiver:"surface", result:"context")
+    b.call("writeToPng", "cairo_surface_write_to_png", "path:cstr",
+           receiver:"surface", result:"status:cairo_status_t")
+    b.call("flush", "cairo_surface_flush", receiver:"surface")
+    b.call("radial", "cairo_pattern_create_radial",
+           "x0:f64 y0:f64 radius0:f64 x1:f64 y1:f64 radius1:f64", result:"pattern")
+    b.call("addColorStopRGB", "cairo_pattern_add_color_stop_rgb",
+           "offset:f64 red:f64 green:f64 blue:f64", receiver:"pattern")
+
+    draw(b, "setSource", "set_source", "source:pattern")
+    draw(b, "setSourceSurface", "set_source_surface", "source:surface x:f64 y:f64")
+    draw(b, "setSourceRGB", "set_source_rgb", "red:f64 green:f64 blue:f64")
+    draw(b, "paint", "paint")
+    draw(b, "moveTo", "move_to", "x:f64 y:f64")
+    draw(b, "lineTo", "line_to", "x:f64 y:f64")
+    draw(b, "setLineWidth", "set_line_width", "width:f64")
+    draw(b, "stroke", "stroke")
+    draw(b, "arc", "arc", "x:f64 y:f64 radius:f64 startAngle:f64 endAngle:f64")
+    draw(b, "rectangle", "rectangle", "x:f64 y:f64 width:f64 height:f64")
+    draw(b, "newPath", "new_path")
+    draw(b, "closePath", "close_path")
+    let ops = ["save", "restore", "clip", "fill"]
+    for op in ops { draw(b, op, op) }
+}

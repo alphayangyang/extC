@@ -69,7 +69,7 @@ static const char *planFunction(MirAnalyses *a, MirBody *fn, MirStorage *out, si
                 MirSet sources = mirBindingSources(a, f, i);
                 for (; sources; sources = sources->rest) {
                     size_t id = sources->id;
-                    MirOp op = f->sites[id].producer;
+                    MirCode op = f->sites[id].producer;
                     /* A borrowed result already includes its backing sites.
                      * Only a real allocation needs an Arena selection. */
                     if ((op == MIR_ALLOC || (op == MIR_CALL && solution->sites[id].fresh)) &&
@@ -78,7 +78,7 @@ static const char *planFunction(MirAnalyses *a, MirBody *fn, MirStorage *out, si
                 }
             }
             if (i->opcode == MIR_CALL) {
-                if (mirCallSite(m, i)->output || mirForeign(m, i) || mirMemoryOp(m, i)) continue;
+                if (mirProviderCall(i) || mirCallSite(m, i)->output || mirForeign(m, i) || mirMemoryOp(m, i)) continue;
                 const MirCallRegions *map = mirCallRegions(a, i->callId);
                 if (!map) return "unknown callee";
                 const MirAbiLayout *layout = mirAbiLayout(a, mirCallSite(m, i)->declId);

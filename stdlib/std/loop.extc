@@ -75,7 +75,7 @@ struct timers {
         var k: i64 = 0
         /* **`out` 满了就停手**：从前是"继续弹、只是不写"，于是超出缓冲的那些定时器被
          * 悄悄丢掉 ⇒ 等它的任务永远不醒（这类调度器最脏的一种 bug）。剩下的留到下一轮。 */
-        while self.n > 0 && self.at[0] <= at0 && k < out.len {
+        while self.n > 0 && self.at[0] <= at0 && k < out.len() {
             out[k] = self.tag[0]
             k = k + 1
             var i: i64 = 0
@@ -114,5 +114,5 @@ struct timers {
  * 因为**时间就是 epoll_wait 的超时参数**，这里不需要第二个事件源。 */
 fn runOnce(ep: i64, t: mut ref timers, tags: mut slice<i64>, at0: i64, capMs: i64) -> i64 {
     let w: i64 = t.timeoutMs(at0, capMs)
-    return sysnet::extc_epoll_wait_into(ep, tags.data, tags.len, w)
+    return sysnet::extc_epoll_wait_into(ep, tags.data, tags.len(), w)
 }

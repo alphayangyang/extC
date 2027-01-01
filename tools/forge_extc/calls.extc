@@ -1,0 +1,669 @@
+// Schema 3 describes ordered calls. Parse module-local declarations first.
+// Resolve cross-module owners and check all native prototypes as one group.
+use bindUtil as util
+use config
+use contract
+use host
+use std::text::ops as text
+use std::text::split as split
+use std::text::string
+
+struct owner {
+    name:slice<u8>
+    ctype:slice<u8>
+    drop:slice<u8>
+    status:slice<u8>
+    statusType:slice<u8>
+    erased:bool
+    dropResult:slice<u8>
+}
+
+struct call {
+    name:slice<u8>
+    symbol:slice<u8>
+    args:slice<u8>
+    result:slice<u8>
+    receiver:slice<u8>
+    isMacro:bool
+    success:slice<u8>
+}
+
+struct library {
+    module:slice<u8>
+    header:slice<u8>
+    owners:slice<owner>
+    calls:slice<call>
+}
+
+struct group {
+    facades:slice<slice<u8>>
+    adapter:slice<u8>
+    source:slice<u8>
+    checks:slice<u8>
+}
+
+fn ident(s:slice<u8>)->bool {
+    if !util::ident(s) {return false}
+    return !match s {
+        "auto"|"break"|"case"|"char"|"const"|"continue"|"default"|"do"|"double"|"else"|"enum"|"extern"=>true,
+        "float"|"for"|"goto"|"if"|"inline"|"int"|"long"|"register"|"restrict"|"return"|"short"|"signed"=>true,
+        "sizeof"|"static"|"struct"|"switch"|"typedef"|"union"|"unsigned"|"void"|"volatile"|"while"=>true,
+        _=>false
+    }
+}
+
+fn integerType(t:slice<u8>)->bool {return ident(t.stripPrefix("enum ") ?? t)}
+fn scalar(t:slice<u8>)->bool {
+    return match t {
+        "i8"|"i16"|"i32"|"i64"|"u8"|"u16"|"u32"|"u64"|"f32"|"f64"|"size"|"bool"=>true,
+        _=>false
+    }
+}
+fn types(t:slice<u8>)->(slice<u8>,slice<u8>,slice<u8>) {
+    let native=match t {
+        "bool"=>"_Bool","i32"=>"int","u32"=>"unsigned int","f64"=>"double","f32"=>"float","size"=>"size_t",
+        "i8"=>"int8_t","u8"=>"uint8_t","i16"=>"int16_t","u16"=>"uint16_t","i64"=>"int64_t","u64"=>"uint64_t",
+        _=>"void"
+    }
+    let bridge=match t {"i32"=>"int32_t","u32"=>"uint32_t","size"=>"uint64_t",_=>native}
+    return (native,bridge,if t=="size" {"u64"} else {t})
+}
+
+fn status(t:slice<u8>)->slice<u8> {
+    if t=="status" {return "int"}
+    return t.stripPrefix("status:") ?? ""
+}
+
+fn reject(reason:slice<u8>)->bool {
+    return util::fail(host::join("resource contract: ",reason))
+}
+fn expect(field:config::node,kind:i32,section:slice<u8>)->bool {
+    if kind==0 {return reject(f"{section}: unknown key {field.key}")}
+    if field.kind==kind {return true}
+    let description=match kind {1=>"table",2=>"array",3=>"string",4=>"integer",5=>"bool",_=>"value"}
+    return reject(f"{section}.{field.key} expects {description}")
+}
+
+fn parse(data:slice<u8>,name:slice<u8>)->?library {
+    return fromDoc(config::parse(data)?,name)
+}
+
+fn fromDoc(doc:config::node,name:slice<u8>)->?library {
+    if doc.get("schema").kind!=4 || doc.get("schema").value!="3" {reject("expected schema 3") return none}
+    for r in doc {
+        let kind=match r.key {"schema"=>4,"module"|"header"=>3,"owners"=>1,"calls"=>2,_=>0}
+        if !expect(r,kind,name) {return none}
+    }
+    let header=doc.str("header")
+    let module=if doc.has("module") {doc.str("module")} else {name}
+    if !util::validHeader(header) {reject(f"invalid C header '{header}'") return none}
+    if !util::publicName(module) {reject(f"invalid module name '{module}'") return none}
+    let names=doc.get("owners").children()
+    var owners:mut slice<owner> = new owner[names.len()]
+    for i in 0..names.len() {
+        let r=names[i]
+        if r.kind!=1 || !r.has("ctype") || !r.has("drop") {
+            reject(f"owner {r.key} requires ctype and drop") return none
+        }
+        for f in r {
+            let kind=match f.key {"ctype"|"drop"|"status"|"status_type"|"drop_result"=>3,"erased_drop"=>5,_=>0}
+            if f.kind!=kind && !expect(f,kind,f"owner {r.key}") {return none}
+        }
+        owners[i]=owner{name:r.key,ctype:r.str("ctype"),drop:r.str("drop"),status:r.str("status"),
+            erased:r.get("erased_drop").value=="true",
+            statusType:if r.has("status_type") {r.str("status_type")} else {"int"},
+            dropResult:if r.has("drop_result") {r.str("drop_result")} else {"void"}}
+    }
+    let ops=doc.get("calls").children()
+    if ops.len()==0 {reject("expected one or more [[calls]]") return none}
+    var list:mut slice<call> = new call[ops.len()]
+    for i in 0..ops.len() {
+        let r=ops[i]
+        if r.kind!=1 || !r.has("name") || !r.has("symbol") {
+            reject(f"call {i+1} requires name and symbol") return none
+        }
+        for f in r {
+            let kind=match f.key {"name"|"symbol"|"args"|"receiver"|"result"=>3,"macro"=>5,"success"=>4,_=>0}
+            if f.kind!=kind && !expect(f,kind,f"call {i+1}") {return none}
+        }
+        let result=if r.has("result") {r.str("result")} else {"void"}
+        let success=if r.has("success") {r.get("success").value} else {"0"}
+        if r.has("success") {
+            if status(result)=="" {reject(f"call {i+1}.success requires a status result") return none}
+            if !contract::code(success) {reject(f"call {i+1}.success must fit i32") return none}
+        }
+        list[i]=call{name:r.str("name"),symbol:r.str("symbol"),args:r.str("args"),receiver:r.str("receiver"),
+            result:result,success:success,isMacro:r.get("macro").value=="true"}
+    }
+    return some(library{module:module,header:header,owners:owners,calls:list})
+}
+
+fn ownerIndex(owners:slice<owner>,name:slice<u8>)->i64 {
+    for i in 0..owners.len() {if owners[i].name==name {return i}}
+    return -1
+}
+
+fn validOwner(o:ref owner)->bool {
+    let name=o.name
+    if !ident(name) || !util::publicName(name) || name[0]<97 || name[0]>122 || scalar(name) {
+        return reject(f"invalid or reserved owner '{name}'")
+    }
+    if !ident(o.ctype.stripPrefix("struct ") ?? o.ctype) {return reject(f"invalid C resource type for {name}")}
+    if !ident(o.drop) {return reject(f"invalid release name '{o.drop}' for {name}")}
+    if o.dropResult!="void" && (o.erased || (o.dropResult!="i32" && o.dropResult!="size")) {
+        return reject(f"invalid release result for {name}")
+    }
+    if o.status!="" && !ident(o.status) {return reject(f"invalid status name '{o.status}' for {name}")}
+    if o.statusType!="int" {
+        if o.status=="" {return reject(f"missing status for {name}")}
+        if !integerType(o.statusType) {return reject(f"invalid integer type '{o.statusType}' for {name}")}
+    }
+    let internal=match name {
+        "enum"|"const"|"value"|"bytes"|"bytes8"|"out"|"out8"|"text"|"cstr"|"status"|"code"|"count"=>true,
+        "void"|"bufferError"|"self"|"slice"|"result"|"option"|"unit"|"none"|"null"=>true,
+        _=>false
+    }
+    return !internal || reject(f"reserved owner {name}")
+}
+
+fn validate(libs:slice<library>)->?slice<owner> {
+    var count:i64=0
+    for lib in libs {count+=lib.owners.len()}
+    var owners:mut slice<owner> = new owner[count]
+    var modules=util::words()
+    var symbols=util::words()
+    var names=util::words()
+    var n:i64=0
+    for lib in libs {
+        if util::has(modules.values(),lib.module) {reject(f"duplicate module {lib.module}") return none}
+        modules.push(lib.module)
+        for o in lib.owners {
+            if !validOwner(ref o) {return none}
+            if ownerIndex(owners[..n],o.name)>=0 {reject(f"duplicate owner {o.name}") return none}
+            if util::has(symbols.values(),o.drop) {
+                var found=false
+                for old in owners[..n] {
+                    if old.drop!=o.drop {continue}
+                    if o.erased!=old.erased || (!o.erased && o.ctype!=old.ctype) || old.dropResult!=o.dropResult {reject(f"conflicting release {o.drop}") return none}
+                    found=true
+                }
+                if !found {reject(f"conflicting release {o.drop}") return none}
+            }
+            symbols.push(o.drop)
+            if o.status!="" {
+                if util::has(symbols.values(),o.status) {reject(f"duplicate status {o.status}") return none}
+                symbols.push(o.status)
+                names.push(host::join(o.name,".status"))
+            }
+            owners[n]=o
+            n+=1
+        }
+    }
+    for lib in libs {
+        for c in lib.calls {
+            if !ident(c.name) || !util::publicName(c.name) {reject(f"invalid call name '{c.name}'") return none}
+            if !ident(c.symbol) {reject(f"invalid native symbol '{c.symbol}'") return none}
+            if util::has(symbols.values(),c.symbol) {reject(f"duplicate native symbol {c.symbol}") return none}
+            if c.receiver!="" && ownerIndex(owners,c.receiver)<0 {reject(f"unknown receiver '{c.receiver}'") return none}
+            let key=f"{c.receiver}.{c.name}"
+            if c.receiver=="" && ownerIndex(owners,c.name)>=0 || util::has(names.values(),key.view()) ||
+                c.name=="dispose" || c.name=="handle" || c.name=="main" || c.name=="bufferError" {
+                reject(f"duplicate or reserved call {c.name}") return none
+            }
+            names.push(key.snapshot())
+            symbols.push(c.symbol)
+        }
+    }
+    return some(owners)
+}
+
+fn sep(dst:mut ref string,s:slice<u8>) {
+    if dst.len()>0 {dst.append(", ")}
+    dst.append(s)
+}
+
+fn localName(args:slice<u8>,base:slice<u8>)->slice<u8> {
+    var name=base
+    for part in args.words(" \t\r\n") {
+        let pair=part.splitOnce(":") ?? continue
+        if pair.before==name {
+            return localName(args,host::join(name,"_"))
+        }
+    }
+    return name
+}
+
+fn reserved(s:slice<u8>)->bool {
+    return match s {
+        "data"|"length"|"s"|"scratch"|"rc"|"value"|"empty"|"n"|"src"|"dst"|"srcLen"|"dstLen"|"memcpy"|"memchr"|"malloc"|"free"=>true,
+        _=>s.startsWith("extcArg")
+    }
+}
+
+fn initial(t:slice<u8>)->slice<u8> {
+    return match t {"bool"=>"false","f32"|"f64"=>"0.0",_=>"0"}
+}
+
+fn prototype(out:mut ref string,sym:slice<u8>,ty:slice<u8>,params:slice<u8>) {
+    let args=if params=="" {"void"} else {params}
+    out.append(f"_Static_assert(_Generic(&{sym}, {ty} (*)({args}): 1, default: 0), \"ABI mismatch: {sym}\");\n")
+}
+
+struct params {
+    publicArgs:string
+    cargs:string
+    args:string
+    argv:string
+    types:string
+    actual:string
+    setup:string
+    finish:string
+    vars:string
+    names:string
+    outputs:string
+    count:i64
+    slots:i64
+    hasText:bool
+    src:bool
+    dst:bool
+
+    fn param(self:mut ref params,ty:slice<u8>,id:slice<u8>,ext:slice<u8>,expr:slice<u8>) {
+        sep(ref self.cargs,f"{ty} {id}")
+        sep(ref self.args,f"p{self.count}: {ext}")
+        sep(ref self.argv,expr)
+        self.count+=1
+    }
+    fn line(self:mut ref params,text:slice<u8>) {
+        self.setup.append("    ")
+        self.setup.append(text)
+        self.setup.push(10)
+    }
+}
+
+fn cname(c:ref call,name:slice<u8>,n:i64)->slice<u8> {
+    var collision=reserved(name) || name==c.symbol
+    for field in c.args.words(" \t\r\n") {
+        if field.startsWith("_:value:") && (field.afterLast(":") ?? "")==name {collision=true}
+    }
+    if !collision {return name}
+    let s=f"extcArg{n}"
+    return s.snapshot()
+}
+
+fn borrow(a:mut ref params,c:ref call,owners:slice<owner>,name:slice<u8>,tag:slice<u8>)->bool {
+    let key=tag.stripPrefix("const:") ?? tag
+    let at=ownerIndex(owners,key)
+    if at<0 {return reject(f"{c.name}: unknown argument type {tag}")}
+    let id=cname(c,name,a.count)
+    let qual=if tag==key {""} else {"const "}
+    let ty=f"{qual}{owners[at].ctype} *"
+    sep(ref a.publicArgs,f"{name}: mut ref {key}")
+    sep(ref a.types,ty.view())
+    a.param("void *",id,"mut ref void",f"{name}.handle")
+    if c.isMacro {sep(ref a.actual,f"(({ty}){id})")}
+    else {sep(ref a.actual,id)}
+    return true
+}
+fn textInput(a:mut ref params,name:slice<u8>,tag:slice<u8>,acquire:bool)->bool {
+    if a.hasText {return reject(f"{name}: expected at most one text or C string")}
+    a.hasText=true
+    sep(ref a.publicArgs,f"{name}: slice<u8>")
+    a.param("const uint8_t *","data","?ref u8",f"{name}.data")
+    a.param("int64_t","length","i64",f"{name}.len")
+    sep(ref a.types,"const char *")
+    let fail=if acquire {"NULL"} else {"-1"}
+    a.line("if (length < 0 || length > INT32_MAX ||")
+    a.line(f"    (length && (!data || memchr(data, 0, (size_t)length)))) return {fail};")
+    if tag=="text" {
+        sep(ref a.types,"int")
+        sep(ref a.actual,"data ? (const char *)data : \"\", (int)length")
+    } else {
+        a.line("char scratch[256];")
+        a.line("char *s = length < 256 ? scratch : malloc((size_t)length + 1);")
+        a.line(if acquire {"if (!s) return NULL;"} else {"if (!s) return -2;"})
+        a.line("if (length) memcpy(s, data, (size_t)length);")
+        a.line("s[length] = 0;")
+        sep(ref a.actual,"s")
+        a.finish.append("    if (s != scratch) free(s);\n")
+    }
+    return true
+}
+
+fn buffer(a:mut ref params,name:slice<u8>,tag:slice<u8>)->bool {
+    let out=tag.startsWith("out")
+    if out {
+        if a.dst {return reject(f"{name}: at most one out buffer")}
+        a.dst=true
+    } else {
+        if a.src {return reject(f"{name}: at most one bytes buffer")}
+        a.src=true
+    }
+    let ptr=if out {"dst"} else {"src"}
+    let length=if out {"dstLen"} else {"srcLen"}
+    let sliceType=if out {"mut slice<u8>"} else {"slice<u8>"}
+    sep(ref a.publicArgs,f"{name}: {sliceType}")
+    a.param(if out {"uint8_t *"} else {"const uint8_t *"},ptr,if out {"?mut ref u8"} else {"?ref u8"},f"{name}.data")
+    a.param("int64_t",length,"i64",f"{name}.len")
+    let qual=if out {""} else {"const "}
+    let native=if tag.endsWith("8") {"uint8_t"} else {"void"}
+    sep(ref a.types,f"{qual}{native} *, size_t")
+    a.line(f"if ({length} < 0 || (uint64_t){length} > SIZE_MAX || ({length} && !{ptr})) return 2;")
+    if out {a.line("uint8_t empty = 0;")}
+    let empty=if out {"&empty"} else {"(const uint8_t *)\"\""}
+    sep(ref a.actual,f"{ptr} ? {ptr} : {empty}, (size_t){length}")
+    return true
+}
+
+struct assertions {
+    types:util::rows<slice<u8>>
+    fixed:util::rows<slice<u8>>
+}
+
+fn field(a:mut ref params,c:ref call,owners:slice<owner>,name:slice<u8>,tag:slice<u8>,checks:mut ref assertions,shim:mut ref string)->bool {
+    if let some(t)=tag.stripPrefix("value:") {
+        let pair=t.splitOnce(":") ?? return reject(f"{c.name}: expected _:value:CType:CONSTANT")
+        if name!="_" || !ident(pair.before) || !ident(pair.after) {
+            return reject(f"{c.name}: expected _:value:CType:CONSTANT")
+        }
+        if reserved(pair.after) || pair.after=="self" {return reject(f"{c.name}: constant {pair.after} conflicts with an adapter local")}
+        sep(ref a.types,pair.before)
+        sep(ref a.actual,pair.after)
+        checks.types.push(pair.before)
+        let key=f"{pair.before} {pair.after}"
+        checks.fixed.push(key.snapshot())
+        return true
+    }
+    if name=="_" {return reject(f"{c.name}: only constant arguments can use _")}
+    let id=cname(c,name,a.count)
+    if scalar(tag) || tag.startsWith("enum:") {
+        let (native,bridge,ext)=types(if tag.startsWith("enum:") {"i32"} else {tag})
+        if let some(en)=tag.stripPrefix("enum:") {
+            if !ident(en) {return reject(f"{c.name}: invalid enum name {en}")}
+            checks.types.push(en)
+            sep(ref a.types,en)
+        } else {sep(ref a.types,native)}
+        if tag=="size" {shim.append("_Static_assert(SIZE_MAX == UINT64_MAX, \"size input requires 64-bit size_t\");\n")}
+        sep(ref a.publicArgs,f"{name}: {ext}")
+        a.param(bridge,id,ext,name)
+        sep(ref a.actual,id)
+        return true
+    }
+    if tag=="text" || tag=="cstr" {return textInput(a,name,tag,ownerIndex(owners,c.result)>=0)}
+    if tag=="bytes" || tag=="bytes8" || tag=="out" || tag=="out8" {return buffer(a,name,tag)}
+    if let some(t)=tag.stripPrefix("out:") {
+        if !scalar(t) || t=="size" {return reject(f"{c.name}: unsupported output type {t}")}
+        let (native,bridge,ext)=types(t)
+        a.param(f"{bridge} *",id,f"mut ref {ext}",f"ref {name}")
+        sep(ref a.types,f"{native} *")
+        sep(ref a.actual,id)
+        sep(ref a.names,name)
+        sep(ref a.outputs,ext)
+        a.slots+=1
+        let init=initial(ext)
+        a.vars.append(f"    var {name}: {ext} = {init}\n")
+        return true
+    }
+    return borrow(a,c,owners,name,tag)
+}
+
+fn parameters(a:mut ref params,c:ref call,owners:slice<owner>,checks:mut ref assertions,shim:mut ref string)->bool {
+    if c.receiver!="" && !borrow(a,c,owners,"self",c.receiver) {return false}
+    var seen=util::words()
+    for spec in c.args.words(" \t\r\n") {
+        let kv=spec.splitOnce(":") ?? return reject(f"{c.name}: expected name:type in argument '{spec}'")
+        if kv.after=="" {return reject(f"{c.name}: expected name:type in argument '{spec}'")}
+        let name=kv.before
+        if name!="_" {
+            if name=="self" || util::has(seen.values(),name) {return reject(f"{c.name}: duplicate argument {name}")}
+            if !ident(name) || !util::publicName(name) {return reject(f"{c.name}: invalid argument name '{name}'")}
+            seen.push(name)
+        }
+        if !field(a,c,owners,name,kv.after,checks,shim) {return false}
+    }
+    if (a.src || a.dst) && (a.hasText || a.slots>0) {return reject(f"{c.name}: byte calls cannot also return output slots or use text")}
+    if a.src && a.dst {
+        a.line("if (srcLen && dstLen) {")
+        a.line("    uintptr_t s = (uintptr_t)src, d = (uintptr_t)dst;")
+        a.line("    if (s <= d ? d - s < (uint64_t)srcLen : s - d < (uint64_t)dstLen) return 2;")
+        a.line("}")
+    }
+    return a.count<=63
+}
+
+fn tupleText(values:slice<u8>,n:i64)->slice<u8> {
+    if n<=1 {return values}
+    let s=f"({values})"
+    return s.snapshot()
+}
+
+struct projection {
+    native:slice<u8>
+    cabi:slice<u8>
+    ext:slice<u8>
+    result:slice<u8>
+    effects:slice<u8>
+}
+
+fn bufferReturn(a:mut ref params,c:ref call,sym:slice<u8>,invoke:slice<u8>,shim:mut ref string,body:mut ref string)->?projection {
+    let value=localName(c.args,"value")
+    let fault=localName(c.args,"fault")
+    let count=c.result.startsWith("count:")
+    let st=status(c.result)
+    if !count && st=="" && !scalar(c.result) {reject(f"{c.name}: byte calls need a scalar, status or count:predicate") return none}
+    let (native,bridge,slot)=types(if count {"size"} else {if st!="" {"i32"} else {c.result}})
+    a.param(f"{bridge} *","value",f"mut ref {slot}",f"ref {value}")
+    if count {
+        let pred=c.result[6..]
+        if !a.dst {reject(f"{c.name}: count requires a destination buffer") return none}
+        if !ident(pred) {reject(f"{c.name}: invalid count predicate '{pred}'") return none}
+        prototype(shim,pred,"unsigned int","size_t")
+        a.line(f"size_t n = {invoke};")
+        a.line("*value = (uint64_t)n;")
+        a.line(f"if (({pred})(n)) return 1;")
+        a.line("return n > (size_t)dstLen ? 3 : 0;")
+    } else {
+        a.line(f"*value = {invoke};")
+        if st!="" {a.line(f"return *value != {c.success};")}
+        else {a.line("return 0;")}
+    }
+    let init=initial(slot)
+    body.append(f"    var {value}: {slot} = {init}\n    let {fault} = {sym}({a.argv})\n")
+    if st!="" || count {
+        let code=if count {"nativeCode"} else {"status"}
+        body.append(f"    if {fault} == 1 {{ return failure(bufferError.{code}({value})) }}\n")
+    }
+    if count {body.append(f"    if {fault} == 3 {{ return failure(bufferError.invalidCount) }}\n")}
+    body.append(f"    if {fault} != 0 {{ return failure(bufferError.invalidInput) }}\n")
+    if count {body.append(f"    return success(i64({value}))\n")}
+    else {body.append(f"    return success({value})\n")}
+    let payload=if count {"i64"} else {slot}
+    let result=f"result<{payload}, bufferError>"
+    return some(projection{native:if st=="" {native} else {st},cabi:"int32_t",ext:"i32",result:result.snapshot(),effects:""})
+}
+fn lower(a:mut ref params,c:ref call,owners:slice<owner>,sym:slice<u8>,checks:mut ref assertions,shim:mut ref string,body:mut ref string)->?projection {
+    let r=c.result
+    let st=status(r)
+    if r.startsWith("status:") || r.startsWith("code:") {
+        let ty=r.afterLast(":") ?? return none
+        if !integerType(ty) || (r.startsWith("status:") && ty!=st) || (r.startsWith("code:") && ty!=r[5..]) {
+            reject(f"{c.name}: invalid integer type in '{r}'") return none
+        }
+        checks.types.push(ty)
+    }
+    var invoke:string
+    if c.isMacro {
+        if !scalar(r) || a.slots!=0 || a.src || a.dst || a.hasText {
+            reject(f"{c.name}: a macro requires a scalar result and no output slots, buffers or text") return none
+        }
+        invoke.append(f"{c.symbol}({a.actual})")
+    } else {invoke.append(f"({c.symbol})({a.actual})")}
+    if a.src || a.dst {return bufferReturn(a,c,sym,invoke.view(),shim,body)}
+    let op=f"{sym}({a.argv})"
+    let index=ownerIndex(owners,r)
+    if index>=0 {
+        if a.slots!=0 {reject(f"{c.name}: cannot combine an owned result and output slots") return none}
+        let o=owners[index]
+        let native=f"{o.ctype} *"
+        a.line(f"{native}value = {invoke};")
+        a.setup.append(a.finish.view())
+        if o.status!="" {a.line(f"if (value && {o.status}(value)) {{ {o.drop}(value); return NULL; }}")}
+        a.line("return value;")
+        let owned=localName(c.args,"owned")
+        body.append(f"    var {owned} = {op}\n    if {owned} == null {{ return none }}\n")
+        body.append(f"    return some({r}{{handle: {owned}}})\n")
+        return some(projection{native:native.snapshot(),cabi:"void *",ext:"?mut ref void",result:host::join("?",r),effects:" Ret=0"})
+    }
+    if st!="" || a.hasText {
+        if st=="" && r!="void" {reject(f"{c.name}: text arguments require void, status or an owner result") return none}
+        if a.hasText && (c.success=="-1" || c.success=="-2") {
+            reject(f"{c.name}: success conflicts with a text validation error") return none
+        }
+        let decl=if st=="" {""} else {"int32_t rc = "}
+        a.line(f"{decl}{invoke};")
+        a.setup.append(a.finish.view())
+        a.line(if st=="" {"return 0;"} else {"return rc;"})
+        let code=localName(c.args,"code")
+        let ty=if a.slots==0 {"i32"} else {tupleText(a.outputs.view(),a.slots)}
+        let payload=if a.slots==0 {code} else {tupleText(a.names.view(),a.slots)}
+        let result=f"result<{ty}, i32>"
+        body.append(a.vars.view())
+        body.append(f"    let {code} = {op}\n    if {code} != {c.success} {{ return failure({code}) }}\n")
+        body.append(f"    return success({payload})\n")
+        return some(projection{native:if st=="" {"void"} else {st},cabi:"int32_t",ext:"i32",effects:"",result:result.snapshot()})
+    }
+    if r=="void" {
+        a.line(f"{invoke};")
+        body.append(a.vars.view())
+        body.append(f"    {op}\n")
+        var result:slice<u8>="void"
+        if a.slots>0 {
+            let payload=tupleText(a.names.view(),a.slots)
+            body.append(f"    return {payload}\n")
+            result=tupleText(a.outputs.snapshot(),a.slots)
+        }
+        return some(projection{native:"void",cabi:"void",ext:"void",result:result,effects:""})
+    }
+    if a.slots!=0 {reject(f"{c.name}: output slots require void or status") return none}
+    if !scalar(r) && !r.startsWith("code:") {reject(f"{c.name}: unknown result '{r}'") return none}
+    let (native,bridge,ext)=types(if r.startsWith("code:") {"i32"} else {r})
+    if c.isMacro {
+        shim.append(f"#ifndef {c.symbol}\n#error \"missing macro {c.symbol}\"\n#endif\n")
+        a.line(f"_Static_assert(_Generic(({invoke}), {native}: 1, default: 0), \"ABI mismatch: {c.symbol}\");")
+    }
+    a.line(f"return {invoke};")
+    body.append(f"    return {op}\n")
+    return some(projection{native:r.stripPrefix("code:") ?? native,cabi:bridge,ext:ext,result:ext,effects:""})
+}
+
+struct generated {
+    shim:string
+    decl:string
+    checks:assertions
+    methods:mut slice<util::rows<slice<u8>>>
+    functions:string
+    buffers:bool
+}
+
+fn emit(g:mut ref generated,owners:slice<owner>,c:ref call,prefix:slice<u8>)->?bool {
+    var a:params
+    if !parameters(ref a,c,owners,ref g.checks,ref g.shim) {return none}
+    let sym=host::join(prefix,c.symbol)
+    var body:string
+    let proj=lower(ref a,c,owners,sym,ref g.checks,ref g.shim,ref body)?
+    if a.count>63 {reject(f"too many arguments in {c.name}") return none}
+    if !c.isMacro {prototype(ref g.shim,c.symbol,proj.native,a.types.view())}
+    if a.count==0 {a.cargs.append("void")}
+    g.shim.append(f"{proj.cabi} {sym}({a.cargs}) {{\n{a.setup}}}\n")
+    g.decl.append(f"@private extern!(\"resource\") fn {sym}({a.args}) -> {proj.ext} effects Addr=0 Cont=0{proj.effects}\n")
+    var method:string
+    let buffers=a.src || a.dst
+    if buffers {method.append("@inline\n")}
+    method.append(f"fn {c.name}({a.publicArgs})")
+    if proj.result!="void" {method.append(f" -> {proj.result}")}
+    method.append(f" {{\n{body}}}\n")
+    if c.receiver=="" {g.functions.append(method.view())}
+    else {
+        let at=ownerIndex(owners,c.receiver)
+        if at<0 {return none}
+        var dst:string
+        for line in method.view().pieces("\n") {
+            if line!="" {dst.append("    ") dst.append(line) dst.push(10)}
+        }
+        g.methods[at].push(dst.snapshot())
+    }
+    return some(buffers)
+}
+
+fn emitOwner(g:mut ref generated,owners:slice<owner>,i:i64,prefix:slice<u8>)->bool {
+    let o=owners[i]
+    let sym=host::join(prefix,o.drop)
+    var first=true
+    for other in owners[..i] {if other.drop==o.drop {first=false}}
+    if first {
+        let ret=match o.dropResult {"i32"=>"int","size"=>"size_t",_=>"void"}
+        let param=if o.erased {"void *"} else {host::join(o.ctype," *")}
+        prototype(ref g.shim,o.drop,ret,param)
+        g.shim.append(f"void {sym}(void *p) {{ ({o.drop})(p); }}\n")
+        g.decl.append(f"@private extern!(\"resource\") fn {sym}(p: mut ref void) -> void effects Addr=0 Cont=0 Trap=0\n")
+    }
+    if o.status!="" {
+        g.checks.types.push(o.statusType)
+        let r=if o.statusType=="int" {"i32"} else {host::join("code:",o.statusType)}
+        let statusCall=call{name:"status",symbol:o.status,args:"",result:r,receiver:o.name,success:"0"}
+        if (emit(g,owners,ref statusCall,prefix) ?? return false) {return false}
+    }
+    g.decl.append(f"\n@noCopy\nstruct {o.name} {{\n    @private handle: mut ref void\n    @private @release(now)\n")
+    g.decl.append(f"    fn dispose(self: mut ref {o.name}) {{\n        {sym}(self.handle)\n    }}\n")
+    for part in g.methods[i].values() {g.decl.append(part)}
+    g.decl.append("}\n\n")
+    return true
+}
+
+fn assertionsText(a:ref assertions)->slice<u8> {
+    var out:string
+    for ty in util::sorted(a.types.values()) {
+        out.append(f"_Static_assert(_Generic(({ty})0, int: 1, unsigned int: 1, default: 0), \"expected 32-bit integer: {ty}\");\n")
+    }
+    let fixed=util::sorted(a.fixed.values())
+    for i in 0..fixed.len() {
+        let p=fixed[i].splitOnce(" ") ?? continue
+        let ty=p.before
+        let name=p.after
+        out.append(f"enum {{ extcForgeFixed{i} = ({name}) & 1 }};\n")
+        out.append(f"_Static_assert((uintmax_t)({name}) == (uintmax_t)({ty})({name}) && ")
+        out.append(f"((({name}) > 0) == ((({ty})({name})) > 0)), \"constant {name} does not fit {ty}\");\n")
+    }
+    return out.snapshot()
+}
+
+fn render(libs:slice<library>,implName:slice<u8>,prefix:slice<u8>)->?group {
+    let owners=validate(libs)?
+    var facades:mut slice<slice<u8>> = new slice<u8>[libs.len()]
+    var g=generated{methods:new util::rows<slice<u8>>[owners.len()],checks:assertions{types:util::words(),fixed:util::words()}}
+    g.shim.append("#include <stdint.h>\n#include <stdlib.h>\n#include <string.h>\n")
+    for lib in libs {g.shim.append(f"#include <{lib.header}>\n\n")}
+    g.shim.append("_Static_assert(_Generic((int32_t *)0, int *: 1, default: 0), \"expected 32-bit C int\");\n")
+    for i in 0..libs.len() {
+        let lib=libs[i]
+        var names:string
+        for o in lib.owners {sep(ref names,o.name)}
+        var buffers=false
+        for c in lib.calls {
+            let hasBuffer=emit(ref g,owners,ref c,prefix)?
+            if c.receiver=="" {sep(ref names,c.name)}
+            if hasBuffer && !buffers {
+                sep(ref names,"bufferError")
+                buffers=true
+                g.buffers=true
+            }
+        }
+        let facade=f"pub use {implName}::{{{names}}}\n"
+        facades[i]=facade.snapshot()
+    }
+    if g.buffers {g.decl.append("\ntype bufferError = | nativeCode(u64) | status(i32) | invalidInput | invalidCount\n")}
+    for i in 0..owners.len() {
+        if !emitOwner(ref g,owners,i,prefix) {return none}
+    }
+    g.decl.append(g.functions.view())
+    return some(group{facades:facades,adapter:g.shim.snapshot(),source:g.decl.snapshot(),checks:assertionsText(ref g.checks)})
+}

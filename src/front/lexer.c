@@ -39,7 +39,7 @@ static const char *BUILTIN_TYPES[] = {
  * `-`, or a function type would lex as a minus sign. */
 static const char *PUNCTS[] = {
     "->", "==", "!=", "<=", ">=", "&&", "||", "...", "..", "::", "=>", "??",
-    "+=", "-=", "*=", "/=", "%=",
+    "+=", "-=", "*=", "/=", "%=", "|>",
     "|", "&", "^", "~", "@",
     "+", "-", "*", "/", "%", "=", "<", ">", "!", "?",
     "(", ")", "{", "}", "[", "]", ",", ":", ";", ".",
@@ -293,8 +293,6 @@ static void lexInteger(Lexer *lx, Vec *out, size_t start, size_t first, unsigned
         if (c == '_') continue;
         unsigned d = isDigit(c) ? (unsigned)(c - '0') : (unsigned)((c | 32) - 'a' + 10);
         if (v > (ULLONG_MAX - d) / radix) {
-            if (!lx->ctx->mirTransfers)
-                ctxError(lx->ctx, line, col, NULL, "integer literal exceeds the supported 64-bit range");
             t->kind = TK_WIDE_INT;
             return;
         }
@@ -938,6 +936,32 @@ void lexRange(Ctx *ctx, const char *src, size_t len, int line0, int col0, Vec *o
             continue;
         }
 
+        if (c == '$') {
+            /* The ordinal is one token. Never size any storage from this
+             * number before the input type and arity have been checked. */
+            lxAdvance(&lx);
+            if (lxPeek(&lx, 0) == '0') {
+                ctxError(ctx, line, col, NULL, "placeholder numbers start at $1 without leading zeroes");
+                return;
+            }
+            size_t slot = 0;
+            while (isDigit(lxPeek(&lx, 0))) {
+                unsigned digit = (unsigned)(lxPeek(&lx, 0) - '0');
+                if (slot > (SIZE_MAX - digit) / 10) {
+                    ctxError(ctx, line, col, NULL, "placeholder number is too large");
+                    return;
+                }
+                slot = slot * 10 + digit;
+                lxAdvance(&lx);
+            }
+            if (isAlpha(lxPeek(&lx, 0))) {
+                ctxError(ctx, line, col, NULL, "expected $ or a decimal placeholder such as $1");
+                return;
+            }
+            Token *t = lxPushAt(&lx, out, TK_PUNCT, src + lx.start, lx.pos - lx.start, line, col);
+            t->uval = slot;
+            continue;
+        }
         if (isDigit(c))                      { lexNumber(&lx, out); if (ctx->hasError) return; continue; }
         /* `f"..."`: the identifier is exactly `f` and **immediately** precedes a quote,
          * which makes it an f-string. `f` is still a legal identifier on its own

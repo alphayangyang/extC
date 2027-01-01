@@ -93,12 +93,16 @@ static void solveAliases(Solver *solver) {
                 changed = true;
                 continue;
             }
-            for (size_t k = 0; k < map->sourceCount; k++) {
-                if (!mirHas(target->aliasSites, k)) continue;
+            /* aliasSites already enumerates the candidates in ascending
+             * order. Walk its tails directly instead of rescanning from
+             * the head for every possible pair of projections. */
+            for (MirSet left = target->aliasSites; left; left = left->rest) {
+                size_t k = left->id;
                 MirSet actual = aliasSet(s, map->arguments[k]);
                 if (!actual) continue;
-                for (size_t n = k + 1; n < map->sourceCount; n++) {
-                    if (!mirHas(target->aliasSites, n) || !mirOverlaps(actual, map->arguments[n])) continue;
+                for (MirSet right = left->rest; right; right = right->rest) {
+                    size_t n = right->id;
+                    if (!mirOverlaps(actual, map->arguments[n])) continue;
                     changed |= mirInclude(&target->aliases[k], mirOne(target->facts->pool, n));
                     changed |= mirInclude(&target->aliases[n], mirOne(target->facts->pool, k));
                 }
@@ -138,7 +142,7 @@ static MirSet renewedArgument(Solver *solver, Renewal r, MirInst *call, const Mi
     if (!r.owner) return 0;
     size_t owner = SIZE_MAX;
     for (size_t n = 0; n < call->inputs.len; n++) {
-        MirInst *arg = *(MirInst **)vecAt(&call->inputs, n);
+        MirInst *arg = call->inputs.data[n];
         if (arg->opcode == MIR_ADDR && sameOwner(r, arg) && owner == SIZE_MAX) {
             owner = n;
             continue;
@@ -166,8 +170,9 @@ static bool initializingField(const MirInst *v) {
 /**
  * @brief Recognize leaf operations that cannot change another binding.
  *
- * Copy hooks may initialize fresh aggregate fields. A reader is narrower:
- * no stores, aggregate construction, or address-to-number conversions.
+ * Copy hooks may initialize fresh aggregate fields. A reader may only
+ * store scalars in its own frame, with no aggregate construction or
+ * address-to-number conversions.
  * Control summaries depend on validity, so prove the body directly here.
  */
 static bool passiveBody(MirModule *m, MirBody *fn, bool copy) {
@@ -181,15 +186,24 @@ static bool passiveBody(MirModule *m, MirBody *fn, bool copy) {
     }
     for (size_t j = 0; j < fn->blocks.len; ++j) {
         MirBlock *b = *(MirBlock **)vecAt(&fn->blocks, j);
-        if (b->term == MIR_SUSPEND) return false;
+        if (mirResumableReturn(b)) return false;
         for (size_t k = 0; k < b->code.len; ++k) {
             const MirInst *v = *(MirInst **)vecAt(&b->code, k);
             if (v->place.kind == MP_GLOBAL) return false;
             if (copy && initializingField(v)) continue;
-            switch (v->opcode) {
-            case MIR_SCALAR: case MIR_NULL: case MIR_INT: case MIR_FLOAT: case MIR_BOOL: case MIR_STRING:
-            case MIR_BINARY: case MIR_UNARY: case MIR_ADDR:
-            case MIR_ARENA_ENTER: case MIR_ARENA_EXIT: break;
+            if (mirScopeDrain(v)) return false;
+            switch (mirOperation(v->opcode)) {
+            case MIR_CONST: case MIR_COMPUTE: case MIR_ADDR:
+            case MIR_SCOPE_EVENT: break;
+            case MIR_STORE: {
+                /* A conditional expression binds its result on each edge.
+                 * Like a scalar local it cannot replace caller storage.
+                 * Keep field, index and indirect writes as barriers. */
+                if (copy || v->place.kind != MP_LOCAL) return false;
+                const MirType *t = mirType(m, v->typeId);
+                if (!t || t->kind != MT_BUILTIN) return false;
+                break;
+            }
             case MIR_LOAD:
                 if (!copy) {
                     const MirType *t = mirType(m, v->typeId);
@@ -199,14 +213,14 @@ static bool passiveBody(MirModule *m, MirBody *fn, bool copy) {
             case MIR_CAST:
                 if (!copy) {
                     if (v->inputs.len != 1) return false;
-                    MirInst *from = *(MirInst **)v->inputs.data;
+                    MirInst *from = v->inputs.data[0];
                     const MirType *source = mirType(m, from->typeId), *dest = mirType(m, v->typeId);
                     if (!source || !dest || source->kind != MT_BUILTIN || dest->kind != MT_BUILTIN)
                         return false;
                 }
                 break;
-            case MIR_AGGREGATE:
-                if (!copy) return false;
+            case MIR_CONSTRUCT:
+                if (v->opcode != MIR_AGGREGATE || !copy) return false;
                 break;
             default: return false;
             }
@@ -233,7 +247,7 @@ static bool preservesView(Solver *solver, const MirInst *i) {
     MirModule *m = solver->a->moduleIR;
     const MirCallSite *site = mirCallSite(m, i);
     if (site && site->kind == MIR_CALL_INTRINSIC && !site->group && !site->deferScope && !site->implicitCopy)
-        return site->output == MIR_IO_PRINT || site->output == MIR_IO_LINE;
+        return site->output == MIR_IO_PRINT;
     if (!immediateNative(site)) return false;
     MirBodyId id = mirCallee(m, i);
     if (id >= m->bodies.len) return false;
@@ -287,7 +301,7 @@ static bool renewedValue(Solver *solver, Renewal r, MirBlock *b, MirInst *arg) {
     while (arg && arg->id > r.after) {
         if (arg->opcode == MIR_VIEW && arg->inputs.len && !path->len) {
             before = arg->id;
-            arg = *(MirInst **)arg->inputs.data;
+            arg = arg->inputs.data[0];
             continue;
         }
         if (arg->opcode == MIR_LOAD && arg->place.kind == MP_FIELD) {
@@ -312,7 +326,7 @@ static bool renewedValue(Solver *solver, Renewal r, MirBlock *b, MirInst *arg) {
                 store = stores[v->id];
                 break;
             }
-            if (v->opcode == MIR_SYNC || (v->opcode == MIR_CALL && !preservesView(solver, v))) return false;
+            if (v->opcode == MIR_CALL && !mirCompletesAccess(v) && (mirIndependentCall(v) || !preservesView(solver, v))) return false;
             if (v->opcode != MIR_STORE) continue;
             if (initializingField(v)) {
                 if (!field || v->place.base != arg) continue;
@@ -377,8 +391,8 @@ static bool currentStorage(Solver *solver, MirBlock *b, MirInst *i, MirInst *arg
             if (site && site->implicitCopy && !site->deferScope && !site->group &&
                 target < m->bodies.len && solver->states[target].passiveCopy) continue;
         }
-        if (v->opcode == MIR_CALL || v->opcode == MIR_SYNC || v->opcode == MIR_STORE ||
-            v->opcode == MIR_ARENA_EXIT || v->opcode == MIR_QUIESCE) return false;
+        if ((v->opcode == MIR_CALL && !mirCompletesAccess(v)) || v->opcode == MIR_STORE ||
+            mirScopeExit(v) || mirScopeDrain(v)) return false;
     }
     return !strict || (data && renewedValue(solver, r, b, arg->place.base));
 }
@@ -424,7 +438,7 @@ static const MirInst *priorInvalidation(Solver *solver, MirBodyId id, MirBlock *
             } else {
                 const MirBoundary *boundary = mirForeign(solver->a->moduleIR, i);
                 if (!boundary || !boundary->ends || !i->inputs.len) continue;
-                MirInst *base = *(MirInst **)i->inputs.data;
+                MirInst *base = i->inputs.data[0];
                 const MirProvenance *p = mirProvenance(solver->a, base->uid);
                 if (p) ended.retired = p->sources;
             }
@@ -481,7 +495,7 @@ static bool callEffects(Solver *solver, MirBodyId id, MirBlock *b, MirInst *i, E
          * that have already discarded their view descriptor (.data). */
         const MirBoundary *boundary = mirForeign(solver->a->moduleIR, i);
         if (!boundary || !boundary->ends || !i->inputs.len) return false;
-        MirInst *base = *(MirInst **)i->inputs.data;
+        MirInst *base = i->inputs.data[0];
         const MirProvenance *p = mirProvenance(solver->a, base->uid);
         if (!p || !p->sources) return false;
         Ends ended = {.retired = p->sources};
@@ -503,7 +517,7 @@ static bool callEffects(Solver *solver, MirBodyId id, MirBlock *b, MirInst *i, E
             /* Require the same evidence here and at the consuming use.
              * Strict history needs a proven renewal even for a pointer
              * obtained directly from a view. */
-            MirInst *arg = k < i->inputs.len ? *(MirInst **)vecAt(&i->inputs, k) : NULL;
+            MirInst *arg = k < i->inputs.len ? i->inputs.data[k] : NULL;
             const MirType *t = arg ? mirType(solver->a->moduleIR, arg->typeId) : NULL;
             if (r->owner && mirIsView(t) && renewedValue(solver, *r, b, arg)) continue;
             if (t && t->kind == MT_REF && currentStorage(solver, b, i, arg, *r, strict)) continue;
@@ -521,7 +535,7 @@ static bool callEffects(Solver *solver, MirBodyId id, MirBlock *b, MirInst *i, E
         *r = (Renewal){0};
         if (target->renewal && !summary.embedded && !summary.retired && i->inputs.len &&
             immediateNative(mirCallSite(solver->a->moduleIR, i))) {
-            MirInst *arg = *(MirInst **)i->inputs.data;
+            MirInst *arg = i->inputs.data[0];
             if (arg->opcode == MIR_ADDR && arg->place.kind == MP_LOCAL) {
                 const MirProjection *p = &target->facts->projections[target->renewal->id];
                 *r = (Renewal){arg->place.key, p->field, i->id};
@@ -577,7 +591,7 @@ static bool propagate(Solver *solver, MirBody *fn) {
             if (access->inlineStorage && i->opcode != MIR_VIEW) {
                 bool detached = detachedArray(solver->a->moduleIR, i->value);
                 for (size_t n = 0; n < i->inputs.len; n++)
-                    detached |= detachedArray(solver->a->moduleIR, *(MirInst **)vecAt(&i->inputs, n));
+                    detached |= detachedArray(solver->a->moduleIR, i->inputs.data[n]);
                 if (detached) {
                     access->operand = access->invalidator = NULL;
                     access->failure = i;
@@ -585,11 +599,11 @@ static bool propagate(Solver *solver, MirBody *fn) {
                 }
             }
             use(solver, fn->id, dirty, r, b, i, i->place.base);
-            if (i->opcode == MIR_CALL || i->opcode == MIR_VIEW || i->opcode == MIR_SYNC ||
+            if ((i->opcode == MIR_CALL && !mirCompletesAccess(i)) || i->opcode == MIR_VIEW ||
                 mirReadsBytes(solver->a->moduleIR, i))
                 for (size_t n = 0; n < i->inputs.len; n++)
-                    use(solver, fn->id, dirty, r, b, i, *(MirInst **)vecAt(&i->inputs, n));
-            if (i->opcode == MIR_CALL) changed |= callEffects(solver, fn->id, b, i, &dirty, &r);
+                    use(solver, fn->id, dirty, r, b, i, i->inputs.data[n]);
+            if (i->opcode == MIR_CALL && !mirProviderCall(i)) changed |= callEffects(solver, fn->id, b, i, &dirty, &r);
             if (i->opcode == MIR_STORE && !i->declaration && access->inlineStorage &&
                 access->inlineStorage[i->value->typeId]) {
                 Ends replaced = replacement(s, i, solver->a);
@@ -599,7 +613,7 @@ static bool propagate(Solver *solver, MirBody *fn) {
             if ((i->opcode == MIR_STORE && (sameOwner(r, i) ||
                  (i->place.kind != MP_LOCAL && !initializingField(i) &&
                   (i->isRef || mirIsView(mirType(solver->a->moduleIR, i->typeId)))))) ||
-                i->opcode == MIR_SYNC) r = (Renewal){0};
+                mirIndependentCall(i)) r = (Renewal){0};
         }
         if (b->term == MIR_TRAP)
             use(solver, fn->id, dirty, r, b, b->value, b->value);
@@ -633,11 +647,11 @@ static const MirCallRegions *forwardedCall(Solver *solver, MirBody *fn) {
     for (size_t k = 0; k < fn->blocks.len; ++k) {
         MirBlock *b = *(MirBlock **)vecAt(&fn->blocks, k);
         if (k + 1 == fn->blocks.len) {
-            if (b->term != MIR_RETURN || b->value) return NULL;
+            if (!mirFinalReturn(b) || b->value) return NULL;
         } else if (b->term != MIR_JUMP || b->yes != *(MirBlock **)vecAt(&fn->blocks, k + 1)) return NULL;
         for (size_t n = 0; n < b->code.len; ++n) {
             MirInst *v = *(MirInst **)vecAt(&b->code, n);
-            if (v->opcode == MIR_ARENA_ENTER || v->opcode == MIR_ARENA_EXIT) continue;
+            if (mirScopeChange(v)) continue;
             if (v->opcode == MIR_LOAD && v->place.kind == MP_LOCAL && !call) {
                 ++loads;
                 continue;
@@ -650,7 +664,7 @@ static const MirCallRegions *forwardedCall(Solver *solver, MirBody *fn) {
     if (!immediateNative(mirCallSite(m, call))) return NULL;
     for (size_t k = 0; k < fn->params.len; k++) {
         const MirParam *param = vecAt(&fn->params, k);
-        const MirInst *arg = *(MirInst **)vecAt(&call->inputs, k);
+        const MirInst *arg = call->inputs.data[k];
         const MirType *t = mirType(m, param->typeId);
         if (!param->binding || !t || (k && t->kind != MT_BUILTIN) || arg->typeId != param->typeId ||
             arg->opcode != MIR_LOAD || arg->place.kind != MP_LOCAL || strcmp(arg->place.key, param->binding))

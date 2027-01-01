@@ -1,0 +1,60 @@
+schema = 1
+
+[group.forgeGraphics]
+prefix = "extcGraphics_"
+
+[package.cairo]
+group = "forgeGraphics"
+
+[package.pango]
+group = "forgeGraphics"
+
+[package.pangocairo]
+group = "forgeGraphics"
+requires = ["cairo", "pango"]
+
+[package.x11]
+header = "X11/Xlib.h"
+source = "x11"
+
+# The window implementation needs the private surface handle. Only include
+# it when both dependencies were selected, regardless of installation order.
+[[bridge]]
+provider = "cairo"
+consumer = "x11"
+source = "window"
+exports = ["window", "windowEvent", "openWindow"]
+headers = ["cairo-xlib.h", "X11/Xatom.h", "X11/Xutil.h", "stdint.h", "stdlib.h", "poll.h", "time.h", "errno.h"]
+
+[package.libzstd]
+
+[package.sqlite3]
+previous = ["sqlite3.v1.toml"]
+
+[package.zlib]
+previous = ["zlib.v1.toml"]
+
+[package.unicode]
+source = "unicode"
+header = "glib.h"
+pkg-config = "glib-2.0"
+
+[package.timezone]
+source = "timezone"
+header = "glib.h"
+pkg-config = "glib-2.0"
+
+[package.toml]
+source = "toml"
+header = "tomlc17.h"
+pkg-config = "tomlc17"
+
+[package.xml]
+source = "xml"
+header = "libxml/parser.h"
+pkg-config = "libxml-2.0"
+
+[package.zip]
+source = "zip"
+header = "zip.h"
+pkg-config = "libzip"

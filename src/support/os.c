@@ -36,15 +36,16 @@ void osEnvEmitRuntime(Buf *out) {
         " * uint8_t *getenv(uint8_t *), a conflicting type. The name is an extC slice, not a C\n"
         " * string either, and extC cannot turn a bare pointer into a slice, so the copy lives\n"
         " * here: the caller walks the value in chunks and builds an extC string from them. */\n"
+        "#ifndef EXTC_RT_STORAGE\n#define extc_rt_malloc malloc\n#define extc_rt_free free\n#endif\n"
         "int64_t extc_os_envGet(uint8_t *name, int64_t len, int64_t off, uint8_t *out, int64_t cap) {\n"
-        "    if (!name || len <= 0 || off < 0 || cap < 0) return -1;\n"
+        "    if (!name || len <= 0 || (uint64_t)len >= SIZE_MAX || off < 0 || cap < 0) return -1;\n"
         "    if (extc_ct_mode() && !extc_ct_allowed(\"env\")) extc_ct_forbid(\"read the environment\", \"env\");\n"
-        "    char *n = (char *)malloc((size_t)len + 1);\n"
+        "    char *n = (char *)extc_rt_malloc((size_t)len + 1);\n"
         "    if (!n) return -1;\n"
         "    memcpy(n, name, (size_t)len);\n"
         "    n[len] = 0;\n"
         "    const char *v = getenv(n);\n"
-        "    free(n);\n"
+        "    extc_rt_free(n);\n"
         "    if (!v) return -1;\n"
         "    int64_t total = (int64_t)strlen(v);\n"
         "    int64_t from = off < total ? off : total;\n"
@@ -52,36 +53,6 @@ void osEnvEmitRuntime(Buf *out) {
         "    if (take > cap) take = cap;\n"
         "    if (take > 0 && out) memcpy(out, v + from, (size_t)take);\n"
         "    return total;\n"
-        "}\n");
-}
-
-/**
- * @brief Emit the readiness-wait shim.
- *
- * The platform struct never enters extC: one local <tt>struct pollfd</tt>, one <tt>poll</tt> call,
- * and the answer leaves as an integer. <tt>POLLHUP</tt> and <tt>POLLERR</tt> count as readable:
- * the caller must be able to reach <tt>read</tt> and see EOF instead of waiting on a pipe whose
- * writer is gone.
- *
- * @param out  Output buffer the generated code is appended to.
- */
-void osWaitEmitRuntime(Buf *out) {
-    bufPuts(out,
-        "\n/* ---- readiness wait (std::io, std::tui, std::proc) ----\n"
-        " * struct pollfd is a platform layout, and the standard library does not let platform\n"
-        " * layouts into extC (the same rule as struct epoll_event and struct termios). The\n"
-        " * answer leaves as 1 = a read will not block, 0 = timeout or error. Hang-up and error\n"
-        " * count as readable so the caller reaches its read and sees EOF/errno. */\n"
-        "#include <poll.h>\n"
-        "int32_t extc_os_waitReadable(int32_t fd, int32_t timeoutMs) {\n"
-        "    struct pollfd p;\n"
-        "    p.fd = (int)fd;\n"
-        "    p.events = POLLIN;\n"
-        "    p.revents = 0;\n"
-        "    int r = poll(&p, 1, (int)timeoutMs);\n"
-        "    if (r <= 0) return 0;\n"
-        "    if (p.revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) return 1;\n"
-        "    return 0;\n"
         "}\n");
 }
 

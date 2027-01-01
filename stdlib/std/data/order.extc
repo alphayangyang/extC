@@ -1,0 +1,90 @@
+use std::data::vector
+
+/** @brief Reverse the comparison without arithmetic on the key. */
+struct descending<T> {
+    value: T
+
+    @inline
+    fn <(self: ref descending<T>, other: descending<T>) -> bool {
+        return other.value < self.value
+    }
+}
+
+@inline
+fn desc<T>(value: T) -> descending<T> {
+    let key: descending<T> = { value: value }
+    return key
+}
+
+@private
+@inline
+fn keyLess<K>(left: K, right: K) -> bool {
+    @comptime if K.kind == "tuple" {
+        let (a, b) = left
+        let (x, y) = right
+        if a < x { return true }
+        if x < a { return false }
+        return b < y
+    } else {
+        return left < right
+    }
+}
+
+/** @brief Sort in place by a scalar or pair key. The projection must be
+ * deterministic and side-effect free. It runs for each comparison. */
+fn sortOn<T,F>(v: mut ref vector<T>, key: F) {
+    vector::sortBy(v) fn(a:T, b:T) -> bool {
+        let left = key(a)
+        let right = key(b)
+        return keyLess(left, right)
+    }
+}
+
+/** @brief 稳定归并，等键取左侧元素。排序至少两项时会清空 scratch 并保留容量。 */
+fn stableSortOnWith<T,F>(v: mut ref vector<T>, scratch: mut ref vector<T>, key: F) {
+    comptime assert(T.caps.plainCopy, "stableSortOn requires plainCopy elements")
+    let n = v.len()
+    if n < 2 { return }
+    let _guard = v.borrow()
+    scratch.clear()
+    scratch.extend(v.view())
+    {
+        let _scratchGuard = scratch.borrow()
+        var src = v.viewMut()
+        var dst = scratch.viewMut()
+        var restore = false
+        var width: i64 = 1
+        while width < n {
+            var lo: i64 = 0
+            while lo < n {
+                let mid = lo + width.min(n - lo)
+                let end = mid + width.min(n - mid)
+                var i = lo
+                var j = mid
+                for pos in lo..end {
+                    if j == end || (i < mid && !keyLess(key(src[j]), key(src[i]))) {
+                        dst[pos] = src[i]
+                        i += 1
+                    } else {
+                        dst[pos] = src[j]
+                        j += 1
+                    }
+                }
+                lo = end
+            }
+            var tmp = src
+            src = dst
+            dst = tmp
+            restore = !restore
+            width += width.min(n - width)
+        }
+        if restore { copyInto<T>(dst, src, n) }
+    }
+    scratch.clear()
+}
+
+/** @brief 按投影稳定排序，需要与输入等长的临时存储。 */
+fn stableSortOn<T,F>(v: mut ref vector<T>, key: F) {
+    var scratch: vector<T>
+    stableSortOnWith(v, ref scratch, key)
+}

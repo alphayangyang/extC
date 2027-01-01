@@ -377,6 +377,13 @@ bool structLitNameMatches(const StructDef *sd, const char *written) {
  */
 void adoptContextType(Expr *e, Type *want) {
     if (!e || !want) return;
+    if (e->kind == EX_LAMBDA && want->kind == TY_FN && want->params.len == e->u.lambda.params.len) {
+        for (size_t i = 0; i < want->params.len; i++) {
+            Type *t = *(Type **)vecAt(&want->params, i);
+            if (t && !ttHasParam(t)) exprBindLambdaInput(e, i, t);
+        }
+        return;
+    }
     if (e->kind == EX_NULL) {
         if (want->kind == TY_REF && want->nullable) e->type = want;
         return;
@@ -414,12 +421,16 @@ void adoptContextType(Expr *e, Type *want) {
  *
  * @param c     The checker.
  * @param want  The expected type.
+ * @param got   Actual type before converting this use.
  * @param node  The expected expression (an initializer, an argument, a return value).
  * @return      `true` when the conversion was accepted and recorded.
  */
-static bool lambdaBecomesFnPtr(Checker *c, Type *want, Expr *node) {
-    if (!want || want->kind != TY_FN || !node || node->kind != EX_LAMBDA) return false;
-    StructDef *sd = node->u.lambda.sdef;
+static bool lambdaBecomesFnPtr(Checker *c, Type *want, Type *got, Expr *node) {
+    if (!want || want->kind != TY_FN || !node) return false;
+    StructDef *sd = NULL;
+    if (node->kind == EX_LAMBDA) sd = node->u.lambda.sdef;
+    else if (got && got->kind == TY_STRUCT && got->sdef && anLamSig(got->sdef))
+        sd = got->sdef;
     if (!sd || sd->fields.len != 0 || sd->methods.len != 1) return false;
     FuncDef *md = *(FuncDef **)vecAt(&sd->methods, 0);
     if (md->params.len == 0) return false;                    /* the receiver is the first one */
@@ -591,7 +602,7 @@ static bool assignableCore(Checker *c, Type *want, Type *got, Expr *node, const 
      * expected type is the handle, so the frame moves into the task's own slot and code generation
      * emits the handle. The resulting types must agree. */
     if (want && got && (isProtoType(want, "coroutine", 1) ||
-        (c->ctx->mirTransfers && isProtoType(want, "coroutine", 2))) &&
+        (isProtoType(want, "coroutine", 2))) &&
         got->sdef && planCoroOf(got->sdef) &&
         node && node->kind == EX_CALL) {
         Type *protocol = planCoroRetProto(planCoroOf(got->sdef));
@@ -601,7 +612,6 @@ static bool assignableCore(Checker *c, Type *want, Type *got, Expr *node, const 
             ttEquals(out, planYieldType(planCoroOf(got->sdef)))) {
             planSetBoxedCoro(node, true);
             node->type = want;
-            planSetCoroBoxed(planCoroOf(got->sdef), true);
             return true;
         }
     }
@@ -609,7 +619,7 @@ static bool assignableCore(Checker *c, Type *want, Type *got, Expr *node, const 
     /* A lambda that captures nothing has no environment, so its value is a code pointer -- what a
      * `fn(...)` type is. Accepting the conversion here keeps the syntax plain (`take(fn(x) ...)`)
      * while leaving the closure path (environment struct, `.call`) untouched. */
-    if (lambdaBecomesFnPtr(c, want, node)) return true;
+    if (lambdaBecomesFnPtr(c, want, got, node)) return true;
 
     /* The same shape with a capture set: the state has to travel with the code, so the value is a
      * closure and not a single pointer. Saying that beats "expects `fn(i64) -> i64`, found
@@ -653,7 +663,7 @@ static bool assignableCore(Checker *c, Type *want, Type *got, Expr *node, const 
                 "check it first: `if p != null { ... }` -- inside that branch the compiler"
                 " knows it is not null and generates no runtime check; there is no other"
                 " way to turn a `?ref T` into a `ref T`",
-                "%s expects `%s`, found `%s` -- a nullable reference", 
+                "%s expects `%s`, found `%s` -- a nullable reference",
                 what, typeStr(c, want), typeStr(c, got));
         return false;
     }
@@ -666,7 +676,7 @@ static bool assignableCore(Checker *c, Type *want, Type *got, Expr *node, const 
     if (want->kind == TY_REF && want->mut && got->kind == TY_REF && !got->mut &&
         ttEquals(want->inner, got->inner)) {
         ckError(c, node ? node->line : 0,
-                c->activeLambda && c->ctx->mirTransfers ?
+                c->activeLambda ?
                 "a `mut ref T` requires a writable place. Use `[mut ref x]` for an outer variable"
                 " declared with `var`, or keep a read-only `ref T`." :
                 "a `mut ref T` is write access, so the place it points at has to be writable:"
@@ -711,7 +721,6 @@ static bool assignableCore(Checker *c, Type *want, Type *got, Expr *node, const 
              * home arena it is handed, so every caller passes one in. */
             if (c && c->curFunc && planArenaLevel(node) == 0) {
                 planSetArenaLevel(node, ARENA_HOME);
-                recordArenaSite(c, node);
             }
         }
         return true;
@@ -816,7 +825,14 @@ static bool assignableCore(Checker *c, Type *want, Type *got, Expr *node, const 
     /* A closure value and a bare `fn` pointer both *print* as the signature the user wrote, so the
      * generic message would read "expects `fn(i64) -> i64`, found `fn(i64) -> i64`" -- two identical
      * strings. Say what the difference actually is. */
-    if (want->kind == TY_FN && got->kind == TY_STRUCT && got->sdef && anLamSig(got->sdef)) {
+    if (want->kind == TY_FN && got->kind == TY_STRUCT && got->sdef && anLamSig(got->sdef) &&
+        (!node || node->kind != EX_LAMBDA) && (got->sdef->fields.len)) {
+        if (!got->sdef->fields.len) {
+            ckError(c, node ? node->line : 0,
+                    "Initialize the function pointer directly with the noncapturing lambda literal.",
+                    "%s expects `%s`, but this value is a stored closure", what, typeStr(c, want));
+            return false;
+        }
         ckError(c, node ? node->line : 0,
                 "A `fn(...)` value is one code pointer; a closure carries its captured state too, so"
                 " its value is the state plus a code pointer. Pass the closure where a type parameter"

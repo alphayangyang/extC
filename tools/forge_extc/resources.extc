@@ -1,0 +1,265 @@
+// Render the C adapter, private extC owner and portable ABI from one validated
+// contract. No output is published until this lowering completes.
+use host
+use resourceArgs
+use resourceSpec
+use scalars
+use std::text::string
+
+struct generated {
+    adapter:string
+    decl:string
+    wire:string
+}
+
+fn invoke(c:mut ref string,op:ref resourceSpec::operation,args:ref resourceArgs::arguments) {
+    let expr=f"({op.symbol})({args.actual})"
+    if op.result=="pointer" {
+        c.append(f"    owned = {expr};\n    (void)value;\n")
+    } else if op.result=="void" {
+        c.append(f"    {expr};\n    (void)value;\n")
+    } else if op.result=="copy-cstr" || op.result=="copy-bytes" {
+        if op.result=="copy-cstr" {
+            c.append(f"    const char *borrowed = {expr};\n")
+            c.append("    if (!borrowed) { fault = 4; goto done; }\n    size_t n = strlen(borrowed);\n")
+        } else {
+            c.append(f"    const void *borrowed = {expr};\n")
+            if op.emptyError!="" {
+                c.append(f"    if (!borrowed) {{\n        *value = ({op.emptyError})(parent);\n")
+                c.append(f"        if (*value == {op.emptyCode}) fault = 1;\n")
+                c.append("        else *value = 0;\n        goto done;\n    }\n")
+            } else {c.append("    if (!borrowed) { fault = 4; goto done; }\n")}
+            c.append(f"    int length = ({op.length})(handle, arg0);\n")
+            c.append("    if (length < 0 || (uint64_t)length > SIZE_MAX) { fault = 2; goto done; }\n")
+            c.append("    size_t n = (size_t)length;\n")
+        }
+        c.append("    if (n > (uint64_t)capacity) { fault = 5; goto done; }\n")
+        c.append("    if (n) memmove(output, borrowed, n);\n    *value = (int64_t)n;\n")
+    } else {
+        c.append(f"    *value = {expr};\n")
+        if op.result=="owned" || op.result=="status" {
+            c.append(f"    if (*value != {op.ok}) fault = 1;\n")
+        } else if op.result=="branch" {
+            c.append(f"    if (*value != {op.ok} && *value != {op.done}) fault = 1;\n")
+        } else if op.result=="count" {
+            let zero=if op.args[1]=="write-u32" {" || (!*value && arg0n)"} else {""}
+            c.append(f"    if (*value < 0{zero}) fault = 1;\n    else if (*value > arg0n) fault = 2;\n")
+        }
+    }
+}
+
+fn adapter(c:mut ref string,op:ref resourceSpec::operation,args:ref resourceArgs::arguments,
+           owner:ref resourceSpec::owner,opening:bool,symbol:slice<u8>) {
+    let ptr=f"{owner.ctype} *"
+    let ret=match op.result {
+        "void"=>"void","copy-cstr"=>"const char *","copy-bytes"=>"const void *",
+        "pointer"=>ptr.view(),_=>"int"
+    }
+    let bridge=if opening {"void *"} else {"int32_t"}
+    c.append(args.checks)
+    let types=if args.types.isEmpty() {"void"} else {args.types.view()}
+    c.append(scalars::prototype(op.symbol,ret,types))
+    c.append(f"{bridge} {symbol}({args.params}) {{\n    int32_t fault = 0;\n")
+    if opening {c.append(f"    {owner.ctype} *owned = NULL;\n")}
+    c.append(args.locals)
+    c.append(args.setup)
+    c.append(args.strings)
+    invoke(c,op,args)
+    if !args.setup.isEmpty() {c.append("done:\n")}
+    if args.texts>1 {c.append("    if (text1 && text1 != scratch1) free(text1);\n")}
+    if args.texts>0 {c.append("    if (text && text != scratch) free(text);\n")}
+    if opening {
+        c.append(f"    if (fault && owned) {{ (void)({owner.release.symbol})(owned); owned = NULL; }}\n")
+        c.append("    *problem = fault;\n    return owned;\n")
+    } else {c.append("    return fault;\n")}
+    c.append("}\n")
+}
+
+fn acquire(out:mut ref string,args:ref resourceArgs::arguments,pad:slice<u8>,child:bool,
+           stem:slice<u8>,symbol:slice<u8>) {
+    let names=args.names
+    if child {
+        // A failed acquisition gives back the exact parent handle we took.
+        out.append(f"        var {names.p} = {stem}0_take(self.handle[..].data)\n")
+        out.append(f"        if {names.p} == null {{ return failure(resourceError.closed) }}\n")
+    }
+    out.append(f"{pad}    var {names.problem}: i32 = 0\n")
+    out.append(f"{pad}    var {names.h} = {symbol}({args.useArgs})\n")
+    if child {
+        out.append(f"        if {names.problem} != 0 || {names.h} == null {{ self.handle[0] = {names.p} }}\n")
+    }
+}
+
+fn borrow(out:mut ref string,args:ref resourceArgs::arguments,slot:bool,held:bool,symbol:slice<u8>) {
+    let field=if slot {"handle[0]"} else {"handle"}
+    let names=args.names
+    out.append(f"        var {names.h} = self.{field}\n")
+    out.append(f"        if {names.h} == null {{ return failure(resourceError.closed) }}\n")
+    out.append(args.guard)
+    if held {
+        out.append(f"        var {names.p} = self.parent\n")
+        out.append(f"        if {names.p} == null {{ return failure(resourceError.closed) }}\n")
+    }
+    out.append(f"        let {names.problem} = {symbol}({args.useArgs})\n")
+}
+
+fn method(out:mut ref string,op:ref resourceSpec::operation,args:ref resourceArgs::arguments,
+          owner:ref resourceSpec::owner,root:ref resourceSpec::owner,opening:bool,slot:bool,
+          stem:slice<u8>,symbol:slice<u8>) {
+    let child=owner.name!=root.name
+    let top=opening && !child
+    let pad=if top {""} else {"    "}
+    let names=args.names
+    let ret=match op.result {
+        "int"=>"i32","copy-cstr"|"copy-bytes"|"count"=>"i64","branch"=>"bool",
+        "owned"|"pointer"=>owner.name,_=>"unit"
+    }
+    if !top {out.append("\n")}
+    out.append(f"{pad}fn {op.name}({args.publicArgs}) -> result<{ret}, resourceError> {{\n")
+    out.append(f"{pad}    var {names.value}: i64 = 0\n")
+    if opening {acquire(out,args,pad,child,stem,symbol)}
+    else {borrow(out,args,slot,op.emptyError!="",symbol)}
+    out.append(f"{pad}    if {names.problem} != 0 {{ return failure(resourceFault({names.problem}, {names.value})) }}\n")
+    if opening {
+        out.append(f"{pad}    if {names.h} == null {{ return failure(resourceError.invalidHandle) }}\n")
+        if slot {
+            out.append(f"    var {names.acquired}: {owner.name}\n    {names.acquired}.handle[0] = {names.h}\n")
+            out.append(f"    return success({names.acquired})\n")
+        } else if child {
+            out.append(f"        return success({owner.name} {{handle: {names.h}, parent: {names.p}}})\n")
+        } else {out.append(f"    return success({owner.name} {{handle: {names.h}}})\n")}
+    } else if ret=="i32" {out.append(f"        return success(i32({names.value}))\n")}
+    else if ret=="bool" {out.append(f"        return success({names.value} == {op.ok})\n")}
+    else if ret=="i64" {out.append(f"        return success({names.value})\n")}
+    else {out.append("        return success(unit {})\n")}
+    out.append(f"{pad}}}\n")
+}
+
+fn emit(g:mut ref generated,body:mut ref string,op:ref resourceSpec::operation,owner:ref resourceSpec::owner,
+        root:ref resourceSpec::owner,owners:slice<resourceSpec::owner>,stem:slice<u8>,opening:bool,slot:bool)->bool {
+    var args:resourceArgs::arguments={names:resourceArgs::namesFor(op)}
+    let symbol=f"{stem}{op.name}"
+    let mode=if opening {"acquire"} else {"method"}
+    g.wire.append(f"call {owner.name} {op.name} {symbol} {mode} {op.result} {op.ok} {op.done}")
+    if !opening {args.publicArgs.append(f"self: mut ref {owner.name}")}
+    else if owner.name!=root.name {args.publicArgs.append(f"self: mut ref {root.name}")}
+    if !resourceArgs::lower(ref args,op,owner,root,owners,opening,ref g.wire) {return false}
+    adapter(ref g.adapter,op,ref args,owner,opening,symbol.view())
+    let ret=if opening {"?mut ref void"} else {"i32"}
+    let suffix=if opening {" Ret=0"} else {""}
+    g.decl.append(f"@private extern!(\"resource\") fn {symbol}({args.decl}) -> {ret} effects Addr={args.retained} Cont={args.retained}{suffix}\n")
+    method(body,op,ref args,owner,root,opening,slot,stem,symbol.view())
+    return true
+}
+
+fn closer(g:mut ref generated,owner:ref resourceSpec::owner,symbol:slice<u8>,parent:slice<u8>) {
+    let release=owner.release
+    let status=release.result=="status"
+    let ret=if status {"int"} else {"void"}
+    g.wire.append(f"owner {owner.name} {parent} {symbol} status {release.ok}\n")
+    g.adapter.append(scalars::prototype(release.symbol,ret,f"{owner.ctype} *"))
+    g.adapter.append(f"int32_t {symbol}(void *handle) {{\n    ")
+    if status {g.adapter.append("return ")}
+    g.adapter.append(f"({release.symbol})(handle);\n")
+    if !status {g.adapter.append("    return 0;\n")}
+    g.adapter.append("}\n\n")
+    g.decl.append(f"@private extern!(\"resource\") fn {symbol}(handle: mut ref void) -> i32 effects Addr=0 Cont=0 Trap=0\n")
+}
+
+fn begin(out:mut ref string,owner:ref resourceSpec::owner,root:ref resourceSpec::owner,
+         close:slice<u8>,parentClose:slice<u8>,slot:bool) {
+    let name=owner.name
+    let child=name!=root.name
+    let field=if slot {"handle[0]"} else {"handle"}
+    let storage=if slot {"[1]?mut ref void"} else {"?mut ref void"}
+    out.append(f"@noCopy\nstruct {name} {{\n    @private handle: {storage}\n")
+    if child {out.append("    @private parent: ?mut ref void\n")}
+    out.append(f"    fn isOpen(self: ref {name}) -> bool {{ return self.{field} != null }}\n")
+    out.append(f"    fn close(self: mut ref {name}) -> result<unit, resourceError> {{\n")
+    out.append(f"        var h = self.{field}\n        if h == null {{ return success(unit {{}}) }}\n")
+    out.append(f"        self.{field} = null\n        let code = {close}(h)\n")
+    if child {
+        out.append("        var p = self.parent\n        self.parent = null\n")
+        out.append("        if p == null { return failure(resourceError.invalidHandle) }\n")
+        out.append(f"        let parentCode = {parentClose}(p)\n")
+    }
+    out.append(f"        if code != {owner.release.ok} {{ return failure(resourceError.nativeCode(code)) }}\n")
+    if child {out.append(f"        if parentCode != {root.release.ok} {{ return failure(resourceError.nativeCode(parentCode)) }}\n")}
+    out.append("        return success(unit {})\n    }\n\n    @private @release(now)\n")
+    out.append(f"    fn dispose(self: mut ref {name}) {{\n        var h = self.{field}\n")
+    out.append(f"        if h != null {{ {close}(h) }}\n")
+    if child {
+        out.append(f"        var p = self.parent\n        if p != null {{ {parentClose}(p) }}\n")
+    }
+    out.append("    }\n")
+    if child {
+        out.append(f"\n    fn finish(self: mut ref {name}) -> result<{root.name}, resourceError> {{\n")
+        out.append("        var h = self.handle\n        var p = self.parent\n")
+        out.append("        if h == null { return failure(resourceError.closed) }\n")
+        out.append("        if p == null { return failure(resourceError.invalidHandle) }\n")
+        out.append("        self.handle = null\n        self.parent = null\n")
+        out.append(f"        let code = {close}(h)\n        if code != {owner.release.ok} {{\n")
+        out.append(f"            {parentClose}(p)\n            return failure(resourceError.nativeCode(code))\n        }}\n")
+        out.append(f"        var acquired: {root.name}\n        acquired.handle[0] = p\n")
+        out.append("        return success(acquired)\n    }\n")
+    }
+}
+
+fn lower(pkg:slice<u8>,data:slice<u8>)->?scalars::output {
+    let lib=resourceSpec::parse(data)?
+    for owner in lib.owners {for op in owner.methods {if op.peer!="" {return none}}}
+    return generate(pkg,data,lib)
+}
+
+fn generate(pkg:slice<u8>,data:slice<u8>,lib:resourceSpec::spec)->?scalars::output {
+    let prefix=f"extcAbi{pkg.len()}_{pkg}_"
+    let root=lib.owners[0]
+    var g:generated
+    g.adapter.append(f"#include <stdint.h>\n#include <string.h>\n#include <stdlib.h>\n#include <{lib.header}>\n\n")
+    g.adapter.append("_Static_assert(sizeof(int) == sizeof(int32_t), \"expected 32-bit C int\");\n")
+    g.decl.append("// Generated from the resource contract. Keep all native handles private.\n")
+    let hasChildren=lib.owners.len()>1
+    if hasChildren {
+        g.adapter.append(f"void *{prefix}0_take(void **slot) {{\n    void *p = *slot;\n    *slot = NULL;\n    return p;\n}}\n")
+        g.decl.append(f"@private extern!(\"resource\") fn {prefix}0_take(slot: mut ref ?mut ref void) -> ?mut ref void effects Addr=0 Cont=0 Ret=0 Trap=0\n")
+    }
+    var top:string
+    var children:string
+    var openBody:string
+    let rootClose=f"{prefix}close"
+    closer(ref g,ref root,rootClose.view(),"-")
+    begin(ref top,ref root,ref root,rootClose.view(),"",hasChildren)
+    if !emit(ref g,ref openBody,ref root.acquire,ref root,ref root,lib.owners,prefix.view(),true,hasChildren) {return none}
+    for op in root.methods {
+        if !emit(ref g,ref top,ref op,ref root,ref root,lib.owners,prefix.view(),false,hasChildren) {return none}
+    }
+    for i in 1..lib.owners.len() {
+        let owner=lib.owners[i]
+        let stem=f"{prefix}{owner.name.len()}_{owner.name}_"
+        let close=f"{stem}close"
+        closer(ref g,ref owner,close.view(),root.name)
+        begin(ref children,ref owner,ref root,close.view(),rootClose.view(),false)
+        if !emit(ref g,ref top,ref owner.acquire,ref owner,ref root,lib.owners,prefix.view(),true,false) {return none}
+        for op in owner.methods {
+            if !emit(ref g,ref children,ref op,ref owner,ref root,lib.owners,stem.view(),false,false) {return none}
+        }
+        children.append("}\n\n")
+    }
+    top.append("}\n\n")
+    g.decl.append("\ntype resourceError = | nativeCode(i32) | closed | invalidInput | outOfMemory\n")
+    g.decl.append("                   | invalidHandle | bufferTooSmall\n\n")
+    g.decl.append("@private fn resourceFault(problem: i32, value: i64) -> resourceError {\n")
+    g.decl.append("    if problem == 1 { return resourceError.nativeCode(i32(value)) }\n")
+    g.decl.append("    if problem == 2 { return resourceError.invalidInput }\n")
+    g.decl.append("    if problem == 3 { return resourceError.outOfMemory }\n")
+    g.decl.append("    if problem == 5 { return resourceError.bufferTooSmall }\n")
+    g.decl.append("    return resourceError.invalidHandle\n}\n\n")
+    g.decl.append(top)
+    g.decl.append(children)
+    g.decl.append(openBody)
+    let meta=f"[package]\nname = \"{pkg}\"\nversion = \"0.1.0\"\nsystem = true\n\n[sources]\nc = [\"adapter.c\"]\n\n[forge]\nresource = {lib.schema}\nheader = \"{lib.header}\"\n"
+    let a=host::digest(data,0)
+    let b=host::digest(g.adapter.view(),0)
+    let text=f"forge-abi 1 {pkg} {a} {b}\n{g.wire}"
+    return some(scalars::output{wire:text.snapshot(),adapter:g.adapter.snapshot(),source:g.decl.snapshot(),meta:meta.snapshot()})
+}

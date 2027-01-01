@@ -1,0 +1,150 @@
+use host
+use options
+use std::text::string
+use std::io
+
+extern!("query") fn fqClock()->i64 effects Addr=0 Cont=0
+extern!("query") fn fqList(p:ref u8,n:i64,out:mut ref u8,cap:i64,canonical:i32)->i64 effects Addr=0 Cont=0
+extern!("query") fn fqPath(p:ref u8,n:i64,op:i32)->i32 effects Addr=0 Cont=0
+extern!("query") fn fqParents(p:ref u8,n:i64)->i32 effects Addr=0 Cont=0
+extern!("query") fn fqUnlock(fd:i32)->void effects Addr=0 Cont=0
+extern!("query") fn fqHasenv(key:ref u8,n:i64)->i32 effects Addr=0 Cont=0
+extern!("query") fn fqExecute(p:ref u8,n:i64,replace:i32)->i32 effects Addr=0 Cont=0
+
+fn now()->i64 {return fqClock()}
+fn hasEnv(name:slice<u8>)->bool {return fqHasenv(name.data,name.len())!=0}
+
+fn read(path:slice<u8>,canonical:i32)->slice<u8> {
+    if path.len()==0 {return ""}
+    var size:i64=4096
+    for i in 0..3 {
+        var buf:mut slice<u8> = new u8[size]
+        let n=fqList(path.data,path.len(),buf.data,size,canonical)
+        if n<0 {return ""}
+        if n<=size {return buf[..n]}
+        size=n
+    }
+    return ""
+}
+
+fn real(path:slice<u8>)->slice<u8> {return read(path,1)}
+fn list(path:slice<u8>)->slice<u8> {return read(path,0)}
+fn kind(path:slice<u8>)->i32 {
+    if path.len()==0 {return -1}
+    return fqPath(path.data,path.len(),0)
+}
+fn lock(path:slice<u8>)->i32 {
+    if fqParents(path.data,path.len())==0 {return -1}
+    return fqPath(path.data,path.len(),2)
+}
+fn unlock(fd:i32) {fqUnlock(fd)}
+fn clear(path:slice<u8>)->bool {return fqPath(path.data,path.len(),3)==1}
+fn executable(path:slice<u8>,bytes:slice<u8>)->bool {
+    if kind(path)==1 && fqPath(path.data,path.len(),1)==1 && host::digest(path,1)==host::digest(bytes,0) {
+        return true
+    }
+    return bytes.len()>0 && host::fqPublish(path.data,path.len(),bytes.data,bytes.len(),2)!=0
+}
+
+fn find(root:slice<u8>,name:slice<u8>)->slice<u8> {
+    for c in name {
+        if c==47 {return real(host::absolute(root,name))}
+    }
+    let search=host::location(4)
+    var i:i64=0
+    while i<=search.len() {
+        let start=i
+        while i<search.len() && search[i]!=58 {i+=1}
+        let path=host::absolute(host::absolute(root,search[start..i]),name)
+        if host::exists(path,1) && fqPath(path.data,path.len(),1)==1 {return real(path)}
+        i+=1
+    }
+    return ""
+}
+
+fn command(tool:slice<u8>,args:slice<u8>)->slice<u8> {
+    var text=string::withCap(tool.len()+args.len()+1)
+    options::push(ref text,tool)
+    text.append(args)
+    return text.snapshot()
+}
+
+fn exec(root:slice<u8>,argv:slice<u8>,env:slice<u8>,err:slice<u8>,replace:i32)->i32 {
+    return capture(root,argv,env,err,"",replace)
+}
+
+fn capture(root:slice<u8>,argv:slice<u8>,env:slice<u8>,err:slice<u8>,out:slice<u8>,replace:i32)->i32 {
+    var cmd=string::withCap(4+root.len()+argv.len()+env.len()+err.len()+out.len())
+    options::push(ref cmd,root)
+    options::push(ref cmd,err)
+    options::push(ref cmd,out)
+    cmd.append(env)
+    cmd.push(0)
+    cmd.append(argv)
+    return fqExecute(cmd.view().data,cmd.len(),replace)
+}
+
+fn error(msg:slice<u8>)->i32 {
+    io::stderr.println(host::join("extc: ",msg))
+    return 2
+}
+
+fn status(code:i32)->i32 {
+    if code<0 {return 128-code}
+    return code
+}
+// Packed NUL-terminated arguments carry empty strings and spaces losslessly.
+@inline
+fn fieldCount(bytes:slice<u8>)->i64 {
+    return bytes |> .filter($==0) |> .fold(i64(0),$1+1)
+}
+fn unpack(bytes:slice<u8>)->slice<slice<u8>> {
+    let count=fieldCount(bytes)
+    var values:mut slice<slice<u8>> = new slice<u8>[count]
+    var start:i64=0
+    var slot:i64=0
+    for i in 0..bytes.len() {
+        if bytes[i]==0 {
+            values[slot]=bytes[start..i]
+            slot+=1
+            start=i+1
+        }
+    }
+    return values
+}
+// Resolve existing prefixes before processing "..". Do not silently interpret
+// a dangling link or an inaccessible directory as a new project path.
+fn resolve(path:slice<u8>)->slice<u8> {
+    let full=if path.startsWith("/") {path} else {host::absolute(host::location(0),path)}
+    let canonical=real(full)
+    if canonical!="" {return canonical}
+    var prefix:slice<u8>="/"
+    var i:i64=0
+    while i<full.len() {
+        let start=i
+        while i<full.len() && full[i]!=47 {i+=1}
+        let part=full[start..i]
+        i+=1
+        if part=="" || part=="." {continue}
+        if part==".." {
+            var n=prefix.len()
+            while n>1 && prefix[n-1]!=47 {n-=1}
+            if n>1 {n-=1}
+            prefix=prefix[..n]
+            continue
+        }
+        let candidate=host::absolute(prefix,part)
+        let physical=real(candidate)
+        if physical!="" {prefix=physical}
+        else if kind(candidate)==0 {prefix=candidate}
+        else {return ""}
+    }
+    return prefix
+}
+
+fn library()->slice<u8> {
+    let path=real(host::location(7))
+    if path=="" {return ""}
+    if path.endsWith("/native") {return path[..path.len()-7]}
+    return host::join(path,".lib")
+}

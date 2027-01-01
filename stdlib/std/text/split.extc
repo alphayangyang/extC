@@ -1,0 +1,95 @@
+/* The two fields are views into the original bytes. They have the same
+ * invalidation rules as direct subslices, including for empty pieces. */
+use std::text::string
+
+struct parts {
+    before: slice<u8>
+    after: slice<u8>
+}
+
+impl slice<u8> {
+    /** @brief Split at the first complete byte sequence. Empty or absent
+     * separators return none. Leading and trailing empty parts are kept. */
+    fn splitOnce(self: ref slice<u8>, sep: slice<u8>) -> ?parts {
+        if sep.len() == 0 { return none }
+        let i = self.find(sep)?
+        return some(parts{before: self[..i], after: self[i + sep.len()..]})
+    }
+}
+
+impl string::string {
+    /** @brief Borrow both parts for as long as this string's view is valid. */
+    fn splitOnce(self: ref string, sep: slice<u8>) -> ?parts {
+        return self.view().splitOnce(sep)
+    }
+}
+
+/** @brief bytes spans [start,end) in the original input.
+ * after includes the delimiter if present, including both bytes of CRLF. */
+struct segment {
+    bytes: slice<u8>
+    start: i64
+    end: i64
+    after: i64
+    terminated: bool
+}
+
+/** @brief A borrowed sequence. Iterating again starts from the beginning. */
+struct segments {
+    @private data: slice<u8>
+    @private sep: u8
+    @private lines: bool
+
+    fn iter(self: ref segments) -> segmentIter {
+        return { source: *self, start: 0, end: 0, after: 0, complete: false }
+    }
+}
+
+struct segmentIter {
+    @private source: segments
+    @private start: i64
+    @private end: i64
+    @private after: i64
+    @private complete: bool
+
+    fn next(self: mut ref segmentIter) -> bool {
+        if self.complete { return false }
+        let b = self.source.data
+        let first = self.after
+        if self.source.lines && first == b.len() { return false }
+        self.start = first
+        if let some(n) = b[first..].findByte(self.source.sep) {
+            self.end = first + n
+            self.after = self.end + 1
+            if self.source.lines && n > 0 && b[self.end - 1] == 13 { self.end -= 1 }
+        } else {
+            self.end = b.len()
+            self.after = b.len()
+            self.complete = true
+        }
+        return true
+    }
+
+    /** @brief Call only after next() returned true. */
+    fn value(self: ref segmentIter) -> segment {
+        return { bytes: self.source.data[self.start..self.end], start: self.start,
+                 end: self.end, after: self.after, terminated: self.after > self.end }
+    }
+}
+
+impl slice<u8> {
+    /** @brief Keep all fields, including empty leading and terminal fields. */
+    fn splitByte(self: ref slice<u8>, sep: u8) -> segments {
+        return { data: self[..], sep: sep, lines: false }
+    }
+
+    /** @brief LF and CRLF end a line. No phantom line after the last LF. */
+    fn lines(self: ref slice<u8>) -> segments {
+        return { data: self[..], sep: 10, lines: true }
+    }
+}
+
+impl string::string {
+    fn splitByte(self: ref string, sep: u8) -> segments { return self.view().splitByte(sep) }
+    fn lines(self: ref string) -> segments { return self.view().lines() }
+}

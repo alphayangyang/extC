@@ -3,6 +3,8 @@
  * which source statements are present, and the type of a projected place. */
 #include "check_internal.h"
 #include "constfold.h"
+#include "lexer.h"
+#include "parser.h"
 #include "typelayer.h"
 #include "plan.h"
 #include <string.h>
@@ -37,6 +39,7 @@ typedef struct {
     Cursor *cursor;
     void *queries;
     size_t expansions, nextArm;
+    bool testing, preview;
     AstExpansion expansion;
 } Stage;
 
@@ -73,6 +76,15 @@ static Type *representationType(Stage *s, Type *t, int line) {
     return ttQueryMember(c->tt, c->ctx, t, f->type, f->line);
 }
 
+/** @brief Keep generated signatures, local annotations and type arguments in agreement. */
+static Type *elementOf(Type *t) {
+    if (!t) return NULL;
+    if (t->kind == TY_REF || t->kind == TY_ARRAY) return t->inner;
+    if (ttIsViewType(t) || (ttIsTuple(t) && t->targs.len == 1))
+        return *(Type **)vecAt(&t->targs, 0);
+    return NULL;
+}
+
 /** @brief Signature projections are one-argument type applications. Resolve
  * only after substitution and always in the generator's lexical module. */
 Type *ckSignatureProjection(Checker *seed, Type *use) {
@@ -82,8 +94,8 @@ Type *ckSignatureProjection(Checker *seed, Type *use) {
     Type *t = *(Type **)vecAt(&use->targs, 0);
     if (!strcmp(use->projection, "representation"))
         return representationType(&(Stage){.checker = &c, .fn = owner}, t, use->applicationLine);
-    if (t->kind == TY_REF || t->kind == TY_ARRAY) return t->inner;
-    if (ttIsViewType(t)) return *(Type **)vecAt(&t->targs, 0);
+    Type *element = elementOf(t);
+    if (element) return element;
     ckErrorAt(&c, use->applicationLine, use->nameSpan, NULL, "%s has no element type", typeStr(&c, t));
     return ttError(c.tt);
 }
@@ -97,8 +109,8 @@ static Type *projectType(Stage *s, Type *t) {
     if (base && !strcmp(t->projection, "representation"))
         return representationType(s, base, s->fn->line);
     if (base && !strcmp(t->projection, "element")) {
-        if (base->kind == TY_REF || base->kind == TY_ARRAY) return base->inner;
-        if (ttIsViewType(base)) return *(Type **)vecAt(&base->targs, 0);
+        Type *element = elementOf(base);
+        if (element) return element;
     }
     ckError(s->checker, s->fn->line, NULL, "invalid type projection %s.%s", t->name, t->projection);
     return ttError(s->checker->tt);
@@ -163,7 +175,8 @@ static Type *queryType(Stage *s, Expr *e) {
         if (t) return t->kind == TY_VALUE ? NULL : t;
         TypeTable *tt = s->checker->tt;
         t = ttFromName(tt, name);
-        if (!t || (t->sdef && t->sdef->typeParams.len) || (t->edef && t->edef->typeParams.len)) return NULL;
+        if (!t || (!t->targs.len && ((t->sdef && t->sdef->typeParams.len) ||
+                                     (t->edef && t->edef->typeParams.len)))) return NULL;
         if (t->sdef && t->sdef->isPrivate && t->sdef->modName != s->fn->modName) return NULL;
         if (t->edef && t->edef->isPrivate && t->edef->modName != s->fn->modName) return NULL;
         if (s->fn->modName && t->sdef && !t->sdef->modName && !t->sdef->reserved) return NULL;
@@ -178,11 +191,7 @@ static Type *queryType(Stage *s, Expr *e) {
         Type *base = queryType(s, e->u.field.obj);
         if (base) return representationType(s, base, e->line);
     }
-    if (!strcmp(key, "element")) {
-        Type *base = queryType(s, e->u.field.obj);
-        if (base && (base->kind == TY_REF || base->kind == TY_ARRAY)) return base->inner;
-        if (base && ttIsViewType(base)) return *(Type **)vecAt(&base->targs, 0);
-    }
+    if (!strcmp(key, "element")) return elementOf(queryType(s, e->u.field.obj));
     return NULL;
 }
 
@@ -190,6 +199,7 @@ static Type *queryType(Stage *s, Expr *e) {
 static const char *family(Type *t) {
     if (t->scalarBase || (t->sdef && t->sdef->derived)) return "derived";
     if (ttIsViewType(t)) return "view";
+    if (ttIsTuple(t)) return "tuple";
     if (t->kind == TY_STRUCT || t->kind == TY_GENERIC) return "struct";
     if (t->kind == TY_ENUM) return "enum";
     if (t->kind == TY_REF) return "ref";
@@ -203,6 +213,12 @@ static const char *family(Type *t) {
     if (ttIsInteger(t)) return "int";
     if (ttIsFloat(t)) return "float";
     return "opaque";
+}
+
+/** @brief Keep the storage key for projection and offset lookup, but
+ * expose one-based positions to metadata consumers. */
+static const char *descriptorName(Descriptor *d) {
+    return d->kind == FIELD && ttIsTuple(d->owner) ? d->name + 1 : d->name;
 }
 
 static bool staticNames(void *ctx, Expr *e);
@@ -331,6 +347,26 @@ static Expr *layoutQuery(Stage *s, Type *t, int line, bool alignment, const char
     return exprStaticInt(c->arena, 0, line);
 }
 
+/** @brief Literal syntax is retained for diagnostics. The value seen by a staged
+ * condition must have exactly the bytes that the runtime and match see. */
+static size_t stageBytes(Checker *c, const char *text, const unsigned char **data) {
+    if (!strchr(text, '\\')) {
+        *data = (const unsigned char *)text;
+        return strlen(text);
+    }
+    unsigned char *bytes = arenaAlloc(c->arena, strlen(text) + 1);
+    *data = bytes;
+    return lexStringBytes(c->ctx, text, bytes);
+}
+
+/** @brief Compare decoded bytes, including zeroes after a common prefix. */
+static bool stageEqual(Checker *c, const char *a, const char *b) {
+    if (!strcmp(a, b)) return true;
+    const unsigned char *x, *y;
+    size_t n = stageBytes(c, a, &x);
+    return n == stageBytes(c, b, &y) && !memcmp(x, y, n);
+}
+
 /** @brief Resolve one read-only descriptor query or materialize a typed place.
  * Ordinary fields pass through untouched. */
 static Expr *queryField(Stage *s, Expr *e) {
@@ -344,6 +380,14 @@ static Expr *queryField(Stage *s, Expr *e) {
             ckError(c, line, NULL, "projection requires an active reflected field, found %s", key);
             return exprIntNew(c->arena, 0, line);
         }
+        if (s->source->packName && base->kind == EX_IDENT &&
+            !strcmp(base->u.ident.name, s->source->packName)) {
+            if (!ttEquals(d->owner, stageArgument(s, s->source->packShape))) {
+                ckError(c, line, NULL, "descriptor does not belong to this pack");
+                return exprIntNew(c->arena, 0, line);
+            }
+            return exprIdent(c->arena, arenaPrintf(c->arena, "$pack%zu", d->order), line);
+        }
         return exprProjectedMember(c->arena, e, astExpandExpr(&s->expansion, base), d->owner, d->name);
     }
     Descriptor *d = descriptor(s, base);
@@ -354,7 +398,7 @@ static Expr *queryField(Stage *s, Expr *e) {
             ckErrorAt(c, line, e->span, NULL, "a payload value requires its generated match arm");
             return exprIntNew(c->arena, 0, line);
         }
-        if (!strcmp(key, "name")) return exprStrNew(c->arena, d->name, line);
+        if (!strcmp(key, "name")) return exprStrNew(c->arena, descriptorName(d), line);
         if (!strcmp(key, "offset") && d->kind == FIELD)
             return layoutQuery(s, d->owner, line, false, d->name);
         if (!strcmp(key, "index")) return exprStaticInt(c->arena, (int64_t)d->order, line);
@@ -366,13 +410,17 @@ static Expr *queryField(Stage *s, Expr *e) {
         return exprIntNew(c->arena, 0, line);
     }
     if (!strcmp(key, "len") || !strcmp(key, "maxNameLen")) {
+        if (s->testing && base->kind == EX_STR && !strcmp(key, "len")) {
+            const unsigned char *data;
+            return exprStaticInt(c->arena, (int64_t)stageBytes(c, base->u.str.text, &data), line);
+        }
         Vec items;
         if (queryList(s, base, &items)) {
             size_t n = items.len;
             if (!strcmp(key, "maxNameLen")) {
                 n = 0;
                 for (size_t j = 0; j < items.len; ++j) {
-                    size_t bytes = strlen(((Descriptor *)vecAt(&items, j))->name);
+                    size_t bytes = strlen(descriptorName(vecAt(&items, j)));
                     if (n < bytes) n = bytes;
                 }
             }
@@ -426,8 +474,102 @@ static Expr *knownString(Stage *s, Expr *e) {
     return v && v->kind == EX_STR ? v : NULL;
 }
 
-/** @brief Keep a forwarded type's identity until its consuming argument is selected. */
+/** @brief Fold an expanded constant index using the normal integer rules. */
+static bool stageInteger(Stage *s, Expr *expanded, int64_t *out);
+
+/** @brief Re-encode a literal without allowing a quote, NUL or following hex
+ * digit to change a byte when the ordinary string emitter sees it. */
+static Expr *byteLiteral(Checker *c, const unsigned char *bytes, size_t n, int line) {
+    Buf out;
+    bufInit(&out, c->arena);
+    for (size_t i = 0; i < n; ++i) bufPrintf(&out, "\\x%02x", (unsigned)bytes[i]);
+    return exprStrNew(c->arena, n ? bufCstr(&out) : "", line);
+}
+
+/** @brief Literal-only, non-overlapping split. No format syntax in the compiler. */
+static Expr *byteQuery(Stage *s, Expr *e) {
+    Checker *c = s->checker;
+    Expr *base = e->u.method.recv;
+    if (base->kind != EX_IDENT) return NULL;
+    Type *t = stageArgument(s, base->u.ident.name);
+    if (!t || t->kind != TY_VALUE || !t->staticBytes) return NULL;
+    for (size_t i = 0; i < s->locals.len; ++i)
+        if (!strcmp(*(const char **)vecAt(&s->locals, i), base->u.ident.name)) return NULL;
+    const char *key = e->u.method.name;
+    Vec *args = &e->u.method.args;
+    if (!strcmp(key, "len") && !args->len) return exprStaticInt(c->arena, t->number, e->line);
+    if (!strcmp(key, "staticConcat")) {
+        Buf bytes;
+        bufInit(&bytes, c->arena);
+        bufPutn(&bytes, (const char *)t->staticBytes, (size_t)t->number);
+        for (size_t i = 0; i < args->len; ++i) {
+            Expr *part = astExpandExpr(&s->expansion, *(Expr **)vecAt(args, i));
+            if (!part || part->kind != EX_STR) {
+                ckError(c, e->line, NULL, "staticConcat requires compile-time byte strings");
+                return exprStrNew(c->arena, "", e->line);
+            }
+            const unsigned char *data;
+            size_t n = stageBytes(c, part->u.str.text, &data);
+            bufPutn(&bytes, (const char *)data, n);
+        }
+        return byteLiteral(c, (const unsigned char *)bufCstr(&bytes), bytes.len, e->line);
+    }
+    bool count = !strcmp(key, "staticCount");
+    if (!count && strcmp(key, "staticPart")) return NULL;
+    Expr *sep = args->len ? *(Expr **)vecAt(args, 0) : NULL;
+    int64_t pick = 0;
+    if (!sep || sep->kind != EX_STR || !*sep->u.str.text || args->len != (count ? 1u : 2u) ||
+        (!count && !stageInteger(s, astExpandExpr(&s->expansion, *(Expr **)vecAt(args, 1)), &pick))) {
+        ckError(c, e->line, NULL, "expected a nonempty literal delimiter and static part index");
+        return exprIntNew(c->arena, 0, e->line);
+    }
+    const unsigned char *delimiter;
+    size_t m = stageBytes(c, sep->u.str.text, &delimiter);
+    size_t start = 0, n = (size_t)t->number;
+    int64_t index = 0;
+    for (size_t i = 0; m && i + m <= n;) {
+        if (memcmp(t->staticBytes + i, delimiter, m)) { ++i; continue; }
+        if (!count && index == pick)
+            return byteLiteral(c, t->staticBytes + start, i - start, e->line);
+        ++index;
+        start = i += m;
+    }
+    if (count) return exprStaticInt(c->arena, index, e->line);
+    if (pick != index) ckError(c, e->line, NULL, "static part index out of bounds");
+    return byteLiteral(c, t->staticBytes + start, n - start, e->line);
+}
+
+/** @brief Inspect a visible method name on a staged type parameter.
+ * Keep signature, receiver and ownership checking at the ordinary call site. */
+static Expr *methodQuery(Stage *s, Expr *e) {
+    Expr *recv = e->u.method.recv;
+    if (strcmp(e->u.method.name, "hasMethod") || recv->kind != EX_IDENT ||
+        !stageArgument(s, recv->u.ident.name)) return NULL;
+    Type *owner = queryType(s, recv);
+    if (!owner) return NULL;
+    Checker *c = s->checker;
+    Vec *args = &e->u.method.args;
+    Expr *key = args->len == 1 ? *(Expr **)vecAt(args, 0) : NULL;
+    if (!key || key->kind != EX_STR || owner->forming) {
+        ckError(c, e->line, NULL, "hasMethod requires a complete type and one literal method name");
+        return exprBoolNew(c->arena, false, e->line);
+    }
+    const unsigned char *data;
+    size_t n = stageBytes(c, key->u.str.text, &data);
+    if (!n || memchr(data, 0, n)) return exprBoolNew(c->arena, false, e->line);
+    FuncDef *method = findMethod(owner, arenaStrndup(c->arena, (const char *)data, n));
+    bool visible = method && (!method->isPrivate || method->modName == s->fn->modName);
+    return exprBoolNew(c->arena, visible, e->line);
+}
+
+/** @brief Resolve erased inputs while preserving a forwarded type until consumption. */
 static Expr *stageValue(void *ctx, Expr *e) {
+    if (e->kind == EX_METHOD) {
+        Expr *method = methodQuery(ctx, e);
+        if (method) return method;
+        Expr *value = byteQuery(ctx, e);
+        if (value) return value;
+    }
     Stage *s = ctx;
     Checker *c = s->checker;
     if (!s->choices && e->kind == EX_CALL) {
@@ -453,8 +595,19 @@ static Expr *stageValue(void *ctx, Expr *e) {
         if (x && y) return exprBoolNew(c->arena, ttEquals(x, y) == eq, e->line);
         if (s->choices) {
             Expr *a = knownString(s, e->u.bin.left), *b = knownString(s, e->u.bin.right);
-            if (a && b) return exprBoolNew(c->arena, !strcmp(a->u.str.text, b->u.str.text) == eq, e->line);
+            if (a && b) return exprBoolNew(c->arena, stageEqual(c, a->u.str.text, b->u.str.text) == eq, e->line);
         }
+    }
+    /* Only a closed structural query may bypass the staged call check.
+     * Do not evaluate a user-defined len() during specialization. */
+    if (e->kind == EX_METHOD && !e->u.method.args.len && !strcmp(e->u.method.name, "len")) {
+        Expr *base = e->u.method.recv;
+        if (s->testing && base->kind == EX_STR) {
+            const unsigned char *data;
+            return exprStaticInt(c->arena, (int64_t)stageBytes(c, base->u.str.text, &data), e->line);
+        }
+        Type *t = queryType(s, base);
+        if (t && t->kind == TY_ARRAY) return exprStaticInt(c->arena, t->asize, e->line);
     }
     if (s->choices && (exprIsCallKind(e) || e->kind == EX_GENCALL ||
                        e->kind == EX_EXT || e->kind == EX_LAMBDA ||
@@ -479,6 +632,8 @@ static Expr *stageValue(void *ctx, Expr *e) {
             ckError(c, e->line, NULL, "type procedures cannot read non-local value %s", e->u.ident.name);
         return NULL;
     }
+    if (arg->kind == TY_VALUE && arg->staticBytes)
+        return byteLiteral(c, arg->staticBytes, (size_t)arg->number, e->line);
     if (arg->kind == TY_VALUE)
         return ttIs(arg->inner, "bool") ? exprBoolNew(c->arena, !!arg->number, e->line) :
                                          exprStaticInt(c->arena, arg->number, e->line);
@@ -539,7 +694,7 @@ static bool constantTest(Stage *s, Expr *e, bool *out) {
     if ((eq || ne) && expanded->kind == EX_BIN) {
         Expr *x = expanded->u.bin.left, *y = expanded->u.bin.right;
         if (x->kind == EX_STR && y->kind == EX_STR) {
-            *out = !strcmp(x->u.str.text, y->u.str.text) == eq;
+            *out = stageEqual(s->checker, x->u.str.text, y->u.str.text) == eq;
             return true;
         }
     }
@@ -651,6 +806,59 @@ static void stageItems(void *ctx, Expr *e, bool fields, Vec *out) {
     expandIteration(ctx, e->u.splice.control, e->line, NULL, NULL, e->u.splice.value, fields, out);
 }
 
+/** @brief A diagnostic has the template's lexical authority. In particular a
+ * runtime parameter shadowing a global may never read that global here. */
+static GlobalDef *messageGlobal(Stage *s, const Expr *id) {
+    if (id->kind != EX_IDENT || id->typeArg) return NULL;
+    const char *name = id->u.ident.name;
+    for (size_t j = 0; j < s->locals.len; j++)
+        if (!strcmp(name, *(const char **)vecAt(&s->locals, j))) return NULL;
+    Sym *sym = lookup(s->checker, name);
+    GlobalDef *g = sym ? sym->moduleSlot : NULL;
+    if (!g || !g->isConst || g->mut || (g->isPrivate && g->modName != s->fn->modName) ||
+        (s->fn->modName && !g->modName && !g->reserved)) return NULL;
+    return g;
+}
+
+/** @brief Use only constants already proved by the checker, with their signedness. */
+static bool messageInteger(void *ctx, const Expr *id, CxFoldValue *out, const char **why) {
+    (void)why;
+    return planStaticInteger(messageGlobal(ctx, id), out);
+}
+
+/** @brief Check all slots of a selected assertion even on success. Only a
+ * failure needs a formatted message. No renderer, user call or evaluator
+ * request is generated for this text. */
+static bool assertionMessage(Stage *s, Vec *parts, Buf *out) {
+    Checker *c = s->checker;
+    CxFoldEnv env = {.lookup = messageInteger, .ctx = s, .arena = c->arena};
+    for (size_t j = 0; j < parts->len; j++) {
+        Expr *source = *(Expr **)vecAt(parts, j);
+        int before = c->ctx->diagCount;
+        Expr *part = source->kind == EX_STR ? source : astExpandExpr(&s->expansion, source);
+        if (c->ctx->diagCount != before) return false;
+        GlobalDef *g = messageGlobal(s, part);
+        if (g && g->init && g->init->kind == EX_STR && ttEquals(g->ann, c->tSliceU8))
+            part = g->init;
+        if (part->kind == EX_STR) {
+            if (out) bufPuts(out, part->u.str.text);
+            continue;
+        }
+        CxFold value = cxFoldExpr(&env, part);
+        if (value.status != CXF_OK) {
+            ckErrorAt(c, source->line, source->span, value.why,
+                      "assertion message requires a compile-time string or integer");
+            return false;
+        }
+        if (!out) continue;
+        /* The magnitude in the syntax for INT64_MIN is unsigned. */
+        if (value.value.isSigned || literalFits(part, c->tI64))
+            bufPrintf(out, "%lld", (long long)(int64_t)value.value.v);
+        else bufPrintf(out, "%llu", (unsigned long long)value.value.v);
+    }
+    return true;
+}
+
 /** @brief Select syntactic regions before checking calls or issuing requests.
  * Every iteration is a separate lexical scope with its own cleanups. */
 static Stmt *stageStmt(void *ctx, Stmt *stmt) {
@@ -689,6 +897,9 @@ static Stmt *stageStmt(void *ctx, Stmt *stmt) {
     if (!control || stmt == s->iterating) return NULL;
     Checker *c = s->checker;
     Stmt *empty = emptyBlock(s, stmt->line);
+    /* The final closure type may be needed by an assertion. Only the real
+     * instance validates it, after the input signature has been established. */
+    if (s->preview && control->operation == CT_ASSERT) return empty;
     if (control->operation == CT_ITERATE) {
         expandIteration(s, control, stmt->line, stmt, NULL, NULL, false, &empty->u.block.stmts);
         return empty;
@@ -709,10 +920,10 @@ static Stmt *stageStmt(void *ctx, Stmt *stmt) {
             if (arm->binds.len) ckError(c, arm->line, NULL, "metadata patterns have no run-time payload");
             for (size_t j = 0; j < i; j++) {
                 MatchArm *prev = *(MatchArm **)vecAt(&stmt->u.match.arms, j);
-                if (!strcmp(arm->variant, prev->variant))
+                if (stageEqual(c, arm->variant, prev->variant))
                     ckError(c, arm->line, NULL, "duplicate metadata pattern %s", arm->variant);
             }
-            if (!selected && (arm->wildcard || !strcmp(arm->variant, tag))) selected = arm->body;
+            if (!selected && (arm->wildcard || stageEqual(c, arm->variant, tag))) selected = arm->body;
         }
         if (selected) return astExpandStmt(&s->expansion, selected);
         ckError(c, stmt->line, NULL, "compile-time match has no arm for %s", tag);
@@ -721,14 +932,20 @@ static Stmt *stageStmt(void *ctx, Stmt *stmt) {
     bool test = false;
     bool assertion = control->operation == CT_ASSERT;
     Expr *cond = assertion ? stmt->u.expr.expr : stmt->kind == ST_IF ? stmt->u.ifs.cond : NULL;
-    if (stmt->kind != (assertion ? ST_EXPR : ST_IF) || !constantTest(s, cond, &test)) {
+    bool prior = s->testing;
+    s->testing = true;
+    bool known = stmt->kind == (assertion ? ST_EXPR : ST_IF) && constantTest(s, cond, &test);
+    s->testing = prior;
+    if (!known) {
         ckError(c, stmt->line, NULL, "compile-time condition requires a known boolean");
         return empty;
     }
     if (assertion) {
-        if (!test)
-            ckError(c, stmt->line, control->message, "compile-time assertion failed in %s",
-                    planInstName(s->fn) ? planInstName(s->fn) : s->fn->name);
+        Buf text;
+        bufInit(&text, c->arena);
+        if (assertionMessage(s, &control->message, test ? NULL : &text) && !test)
+            ckErrorAt(c, cond->line, cond->span, text.len ? bufCstr(&text) : NULL,
+                      "compile-time assertion failed in %s", FN(s->fn));
         return empty;
     }
     Stmt *chosen = test ? stmt->u.ifs.thenBody : stmt->u.ifs.elseBody;
@@ -750,13 +967,13 @@ static void stageCopied(void *ctx, const Expr *source, Expr *e) {
 }
 
 /** @brief An instance owns both its selected statements and their checking results. */
-bool ckExpandSelection(Checker *c, FuncDef *f, FuncDef *source, Vec *choices) {
+static bool expandSelection(Checker *c, FuncDef *f, FuncDef *source, Vec *choices, bool preview) {
     if (!source) source = f;
     if (!source->body) {
         ckError(c, f->line, NULL, "a staged function must have a native body");
         return false;
     }
-    Stage s = {.checker = c, .fn = f, .source = source, .choices = choices};
+    Stage s = {.checker = c, .fn = f, .source = source, .choices = choices, .preview = preview};
     vecInit(&s.locals, c->arena, sizeof(const char *));
     for (size_t j = 0; j < f->params.len; j++) {
         Param *p = *(Param **)vecAt(&f->params, j);
@@ -767,14 +984,36 @@ bool ckExpandSelection(Checker *c, FuncDef *f, FuncDef *source, Vec *choices) {
         }
     }
     s.expansion = (AstExpansion){.arena = c->arena, .ctx = &s, .mapType = stageType,
-                                 .bindings = &s.locals, .expr = stageExpr, .stmt = stageStmt, .copied = stageCopied,
+                                 .bindings = &s.locals, .deferFragments = true,
+                                 .expr = stageExpr, .stmt = stageStmt, .copied = stageCopied,
                                  .generateArms = stageArms, .generateItems = stageItems};
     Ctx *saved = c->ctx;
     if (f->ctx) c->ctx = f->ctx;
     f->body = astExpandStmt(&s.expansion, source->body);
     bool success = !c->ctx->hasError;
+    if (success && source->pendingMacros)
+        success = expandBodyMacros(source->pendingMacros, f, preview) && !c->ctx->hasError;
     c->ctx = saved;
     return success;
+}
+
+/** @brief Select and expand the body of the final specialization. */
+bool ckExpandSelection(Checker *c, FuncDef *f, FuncDef *source, Vec *choices) {
+    return expandSelection(c, f, source, choices, false);
+}
+
+/** @brief Infer on the same selected statements as an eventual instance.
+ * The callback's own type is still a hole. Never check or cache this view. */
+Stmt *ckCallbackSelection(Checker *c, FuncDef *source, Vec *args) {
+    FuncDef view = *source;
+    view.targs = *args;
+    if (source->constParams.len) {
+        vecInit(&view.targs, c->arena, sizeof(Type *));
+        for (size_t i = 0; i < args->len; i++)
+            *(Type **)vecPush(&view.targs) = *(Type **)vecAt(args, i);
+        ckNormalizeLengths(c, source, &view.targs);
+    }
+    return expandSelection(c, &view, source, NULL, true) ? view.body : NULL;
 }
 
 /** @brief A normal staged instance has a checked value result, never a selector. */

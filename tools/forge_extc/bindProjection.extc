@@ -1,0 +1,77 @@
+use queryProbe
+use bindProbe as probe
+// Resolve a requested operation as a single owner, a linear chain of borrows
+// and an independent scalar. No ABI fact upgrades an unreviewed lifetime.
+use bindArgs as args
+use bindChain as chain
+use bindJson as j
+use bindTree as tree
+use bindUtil as b
+use config
+use std::text::ops
+use std::text::string
+
+fn select(q:ref args::request,table:ref tree::header,source:slice<u8>,only:slice<slice<u8>>,
+          pairs:ref b::index<slice<u8>>)->?chain::path {
+    if q.has("--chain") {
+        var names=b::words()
+        for name in q.arg("--chain").pieces(",") {
+            if !b::ident(name.trim()) {b::fail("expected --chain CREATE,GET,...,SCALAR") return none}
+            names.push(name.trim())
+        }
+        return chain::discover(table,source,names.values(),pairs)
+    }
+    return chain::inferOrder(table,source,only,pairs)
+}
+fn describe(fields:mut ref b::index<slice<u8>>,p:ref chain::path) {
+    var names=b::words()
+    var steps=b::words()
+    names.push(p.owner.acquire)
+    for st in p.steps {
+        names.push(st.symbol)
+        steps.push(st.evidence)
+    }
+    names.push(p.owner.drop)
+    let list=b::join(steps.values(),",")
+    fields.put("profile","\"scoped-query\"")
+    fields.put("factory",p.owner.evidence)
+    fields.put("steps",f"[{list}]".snapshot())
+    fields.put("result",j::quote(p.result))
+    fields.put("symbols",j::array(names.values()))
+    let review=[
+        "The constructor returns one owned object or null. Release is unconditional and cannot fail.",
+        "Each intermediate pointer is borrowed until release. No step consumes, mutates or invalidates its receiver.",
+        "No argument, including input or keys, is retained beyond this synchronous query, even on failure.",
+        "Length-delimited data need not be NUL-terminated or padded. Confirm that the library reads only the specified range.",
+        "All exposed inputs are valid to call, including empty data, arbitrary keys, wrong node kinds and zero flags where present.",
+        "Check global state and thread restrictions. Samples cannot prove any of these promises."
+    ]
+    fields.put("review",j::array(review[..]))
+}
+
+fn plan(q:ref args::request,header:slice<u8>,module:slice<u8>,p:ref chain::path)->?probe::witnesses {
+    let input=p.owner.inputs>0
+    var needsKey=false
+    for st in p.steps {if st.key {needsKey=true}}
+    if !q.has("--sample") && q.keys.len()==0 && (input || needsKey) {
+        return some(probe::witnesses{native:"",watch:"",linker:"",paths:new probe::path[0]})
+    }
+    if input!=q.has("--sample") {
+        b::fail("provide exactly one --sample for a constructor with input, none for a zero argument constructor")
+        return none
+    }
+    return queryProbe::build(header,module,p,q.arg("--sample"),q.keys)
+}
+
+fn contract(header:slice<u8>,module:slice<u8>,p:ref chain::path)->slice<u8> {
+    let o=p.owner
+    let args=j::array(o.args)
+    var doc=f"schema = 4\nmodule = \"{module}\"\nheader = \"{header}\"\n"
+    doc.append(f"acquire = \"{o.acquire}\"\ndrop = \"{o.drop}\"\nctype = \"{o.ctype}\"\n")
+    doc.append(f"args = {args}\ndrop_arg = \"{o.dropArg}\"\nresult = \"{p.result}\"\n")
+    for st in p.steps {
+        let types=j::array(st.args)
+        doc.append(f"\n[[step]]\nsymbol = \"{st.symbol}\"\nctype = \"{st.ctype}\"\nargs = {types}\n")
+    }
+    return doc.snapshot()
+}

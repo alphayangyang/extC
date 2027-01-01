@@ -37,4 +37,14 @@
  */
 bool parseModule(Ctx *ctx, Arena *arena, Vec *toks, Module *out);
 
+/** @brief Expand lexical arguments after module qualification, before semantic analysis. */
+bool expandMacros(Ctx *ctx, Arena *arena, Module *m,
+                  void (*copyName)(const Expr *, Expr *));
+
+/** @brief Finish ordinary bodies after reflection counts have been resolved. */
+bool expandModuleMacros(Module *m);
+
+/** @brief Expand lexical calls after static arguments and control flow have been selected. */
+bool expandBodyMacros(struct MacroPass *pass, FuncDef *f, bool preview);
+
 #endif /* EXTC_PARSER_H */

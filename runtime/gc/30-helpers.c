@@ -6,7 +6,7 @@ __attribute__((unused)) static inline ExtcRcSlab *extc_rc_slabOf(void *p) {
 /* Slot index from an object pointer: not a shift -- the slot stride ss rounds to 8 bytes and is not a power of two
  * (an 80-byte object takes an 80-byte slot, avoiding the internal fragmentation of power-of-two rounding). This divides with **reciprocal multiply and shift**:
  * rcp = 2^42/ss + 1 gives a quotient error < 2^-22; off and ss are both multiples of 8, so the smallest nonzero fractional part is
- * 8/ss >= 2^-17, so the floor is always exact. Exhaustive in-domain criterion: tests/reclaim-perf/slotindex.c (wired into gate.sh),
+ * 8/ss >= 2^-17, so the floor is always exact. Exhaustive in-domain criterion: check each slot index,
  * which uses these two **emitted** functions directly instead of a second copy. */
 #define EXTC_RC_RCP_SHIFT 42
 __attribute__((unused)) static inline uint64_t extc_rc_rcpOf(size_t ss) {
@@ -36,7 +36,7 @@ __attribute__((unused)) static size_t extc_rc_discardScans(ExtcRcRegion *r) {
     while (r->savedScans) {
         ExtcRcScanBlock *b = r->savedScans;
         r->savedScans = b->prev;
-        free(b);
+        extc_rt_free(b);
         ++freed;
     }
     r->scanObj = NULL;

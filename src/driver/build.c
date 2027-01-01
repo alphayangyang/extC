@@ -1,6 +1,8 @@
 #define _POSIX_C_SOURCE 200809L
 #include "driver.h"
+#include "forge_record.h"
 #include "host.h"
+#include "sha256.h"
 #include <ctype.h>
 #include <stdio.h>
 #include <string.h>
@@ -17,6 +19,7 @@
  *              references that points at the wrong thing.
  */
 bool appendPkgConfig(Arena *a, Vec *args, const char *name) {
+    forgeEvent("volatile", "pkg-config");
     char *argv[] = { (char *)"pkg-config", (char *)"--cflags", (char *)"--libs",
                      (char *)name, NULL };
     Buf out;
@@ -63,6 +66,28 @@ bool appendPkgConfig(Arena *a, Vec *args, const char *name) {
     return true;
 }
 
+/** @brief Keep sidecar coordinates separate from the importing module's buffer. */
+static bool linkError(Ctx *module, const char *path, const char *text, size_t len,
+                      size_t at, size_t width, const char *message) {
+    Ctx ctx;
+    ctxInit(&ctx, module->arena, path, text ? text : "", len);
+    ctx.editor = module->editor;
+    ctxReport(&ctx, (Diag){.category="module", .code="E0508", .msg=message,
+                         .span={(uint32_t)at, (uint32_t)(at+width)}});
+    ctxFlushErrors(&ctx);
+    return false;
+}
+
+/** @brief Compute the content identity of one native module component. */
+static void componentId(const char *bytes, size_t len, char hex[65]) {
+    Sha256 h;
+    unsigned char digest[32];
+    sha256Init(&h);
+    sha256Update(&h, bytes, len);
+    sha256Final(&h, digest);
+    sha256Hex(digest, hex);
+}
+
 /**
  * @brief Read each loaded module's own link requirements (`<module>.link`).
  *
@@ -88,28 +113,50 @@ bool appendPkgConfig(Arena *a, Vec *args, const char *name) {
  * @return          `true` on success; on error (bad directive, empty argument, pkg-config
  *                  failure) the problem has been reported and `false` is returned.
  */
-bool loadModuleLinks(Arena *a, Vec *ctxs, Vec *args, Vec *libNames, Vec *pkgNames) {
+bool loadModuleLinks(Arena *a, Vec *ctxs, Vec *args, Vec *libNames, Vec *pkgNames, const char *host) {
     for (size_t i = 0; i < vecLen(ctxs); i++) {
         Ctx *mc = *(Ctx **)vecAt(ctxs, i);
         if (!mc || !mc->path) continue;
         size_t len = strlen(mc->path);
         if (len > 5 && strcmp(mc->path + len - 5, ".extc") == 0) len -= 5;
         const char *linkPath = arenaPrintf(a, "%.*s.link", (int)len, mc->path);
-        if (access(linkPath, R_OK) != 0) continue;      /* no requirements: the common case */
+        bool native = !strncmp(mc->src, "// extc-native-v1\n", sizeof("// extc-native-v1\n") - 1) ||
+                      !strncmp(mc->src, "!extc-native-v2\n", sizeof("!extc-native-v2\n") - 1);
+        if (access(linkPath, R_OK) != 0) {
+            forgeEvent("absent", linkPath);
+            if (native) return linkError(mc, linkPath, NULL, 0, 0, 0, "missing native module manifest");
+            continue;
+        }
 
         size_t n = 0;
         char *text = readWholeFile(a, linkPath, &n);
-        if (!text) {
-            fprintf(stderr, "extc: cannot read `%s`\n", linkPath);
-            return false;
+        if (text) forgeSource(linkPath, text, n);
+        if (!text) return linkError(mc, linkPath, NULL, 0, 0, 0, "cannot read module link requirements");
+        if (native) {
+            if (!host) return linkError(mc, linkPath, text, n, 0, 0, "native modules require a local host build");
+            bool archive = n >= 11 && !memcmp(text, "archive-v1 ", 11);
+            const char *obj = arenaPrintf(a, "%.*s.%s", (int)len, mc->path, archive ? "a" : "o");
+            size_t count = 0;
+            char *data = readWholeFile(a, obj, &count);
+            if (!data || !count) return linkError(mc, linkPath, text, n, 0, 0, "missing native module object");
+            forgeSource(obj, data, count);
+            char api[65], code[65];
+            componentId(mc->src, mc->srcLen, api);
+            componentId(data, count, code);
+            const char *expected = arenaPrintf(a, "%s %s %s %s\n",
+                                               archive ? "archive-v1" : "native-v1", host, api, code);
+            if (strlen(expected) != n || memcmp(expected, text, n))
+                return linkError(mc, linkPath, text, n, 0, n, "stale native module target, interface or object");
+            *(const char **)vecPush(args) = *obj == '-' || *obj == '@' ? arenaPrintf(a, "./%s", obj) : obj;
+            continue;
         }
-        int lineNo = 0;
-        char *p = text;
+        /* Tokenization is destructive. Keep the original bytes for UTF-16 and byte spans. */
+        char *copy = arenaStrndup(a, text, n);
+        char *p = copy;
         while (*p) {
             char *line = p;
             while (*p && *p != '\n') p++;
             if (*p == '\n') *p++ = 0;
-            lineNo++;
             while (*line == ' ' || *line == '\t') line++;
             char *end = line + strlen(line);
             while (end > line && (end[-1] == ' ' || end[-1] == '\t' || end[-1] == '\r')) *--end = 0;
@@ -120,40 +167,29 @@ bool loadModuleLinks(Arena *a, Vec *ctxs, Vec *args, Vec *libNames, Vec *pkgName
             while (*arg && *arg != ' ' && *arg != '\t') arg++;
             if (*arg) *arg++ = 0;
             while (*arg == ' ' || *arg == '\t') arg++;
+            size_t at = (size_t)(line - copy), width = strlen(line);
             if (strcmp(line, "lib") == 0) {
-                if (!*arg) {
-                    fprintf(stderr, "extc: %s:%d: `lib` needs a name\n", linkPath, lineNo);
-                    return false;
-                }
+                if (!*arg) return linkError(mc, linkPath, text, n, at, width, "`lib` needs a name");
                 for (const char *c = arg; *c; c++) {
                     if (isalnum((unsigned char)*c) || *c == '_' || *c == '.' || *c == '+'
                         || *c == '-' || *c == ':') continue;
-                    fprintf(stderr, "extc: %s:%d: bad library name `%s`"
-                                    " (letters, digits, `_ . + - :` only)\n",
-                            linkPath, lineNo, arg);
-                    return false;
+                    return linkError(mc, linkPath, text, n, (size_t)(arg-copy), strlen(arg),
+                        arenaPrintf(a, "bad library name `%s` (letters, digits, `_ . + - :` only)", arg));
                 }
                 *(char **)vecPush(args) = arenaPrintf(a, "-l%s", arg);
                 *(const char **)vecPush(libNames) = arg;
             } else if (strcmp(line, "pkgconfig") == 0) {
-                if (!*arg) {
-                    fprintf(stderr, "extc: %s:%d: `pkgconfig` needs a package name\n",
-                            linkPath, lineNo);
-                    return false;
-                }
-                if (!appendPkgConfig(a, args, arg)) return false;
+                if (!*arg) return linkError(mc, linkPath, text, n, at, width, "`pkgconfig` needs a package name");
+                if (!appendPkgConfig(a, args, arg))
+                    return linkError(mc, linkPath, text, n, (size_t)(arg-copy), strlen(arg),
+                                     arenaPrintf(a, "cannot load pkg-config flags for `%s`", arg));
                 *(const char **)vecPush(pkgNames) = arg;
             } else if (strcmp(line, "ccflag") == 0) {
-                if (!*arg) {
-                    fprintf(stderr, "extc: %s:%d: `ccflag` needs a flag\n", linkPath, lineNo);
-                    return false;
-                }
+                if (!*arg) return linkError(mc, linkPath, text, n, at, width, "`ccflag` needs a flag");
                 *(char **)vecPush(args) = arg;
             } else {
-                fprintf(stderr, "extc: %s:%d: unknown directive `%s`"
-                                " (expected `lib`, `pkgconfig` or `ccflag`)\n",
-                        linkPath, lineNo, line);
-                return false;
+                return linkError(mc, linkPath, text, n, at, width,
+                    arenaPrintf(a, "unknown directive `%s` (expected `lib`, `pkgconfig` or `ccflag`)", line));
             }
         }
     }

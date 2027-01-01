@@ -9,7 +9,7 @@
  *     if mem::contains(hay, needle) { }
  *
  * 用户通常不需要直接调它们：`std::text::string` 的 `find` / `contains` / `startsWith` / `endsWith`
- * 就建在这上面（实测：改用 libc 的 memmem 后 `bench/string_vs_cpp` 的 find 一格从 3173ms
+ * 就建在这上面（实测：改用 libc 的 memmem 后 find 耗时从 3173ms
  * 掉到与 C++ 同量级 —— 纯 extC 的 Two-Way 逐字节走边界检查太贵）。
  */
 
@@ -22,25 +22,25 @@ extern!("extc-mem") fn extc_memEq(a: ref u8, b: ref u8, n: i64) -> i64
     effects Addr=0 Cont=0
 
 fn find(hay: slice<u8>, needle: slice<u8>) -> ?i64 {
-    let at: i64 = extc_memFind(hay.data, hay.len, needle.data, needle.len)
+    let at: i64 = extc_memFind(hay.data, hay.len(), needle.data, needle.len())
     if at < 0 { return none }
     return some(at)
 }
 
 fn contains(hay: slice<u8>, needle: slice<u8>) -> bool {
-    return extc_memFind(hay.data, hay.len, needle.data, needle.len) >= 0
+    return extc_memFind(hay.data, hay.len(), needle.data, needle.len()) >= 0
 }
 
 fn eq(a: slice<u8>, b: slice<u8>) -> bool {
-    if a.len != b.len { return false }
-    return extc_memEq(a.data, b.data, a.len) != 0
+    if a.len() != b.len() { return false }
+    return extc_memEq(a.data, b.data, a.len()) != 0
 }
 
 /** @brief Copy all source bytes, preserving overlap in either direction.
  * Return -1 without modifying dst if the destination is too short. */
 fn copy(dst: mut slice<u8>, src: slice<u8>) -> i64 {
-    if src.len > dst.len { return -1 }
-    return copyInto<u8>(dst, src, src.len)
+    if src.len() > dst.len() { return -1 }
+    return copyInto<u8>(dst, src, src.len())
 }
 
 /* plate 一次预留连续地址空间，按需提交，已交付的地址保持不变。
@@ -55,7 +55,7 @@ const CHUNK: u64 = 1048576            /* 1 MiB，写成一个字面量：`1024 *
 const DEFAULT_RESERVE: u64 = 4294967296   /* 4 GiB */
 
 /* 内部齿轮：`@private` 对编译器（`manual_surface.py` 认这个标注；历史上还有一层按 `p`
- * 当容器内部助手，不算公开面 —— 公开面清单是 check.sh 的一道闸门）。 */
+ * 当容器内部助手，不算公开面）。 */
 @private
 fn pRoundUp(x: u64, a: u64) -> u64 { return ((x + a - u64(1)) / a) * a }
 
@@ -166,28 +166,28 @@ struct plate {
 
     /* 视图形态的同一条门。 */
     fn holdsView(self: ref plate, v: slice<u8>) -> bool {
-        return self.holdsRange(v.data, v.len)
+        return self.holdsRange(v.data, v.len())
     }
 
     /* 宿主把一块内存拷进板里（`dst` 必须是板内的视图 —— 门在这里）。返回拷了多少字节。 */
     fn copyIn(self: ref plate, dst: mut slice<u8>, src: slice<u8>) -> i64 {
         if !self.holdsView(dst) { return -1 }
-        var n: i64 = dst.len
-        if src.len < n { n = src.len }
+        var n: i64 = dst.len()
+        if src.len() < n { n = src.len() }
         return sysheap::extc_memCopy(dst.data, src.data, n)
     }
 
     /* 模块的结果拷回宿主的视图（`src` 必须是板内的 —— 同一道门）。方向反过来。 */
     fn copyOut(self: ref plate, src: slice<u8>, dst: mut slice<u8>) -> i64 {
         if !self.holdsView(src) { return -1 }
-        var n: i64 = src.len
-        if dst.len < n { n = dst.len }
+        var n: i64 = src.len()
+        if dst.len() < n { n = dst.len() }
         return sysheap::extc_memCopy(dst.data, src.data, n)
     }
 
     /* 申请 + 拷进去：宿主最常用的一步（"把这块数据放进板里，给我板内视图"）。 */
     fn store(self: mut ref plate, src: slice<u8>) -> ?mut slice<u8> effects Ret=0 {
-        var dst: mut slice<u8> = self.alloc(u64(src.len))?
+        var dst: mut slice<u8> = self.alloc(u64(src.len()))?
         if self.copyIn(dst, src) < 0 { return none }
         return some(dst)
     }
@@ -230,7 +230,7 @@ struct plate {
      *
      * 这三个是给"验证我们替库签的那句话"用的。典型用法：
      *
-     *     let n = a.take(v.data, v.len)          // a.take 签了 effects Addr=0 Cont=0
+     *     let n = a.take(v.data, v.len())          // a.take 签了 effects Addr=0 Cont=0
      *     if !pl.quarantine(v.data, u64(4096)) { ... }   // 调用一返回就隔离
      *     a.useLater()                            // 库若食言（留了指针）⇒ 硬缺页
      *
@@ -265,7 +265,7 @@ struct plate {
                 if off + n > self.committed { return false }
                 var v: mut slice<u8> = self.mem[i64(off)..i64(off + n)]
                 var i: i64 = 0
-                while i < v.len {
+                while i < v.len() {
                     v[i] = byte
                     i = i + 1
                 }

@@ -1,0 +1,227 @@
+/* File operations with explicit error reporting. No hidden finalizer. */
+use std::fs
+use std::io
+use std::text::string
+use std::text::utf8
+use std::sys::file as sysfile
+use std::path as paths
+
+@private alias status = result<unit, io::ioError>
+
+/** @brief Run one synchronous operation on an open handle, then close it.
+ * Return the operation's error first, otherwise the result of close.
+ * A callback that needs to propagate an error can use ? normally. */
+fn withFile<T, F>(file: mut ref T, action: F) -> status {
+    let done: status = action(file)
+    let closed = file.close()
+    done?
+    return closed
+}
+
+/** @brief Read a whole file, including embedded zeros. An empty file
+ * succeeds with an empty string. No text decoding is performed. */
+fn readBytes(path: slice<u8>) -> result<string, io::ioError> {
+    if path.contains("\0") { return failure(io::ioError.readFailed(i32(-1))) }
+    var bytes: string
+    var input = fs::openRead(path)?
+    withFile(input) fn(src) [mut ref bytes] -> status {
+        bytes.readAllFrom(src.reader())?
+        return success(unit{})
+    }?
+    return success(take bytes)
+}
+
+/** @brief Create or truncate a file, write all bytes and check close. */
+fn writeBytes(path: slice<u8>, data: slice<u8>) -> status {
+    if path.contains("\0") { return failure(io::ioError.writeFailed(i32(-1))) }
+    var output = fs::openWrite(path)?
+    return withFile(output) fn(dst) -> status {
+        dst.put(data)?
+        return success(unit{})
+    }
+}
+
+/** @brief Copy from the current position to EOF using a bounded buffer.
+ * readSome returns zero only at EOF. put must write the full slice or
+ * report an error. The caller retains both handles. */
+fn transfer<R,W>(src: mut ref R, dst: mut ref W) -> status {
+    var block: [8192]u8
+    while true {
+        let n = src.readSome(block[..])?
+        if n == 0 { return success(unit{}) }
+        dst.put(block[..n])?
+    }
+}
+
+/** @brief Copy bytes between distinct ordinary files. Open the source
+ * before truncating the destination. Close the destination first.
+ * Paths must not alias through links or alternate spellings. This does
+ * not copy metadata, roll back partial writes or promise durability. */
+fn copyFile(from: slice<u8>, to: slice<u8>) -> status {
+    if from.contains("\0") { return failure(io::ioError.readFailed(i32(-1))) }
+    if from == to || to.contains("\0") { return failure(io::ioError.writeFailed(i32(-1))) }
+    var input = fs::openRead(from)?
+    return withFile(input) fn(src) -> status {
+        var output = fs::openWrite(to)?
+        return withFile(output) fn(dst) [mut ref src] -> status {
+            return transfer(src, dst)
+        }
+    }
+}
+
+/** @brief Replace the supplied scratch string with one line, excluding LF
+ * or CRLF. Return false at EOF, leaving the last successful line intact. */
+fn readLine(src: mut ref fs::ifstream, line: mut ref string) -> result<bool, io::ioError> {
+    if !src.open { return failure(io::ioError.closed(src.fd)) }
+    if src.reader().eof()? { return success(false) }
+    line.clear()
+    line.readLineFrom(src.reader())?
+    return success(true)
+}
+
+type textError = | ioFailure(io::ioError) | invalidUtf8(i64)
+
+/** @brief Validated owner. No writable alias to the bytes is exported. */
+@noCopy
+struct textFile {
+    @private content: string
+    @display fn view(self: ref textFile) -> slice<u8> { return self.content.view() }
+}
+
+/** @brief Validate an owned file exactly once. Report the first invalid
+ * sequence by byte offset. The result never aliases a caller's buffer. */
+fn readUtf8(path: slice<u8>) -> result<textFile, textError> {
+    var resultBytes = readBytes(path)
+    if let failure(e) = resultBytes { return failure(textError.ioFailure(e)) }
+    var bytes = (move resultBytes)!
+    let n = utf8::validPrefix(bytes.view())
+    if n != bytes.len() { return failure(textError.invalidUtf8(n)) }
+    return success(textFile{content:take bytes})
+}
+
+type fileError = | exists | notFound | notDirectory | denied | invalidPath | tooLong
+               | crossDevice | link | buildTime | isDirectory | system(i64)
+type kind = | regular | directory | symlink | other
+struct info {
+    kind: kind
+    size: i64
+}
+
+@private
+fn reason(e: i64) -> fileError {
+    return match e {
+        -1 => fileError.exists,
+        -2 => fileError.notFound,
+        -3 => fileError.notDirectory,
+        -4 => fileError.denied,
+        -5 => fileError.invalidPath,
+        -6 => fileError.tooLong,
+        -7 => fileError.crossDevice,
+        -9 => fileError.link,
+        -10 => fileError.buildTime,
+        -11 => fileError.isDirectory,
+        _ => fileError.system(-1024 - e)
+    }
+}
+
+@private
+fn classify(n: i64) -> kind {
+    return match n {
+        1 => kind.regular,
+        2 => kind.directory,
+        3 => kind.symlink,
+        _ => kind.other
+    }
+}
+
+/** @brief File kind and byte size without opening a descriptor. The final
+ * symlink or Windows reparse point is reported as such. */
+fn metadata(path: slice<u8>) -> result<info, fileError> {
+    var size: i64 = 0
+    let code = sysfile::extc_fs_metadata(path.data, path.len(), ref size)
+    if code < 0 { return failure(reason(code)) }
+    return success(info{kind:classify(code), size:size})
+}
+
+/** @brief Create a file exclusively. Never truncate or follow an existing
+ * final directory entry. Close the result like fs::openWrite. */
+fn createNew(path: slice<u8>) -> result<fs::ofstream, fileError> {
+    let fd = sysfile::extc_fs_create(path.data, path.len())
+    if fd < 0 { return failure(reason(fd)) }
+    return success(fs::ofstream{fd:i32(fd), open:true})
+}
+
+/** @brief One native rename. No cross-volume copying and no fsync. */
+fn replace(source: slice<u8>, dest: slice<u8>) -> result<unit, fileError> {
+    let e = sysfile::extc_fs_replace(source.data, source.len(), dest.data, dest.len())
+    if e < 0 { return failure(reason(e)) }
+    return success(unit{})
+}
+
+@private
+fn existingDir(p: slice<u8>) -> result<unit, fileError> {
+    let node = metadata(p)?
+    if node.kind == kind.symlink { return failure(fileError.link) }
+    if node.kind != kind.directory { return failure(fileError.notDirectory) }
+    return success(unit{})
+}
+
+/** @brief Create each missing prefix. Reject a non-directory or symlink
+ * at an existing component. Do not normalize away explicit parents. */
+fn mkdirAll(path: slice<u8>) -> result<unit, fileError> {
+    if path.len() == 0 { return failure(fileError.invalidPath) }
+    let parsed = paths::parts(path) ?? return failure(fileError.invalidPath)
+    var it = parsed.iter()
+    if !it.next() { return existingDir(path) }
+    while true {
+        let p = it.prefix()
+        let e = sysfile::extc_fs_mkdir(p.data, p.len())
+        if e == -1 { existingDir(p)? }
+        else if e < 0 { return failure(reason(e)) }
+        if !it.next() { break }
+    }
+    return success(unit{})
+}
+
+@private
+fn walkDir<F>(path: mut ref string, slash: u8, name: mut slice<u8>, visit: F) -> result<bool, fileError> {
+    var opened = sysfile::dirStream::open(path.view())
+    if let failure(e) = opened { return failure(reason(e)) }
+    var stream = (move opened)!
+    let status = walkEntries(path, slash, name, visit, stream)
+    let closed = stream.close()
+    let complete = status?
+    if closed < 0 { return failure(reason(closed)) }
+    return success(complete)
+}
+
+@private
+fn walkEntries<F>(path: mut ref string, slash: u8, name: mut slice<u8>, visit: F,
+                  stream: mut ref sysfile::dirStream) -> result<bool, fileError> {
+    let prefix = path.len()
+    let end = path.at(prefix-1)!
+    while true {
+        var tag: i64 = 0
+        let n = stream.read(name, ref tag)
+        if n < 0 { return failure(reason(n)) }
+        if n == 0 { return success(true) }
+        if end != slash && end != '/' && !(slash == 92 && end == ':') { path.push(slash) }
+        path.append(name[..n])
+        let item = classify(tag)
+        let more: bool = visit(path.view(), item)
+        if !more { return success(false) }
+        if item == kind.directory {
+            if !walkDir(path, slash, name, visit)? { return success(false) }
+        }
+        path.erase(prefix, path.len())
+    }
+}
+
+/** @brief Depth-first visit of entries below root in filesystem order.
+ * Do not descend into symlinks. Return false from visit to stop early.
+ * Its path argument borrows one scratch string, copy it to keep it. */
+fn walk<F>(root: slice<u8>, visit: F) -> result<bool, fileError> {
+    var name: [4096]u8
+    var path = string::from(root)
+    return walkDir(path, paths::separator(), name[..], visit)
+}

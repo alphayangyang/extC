@@ -4,6 +4,7 @@
  *.
  */
 use std::io
+use std::mem
 use std::sys::proc as sysproc
 use std::sys::io as sysio
 use std::sys::time as extctime
@@ -36,9 +37,19 @@ fn spawn() -> i32 { return sysproc::fork() }
  * still visible in `sysproc::waitpid` if you need to tell those apart. */
 fn wait(pid: i32) -> i32 {
     var st: i32 = 0
-    let r: i32 = sysproc::waitpid(pid, ref st, 0)
+    let r: i32 = reap(pid, ref st, 0)
     if r < i32(0) { return i32(-1) }
     return (st >> i32(8)) & i32(255)
+}
+
+/* Retry an interrupted wait before treating any result as final. */
+@private
+fn reap(pid: i32, st: ref i32, options: i32) -> i32 {
+    var r = sysproc::waitpid(pid, st, options)
+    while r < 0 && sysproc::extc_proc_interrupted() != 0 {
+        r = sysproc::waitpid(pid, st, options)
+    }
+    return r
 }
 
 /* This process's id. */
@@ -69,7 +80,7 @@ fn pin(cpu: i64) -> i32 {
  *    上自己找 —— 少一个答案（决定 5）。
  * 2. **`cmd` 和每个 `args` 条目就是普通 slice**。`execv` 要 NUL 结尾，spawn 把整条
  *    命令行拷进一个自己的缓冲区、每段后面补 0，所以字面量、`main(args)`、运行时拼的
- *    `string`、切片都能直接传。代价是每次 spawn 一次小分配（总长就是命令行的长度）。
+ *    `string`、切片都能直接传。参数与显式环境共用一块字节缓冲和一块指针表。
  * 3. **SIGPIPE 是进程级策略**：父进程在这一层忽略它（写死掉的子进程得到 -1，而不是自己死），
  *    子进程在 `execv` 之前恢复默认（不能把父进程的选择带进别人的程序）。这会影响整个进程，
  *    文档说在这里，是因为它是这个 API 的一部分。
@@ -83,8 +94,9 @@ fn pin(cpu: i64) -> i32 {
  * 认的是这个类型上的 `close` 方法）。
  */
 
-/* `child::spawn` 的两条失败路径。 */
-type procError = | pipeFailed | spawnFailed
+/* A nonzero program exit status is a successful capture, not an I/O error. */
+type procError = | pipeFailed | spawnFailed | invalidArgument | invalidEnvironment
+                 | invalidLimit | outputLimit | timedOut | ioFailed | waitFailed
 
 /* 每次从子进程读多少字节凑行（与 `io` 的 64KB 缓冲不同：这里只需要装下若干行）。 */
 const CHILD_CHUNK: i64 = 8192
@@ -106,45 +118,63 @@ struct child {
      * 子进程继承父进程的 stderr / 其余描述符 —— 这是“驱动一个协议引擎”想要的形状。
      * 没有任何 shell 参与：参数不会被再分词，引号就是字节。 */
     fn spawn(cmd: slice<u8>, args: slice<slice<u8>>) -> result<child, procError> {
+        return child::launch(cmd, args, args[..0], false)
+    }
+
+    /** @brief Run with exactly these NAME=value entries. An empty slice clears the environment. */
+    fn spawnEnv(cmd: slice<u8>, args: slice<slice<u8>>, env: slice<slice<u8>>) -> result<child, procError> {
+        return child::launch(cmd, args, env, true)
+    }
+
+    @private
+    fn launch(cmd: slice<u8>, args: slice<slice<u8>>, env: slice<slice<u8>>, replace: bool) -> result<child, procError> {
+        /* Validate and pack both lists before taking responsibility for any file descriptor.
+         * argv and envp share one pointer array with separate NULL terminators. */
+        if cmd.isEmpty() || (cmd.findByte(0) ?? -1) >= 0 { return failure(procError.invalidArgument) }
+        var total = cmd.len() + 1
+        for arg in args {
+            if (arg.findByte(0) ?? -1) >= 0 { return failure(procError.invalidArgument) }
+            total += arg.len() + 1
+        }
+        for i in 0..env.len() {
+            let entry = env[i]
+            let eq = entry.findByte('=') ?? return failure(procError.invalidEnvironment)
+            if eq == 0 || (entry.findByte(0) ?? -1) >= 0 { return failure(procError.invalidEnvironment) }
+            for prev in env[..i] {
+                if prev.startsWith(entry[..eq + 1]) { return failure(procError.invalidEnvironment) }
+            }
+            total += entry.len() + 1
+        }
+        var z: mut slice<u8> = new u8[total]
+        let base = args.len() + 2
+        var count = base
+        if replace { count += env.len() + 1 }
+        var argv: mut slice<?ref u8> = new ?ref u8[count]
+        mem::copy(z, cmd)
+        z[cmd.len()] = 0
+        argv[0] = z.data
+        var off = cmd.len() + 1
+        for i in 0..args.len() {
+            let a = args[i]
+            mem::copy(z[off..], a)
+            z[off + a.len()] = 0
+            argv[i + 1] = z[off..].data
+            off += a.len() + 1
+        }
+        for i in 0..env.len() {
+            let e = env[i]
+            mem::copy(z[off..], e)
+            z[off + e.len()] = 0
+            argv[base + i] = z[off..].data
+            off += e.len() + 1
+        }
         var inPipe: [2]i32
         var outPipe: [2]i32
-        if sysproc::pipe(ref inPipe[0]) < i32(0) { return failure(procError.pipeFailed) }
-        if sysproc::pipe(ref outPipe[0]) < i32(0) {
+        if sysproc::extc_proc_pipe(ref inPipe[0]) < 0 { return failure(procError.pipeFailed) }
+        if sysproc::extc_proc_pipe(ref outPipe[0]) < 0 {
             sysio::close(inPipe[0])
             sysio::close(inPipe[1])
             return failure(procError.pipeFailed)
-        }
-        /* execv 收的是 NUL 结尾的 C 字符串，而 slice 不带终止符：把整条命令行拷进
-         * 这个函数拥有的一块缓冲，每段后面留一个 0 字节，argv 指向块内。 */
-        var total: i64 = cmd.len + 1
-        var i: i64 = 0
-        while i < args.len {
-            total = total + args[i].len + 1
-            i = i + 1
-        }
-        var z: mut slice<u8> = new u8[total]
-        var argv: mut slice<?ref u8> = new ?ref u8[args.len + 2]
-        var off: i64 = 0
-        var j: i64 = 0
-        while j < cmd.len {
-            z[j] = cmd[j]
-            j = j + 1
-        }
-        z[cmd.len] = u8(0)
-        argv[0] = z[0..cmd.len + 1].data
-        off = cmd.len + 1
-        i = 0
-        while i < args.len {
-            let a = args[i]
-            j = 0
-            while j < a.len {
-                z[off + j] = a[j]
-                j = j + 1
-            }
-            z[off + a.len] = u8(0)
-            argv[i + 1] = z[off..off + a.len + 1].data
-            off = off + a.len + 1
-            i = i + 1
         }
         let pid: i32 = sysproc::fork()
         if pid < i32(0) {
@@ -155,15 +185,17 @@ struct child {
             return failure(procError.spawnFailed)
         }
         if pid == i32(0) {
-            sysproc::dup2(inPipe[0], i32(0))
-            sysproc::dup2(outPipe[1], i32(1))
+            if sysproc::dup2(inPipe[0], 0) < 0 || sysproc::dup2(outPipe[1], 1) < 0 {
+                sysproc::_exit(127)
+            }
             sysio::close(inPipe[0])
             sysio::close(inPipe[1])
             sysio::close(outPipe[0])
             sysio::close(outPipe[1])
             sysproc::extc_os_sigpipe(sysproc::SIGPIPE, i32(0))
-            sysproc::execv(z[0..cmd.len + 1].data, argv.data)
-            sysproc::exit(i32(127))
+            if replace { sysproc::execve(z.data, argv.data, argv[base..].data) }
+            else { sysproc::execv(z.data, argv.data) }
+            sysproc::_exit(127)
             return failure(procError.spawnFailed)
         }
         sysio::close(inPipe[0])
@@ -181,6 +213,51 @@ struct child {
         })
     }
 
+    /* Own both ends until the last byte is sent/read. Each wake attempts at
+     * most one operation per ready end so neither direction can starve. */
+    @private
+    fn drain(self: mut ref child, input: slice<u8>, limit: i64, start: i64,
+             timeoutMs: i32, output: mut ref string) -> result<i32, procError> {
+        var sent: i64 = 0
+        if input.isEmpty() { self.closeInput() }
+        if sysproc::extc_proc_nonblock(self.outFd) < 0 ||
+            (self.inFd >= 0 && sysproc::extc_proc_nonblock(self.inFd) < 0) {
+            return failure(procError.ioFailed)
+        }
+        while self.inFd >= 0 || self.outFd >= 0 {
+            let ms = remaining(start, timeoutMs)
+            if ms == 0 { return failure(procError.timedOut) }
+            let ready = sysproc::extc_proc_poll(self.outFd, self.inFd, ms)
+            if ready == -2 { continue }
+            if ready < 0 { return failure(procError.ioFailed) }
+            if ready == 0 { return failure(procError.timedOut) }
+            if (ready & 1) != 0 {
+                let room = limit - output.len()
+                var size = self.chunk.len()
+                if room < size { size = room + 1 }
+                let n = sysproc::extc_proc_read(self.outFd, self.chunk.data, size)
+                if n == -1 { return failure(procError.ioFailed) }
+                if n > room { return failure(procError.outputLimit) }
+                if n > 0 { output.append(self.chunk[..n]) }
+                if n == 0 { self.closeOutput() }
+            }
+            if (ready & 2) != 0 {
+                let n = sysproc::extc_proc_write(self.inFd, input[sent..].data, input.len() - sent)
+                if n == -1 || n == 0 { return failure(procError.ioFailed) }
+                if n > 0 { sent += n }
+                if sent == input.len() { self.closeInput() }
+            }
+        }
+        var code: i32 = 0
+        if timeoutMs < 0 {
+            code = self.wait()
+        } else {
+            code = self.waitTimeout(remaining(start, timeoutMs)) ?? return failure(procError.timedOut)
+        }
+        if code < 0 { return failure(procError.waitFailed) }
+        return success(code)
+    }
+
     /* 子进程的 id。 */
     fn pid(self: ref child) -> i32 { return self.cpid }
 
@@ -188,35 +265,37 @@ struct child {
      * 这是不缓冲的裸写：一次调用一次 `write`（可能只写出一部分，返回值告诉你是多少）。 */
     fn write(self: ref child, data: slice<u8>) -> i64 {
         if self.inFd < i32(0) { return i64(-1) }
-        return sysio::write(self.inFd, data.data, data.len)
+        return sysio::write(self.inFd, data.data, data.len())
     }
 
     /* 写一块字节，再写一个换行；返回这次写出的总字节数，-1 表示管道没了。 */
     fn writeLine(self: ref child, data: slice<u8>) -> i64 {
-        let n: i64 = self.write(data)
-        if n < i64(0) { return i64(-1) }
-        var nl: [1]u8
-        nl[0] = u8(10)
-        let m: i64 = self.write(nl[..])
-        if m < i64(0) { return i64(-1) }
-        return n + m
+        if self.writeAll(data) < 0 || self.writeAll("\n") < 0 { return -1 }
+        return data.len() + 1
+    }
+
+    /** @brief Finish short writes to the blocking input pipe. Use capture if
+     * stdout must be drained concurrently to let the child keep reading. */
+    fn writeAll(self: ref child, data: slice<u8>) -> i64 {
+        if self.inFd < 0 { return -1 }
+        var sent: i64 = 0
+        while sent < data.len() {
+            let n = sysproc::extc_proc_write(self.inFd, data[sent..].data, data.len() - sent)
+            if n == -2 { continue }
+            if n <= 0 { return -1 }
+            sent += n
+        }
+        return sent
     }
 
     /* 缓冲里下一个换行的位置，没有就是 -1。 */
-    @private fn lineBreak(self: ref child) -> i64 {
-        let v = self.line.view()
-        var i: i64 = 0
-        while i < v.len {
-            if v[i] == u8(10) { return i }
-            i = i + 1
-        }
-        return i64(-1)
+    @private fn lineBreak(self: ref child, start: i64) -> i64 {
+        return self.line.findFrom(start, "\n") ?? -1
     }
 
-    /* 取走缓冲里的一整行（不含换行；行尾的 `\\r` 也去掉）。调用者先确认 `lineBreak() >= 0`。 */
-    @private fn takeLine(self: mut ref child) -> string {
+    /* k is the byte offset of LF in the current buffer. */
+    @private fn takeLine(self: mut ref child, k: i64) -> string {
         let v = self.line.view()
-        let k: i64 = self.lineBreak()
         var n: i64 = k
         if n > i64(0) && v[n - 1] == u8(13) { n = n - 1 }
         var out = string::withCap(n)
@@ -228,7 +307,7 @@ struct child {
     /* 取走缓冲里的全部字节（EOF 时最后一行没有换行）；行尾的 `\\r` 也去掉。 */
     @private fn takeWhole(self: mut ref child) -> string {
         let v = self.line.view()
-        var n: i64 = v.len
+        var n: i64 = v.len()
         if n > i64(0) && v[n - 1] == u8(13) { n = n - 1 }
         var out = string::withCap(n)
         out.append(v[0..n])
@@ -241,23 +320,36 @@ struct child {
      * 返回 `none` 有两种意思：**现在还没有一整行**，或者子进程结束后缓冲也空了。
      * 想分清它们用 `eof()`；想“没数据就回去干别的”用 `timeoutMs = 0`。 */
     fn readLineTimeout(self: mut ref child, timeoutMs: i32) -> ?string {
-        var wait: i32 = timeoutMs
+        var start: i64 = -1
+        var scanned: i64 = 0
         while true {
-            if self.lineBreak() >= i64(0) { return some(self.takeLine()) }
+            let lf = self.lineBreak(scanned)
+            if lf >= 0 { return some(self.takeLine(lf)) }
             if self.sawEof {
                 if self.line.len() > i64(0) { return some(self.takeWhole()) }
                 return none
             }
             if self.outFd < i32(0) { return none }
+            // An incomplete read must not turn a blocking call into a poll.
+            // Only finite waits need the clock. All chunks share one budget.
+            var wait = timeoutMs
+            if timeoutMs > 0 {
+                let now = extctime::extc_time_mono_ns()
+                if now < 0 { return none }
+                if start < 0 { start = now }
+                let elapsed = (now - start) / 1000000
+                if elapsed >= i64(timeoutMs) { return none }
+                wait -= i32(elapsed)
+            }
             if !io::waitReadable(self.outFd, wait) { return none }
-            let n: i64 = sysio::read(self.outFd, self.chunk.data, self.chunk.len)
+            let n: i64 = sysio::read(self.outFd, self.chunk.data, self.chunk.len())
             if n < i64(0) { return none }
             if n == i64(0) {
                 self.sawEof = true
             } else {
+                scanned = self.line.len()
                 self.line.append(self.chunk[0..n])
             }
-            wait = i32(0)
         }
         return none
     }
@@ -275,16 +367,17 @@ struct child {
     /* 等子进程结束，返回它的退出码（被信号杀掉报 128 + 信号号）。
      * 幂等：重复调用返回同一个码；第一次返回时关掉两个管道。 */
     fn wait(self: mut ref child) -> i32 {
-        if self.reaped { return self.code }
-        var st: i32 = 0
-        let r: i32 = sysproc::waitpid(self.cpid, ref st, i32(0))
-        self.reaped = true
-        if r < i32(0) {
-            self.code = i32(-1)
-        } else {
-            self.code = statusCode(st)
+        if !self.reaped {
+            var st: i32 = 0
+            let r: i32 = reap(self.cpid, ref st, i32(0))
+            self.reaped = true
+            if r < i32(0) {
+                self.code = i32(-1)
+            } else {
+                self.code = statusCode(st)
+            }
         }
-        self.closeFds()
+        self.close()
         return self.code
     }
 
@@ -298,7 +391,7 @@ struct child {
         var st: i32 = 0
         let start: i64 = extctime::extc_time_mono_ns()
         while true {
-            let r: i32 = sysproc::waitpid(self.cpid, ref st, sysproc::WNOHANG)
+            let r: i32 = reap(self.cpid, ref st, sysproc::WNOHANG)
             if r == self.cpid {
                 self.reaped = true
                 self.code = statusCode(st)
@@ -367,4 +460,57 @@ struct child {
     let sig: i32 = st & i32(127)
     if sig != i32(0) { return i32(128) + sig }
     return (st >> i32(8)) & i32(255)
+}
+
+/** @brief Raw captured bytes including trailing newlines, and the child's exit status. */
+struct captured {
+    code: i32
+    stdout: string
+}
+
+@private fn remaining(start: i64, timeoutMs: i32) -> i32 {
+    if timeoutMs < 0 { return -1 }
+    let now = extctime::extc_time_mono_ns()
+    if now < start { return 0 }
+    let elapsed = (now - start) / 1000000
+    if elapsed >= i64(timeoutMs) { return 0 }
+    return timeoutMs - i32(elapsed)
+}
+
+@private
+fn runCapture(cmd: slice<u8>, args: slice<slice<u8>>, env: slice<slice<u8>>, replace: bool,
+              input: slice<u8>, limit: i64, timeoutMs: i32) -> result<captured, procError> {
+    if limit < 0 { return failure(procError.invalidLimit) }
+    var start: i64 = 0
+    if timeoutMs >= 0 {
+        start = extctime::extc_time_mono_ns()
+        if start < 0 { return failure(procError.ioFailed) }
+    }
+    var p = child::launch(cmd, args, env, replace)?
+    var output: string
+    let status = p.drain(input, limit, start, timeoutMs, ref output)
+    p.close()
+    match status {
+        success(code) => { return success(captured{code, stdout: take output}) }
+        failure(e) => {
+            if !p.reaped {
+                p.kill()
+                p.wait()
+            }
+            return failure(e)
+        }
+    }
+}
+
+/** @brief Feed stdin while collecting at most limit bytes from stdout. Stderr is inherited.
+ * A negative timeout waits indefinitely. On failure the direct child is killed and reaped. */
+fn capture(cmd: slice<u8>, args: slice<slice<u8>>, input: slice<u8> = "",
+           limit: i64 = 1048576, timeoutMs: i32 = -1) -> result<captured, procError> {
+    return runCapture(cmd, args, args[..0], false, input, limit, timeoutMs)
+}
+
+/** @brief Like capture, replacing the entire child environment with NAME=value entries. */
+fn captureEnv(cmd: slice<u8>, args: slice<slice<u8>>, env: slice<slice<u8>>, input: slice<u8> = "",
+              limit: i64 = 1048576, timeoutMs: i32 = -1) -> result<captured, procError> {
+    return runCapture(cmd, args, env, true, input, limit, timeoutMs)
 }

@@ -1,0 +1,58 @@
+// Packaging precomputes only target-independent defaults. A modified input
+// declines the whole snapshot before a single output file is written.
+use host
+use process
+use std::io
+use std::text::string
+
+fn load()->?slice<slice<u8>> {
+    let root=host::join(process::library(),"/")
+    let bytes=host::load(host::join(root,"profiles.bin"),0) ?? return none
+    if bytes.len()<96 || bytes[bytes.len()-1]!=0 || host::digest(bytes[64..],0)!=bytes[..64] {return none}
+    let fields=process::unpack(bytes[64..])
+    if fields.len()<6 || fields[0]!="forge-profiles-v1" {return none}
+    let base=host::join(root,"bindings/")
+    var i:i64=1
+    while i+1<fields.len() && fields[i]!="" {
+        if fields[i+1].len()!=64 || host::digest(host::join(base,fields[i]),1)!=fields[i+1] {return none}
+        i+=2
+    }
+    if i+2>=fields.len() || fields[i]!="" {return none}
+    return some(fields[i+1..])
+}
+
+fn listing(args:slice<slice<u8>>)->bool {
+    if args.len()!=1 && args.len()!=2 {return false}
+    var json=false
+    var list=false
+    for a in args {
+        if a=="--json" && !json {json=true}
+        else if a=="--list" && !list {list=true}
+        else {return false}
+    }
+    if !list {return false}
+    let records=load() ?? return false
+    io::stdout.print(if json {records[1]} else {records[0]})
+    return true
+}
+
+// none means the general importer must handle the contract. false is a
+// publishing error and may never trigger a second implementation.
+fn copy(name:slice<u8>,stage:slice<u8>)->?bool {
+    let records=load() ?? return none
+    let names=["/interface.abi","/contract.toml","/adapter.c","/extpkg.toml",host::join(host::join("/",name),".extc")]
+    var payload:mut slice<slice<u8>> = new slice<u8>[names.len()]
+    for i in 0..names.len() {
+        let key=host::join(name,names[i])
+        var j:i64=2
+        while j+1<records.len() {
+            if records[j]==key {payload[i]=records[j+1] break}
+            j+=2
+        }
+        if payload[i]=="" {return none}
+    }
+    for i in 0..names.len() {
+        if !host::projectFile(host::join(stage,names[i]),payload[i]) {return some(false)}
+    }
+    return some(true)
+}

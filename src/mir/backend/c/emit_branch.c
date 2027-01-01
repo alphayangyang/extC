@@ -6,7 +6,7 @@ static bool dropsBinding(const MirBlock *arm, MirRegionId scope) {
     if (!arm->code.len && arm->term == MIR_JUMP) arm = arm->yes;
     if (arm->scope != scope || !arm->code.len) return false;
     const MirInst *first = *(MirInst **)arm->code.data;
-    return first->opcode == MIR_ARENA_EXIT && first->data.arenaId == scope;
+    return mirScopeExit(first) && first->data.arenaId == scope;
 }
 
 /** @brief Sink a T2 allocation past a private scalar prefix, before either edge runs.
@@ -33,7 +33,7 @@ static BranchAllocation *planBranch(MirModule *m, MirBlock *b, Vec *locals, cons
         storage->scopes[MIR_ROOT_REGION] != MIR_STORAGE_LOCAL) return NULL;
     bool yes = dropsBinding(b->yes, b->scope), no = dropsBinding(b->no, b->scope);
     if (yes == no) return NULL;
-    size_t slot = mcLocalId(locals, bind->place.key);
+    size_t slot = mcSlot(locals, bind);
     if (slot == SIZE_MAX) return NULL;
     const Local *x = vecAt(locals, slot);
     const MirGcPoint *point = &gc->points[site->uid];
@@ -192,7 +192,7 @@ static const char *exitTest(MirModule *m, Vec *locals, MirBlock *arm, const Bran
         const char *type = mcScalarType(mirType(m, i->typeId)), *loc = NULL;
         if (!type) return NULL;
         if (i->opcode == MIR_LOAD) {
-            size_t slot = mcLocalId(locals, i->place.key);
+            size_t slot = mcSlot(locals, i);
             if (slot == SIZE_MAX) return NULL;
             const Local *local = vecAt(locals, slot);
             if (local->indirect || local->guarded || local->typeId != i->typeId) return NULL;
@@ -234,7 +234,7 @@ BranchPlan *mcPlanBranches(MirModule *m, MirAnalyses *a, MirBody *fn, Vec *local
         }
         if (!plans || !b->yes || b->yes->id <= j || !first[b->yes->id]) continue;
         MirBlock *x = first[b->yes->id];
-        if (b->term == MIR_JUMP && b->code.len == 1 && code[0]->opcode == MIR_ARENA_ENTER &&
+        if (b->term == MIR_JUMP && b->code.len == 1 && mirScopeEnter(code[0]) &&
             code[0]->data.arenaId == x->scope && b->yes == x) {
             first[j] = x;
             continue;
@@ -273,6 +273,6 @@ void mcBranchExit(Buf *out, BranchAllocation *branch, MirBlock *b, const char *t
     bufPuts(out, bufCstr(&branch->allocation));
     for (size_t k = 0; k < branch->record->count; ++k)
         if (branch->values[k])
-            bufPrintf(out, "    v%zu->m%zu = v%zu;\n", site->uid, k, branch->values[k]->uid);
+            bufPrintf(out, "    v%zu->%s = v%zu;\n", site->uid, MC_MEMBER(branch->record, k), branch->values[k]->uid);
     bufPrintf(out, "    goto b%zu;\n", (yes ? b->no : b->yes)->id);
 }

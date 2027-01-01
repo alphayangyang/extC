@@ -5,6 +5,25 @@
 #include "product.h"
 typedef CProduct MirCProduct;
 
+typedef struct {
+    const char *path;
+    Buf content;
+    bool separate;
+} McFile;
+
+typedef struct {
+    Vec files; /* McFile* ordered by first appearance in the program */
+    bool nativeLink;
+    Buf driver;
+    size_t length; /* single unit, before the driver adds target layout checks */
+} McProject;
+
+/** @brief Emit a readable translation unit from the same validated plan as mirEmitC. */
+const char *mirEmitReadableC(MirModule *, MirOrigins *, MirAnalyses *, Buf *, MirCProduct *, McProject *);
+
+/** @brief Map a scalar to its C representation. */
+const char *mcScalarType(const MirType *t);
+
 /** @brief Use the backend's real declarations for a closed, fixed-layout query. */
 const char *mirLayoutType(Buf *out, MirModule *m, MirTypeId id);
 /** @brief Forward-declare aggregate names needed by indirect edges before defining inline layouts. */
@@ -21,7 +40,7 @@ const char *mirEmitJson(MirModule *m, Buf *out, const char **types);
 
 /** @brief Providers whose state is scoped to a program invocation. */
 typedef struct {
-    bool pool, raw, plate, leases, threads, stackProbe, frames, owned, events, wait;
+    bool clock, pool, raw, plate, leases, threads, stackProbe, frames, owned, events, wait, joint, isolated, mixed, jointResults;
 } MirRuntime;
 /** @brief Emit runtime providers requested by the MIR program. */
 void mirEmitRuntime(MirModule *m, Buf *out, MirRuntime *rt);
@@ -31,6 +50,9 @@ bool mirDynamicStats(MirModule *m);
 void mirEmitWeak(Buf *out);
 /** @brief Supply reusable generation records for external views. */
 void mirEmitLeases(Buf *out);
+
+/** @brief Resolve the current allocation route for the checked C product. */
+const char *mirCAllocationRoute(const MirReclamation *gc, const MirInst *i);
 
 /* Experimental typed MIR backend. On error discard the entire output buffer. */
 /** @brief Generate a C translation unit and its link metadata. */

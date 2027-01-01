@@ -1,0 +1,77 @@
+// Forge binding commands are data-only by default. Host recipe execution
+// and verified target witnesses are separate, explicitly requested modes.
+use bindApi
+use bindArgs
+use bindHeader
+use bindInfer
+use bindJson as j
+use bindRecipe
+use bindUtil as b
+use config
+use process
+use std::text::string
+
+fn inspect(q:ref bindArgs::request)->i32 {
+    let input=bindArgs::inspect(q) ?? return 2
+    let name=if q.pkg=="" {"api"} else {q.pkg}
+    let result=bindHeader::project(q.root,name,input.header,input.only,q.cc,input.flags,true,"") ?? return 2
+    if q.has("--json") {
+        var rows=b::words()
+        for r in result.reports {
+            var row=b::table<slice<u8>>()
+            row.put("name",config::quote(r.name))
+            row.put("kind",config::quote(r.kind))
+            if r.kind=="function" {row.put("prototype",config::quote(r.prototype))}
+            if r.reason!="" {
+                row.put("importable","false")
+                row.put("reason",config::quote(r.reason))
+            } else {
+                row.put("importable","true")
+                row.put("export",config::quote(r.exportName))
+                row.put("declaration",config::quote(r.declaration))
+                if (r.bridge && r.kind=="macro") {row.put("adapter","\"typed forward\"")}
+                else if r.bridge {row.put("adapter","\"static inline\"")}
+            }
+            rows.push(j::object(ref row))
+        }
+        let package=j::text(q.pkg)
+        let version=j::text(input.version)
+        let target=config::quote(result.target)
+        let header=config::quote(input.header)
+        let symbols=b::join(rows.values(),",")
+        println(f"{{\"schema\":1,\"package\":{package},\"version\":{version},\"target\":{target},\"header\":{header},\"symbols\":[{symbols}]}}")
+    } else {
+        println(f"{input.header} ({result.target})")
+        var count:i64=0
+        for row in result.reports {
+            if row.reason=="" {count+=1 println("  ",b::pad(row.kind,9)," ",row.declaration)}
+            else {
+                println("  skipped   ",row.name," — ",row.reason)
+                if row.kind=="function" {println("            C: ",row.prototype)}
+            }
+        }
+        println(count," of ",result.reports.len()," declarations importable")
+    }
+    return 0
+}
+
+fn run(args:slice<slice<u8>>)->i32 {
+    for arg in args[3..] {
+        if arg=="--help" || arg=="-h" {
+            println("extc bind [NAME] [--header FILE.h] [--include DIR] [--only A,B] [--cc CC] [--ccflag=ARG]")
+            println("extc bind --list | --api [NAME ...] [--catalog FILE.toml] [--contract FILE.toml]")
+            println("extc bind --generate RECIPE.extc [--with-contract OTHER.toml] [-o FILE.toml] [--check]")
+            println("extc bind NAME --infer [--gi NAMESPACE-VERSION] [--pair CREATE=DROP] [--only A,B]")
+            println("          [--include DIR] [--c-source FILE] [--library FILE] [--confirm ID] [--probe] [-o FILE.toml] [--check]")
+            println("extc bind NAME --infer (--chain CREATE,READ,...,SCALAR | --only SYMBOLS) [--sample TEXT] [--key TEXT ...]")
+            println("Use --project DIR to choose a project root and --json for machine-readable inspection.")
+            return 0
+        }
+    }
+    let q=bindArgs::parse(args) ?? return 2
+    if q.mode=="--list" || q.mode=="--api" {return bindApi::run(ref q)}
+    if q.mode=="--generate" {return bindRecipe::run(ref q)}
+    if q.mode=="--infer" {return bindInfer::run(ref q)}
+    if q.mode=="" {return inspect(ref q)}
+    return process::error("invalid binding command")
+}

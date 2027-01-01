@@ -1,0 +1,63 @@
+use host
+use jobutil as u
+use jobfront
+use jobdeps
+use jobnative
+use pkgresolve
+use process
+use std::text::ops
+
+fn output(r:ref u::request,t:ref pkgresolve::target)->slice<u8> {
+    if r.out!="" {return r.out}
+    if r.bare {return host::join(u::stem(t.out),".o")}
+    return t.out
+}
+fn safe(path:slice<u8>,t:ref pkgresolve::target,base:slice<u8>,compiler:slice<u8>)->bool {
+    if path=="" || u::inside(path,base) || host::sameFile(path,compiler) ||
+       host::sameFile(path,host::location(7)) || host::sameFile(path,t.entry) {return false}
+    for ext in [".c",".h",".extc",".toml",".link",".lock",".extabi"] {
+        if path.endsWith(ext) {return false}
+    }
+    for files in [t.inputs,t.sources,t.headers,t.libraries,t.contracts] {
+        for item in files {if host::sameFile(path,item) {return false}}
+    }
+    let kind=process::kind(path)
+    return kind==0 || kind==1
+}
+
+fn locked(j:mut ref u::job,t:ref pkgresolve::target,path:slice<u8>,modules:slice<slice<u8>>,
+          publish:bool,result:mut ref u::artifact)->i32 {
+    var plan=jobfront::empty()
+    let status=jobfront::frontend(j,t,ref plan)
+    if status!=0 {return status}
+    for file in modules {
+        let sum=host::digest(file,1)
+        if sum=="" || !jobdeps::contains(plan.inputs,file,sum) {
+            let name=u::stem(u::file(file))
+            return u::fail(f"binding {name} is unused or shadowed by another module")
+        }
+    }
+    if j.opts.cmd=="check" {return 0}
+    if jobdeps::contains(plan.inputs,path,"") {return u::fail(f"refusing to replace build input or cache: {path}")}
+    let code=jobnative::build(j,t,plan.argv,plan.inputs,result)
+    if code!=0 {return code}
+    if jobdeps::changed(plan.inputs)!="" {return u::fail("source changed before output publication")}
+    if result.data.len()==0 {return u::fail("missing native output")}
+    if publish && !u::install(path,result.data,!j.opts.bare) {return u::fail(f"cannot publish {path}")}
+    return 0
+}
+
+fn execute(j:mut ref u::job,t:ref pkgresolve::target,modules:slice<slice<u8>>,publish:bool,
+           result:mut ref u::artifact)->i32 {
+    if j.base=="" {j.base=u::base(t.root)}
+    let path=output(ref j.opts,t)
+    if j.opts.cmd!="check" && !safe(path,t,j.base,j.opts.compiler) {
+        return process::error(f"output would replace a source or project file: {path}")
+    }
+    if !jobfront::configure(j,t) {return u::fail("cannot identify compiler or C toolchain")}
+    let fd=process::lock(f"{j.work}/lock")
+    if fd<0 {return u::fail("cannot lock build directory")}
+    let code=locked(j,t,path,modules,publish,result)
+    process::unlock(fd)
+    return code
+}

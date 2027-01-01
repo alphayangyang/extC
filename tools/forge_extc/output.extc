@@ -1,0 +1,224 @@
+use std::json
+use std::io
+use facts
+use options
+use store
+
+fn quote(s:slice<u8>) {
+    var bytes:mut slice<u8> = new u8[6*s.len()+2]
+    var b=json::builder::open(bytes)!
+    b.str(s)
+    print(bytes[..b.len()])
+}
+
+fn value(v:json::value) {
+    if v.isObject() {
+        print("{")
+        for i in 0..v.count() {
+            if i>0 {print(",")}
+            print("\"",v.keyAt(i),"\":")
+            if let some(child)=v.nth(i) {value(child)}
+        }
+        print("}")
+    } else if v.isArray() {
+        print("[")
+        for i in 0..v.count() {
+            if i>0 {print(",")}
+            if let some(child)=v.at(i) {value(child)}
+        }
+        print("]")
+    } else if v.isString() {print("\"",v.raw(),"\"")}
+    else if v.isNumber() {print(v.raw())}
+    else if v.isBool() {print(v.truth())}
+    else {print("null")}
+}
+
+fn field(d:ref json::doc,k:slice<u8>) {
+    if let some(v)=d.get(k) {value(v)}
+    else {print("null")}
+}
+
+fn error(asJson:bool,msg:slice<u8>)->i32 {
+    if asJson {
+        print("{\"schema\":1,\"ok\":false,\"error\":")
+        quote(msg)
+        println("}")
+    } else {io::stderr.print("extc query: ") io::stderr.println(msg)}
+    return 2
+}
+
+fn location(d:ref json::doc) {
+    let path=facts::text(d,"site.path")
+    if path.len()>0 {print(path)} else {print("<generated>")}
+    let line=facts::number(d,"site.line")
+    let col=facts::number(d,"site.column")
+    if line>=0 {print(":",line)}
+    if col>=0 {print(":",col)}
+    print("  ")
+}
+
+fn show(d:ref json::doc,key:slice<u8>) {
+    if let some(v)=d.get(key) {
+        print(" ",key,"=")
+        if v.isString() {print(facts::text(d,key))}
+        else {value(v)}
+    }
+}
+
+fn explain(d:ref json::doc,fnName:slice<u8>,cmd:slice<u8>) {
+    location(d)
+    print(facts::text(d,"kind")," ",facts::text(d,"name"),fnName)
+    let target=facts::text(d,"target")
+    if target.len()>0 {print(" -> ",target)}
+    let detail=facts::text(d,"detail")
+    if detail.len()>0 {print(" ",detail)}
+    let dest=facts::text(d,"definition.path")
+    if dest.len()>0 {
+        print(" -> ",dest)
+        let line=facts::number(d,"definition.line")
+        if line>0 {print(":",line)}
+    }
+    if cmd!="inline" && facts::text(d,"kind")=="body" {
+        print(" read=",facts::text(d,"effects.read.state")," write=",facts::text(d,"effects.write.state"),
+              " allocate=",facts::text(d,"effects.allocate.state")," retain=",facts::text(d,"effects.retain.state"))
+        for key in ["external","reads","writes","result","retained","may_trap"] {
+            if let some(e)=d.member("effects") {
+                if let some(items)=e.member(key) {
+                    if items.count()>0 {print(" ",key,"=") value(items)}
+                }
+            }
+        }
+    }
+    if let some(homes)=d.member("homes") {
+        if homes.count()>0 {
+            print(" arena=")
+            for i in 0..homes.count() {
+                if i>0 {print(",")}
+                let h=homes.at(i)!
+                if let some(owner)=h.member("owner") {print("arg",owner.int())}
+                else if let some(scope)=h.member("scope") {
+                    if scope.int()==0 {print("caller")} else {print("S",scope.int())}
+                }
+            }
+        }
+    }
+    for key in ["mode","use","route","policy","dispatch","foreign","evaluated","epoch","blocked","proven"] {
+        show(d,key)
+    }
+    if cmd=="inline" || cmd=="why" {show(d,"inline")}
+    println("")
+}
+
+struct report {
+    json:bool
+    limit:i64
+    total:i64
+    diagnostics:i64
+    unknown:i64
+    foreign:bool
+    bindings:bool
+    bodies:bool
+    notes:i64
+
+    fn begin(self:mut ref report)->bool {
+        self.total+=1
+        if self.total>self.limit {return false}
+        if self.json && self.total>1 {print(",")}
+        return true
+    }
+
+    fn emit(self:mut ref report,d:ref json::doc,fnName:slice<u8>,cmd:slice<u8>) {
+        if !self.begin() {return}
+        if !self.json {explain(d,fnName,cmd) return}
+        if fnName.len()>0 {
+            print(d.text[..d.text.len()-1])
+            if cmd=="callers" {print(",\"caller\":")}
+            else {print(",\"function\":")}
+            quote(fnName)
+            print("}")
+        } else if cmd=="inline" || cmd=="effects" || cmd=="lifetime" {
+            let fields=d.root()
+            print("{")
+            var comma=false
+            for i in 0..fields.count() {
+                let key=fields.keyAt(i)
+                if key=="inline" && cmd!="inline" || key=="effects" && cmd=="inline" {continue}
+                if comma {print(",")}
+                comma=true
+                print("\"",key,"\":")
+                value(fields.nth(i)!)
+            }
+            print("}")
+        } else {print(d.text)}
+    }
+
+    fn note(self:mut ref report,s:slice<u8>) {
+        if self.json {
+            if self.notes>0 {print(",")}
+            quote(s)
+        } else {println("note: ",s)}
+        self.notes+=1
+    }
+}
+
+fn start(out:mut ref report,r:ref options::request,s:ref store::snapshot) {
+    out.json=r.json
+    out.limit=r.limit
+    if r.json {
+        print("{\"schema\":1,\"query\":") quote(r.cmd)
+        print(",\"entry\":") quote(r.entry)
+        print(",\"selector\":")
+        if r.selector.len()>0 {quote(r.selector)} else {print("null")}
+        print(",\"ok\":",s.status==0,",\"snapshot\":") quote(s.token)
+        print(",\"verification\":{\"check\":")
+        quote(if s.status==0 {"passed"} else {"rejected"})
+        print(",\"comptime\":\"unverified\",\"emit\":\"unverified\"}")
+        print(",\"cache\":") quote(s.cache)
+        print(",\"diagnostics\":[")
+    }
+    var it=facts::scan(s.parts[store::DIAG])
+    while true {
+        if let some(d)=it.next() {
+            if r.json {
+                if out.diagnostics>0 {print(",")}
+                field(ref d,"diagnostic")
+            } else {
+                let file=facts::text(ref d,"diagnostic.file")
+                println(file,":",facts::number(ref d,"diagnostic.line"),":",facts::number(ref d,"diagnostic.col"),
+                        "  ",facts::text(ref d,"diagnostic.code")," ",facts::text(ref d,"diagnostic.message"))
+                let related=facts::text(ref d,"diagnostic.related.message")
+                if related.len()>0 {
+                    let path=facts::text(ref d,"diagnostic.related.file")
+                    if path.len()>0 {print(path)} else {print(file)}
+                    println(":",facts::number(ref d,"diagnostic.related.line"),":",
+                            facts::number(ref d,"diagnostic.related.col"),"  ",related)
+                }
+                let note=facts::text(ref d,"diagnostic.note")
+                let help=facts::text(ref d,"diagnostic.help")
+                if note.len()>0 {println("note: ",note)}
+                if help.len()>0 {println("help: ",help)}
+            }
+            out.diagnostics+=1
+        } else {break}
+    }
+    if r.json {print("],\"results\":[")}
+}
+
+fn finish(out:mut ref report,r:ref options::request,s:ref store::snapshot) {
+    if out.json {print("],\"total\":",out.total,",\"uncertainty\":[")}
+    else if out.total==0 && out.diagnostics==0 {
+        if r.cmd=="diagnostics" {println("No diagnostics. Checked through MIR. Value evaluation and C emission are unverified.")} else {println("No matching facts.")}
+    } else if out.total>out.limit {println(out.limit," of ",out.total," facts shown")}
+    if s.status!=0 {out.note("entry failed analysis; only partial editor facts are available")}
+    if out.bindings {out.note("multiple bindings matched; use a source position to disambiguate")}
+    if out.bodies {out.note("multiple bodies matched; use a qualified name or a declaration position")}
+    if out.unknown>0 {
+        if out.json {
+            if out.notes>0 {print(",")}
+            print("\"",out.unknown," non-direct calls may add other edges\"")
+        } else {println("note: ",out.unknown," non-direct calls may add other edges")}
+        out.notes+=1
+    }
+    if out.foreign {out.note("foreign callbacks are outside this call graph")}
+    if out.json {println("]}")}
+}

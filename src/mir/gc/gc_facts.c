@@ -112,23 +112,55 @@ static void roots(GcAnalysis *s, MirBody *fn) {
     /* Backward may-use and forward may-nonzero each grow monotonically.
      * Include both successors even when the other analysis knows a branch
      * is infeasible. A kill is only a definite whole binding write. */
-    bool changed;
-    do {
-        changed = false;
-        for (size_t j = n; j-- > 0;) {
-            MirBlock *b = block(fn, j);
-            Flow *f = flow + j;
-            f->out = mirUnion(b->yes ? flow[b->yes->id].in : NULL, b->no ? flow[b->no->id].in : NULL);
-            changed |= mirInclude(&f->in, mirWithout(f->out, f->def));
+    /* A traceable slot is a local ordinal, independent of instruction UIDs.
+     * Recompute pins and per-safepoint facts against the current tier. */
+    Buf layout;
+    MirSet *states = NULL;
+    bool restored = false;
+    if (s->a->reuse) {
+        bufInit(&layout, s->m->arena);
+        MirSet slot = all;
+        for (size_t j = 0; j < index; ++j) {
+            bool traced = slot && slot->id == j;
+            bufPutc(&layout, traced);
+            if (traced) slot = slot->rest;
         }
+        states = arenaAlloc(s->m->arena, n * 2 * sizeof *states);
+        restored = mirReplayRoots(s->a, fn, false, s->pool, index, &layout, states, 2 * n);
+    }
+    if (restored) {
         for (size_t j = 0; j < n; ++j) {
             MirBlock *b = block(fn, j);
-            Flow *f = flow + j;
-            MirSet after = mirUnion(f->gen, mirWithout(f->nonzero, f->def));
-            if (b->yes) changed |= mirInclude(&flow[b->yes->id].nonzero, after);
-            if (b->no) changed |= mirInclude(&flow[b->no->id].nonzero, after);
+            flow[j].out = mirUnion(b->yes ? states[b->yes->id] : NULL,
+                                   b->no ? states[b->no->id] : NULL);
+            flow[j].nonzero = states[n + j];
         }
-    } while (changed);
+    } else {
+        bool changed;
+        do {
+            changed = false;
+            for (size_t j = n; j-- > 0;) {
+                MirBlock *b = block(fn, j);
+                Flow *f = flow + j;
+                f->out = mirUnion(b->yes ? flow[b->yes->id].in : NULL, b->no ? flow[b->no->id].in : NULL);
+                changed |= mirInclude(&f->in, mirWithout(f->out, f->def));
+            }
+            for (size_t j = 0; j < n; ++j) {
+                MirBlock *b = block(fn, j);
+                Flow *f = flow + j;
+                MirSet after = mirUnion(f->gen, mirWithout(f->nonzero, f->def));
+                if (b->yes) changed |= mirInclude(&flow[b->yes->id].nonzero, after);
+                if (b->no) changed |= mirInclude(&flow[b->no->id].nonzero, after);
+            }
+        } while (changed);
+        if (states) {
+            for (size_t j = 0; j < n; ++j) {
+                states[j] = flow[j].in;
+                states[n + j] = flow[j].nonzero;
+            }
+            mirRecordRoots(s->a, fn, false, index, &layout, states, 2 * n);
+        }
+    }
     MirSet pinned = s->pinned[fn->id], direct = mirWithout(all, pinned);
     for (size_t j = 0; j < n; ++j) {
         MirBlock *b = block(fn, j);
@@ -185,7 +217,8 @@ static FieldWrite *helper(GcAnalysis *s, MirBody *fn) {
         for (size_t k = 0; k < b->code.len; ++k) {
             MirInst *i = at(b, k);
             switch (i->opcode) {
-            case MIR_ARENA_ENTER: case MIR_ARENA_EXIT: case MIR_LOAD: case MIR_NULL: break;
+            case MIR_SCOPE_EVENT: if (mirScopeDrain(i)) return NULL; break;
+            case MIR_LOAD: case MIR_NULL: break;
             case MIR_STORE: {
                 if (s->gc->ops[i->uid] != MIR_GC_BARRIER || i->place.kind != MP_FIELD ||
                     mirType(s->m, i->typeId)->kind != MT_REF) return NULL;
@@ -199,7 +232,7 @@ static FieldWrite *helper(GcAnalysis *s, MirBody *fn) {
             default: return NULL;
             }
         }
-        if (b->term == MIR_RETURN && j + 1 == fn->blocks.len) return first;
+        if (mirFinalReturn(b) && j + 1 == fn->blocks.len) return first;
         if (b->term != MIR_JUMP) return NULL;
         b = b->yes;
     }
@@ -333,7 +366,7 @@ static void edge(BlockState *w, const MirInst *i, const MirInst *owner, const Mi
  * unknown. */
 static const MirInst *actual(GcAnalysis *s, const MirInst *call, size_t k) {
     if (k >= call->inputs.len) return NULL;
-    const MirInst *arg = ((MirInst **)call->inputs.data)[k];
+    const MirInst *arg = call->inputs.data[k];
     return s->token[arg->uid];
 }
 
@@ -410,7 +443,7 @@ static void inspect(GcAnalysis *s, MirBody *fn, FieldWrite **helpers, uint64_t *
             else if (i->opcode == MIR_CALL) apply(&w, i, helpers);
             else if (s->gc->ops[i->uid] == MIR_GC_BARRIER)
                 edge(&w, i, s->token[i->place.base->uid], s->token[i->value->uid]);
-            else if (i->opcode == MIR_ARENA_EXIT || i->opcode == MIR_ARENA_ENTER) {
+            else if (i->opcode == MIR_SCOPE_EVENT) {
                 /* A lexical region key may designate a different activation. */
                 memset(copies, 0, sizeof copies);
                 memset(through, 0, sizeof through);

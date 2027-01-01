@@ -211,7 +211,7 @@ static int frozenKey(Checker *c, Type *type, PatternBound b) {
     if (b.negative && !exprNumberToken(b.value)) return -1;
     if (b.value->kind == EX_IDENT) {
         Sym *s = lookup(c, b.value->u.ident.name);
-        if (!s || !s->moduleSlot || !s->moduleSlot->isComptime || s->mut ||
+        if (!s || !s->moduleSlot || !s->comptimeBind || s->mut ||
             !ttEquals(s->type, type)) return -1;
         return planCtBinding(s->moduleSlot);
     }
@@ -296,7 +296,7 @@ Ctx *checkFrozenPatterns(TypeTable *tt) {
         int source = planCtSite(p->subject);
         if (p->subject->kind == EX_IDENT) {
             GlobalDef *binding = planStaticBinding(p->subject).moduleSlot;
-            if (binding && binding->isComptime && !binding->mut) source = planCtBinding(binding);
+            if (binding && !binding->mut) source = planCtBinding(binding);
         }
         uint64_t key;
         const unsigned char *bytes = NULL;

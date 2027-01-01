@@ -1,0 +1,384 @@
+// Version 1 mixed-language graphs. Planning validates every declaration and
+// dependency, including unselected targets, without running any project tools.
+use abigen
+use bindHeader
+use bindUtil as b
+use config
+use host
+use jobdeps as deps
+use jobutil as u
+use process
+use std::text::ops
+use std::text::string
+
+struct adapter {
+    name:slice<u8>
+    kind:slice<u8>
+    argv:slice<slice<u8>>
+    declared:bool
+}
+struct edge {
+    kind:slice<u8>
+    name:slice<u8>
+}
+struct node {
+    name:slice<u8>
+    lang:adapter
+    kind:slice<u8>
+    source:slice<u8>
+    generated:slice<u8>
+    tool:slice<u8>
+    link:slice<slice<u8>>
+    bind:slice<slice<u8>>
+    inputs:slice<slice<u8>>
+    header:slice<u8>
+    contract:slice<u8>
+    only:slice<slice<u8>>
+    module:slice<u8>
+    edges:slice<edge>
+    runtime:slice<slice<u8>>
+    fn filename(self:ref node)->slice<u8> {
+        if self.kind=="shared" {return f"lib{self.name}.so".snapshot()}
+        return self.name
+    }
+    fn executable(self:ref node)->bool {return self.kind=="exe" || self.kind=="tool"}
+}
+struct graph {
+    path:slice<u8>
+    root:slice<u8>
+    out:slice<u8>
+    base:slice<u8>
+    work:slice<u8>
+    files:slice<u8>
+    nodes:slice<node>
+    order:slice<i64>
+    selected:i64
+    names:b::index<i64>
+    fn index(self:ref graph,name:slice<u8>)->i64 {return self.names.get(name) ?? -1}
+    fn output(self:ref graph,n:ref node)->slice<u8> {
+        let file=n.filename()
+        return f"{self.out}/{n.name}/{file}".snapshot()
+    }
+    fn artifact(self:ref graph,name:slice<u8>)->slice<u8> {
+        let file=self.nodes[self.index(name)].filename()
+        return f"{self.work}/artifacts/{name}/{file}".snapshot()
+    }
+}
+struct binding {
+    module:slice<u8>
+    adapter:slice<u8>
+    token:slice<u8>
+}
+
+fn allowed(spec:config::node,fields:slice<u8>,name:slice<u8>)->bool {
+    if spec.kind!=1 {return b::fail(f"expected a [{name}] table")}
+    var extra=b::words()
+    for field in spec {
+        if !fields.contains(f" {field.key} ") {extra.push(field.key)}
+    }
+    if extra.n==0 {return true}
+    let keys=b::join(b::sorted(extra.values()),", ")
+    return b::fail(f"{name}: unknown fields {keys}")
+}
+fn names(spec:config::node,key:slice<u8>)->?slice<slice<u8>> {
+    let array=spec.get(key)
+    if array.kind!=0 && array.kind!=2 {b::fail(f"{spec.key}.{key}: expected an array") return none}
+    let values=spec.names(key)
+    if values.len()!=array.count() {b::fail(f"{spec.key}.{key}: expected strings") return none}
+    for item in values {
+        if item=="" || item.contains("\0") {b::fail(f"{spec.key}.{key}: expected nonempty strings") return none}
+    }
+    return some(values)
+}
+fn safeName(s:slice<u8>)->bool {
+    if s=="" || !b::part(s[0]) {return false}
+    for c in s {if !b::part(c) && c!=45 && c!=46 {return false}}
+    return true
+}
+fn builtin(s:slice<u8>)->bool {return s=="c" || s=="cpp" || s=="extc" || s=="rust"}
+fn custom(spec:config::node)->?adapter {
+    let name=spec.key
+    if !b::ident(name) || builtin(name) {b::fail(f"invalid or reserved adapter {name}") return none}
+    if !allowed(spec," protocol kind argv cache ",name) {return none}
+    if spec.get("protocol").kind!=4 || spec.get("protocol").value!="1" {
+        b::fail(f"{name}: expected adapter protocol = 1") return none
+    }
+    let kind=spec.str("kind")
+    if kind!="exe" && kind!="shared" && kind!="tool" && kind!="data" {
+        b::fail(f"{name}: invalid adapter kind") return none
+    }
+    let args=names(spec,"argv")?
+    if !b::has(args,"{out}") || !b::has(args,"{source}") {
+        b::fail(f"{name}: adapter argv must include {{source}} and {{out}}") return none
+    }
+    let tokens=["{tool}","{source}","{inputs}","{out}","{opt}","{includes}","{links}"]
+    for arg in args {
+        if (arg.contains("{") || arg.contains("}")) && !b::has(tokens[..],arg) {
+            b::fail(f"{name}: invalid adapter placeholder {arg}") return none
+        }
+    }
+    if args[0]!="{tool}" && b::has(tokens[..],args[0]) {b::fail(f"{name}: invalid program") return none}
+    let policy=spec.str("cache")
+    if spec.has("cache") && policy!="never" && policy!="declared" {b::fail(f"{name}: unknown cache policy") return none}
+    return some(adapter{name:name,kind:kind,argv:args,declared:policy=="declared"})
+}
+fn local(g:ref graph,path:slice<u8>,name:slice<u8>,project:bool,files:mut ref string)->?slice<u8> {
+    if path=="" || path.contains("\0") || path.startsWith("/") {b::fail(f"{name}: expected a relative path") return none}
+    let full=host::absolute(g.root,path)
+    let actual=process::resolve(full)
+    if actual=="" || !u::inside(actual,g.root) || process::kind(full)<0 || u::inside(actual,g.out) ||
+       u::inside(actual,host::absolute(g.root,"build/.forge")) {
+        b::fail(f"{name}: outside the project or reserved output: {path}") return none
+    }
+    let projectRoot=project && process::kind(actual)==2
+    let file=if projectRoot {host::absolute(actual,"packages.toml")} else {actual}
+    if !deps::pin(files,file) {b::fail(f"{name}: missing file {path}") return none}
+    return some(actual)
+}
+fn target(g:ref graph,s:config::node,adapters:ref b::index<adapter>,files:mut ref string)->?node {
+    let name=s.key
+    if !allowed(s," adapter source kind link bind header contract only module tool inputs ",name) {return none}
+    let lang=s.str("adapter")
+    var a:adapter={name:lang,kind:if lang=="rust" {"shared"} else {"exe"},argv:new slice<u8>[0]}
+    if !builtin(lang) {
+        if let some(item)=adapters.get(lang) {a=item}
+        else {b::fail(f"{name}: unknown adapter {lang}") return none}
+    }
+    let kind=if s.has("kind") {s.str("kind")} else {a.kind}
+    if kind!=a.kind && (!builtin(lang) || kind!="exe" && kind!="tool" && (kind!="shared" || lang=="extc")) {
+        b::fail(f"{name}: {lang} cannot produce {kind}") return none
+    }
+    if !b::ident(name) && !(kind=="data" && safeName(name)) {b::fail(f"invalid target name {name}") return none}
+    let path=s.str("source")
+    if path=="" {b::fail(f"{name}: expected source") return none}
+    if path=="@" {b::fail(f"{name}: missing generated source name") return none}
+    var source:slice<u8>=""
+    let generated=path.stripPrefix("@") ?? ""
+    var edges=b::list<edge>()
+    if generated!="" {edges.push(edge{kind:"source",name:generated})}
+    else {source=local(g,path,name,lang=="extc",files)?}
+    let tool=s.str("tool")
+    if s.has("tool") && tool=="" {b::fail(f"{name}: invalid tool") return none}
+    if (tool!="")!=b::has(a.argv,"{tool}") {b::fail(f"{name}: tool must match adapter {{tool}}") return none}
+    if tool!="" {edges.push(edge{kind:"tool",name:tool})}
+    let links=names(s,"link")?
+    let binds=names(s,"bind")?
+    if b::sorted(b::both(links,binds)).len()!=links.len()+binds.len() {b::fail(f"{name}: duplicate dependency") return none}
+    if binds.len()!=0 && lang!="extc" {b::fail(f"{name}: bind requires the extc adapter") return none}
+    if links.len()!=0 && a.argv.len()!=0 && !b::has(a.argv,"{links}") {b::fail(f"{name}: adapter does not consume links") return none}
+    if (kind=="tool" || kind=="data") && links.len()+binds.len()>0 {b::fail(f"{name}: host tools cannot link target libraries") return none}
+    for item in links {edges.push(edge{kind:"link",name:item})}
+    for item in binds {edges.push(edge{kind:"bind",name:item})}
+    let inputs=names(s,"inputs")?
+    if inputs.len()!=0 && a.argv.len()==0 {b::fail(f"{name}: inputs are only for external adapters") return none}
+    var extra=b::words()
+    for file in inputs {extra.push(local(g,file,name,false,files)?)}
+    var header:slice<u8>=""
+    var contract:slice<u8>=""
+    if s.has("header") {header=local(g,s.str("header"),name,false,files)?}
+    if s.has("contract") {contract=local(g,s.str("contract"),name,false,files)?}
+    if kind!="shared" && (header!="" || contract!="") {b::fail(f"{name}: only libraries export headers") return none}
+    let only=names(s,"only")?
+    let ordered=b::sorted(only)
+    var module:slice<u8>=""
+    if s.has("module") && only.len()==0 {b::fail(f"{name}: module requires only") return none}
+    if s.has("only") {
+        if header=="" || contract!="" {b::fail(f"{name}: only requires a header and cannot accompany a contract") return none}
+        var valid=only.len()!=0 && only.len()==ordered.len()
+        for item in only {if !b::ident(item) && !(only.len()==1 && item=="*") {valid=false}}
+        if !valid {b::fail(f"{name}: only needs distinct C identifiers or a single '*'") return none}
+        module=if s.has("module") {s.str("module")} else {name}
+        if !bindHeader::identifier(module) {b::fail(f"{name}: choose a valid extC module name with module") return none}
+    }
+    if contract!="" {
+        let data=host::load(contract,0) ?? return none
+        if let some(declared)=abigen::check(data,name) {
+            if header=="" || u::file(header)!=declared {b::fail(f"{name}: contract requires header {declared}") return none}
+        } else {
+            let parsed=config::parse(data) ?? config::empty()
+            let release=parsed.get("release")
+            if release.has("consumes") && release.str("consumes")!="always" {
+                b::fail(f"{name}: release must always consume its owner")
+            } else {b::fail(f"{name}: invalid contract")}
+            return none
+        }
+        // Schema 3 can be well-formed in isolation yet have an invalid
+        // combination of generated calls. Reject it before executing any tool.
+        let parsed=config::parse(data) ?? config::empty()
+        if parsed.get("schema").value=="3" {
+            if let none=abigen::render(data,name,"1") {b::fail(f"{name}: cannot render call contract") return none}
+        }
+    }
+    let dir=host::absolute(g.out,name)
+    if process::resolve(dir)!=dir {b::fail(f"{name}: refusing symbolic link output") return none}
+    return some(node{name:name,lang:a,kind:kind,source:source,generated:generated,tool:tool,link:links,bind:binds,
+        inputs:extra.values(),header:header,contract:contract,only:ordered,module:module,edges:edges.values(),
+        runtime:new slice<u8>[0]})
+}
+
+fn validate(g:ref graph)->bool {
+    for n in g.nodes {
+        var headers=b::table<slice<u8>>()
+        for e in n.edges {
+            let i=g.index(e.name)
+            if i<0 {return b::fail(f"{n.name}.{e.kind}: unknown target {e.name}")}
+            let other=g.nodes[i]
+            let expected=match e.kind {"tool"=>"tool","source"=>"data",_=>"shared"}
+            if other.kind!=expected {return b::fail(f"{n.name}.{e.kind}: {e.name} must produce {expected}")}
+            if e.kind=="bind" && other.only.len()==0 && other.contract=="" {
+                return b::fail(f"{n.name}.bind: {e.name} has no contract or value selection (only)")
+            }
+            if other.header!="" {
+                let base=u::file(other.header)
+                if let some(prior)=headers.get(base) {
+                    if prior!=other.header {return b::fail(f"{n.name}.{e.kind}: conflicting headers named {base}")}
+                }
+                headers.put(base,other.header)
+            }
+        }
+    }
+    return true
+}
+
+fn order(g:ref graph,nodes:mut slice<node>,selected:i64)->?slice<i64> {
+    let count=nodes.len()
+    var used=new bool[count]
+    var needed=new bool[count]
+    var ids=new i64[count]
+    var size:i64=0
+    while size<count {
+        let before=size
+        for i in 0..count {
+            if used[i] {continue}
+            var ready=true
+            for e in nodes[i].edges {if !used[g.index(e.name)] {ready=false break}}
+            if ready {ids[size]=i size+=1}
+        }
+        if before==size {
+            // Every unfinished target has at least one unfinished predecessor.
+            // Follow one edge per step and report the repeated suffix only.
+            var chain=b::words()
+            var first=new i64[count]
+            var index:i64=0
+            while used[index] {index+=1}
+            while first[index]==0 {
+                chain.push(nodes[index].name)
+                first[index]=chain.n
+                for edge in nodes[index].edges {
+                    let parent=g.index(edge.name)
+                    if !used[parent] {index=parent break}
+                }
+            }
+            chain.push(nodes[index].name)
+            let cycle=b::join(chain.values()[first[index]-1..]," -> ")
+            b::fail(host::join("target cycle: ",cycle))
+            return none
+        }
+        for i in ids[before..size] {used[i]=true}
+    }
+    var n:i64=0
+    for k in 0..count {
+        let i=ids[count-k-1]
+        if selected<0 || selected==i || needed[i] {
+            needed[i]=true
+            for e in nodes[i].edges {needed[g.index(e.name)]=true}
+        }
+    }
+    var result=new i64[count]
+    for i in ids {
+        if !needed[i] {continue}
+        var libs=b::words()
+        for e in nodes[i].edges {
+            if e.kind!="bind" && e.kind!="link" {continue}
+            libs.push(e.name)
+            libs.extend(nodes[g.index(e.name)].runtime)
+        }
+        nodes[i].runtime=b::sorted(libs.values())
+        result[n]=i
+        n+=1
+    }
+    return some(result[..n])
+}
+
+fn parse(r:ref u::request)->?graph {
+    let path=process::real(r.manifest)
+    if path=="" || !path.endsWith(".toml") || !safeName(b::stem(path)) {b::fail("expected a named .toml manifest") return none}
+    let root=u::dir(path)
+    let out=host::absolute(root,host::join("build/",b::stem(path)))
+    if process::resolve(out)!=out {b::fail("refusing a symbolic link in the output directory") return none}
+    var files=string::withCap(1024)
+    if !deps::pin(ref files,path) {b::fail(f"cannot read {path}") return none}
+    let doc=config::read(path) ?? config::empty()
+    if !allowed(doc," schema adapter target ",u::file(path)) {return none}
+    if doc.get("schema").kind!=4 || doc.get("schema").value!="1" {b::fail("expected mixed graph schema = 1") return none}
+    var adapters=b::table<adapter>()
+    if doc.has("adapter") && doc.get("adapter").kind!=1 {b::fail("expected an [adapter] table") return none}
+    for entry in doc.get("adapter") {adapters.put(entry.key,custom(entry)?)}
+    let rows=doc.get("target").children()
+    if doc.get("target").kind!=1 || rows.len()==0 {b::fail("expected at least one [target.NAME]") return none}
+    let base=u::base(root)
+    let key=host::digest(path,0)
+    var g:graph={path:path,root:root,out:out,base:base,work:f"{base}/mixed/{key}".snapshot(),files:"",nodes:new node[0],
+                 order:new i64[0],names:b::table<i64>(),selected:-1}
+    var nodes=new node[rows.len()]
+    var exe:i64=-1
+    var programs:i64=0
+    for i in 0..rows.len() {
+        nodes[i]=target(ref g,rows[i],ref adapters,ref files)?
+        g.names.put(nodes[i].name,i)
+        if nodes[i].kind=="exe" {programs+=1 exe=i}
+    }
+    g.nodes=nodes
+    g.files=files.snapshot()
+    if !validate(ref g) {return none}
+    if r.target!="" {
+        g.selected=g.index(r.target)
+        if g.selected<0 {b::fail(f"unknown target {r.target}") return none}
+    }
+    if r.cmd=="run" {
+        if g.selected<0 {
+            if programs!=1 {b::fail("choose an executable with --target NAME") return none}
+            g.selected=exe
+        }
+        if nodes[g.selected].kind!="exe" {b::fail(f"{r.target}: run requires an executable target") return none}
+    }
+    let ordered=order(ref g,nodes,g.selected)?
+    g.order=ordered
+    return some(g)
+}
+
+fn describe(g:ref graph,n:ref node,bindings:slice<binding>,extra:slice<u8>)->slice<u8> {
+    let role=if n.kind=="tool" || n.kind=="data" {"host"} else {"target"}
+    let entry=config::quote(if n.generated=="" {n.source} else {host::join("@",n.generated)})
+    let output=config::quote(g.output(n))
+    var edges=string::withCap(128)
+    for e in n.edges {
+        var info:slice<u8>=""
+        if e.kind=="bind" && bindings.len()!=0 {
+            let token=bindings[g.index(e.name)].token
+            info=f",\"interface\":\"{token}\"".snapshot()
+        }
+        u::add(ref edges,f"{{\"kind\":\"{e.kind}\",\"target\":\"{e.name}\"{info}}}")
+    }
+    var exports=string::withCap(256)
+    for kind in ["header","contract"] {
+        let file=if kind=="header" {n.header} else {n.contract}
+        if file=="" {continue}
+        let p=config::quote(file)
+        let sum=host::digest(file,1)
+        var details:slice<u8>=""
+        if kind=="header" && n.only.len()>0 {
+            let only=u::array(n.only)
+            details=f",\"only\":{only},\"module\":\"{n.module}\"".snapshot()
+        }
+        u::add(ref exports,f"\"{kind}\":{{\"path\":{p},\"sha256\":\"{sum}\"{details}}}")
+    }
+    var external:slice<u8>=""
+    if n.lang.argv.len()>0 {
+        let argv=u::array(n.lang.argv)
+        let inputs=u::array(n.inputs)
+        let cache=if n.lang.declared {"declared"} else {"never"}
+        external=f",\"external\":{{\"argv\":{argv},\"inputs\":{inputs},\"cache\":\"{cache}\"}}".snapshot()
+    }
+    return f"{{\"target\":\"{n.name}\",\"adapter\":\"{n.lang.name}\",\"protocol\":1,\"kind\":\"{n.kind}\",\"role\":\"{role}\",\"entry\":{entry},\"output\":{output},\"edges\":[{edges}],\"exports\":{{{exports}}}{external}{extra}}}".snapshot()
+}

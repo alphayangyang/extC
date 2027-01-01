@@ -40,7 +40,7 @@ __attribute__((unused)) static size_t extc_rc_bigGrow(ExtcRcSlab *s, size_t n) {
     if (s->wmark) {   /* the group bitmap is per slot and sized by the stride: rebuild it for the new stride, tail zeroed */
         size_t nwW = want / 4096u + ((want % 4096u) ? 1u : 0u);
         if (nwW > (size_t)s->wmW) {
-            uint64_t *nw = (uint64_t *)realloc(s->wmark, nwW * sizeof(uint64_t));
+            uint64_t *nw = (uint64_t *)extc_rt_realloc(s->wmark, nwW * sizeof(uint64_t));
             if (!nw) return 0;   /* skip:big-grow-nomem */
             memset(nw + s->wmW, 0, (nwW - (size_t)s->wmW) * sizeof(uint64_t));
             s->wmark = nw;

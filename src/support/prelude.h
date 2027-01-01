@@ -23,7 +23,4 @@
  */
 const char *preludeSource(size_t *len);
 
-/* The file name shown when a diagnostic points into the prelude. */
-#define PRELUDE_PATH "<extc prelude>"
-
 #endif /* EXTC_PRELUDE_H */

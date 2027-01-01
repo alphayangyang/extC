@@ -93,36 +93,25 @@ static void collect(MirAnalyses *a, Demands *all, MirBody *fn, Vec *calls) {
                 }
                 requireSites(d, sources, bits);
             }
-            if (i->opcode == MIR_SYNC) {
-                for (size_t n = 0; n < i->inputs.len; n++) {
-                    MirInst *arg = *(MirInst **)vecAt(&i->inputs, n);
-                    unsigned bits = MIR_CAP_READ;
-                    if (i->data.sync == MIR_SNAPSHOT_RELEASE) bits |= MIR_CAP_WRITE;
-                    requireSites(d, a->values[arg->uid].sources, bits);
-                }
-            }
             if (i->opcode != MIR_CALL) continue;
-            if (mirForeign(a->moduleIR, i) || mirMemoryOp(a->moduleIR, i)) {
+            if (mirProviderCall(i) || mirForeign(a->moduleIR, i) || mirMemoryOp(a->moduleIR, i)) {
                 for (size_t n = 0; n < i->inputs.len; n++) {
                     Primitive op = mirMemoryOp(a->moduleIR, i);
-                    unsigned x = op ? mirPrimitiveAccess(op, n) : mirForeignAccess(a->moduleIR, i, n);
+                    unsigned x = mirProviderCall(i) ? mirProviderAccess(a->moduleIR, i, n) :
+                                 op ? mirPrimitiveAccess(op, n) : mirForeignAccess(a->moduleIR, i, n);
                     unsigned bits = (x & MIR_ACCESS_READ ? MIR_CAP_READ : 0) |
                                     (x & MIR_ACCESS_WRITE ? MIR_CAP_WRITE : 0) |
                                     (x & MIR_ACCESS_RETAIN ? MIR_CAP_RETAIN : 0);
-                    MirInst *arg = *(MirInst **)vecAt(&i->inputs, n);
+                    MirInst *arg = i->inputs.data[n];
                     if (bits) requireSites(d, a->values[arg->uid].sources, bits);
                 }
                 continue;
             }
             MirOutput output = mirCallSite(a->moduleIR, i)->output;
             if (output && i->inputs.len) {
-                MirInst *arg = *(MirInst **)vecAt(&i->inputs, i->inputs.len - 1);
+                MirInst *arg = i->inputs.data[i->inputs.len - 1];
                 if (mirIsView(mirType(a->moduleIR, arg->typeId)))
                     requireSites(d, a->values[arg->uid].sources, MIR_CAP_READ);
-            }
-            if (output == MIR_IO_OUT || output == MIR_IO_ERR) {
-                MirInst *self = *(MirInst **)vecAt(&i->inputs, 0);
-                requireSites(d, a->values[self->uid].sources, MIR_CAP_READ);
             }
             const MirCallRegions *map = mirCallRegions(a, i->callId);
             if (map) *(CallEdge *)vecPush(calls) = (CallEdge){d, &all[map->targetBody], map};

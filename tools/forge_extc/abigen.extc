@@ -1,0 +1,129 @@
+use projection
+// Native ownership contracts and portable projections share validation.
+// A resolved include belongs to a checked project export, never an include
+// search path supplied by an unrelated SDK.
+use bindUtil as util
+use config
+use contract
+use calls
+use host
+use resources
+use resourceSpec
+use scalars
+use std::text::string
+use std::text::ops as text
+use std::text::split as split
+
+struct rendered {
+    module:slice<u8>
+    adapter:slice<u8>
+    source:slice<u8>
+    manifest:slice<u8>
+}
+
+fn check(data:slice<u8>,name:slice<u8>)->?slice<u8> {
+    let doc=config::parse(data)?
+    if doc.get("schema").value=="4" {return some(projection::fromDoc(doc)?.header)}
+    if doc.get("schema").value=="3" {
+        let lib=calls::fromDoc(doc,name)?
+        return some(lib.header)
+    }
+    let spec=resourceSpec::fromDoc(doc)?
+    return some(spec.header)
+}
+
+fn renderResolved(data:slice<u8>,name:slice<u8>,version:slice<u8>,header:slice<u8>)->?rendered {
+    if !util::validPackage(name) {return none}
+    let doc=config::parse(data)?
+    return renderDoc(doc,data,name,version,header)
+}
+
+fn renderDoc(doc:config::node,data:slice<u8>,name:slice<u8>,version:slice<u8>,header:slice<u8>)->?rendered {
+    let schema=doc.get("schema").value
+    let base=doc.str("header")
+    var module=name
+    var source:slice<u8>=""
+    var adapter:slice<u8>=""
+    if schema=="4" {
+        let spec=projection::fromDoc(doc)?
+        let out=projection::render(ref spec)
+        module=spec.module
+        source=out.source
+        adapter=out.adapter
+    } else if schema=="3" {
+        let lib=calls::fromDoc(doc,name)?
+        module=lib.module
+        let prefix=f"extcAbi{module.len()}_{module}_"
+        let libs=[lib]
+        let g=calls::render(libs[..],module,prefix.view())?
+        source=g.source
+        adapter=host::join(g.adapter,g.checks)
+    } else {
+        let spec=resourceSpec::fromDoc(doc)?
+        let out=resources::generate(name,data,spec)?
+        source=out.source
+        adapter=out.adapter
+    }
+    if header!="" {
+        if !header.startsWith("/") || util::base(header)!=base {return none}
+        for b in header {if b==0 || b==34 || b==92 || b==13 || b==10 {return none}}
+        adapter=util::replace(adapter,f"#include <{base}>\n",f"#include \"{header}\"\n")
+    }
+    return some(rendered{module:module,adapter:adapter,source:source,manifest:manifest(name,version,schema,base)})
+}
+
+fn manifest(name:slice<u8>,version:slice<u8>,schema:slice<u8>,base:slice<u8>)->slice<u8> {
+    let v=config::quote(version)
+    return f"[package]\nname = \"{name}\"\nversion = {v}\nsystem = true\n\n[sources]\nc = [\"adapter.c\"]\n\n[forge]\nresource = {schema}\nheader = \"{base}\"\n".snapshot()
+}
+
+fn render(data:slice<u8>,name:slice<u8>,version:slice<u8>)->?rendered {
+    return renderResolved(data,name,version,"")
+}
+
+fn simple(t:slice<u8>)->bool {
+    return match t {"i32"|"u32"|"size"|"f64"|"f32"=>true,_=>false}
+}
+
+fn portable(name:slice<u8>,data:slice<u8>)->?scalars::output {
+    let doc=config::parse(data)?
+    if doc.get("schema").value!="3" {
+        let spec=resourceSpec::fromDoc(doc)?
+        for o in spec.owners {
+            for m in o.methods {if m.peer!="" {return none}}
+        }
+        return resources::generate(name,data,spec)
+    }
+    let lib=calls::fromDoc(doc,name)?
+    if lib.module!=name {return none}
+    if !util::validPackage(name) {return none}
+    let libs=[lib]
+    let prefix=f"extcAbi{name.len()}_{name}_"
+    let g=calls::render(libs[..],name,prefix.view())?
+    let out=rendered{module:name,adapter:host::join(g.adapter,g.checks),source:g.source,
+        manifest:manifest(name,"0.1.0","3",lib.header)}
+    let a=host::digest(data,0)
+    let b=host::digest(out.adapter,0)
+    var wire=f"forge-abi 1 {name} {a} {b}\n"
+    for o in lib.owners {
+        if o.status!="" {return none}
+        wire.append(f"owner {o.name} - {prefix}{o.drop} void 0\n")
+    }
+    for c in lib.calls {
+        let create=calls::ownerIndex(lib.owners,c.result)>=0
+        if c.isMacro || create==(c.receiver!="") {return none}
+        if create {wire.append(f"call {c.result} {c.name} {prefix}{c.symbol} factory pointer 0 0")}
+        else {
+            if c.result!="void" && !simple(c.result) {return none}
+            wire.append(f"call {c.receiver} {c.name} {prefix}{c.symbol} direct {c.result} 0 0 self")
+        }
+        for field in c.args.words(" \t\n\r") {
+            let pair=field.splitOnce(":")?
+            if !simple(pair.after) {return none}
+            wire.push(32)
+            wire.append(pair.after)
+        }
+        wire.push(10)
+    }
+    return some(scalars::output{source:out.source,adapter:out.adapter,meta:out.manifest,wire:wire.snapshot()})
+}

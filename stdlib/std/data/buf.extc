@@ -144,10 +144,10 @@ fn moveRange<T>(dst: mut slice<T>, src: mut slice<T>, count: i64, backwards: boo
 @inline
 fn copyRange<T>(dst: mut slice<T>, src: slice<T>) {
     @comptime if T.caps.plainCopy {
-        copyInto<T>(dst, src, src.len)
+        copyInto<T>(dst, src, src.len())
     } else {
         var i: i64 = 0
-        while i < src.len {
+        while i < src.len() {
             let _put: bool = elemPut<T>(dst, i, src[i])
             i = i + 1
         }
@@ -215,7 +215,7 @@ struct buf<T> {
         var cc: i64 = c
         if cc < 1 { cc = 1 }
         var mem = bufStorage(cc, esz, cc, u64(0), BUF_FLOOR_BYTES)
-        let span = mem.len
+        let span = mem.len()
         let realMax = span / esz
         var vals: mut slice<T> = extc_viewOfT<T>(mem.data, cc)
         var b: buf<T> = {
@@ -271,7 +271,7 @@ struct buf<T> {
      * 元素必须能从借用位置复制。需要搬迁时，先复制追加段再结束对旧存储的访问。 */
     @inline
     fn extend(self: mut ref buf<T>, src: slice<T>) {
-        let extra = src.len
+        let extra = src.len()
         if extra == 0 { return }
         let pos = self.n
         if extra > self.max - pos {
@@ -389,7 +389,7 @@ struct buf<T> {
     fn moveTo(self: mut ref buf<T>, nmem: mut slice<u8>) {
         if self.reserved != u64(0) { self.endAccess() }
         let esz: i64 = extc_sizeOf<T>()
-        let span: i64 = nmem.len
+        let span: i64 = nmem.len()
         let realMax: i64 = span / esz
         var nvals: mut slice<T> = extc_viewOfT<T>(nmem.data, realMax)
         /* 按完整元素跨过下一条 2 MiB 边界，只丢弃已搬完的整块。

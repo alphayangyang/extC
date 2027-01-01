@@ -1,0 +1,37 @@
+@private extern!("resource") fn extcTzLoad(name: ?ref u8, n: i64) -> ?mut ref void effects Addr=0 Cont=0 Ret=0
+@private extern!("resource") fn extcTzFree(p: mut ref void) -> void effects Addr=0 Cont=0 Trap=0
+@private extern!("resource") fn extcTzAt(p: mut ref void, seconds: i64, out: mut ref i32) -> i32 effects Addr=0 Cont=0
+
+struct localTime {
+    year: i32
+    month: i32
+    day: i32
+    hour: i32
+    minute: i32
+    second: i32
+    offsetSeconds: i32
+    dst: bool
+}
+
+@noCopy
+struct zone {
+    @private handle: mut ref void
+
+    @private @release(now)
+    fn dispose(self: mut ref zone) { extcTzFree(self.handle) }
+
+    // A Unix instant maps to one local time even during a fall-back fold.
+    fn at(self: ref zone, unixSeconds: i64) -> ?localTime {
+        var fields: [8]i32
+        if extcTzAt(self.handle, unixSeconds, ref fields[0]) == 0 { return none }
+        return some(localTime{year: fields[0], month: fields[1], day: fields[2],
+            hour: fields[3], minute: fields[4], second: fields[5],
+            offsetSeconds: fields[6], dst: fields[7] != 0})
+    }
+}
+
+fn load(name: slice<u8>) -> ?zone {
+    var p = extcTzLoad(name.data, name.len())
+    if p == null { return none }
+    return some(zone{handle:p})
+}

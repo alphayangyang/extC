@@ -1,0 +1,78 @@
+/** @file stats.extc
+ * @brief 切片统计。浮点归约按输入次序进行，不分块、不隐式复制。
+ */
+use std::data::seq
+use std::num::bits
+
+/** @brief 算术平均值。没有样本时返回 none。 */
+fn mean(data: slice<f64>) -> ?f64 {
+    let total = seq::sum(data)?
+    return some(total / f64(data.len()))
+}
+
+@private
+fn variance(data: slice<f64>, comptime sample: bool) -> ?f64 {
+    let n = data.len()
+    comptime if sample {
+        if n < 2 { return none }
+    }
+    let center = mean(data)?
+    var total: f64 = 0.0
+    for x in data {
+        let dx = x - center
+        total += dx * dx
+    }
+    comptime if sample {
+        return some(total / f64(n - 1))
+    } else {
+        return some(total / f64(n))
+    }
+}
+
+/** @brief 两遍计算总体方差，分母是 n。空输入返回 none。 */
+fn populationVariance(data: slice<f64>) -> ?f64 {
+    return variance(data, false)
+}
+
+/** @brief 两遍计算样本方差，分母是 n-1。少于两个样本返回 none。 */
+fn sampleVariance(data: slice<f64>) -> ?f64 {
+    return variance(data, true)
+}
+
+/** @brief 同步累计加权和与权重和。要求等长、权重非负且总权重正而有限。 */
+fn weightedMean(comptime T: type, data: slice<T>, weights: slice<T>) -> ?f64 {
+    if data.len() != weights.len() { return none }
+    var total: f64 = 0.0
+    var mass: f64 = 0.0
+    for i in 0..data.len() {
+        let w = f64(weights[i])
+        if !(w >= 0.0) { return none }
+        mass += w
+        total += f64(data[i]) * w
+    }
+    if mass == 0.0 || bits::to64(mass) >= 0x7ff0000000000000 { return none }
+    return some(total / mass)
+}
+
+/** @brief 已按升序排列的 i64 数据的中位数。O(1)，不检查排序。 */
+fn medianSorted(data: slice<i64>) -> ?f64 {
+    let n = data.len()
+    if n == 0 { return none }
+    let a = data[(n - 1) / 2]
+    let b = data[n / 2]
+    if a == b { return some(f64(a)) }
+    // 同号的和可放入 u64，两个最小值相等已在上面返回。
+    // 异号先用整数相加，避免大数分别转浮点后丢失低位。
+    if a >= 0 && b >= 0 { return some(f64(u64(a) + u64(b)) / 2.0) }
+    if a < 0 && b < 0 {
+        let magnitude = u64(-(a + 1)) + u64(-(b + 1)) + 2
+        return some(-f64(magnitude) / 2.0)
+    }
+    return some(f64(a + b) / 2.0)
+}
+
+/** @brief 原地排序再取中位数，O(n log n)。若需保留原顺序，请传入副本。 */
+fn medianInPlace(data: mut slice<i64>) -> ?f64 {
+    seq::sort(data)
+    return medianSorted(data)
+}

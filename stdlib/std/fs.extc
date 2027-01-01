@@ -5,28 +5,25 @@
  * `openAppend`. The mode is in the name, so a call says what it does without the
  * reader having to decode flags -- and because reading and writing are separate
  * types, using one as the other is a **compile-time** error rather than a runtime
- * surprise. `tests/fs-shape/` pins both directions of that.
+ * surprise. `fs-shape case` pins both directions of that.
  *
- * **Closing is the program's job** (decision 79). The block does *not* own the
- * descriptor: the only place a deferred write error can be reported is `close()`,
- * and a block exit has nowhere to report anything -- owning files there would have
- * meant silently losing data.
+ * A file belongs to the program. A write can fail on close, so there is
+ * no implicit cleanup that would discard that error. For scoped use,
+ * import std::fs::files and call files::withFile. For manual cleanup,
+ * save each result before propagating either failure.
  *
- *     let f = fs::openWrite("out.txt")?
- *     f.put("hello")?
- *     f.close()?                       // the checkable commit point
+ *     var f = fs::openWrite("out.txt")?
+ *     let written = f.put("hello")
+ *     let closed = f.close()
+ *     written?
+ *     closed?
  *
- * Forgetting to close is not silent: a handle that never leaves the function and is
- * never closed is a **compile-time error** ("opened and never closed", recognized by
- * the `close` method this type declares). A handle handed to another function or
- * returned is that function's business, and the check stays quiet about it.
+ * The compiler can warn about unclosed handles. This is a warning,
+ * not proof that every exit closed the file. After close the read/write
+ * methods report failure(closed(fd)) and repeated close calls succeed.
  *
- * A handle used after `close()` returns `failure(closed(fd))` rather than trapping.
- * That is the rule stated at the top of `prelude.extc`: a library that traps does not
- * fit this language's character -- the caller decides what to do.
- *
- * NOTE: paths have to be NUL-terminated for the C call underneath. A string literal
- * already is one; a slice assembled at run time has to guarantee the terminator.
+ * A path is passed with its byte length. The system layer supplies the
+ * trailing NUL. Pass a path without embedded zero bytes.
  *
  * @code
  * use std::io
@@ -52,6 +49,8 @@ use std::sys::file as sysfile
 
 /* ---------------------------------------------------------------- 读型 */
 
+type seekFrom = | start | current | end
+
 @noCopy
 struct ifstream {
     fd:   i32
@@ -73,13 +72,41 @@ struct ifstream {
         return openRead(path)
     }
 
-    /* Drain read-ahead first, otherwise read directly into out. A nonempty
-     * destination gets zero bytes only at EOF. */
-    fn readSome(self: mut ref ifstream, out: mut slice<u8>) -> result<i64, io::ioError> {
+    /** @brief Seek from the start, the logical reader position or EOF.
+     * Discard buffered bytes only after a successful syscall. */
+    fn seek(self: mut ref ifstream, offset: i64, from: seekFrom) -> result<i64, io::ioError> {
         if !self.open { return failure(io::ioError.closed(self.fd)) }
-        if self.r.buffered() { return self.r.readSome(out) }
-        if out.len == 0 { return success(0) }
-        let n = sysio::read(self.fd, out.data, out.len)
+        var delta = offset
+        var base: i32 = 0
+        if from == seekFrom.current {
+            let pending = self.r.avail()
+            if offset < (-9223372036854775807 - 1) + pending {
+                return failure(io::ioError.outOfRange(offset))
+            }
+            delta -= pending
+            base = 1
+        } else if from == seekFrom.end { base = 2 }
+        let pos = sysfile::extc_fs_seek(self.fd, delta, base)
+        if pos == -8 { return failure(io::ioError.outOfRange(offset)) }
+        if pos < 0 { return failure(io::ioError.readFailed(self.fd)) }
+        self.r.len = 0
+        self.r.pos = 0
+        self.failed = false
+        return success(pos)
+    }
+
+    /** @brief Read up to out.len() bytes at an absolute offset. EOF returns
+     * zero. The stream cursor and any buffered input are preserved on success. */
+    fn readAt(self: mut ref ifstream, offset: i64, out: mut slice<u8>) -> result<i64, io::ioError> {
+        if !self.open { return failure(io::ioError.closed(self.fd)) }
+        if offset < 0 { return failure(io::ioError.outOfRange(offset)) }
+        if out.len() == 0 { return success(0) }
+        let n = sysfile::extc_fs_read_at(self.fd, offset, out.data, out.len())
+        if n == -12 {
+            self.r.len = 0
+            self.r.pos = 0
+            self.failed = true
+        }
         if n < 0 { return failure(io::ioError.readFailed(self.fd)) }
         return success(n)
     }
@@ -92,7 +119,7 @@ struct ifstream {
     fn readAll(self: mut ref ifstream, out: mut slice<u8>) -> result<i64, io::ioError> {
         if !self.open { return failure(io::ioError.closed(self.fd)) }
         var total: i64 = 0
-        while total < out.len {
+        while total < out.len() {
             let n = self.readSome(out[total..])?
             if n == 0 { return success(total) }        /* end of file */
             total = total + n
@@ -209,16 +236,12 @@ struct ofstream {
     fn put(self: mut ref ofstream, buf: slice<u8>) -> result<i64, io::ioError> {
         if !self.open { return failure(io::ioError.closed(self.fd)) }
         let done = sysio::writeSpan(self.fd, buf)
-        if done != buf.len { return failure(io::ioError.writeFailed(self.fd)) }
+        if done != buf.len() { return failure(io::ioError.writeFailed(self.fd)) }
         return success(done)
     }
 
-    /* The commit point. Closing is what makes the data reach the file, so this is
-     * where a deferred error has to be reported -- a block exit cannot report
-     * anything. There is no separate `commit()` on a raw descriptor: the write path
-     * goes straight to `write(2)`, and `close(2)` is the one call that still has
-     * something to say. A buffered writer (`std::io`'s `writer`) is where a half-way
-     * `flush()` belongs. */
+    /* Report deferred write errors from the descriptor. Closing does
+     * not imply durable storage. Flush a separate buffered writer first. */
     fn close(self: mut ref ofstream) -> result<unit, io::ioError> {
         if !self.open { return success(unit {}) }
         let fd0 = self.fd
@@ -235,7 +258,7 @@ struct ofstream {
  * full descriptor table (EMFILE) are normal runtime conditions. The number the call
  * returned travels in the error, so the caller can tell them apart. */
 fn openRead(path: slice<u8>) -> result<ifstream, io::ioError> {
-    let fd = sysfile::openAt(path.data, i64(path.len), sysio::O_RDONLY, i32(0))
+    let fd = sysfile::openAt(path.data, i64(path.len()), sysio::O_RDONLY, i32(0))
     if fd < i32(0) { return failure(io::ioError.readFailed(fd)) }
     /* A named literal, resolved through the module context exactly the way a type
      * annotation is (no `var f: ifstream = { .. }` needed). */
@@ -243,13 +266,13 @@ fn openRead(path: slice<u8>) -> result<ifstream, io::ioError> {
 }
 
 fn openWrite(path: slice<u8>) -> result<ofstream, io::ioError> {
-    let fd = sysfile::openAt(path.data, i64(path.len), sysio::O_WRONLY | sysio::O_CREAT | sysio::O_TRUNC, i32(420))
+    let fd = sysfile::openAt(path.data, i64(path.len()), sysio::O_WRONLY | sysio::O_CREAT | sysio::O_TRUNC, i32(420))
     if fd < i32(0) { return failure(io::ioError.writeFailed(fd)) }
     return success(ofstream { fd: fd, open: true })
 }
 
 fn openAppend(path: slice<u8>) -> result<ofstream, io::ioError> {
-    let fd = sysfile::openAt(path.data, i64(path.len), sysio::O_WRONLY | sysio::O_CREAT | sysio::O_APPEND, i32(420))
+    let fd = sysfile::openAt(path.data, i64(path.len()), sysio::O_WRONLY | sysio::O_CREAT | sysio::O_APPEND, i32(420))
     if fd < i32(0) { return failure(io::ioError.writeFailed(fd)) }
     return success(ofstream { fd: fd, open: true })
 }
@@ -325,7 +348,7 @@ let fout: outStream = outStream { }
 /* 打开（或重开）程序级输出流。旧的那个**必须先 close**（不然那个 fd 就漏了 ✓）*/
 fn openOut(path: slice<u8>) -> result<unit, io::ioError> {
     if outState.active { return failure(io::ioError.writeFailed(outState.fd)) }   /* 已经开着 */
-    let fd = sysfile::openAt(path.data, i64(path.len), sysio::O_WRONLY | sysio::O_CREAT | sysio::O_TRUNC, i32(420))
+    let fd = sysfile::openAt(path.data, i64(path.len()), sysio::O_WRONLY | sysio::O_CREAT | sysio::O_TRUNC, i32(420))
     if fd < i32(0) { return failure(io::ioError.writeFailed(fd)) }
     outState.fd = fd
     outState.active = true
@@ -376,12 +399,12 @@ fn outPut(s: slice<u8>) {
     /* Keep the common case on the fixed array. Rebuilding the writer for
      * every one-byte delimiter would dominate numeric stream formatting. */
     let offset = outState.len
-    if s.len <= 65536 - offset {
-        if s.len <= 24 {
+    if s.len() <= 65536 - offset {
+        if s.len() <= 24 {
             var i: i64 = 0
-            while i < s.len { outState.buf[offset + i] = s[i]  i += 1 }
-        } else { copyInto<u8>(outState.buf[offset..], s, s.len) }
-        outState.len = offset + s.len
+            while i < s.len() { outState.buf[offset + i] = s[i]  i += 1 }
+        } else { copyInto<u8>(outState.buf[offset..], s, s.len()) }
+        outState.len = offset + s.len()
         return
     }
     var w = outSync()
@@ -480,7 +503,7 @@ let fin: inStream = inStream { }
 
 fn openIn(path: slice<u8>) -> result<unit, io::ioError> {
     if inState.active { return failure(io::ioError.readFailed(inState.fd)) }     /* 已经开着 */
-    let fd = sysfile::openAt(path.data, i64(path.len), sysio::O_RDONLY, i32(0))
+    let fd = sysfile::openAt(path.data, i64(path.len()), sysio::O_RDONLY, i32(0))
     if fd < i32(0) { return failure(io::ioError.readFailed(fd)) }
     inState.fd = fd
     inState.active = true
@@ -499,4 +522,26 @@ fn closeIn() -> result<unit, io::ioError> {
     inState.pos = 0
     if c < i32(0) { return failure(io::ioError.closed(i32(0) - i32(1))) }
     return success(unit {})
+}
+
+impl io::Reader for ifstream {
+    /* Drain read-ahead first, otherwise read directly into out. A nonempty
+     * destination gets zero bytes only at EOF. */
+    fn readSome(self: mut ref ifstream, out: mut slice<u8>) -> result<i64, io::ioError> {
+        if !self.open { return failure(io::ioError.closed(self.fd)) }
+        if self.r.buffered() { return self.r.readSome(out) }
+        if out.len() == 0 { return success(0) }
+        let n = sysio::read(self.fd, out.data, out.len())
+        if n < 0 { return failure(io::ioError.readFailed(self.fd)) }
+        return success(n)
+    }
+}
+
+impl io::Writer for ofstream {
+    fn writeSome(self: mut ref ofstream, data: slice<u8>) -> result<i64, io::ioError> {
+        if data.len() == 0 { return success(0) }
+        if !self.open { return failure(io::ioError.closed(self.fd)) }
+        var destination = io::descriptor{fd:self.fd}
+        return destination.writeSome(data)
+    }
 }

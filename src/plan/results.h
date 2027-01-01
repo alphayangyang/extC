@@ -15,11 +15,10 @@
  * is deliberately a plain integer: it can be stored, compared, and logged without dragging a
  * pointer along.
  *
- * Three entry points:
+ * Lookup:
  *
  *   nodeIdOf(node, create)   - the node's id (create = allocate one for a new node)
  *   resultsOf(node, create)  - the node's result slot, by pointer
- *   resultsById(id)          - the node's result slot, by id
  *
  * When not creating, a node that has no result yet is looked up as NULL, and every accessor in
  * `plan.c` reads NULL as "the default value".
@@ -27,6 +26,7 @@
 #ifndef EXTC_RESULTS_H
 #define EXTC_RESULTS_H
 
+#include "provider.h"
 #include <stdint.h>
 
 #include "ast.h"
@@ -52,45 +52,24 @@ typedef enum { RKIND_NONE = 0, RKIND_EXPR, RKIND_STMT, RKIND_FUNC, RKIND_OTHER }
  * uses another set; nothing forces a node to spread its results across the tree. */
 typedef struct {
     /* expression sites */
-    int  arenaLevel, zoneLevel, arenaArg;
+    int  arenaLevel;
     const struct MatchDomain *matchDomain;
     const struct Construction *construction;
-    bool needTemp;
-    unsigned char primitive; /* resolved legacy generic or marked builtin declaration */
+    unsigned char primitive; /* resolved generic or marked builtin declaration */
     unsigned char output; /* PlanOutput for a declaration or checked expression */
     /* function summary */
-    bool usesHome, mayUseArena, makesPool;
+    bool makesPool;
     /* statements: this loop's condition allocates (released per round) */
     bool condAllocs;
-    /* This declaration's initializer names storage that outlives every frame (a global, a
-     * `global` declaration, an `effects Ret=0` result, a string literal). A **result**, not
-     * syntax: the checker computes it while the scopes are live, and `coroCheckDeferred` reads it
-     * after the body -- by then `exprOutOfFrame` cannot resolve a function-local name, so asking
-     * it again would answer "no". */
-    bool varInitOO;
     /* A desugared `for` carries its step statement as **syntax** (`Stmt.forStep`, written by
      * the parser). The checker drops that step when it retargets the loop onto an iterator,
      * and that decision is a result, not syntax -- so it is recorded here. */
     bool forStepDropped;
     /* coroutines */
-    bool isCoro, coroNeedsZone, coroBoxed;
-    /* "this body holds at least one spawn": a whole-unit property the emission gate reads.
-     * A unit that starts a task runs the code-generation task gates even under --check-only,
-     * so the checker records the fact here instead of the reader rescanning the tree. */
-    bool funcSpawns;
+    bool isCoro;
     Type *yieldType, *coroFrameType;
     int  coroProto;
-    /* The synthesised protocol number of a `task`/`chan` method (see `planTaskProto` /
-     * `planChanProto`): `join` on `task<T>` is 1; `withCap` / `send` / `recv` / `tryRecv` /
-     * `close` / `fd` on `chan<T>` are 1..6. Zero means an ordinary function. Code generation
-     * expands these inline (milestone M2), exactly like the coroutine protocol above. */
-    int  taskProto;
-    int  chanProto;
-    /* The synthesised protocol number of a `cell`/`snap` method (see `planCellProto` /
-     * `planSnapProto`): `new` / `publish` / `snapshot` / `generation` on a cell are 1..4;
-     * `len` / `at` / `release` on a snapshot are 1..3. */
-    int  cellProto;
-    int  snapProto;
+    ProviderId provider; /* Closed prelude method identity. */
     /* The compile-time site this call expression materialises (see `planCtSite`): the checker
      * records it when run-time code calls a `comptime` function, and code generation reads it
      * to emit the constant instead of a call. -1 means "an ordinary run-time call". */
@@ -106,49 +85,12 @@ typedef struct {
     FuncDef    *func;          /* the callee a call site / function value resolves to */
     bool        used;          /* was this function called? the emission gate reads it */
     bool        stdlib;        /* declared by the standard library: its extern! calls are the traced boundary */
-    /* "This frame never settles the account": this function and all of its callees write no
-     * reference slot, have no unresolved callees, no extern, and no concurrency => **no `dec`
-     * executes** anywhere in this function's dynamic execution range. Therefore its local
-     * reference bindings (`var p = t`) can drop that `+1` -- dropping `+1` only makes hold
-     * smaller, and only a `dec` that drives hold to 0 frees on the spot (`freeSlot` in
-     * reclaim.c). Default **false** (unknown => count as usual); only the whole-call-graph
-     * fixpoint on the check side sets it true. */
-    bool        rcNoDec;
-    /* "The heap reference graph this function builds has no back edges (no cycles)" and
-     * "references in this function live only in counted rc slots". Together these are the static
-     * precondition for "the event band (counting) needs no sweep": the first is (i)(ii)(iii), the
-     * second is (iv), and `planFnAcyclic` answers true only when both hold. They are stored
-     * separately because the closures over the call graph differ ((i') requires the callees to be
-     * acyclic as a whole, (iv) only requires the callees' (iv)). Default false (unknown => keep
-     * sweeping). */
-    bool        fnAcyclic;
-    bool        fnRefsCounted;
-    /* "No live reference is dropped in this function": criteria (a) each ref field is written at
-     * most once per object, (b) ref-typed locals and parameters are not reassigned, (c) no
-     * reference-dropping operation (container delete/replace, `@overwrite` reusing the same cell,
-     * free-class builtins, and callees that transitively violate (a)/(b)/(c)). The conjunction
-     * holds for the whole unit => reclaim has nothing to do => emit no rc runtime
-     * (`unitReclaimIdle` in codegen.c). Default false (not computed / does not hold => keep
-     * reclaim), which is the safe direction. */
-    bool        fnReclaimIdle;
     const char *captureField; /* resolved environment field of a captured identifier */
     union {
         PlanStaticBinding staticBinding; /* expression: the selected declaration */
         uint64_t staticInteger;          /* GlobalDef: normalized integer value */
     };
     const char *cname;         /* the C name a binding is emitted under */
-    /* The "may form a cycle" group this allocation site belongs to (`CycleMerge`'s site
-     * union-find connected component); 0 = not part of a cross-site possible cycle. codegen.c
-     * uses it to pin the sites of one group into the same reclaim shard: shard boundaries must
-     * line up with structural boundaries, cutting a cycle leaves the cross-shard registration bit
-     * as a seed for cyclic garbage, and the bound grows with each round. */
-    int         cycleGroup;
-    /* The unit this function belongs to has a **cross-site** possible cycle (the component
-     * contains >= 2 allocation sites) => sharding would cut a cycle, the cross-shard registration
-     * bit becomes a seed for cyclic garbage => the whole unit refuses sharding (`scanUnitReclaim`
-     * in codegen.c). A single-site self-loop (each chain of `shard_bands`) does not set this bit:
-     * that site is in one shard to begin with. */
-    bool        fnCrossSiteCycle;
     /* ---- plan facts about a struct definition ---- */
     bool        builtinHolder; /* the struct behind a builtin name needs no C definition */
     FuncDef    *coroOf;        /* this frame struct belongs to that coroutine */
@@ -161,25 +103,16 @@ typedef struct {
     Type       *implTarget;    /* the type an `impl` block resolves to */
     FuncDef    *builtinDecl;   /* checked @builtin identity, separate from ordinary body calls */
     FuncDef    *parWorker;     /* `parallel::run(worker, ...)`: the worker, for the trampoline */
-    bool        domNew;        /* `sys::domain::single()`: the assoc builtin with no callee */
-    bool        viewOf;        /* `std::sys::heap::extc_viewOf`: the plate layer's primitive */
-    bool        isExtTarget;   /* an extern target the ABI calls directly */
     bool        isParWorker;   /* used as a `parallel::run` worker */
-    bool        parTlsArena;   /* a worker that may use the thread-local arena */
     bool        parFullOut;    /* the worker gets the whole output view, not a [lo,hi) slice */
     /* A synthesized `par` worker records the function whose body holds the loop that made it.
      * The trampoline is legal only next to the call site in that body, so generation asks this
      * before writing either one out: an unemitted owner would leave a static function behind
      * that nothing names (`-Werror=unused-function`). */
     FuncDef    *parOwner;
-    bool        deref;         /* value position, but the type is `ref T`: emit `*(…)` */
-    int         coroKind;      /* the index codegen's prepass gave this coroutine */
     bool        dynTable;      /* its body is named by a `dyn` vtable thunk, from outside */
     Type       *coroRetProto;  /* the declared return type of a coroutine, before substitution */
     bool        boxedCoro;     /* a coroutine call stored as a handle: codegen boxes it */
-    /* A local handle whose task nothing outside its own block can reach: codegen ends the task
-     * when the block is left, so an abandoned handle releases its zone and the pools born in it. */
-    bool        coroOwned;
     /* A lambda literal whose environment is empty and that is used where a `fn(...)` value is
      * expected: the value is the code pointer, so codegen emits a plain function and not the
      * (empty) environment literal. Set by the checker when it accepts the conversion. */
@@ -198,25 +131,11 @@ typedef struct {
     /* `new T[n]` in the context of a `@buffer` type: the initializer is that type's one-argument
      * constructor, not an allocation. Set by the checker, read by codegen. */
     bool        newAsBuffer;
-    /* `var x = <place>` where the type is marked `@value`: the copy is the type's `clone` method,
-     * not a field copy. A temporary initializer is moved and leaves this false. */
-    bool        varClone;
-    /* `@value` copies the checker accepted at the other three copy points: a by-value argument or
-     * struct-literal field (`argClone`) and a `return` (`retClone`). The declaration case above is
-     * `varClone`. */
-    bool        argClone;
-    bool        retClone;
-    uint64_t    addrMask;
-    /* ---- call / receiver facts ---- */
-    Expr       *extDom;        /* `EX_EXT`: the domain this task is handed to */
     FieldDef   *field;         /* the field an `EX_FIELD` resolved to */
     Type       *assocOwner;    /* `EX_ASSOC`: the instance type it resolved to */
-    bool        dynRecvViaRef; /* the receiver of a `dyn` call arrives through a reference */
     bool        callViaFn;     /* the call goes through a function value, not a declaration */
     const Vec  *methodTypes; /* inferred method type arguments, excluding receiver */
     int         padKind;       /* `__extc_pad`: the padder the slot's value type picked (PlanPadKind) */
-    bool        usedDyn;       /* a trait named by a `dyn` form (only then is its vtable emitted) */
-    bool        usesDyn;       /* a module that saw a `dyn` form (the runtime is needed) */
 
     /* ---- the checker's own analysis facts (code generation never reads these) ----
      *
@@ -226,15 +145,12 @@ typedef struct {
      * (ANALYSIS_FIELDS) is what keeps the two audiences from quietly merging. */
     struct {
         const char *lamSig;    /* a lambda's written signature, for diagnostics */
-        bool        makesPoolAny; /* some site of it builds a place */
         /* depth and origin facts. `refDepth` exists on an `Expr` **and** on the checker's
          * `Sym`: one question, one slot, one accessor for both. */
         int  refDepth;
         int  homeDepth;
         int  lexicalLevel;
-        int  storedAt;
         /* operator / comparison facts */
-        int  minAt;            /* the block level a borrow must outlive */
         bool reuse;            /* the value may be reused at the same site */
         bool borrowed;         /* the value is borrowed (mirrors `Sym.borrowed`) */
         bool qualified;        /* the user wrote a qualified name (`a::b`) */
@@ -242,8 +158,8 @@ typedef struct {
         bool needOp;           /* a comparison over a type parameter, resolved at instantiation */
         /* per-function facts (staged: call sites still use the fields) */
         bool isAssoc; bool lamChecked; bool lamInferRet; bool needsHome;
-        int  allocState; int mayPrintState; int freshCount;
-        Vec  arenaSites; int nParamSyms; void *paramSyms[64]; /* capacity 64: see the
+        int  freshCount;
+        int  nParamSyms; void *paramSyms[64]; /* capacity 64: see the
                                                             * static assertion below */
         /* The `return`-side borrow summary: which parameter a returned view takes its storage
          * from, and which field of that parameter holds it. `PLAN_RET_BORROW` says the pair was
@@ -259,8 +175,6 @@ typedef struct {
         uint64_t addrMask, contMask, otherMask;
         uint64_t homeAddrMask, homeContMask;
         bool     addrFromLocal;
-        int  owSites;          /* sites the write-once pass recorded */
-        bool owLocal;          /* the write-once local pass applies to this function */
         /* The effect closure's state. `effState` is **work state**: it is
          * written and read only while the closure runs (`EFF_RAW` says the raw summary is
          * collected and the closure is pending, `EFF_MARK_BASE` and up mark the reachable set),
@@ -279,20 +193,9 @@ typedef struct {
          * looks untouched afterwards and no residue survives into another request or another
          * module. */
         bool inlSeen;
-        /* At an `ST_ASSIGN` site, how the "write into a reference slot" is classified (`SR_*`;
-         * the definition and the criteria live in `noteAcyclicStore` in check_stmt.c). 0 = not a
-         * reference-slot store, or not recorded yet. */
-        int  storeRefKind;
-        /* The **reason string** for this function being judged "has a cycle / references do not
-         * live only in heap slots" (in the arena, outliving this pass); `EXTC_DBG_ACYCLIC=1`
-         * prints it verbatim. NULL = no reason (it was judged true). */
-        const char *acyclicWhy;
     } an;
-    /* which of the fields above were written; an unset field reads as its default */
-    /* Which fields of this slot were written. **Two words on purpose**: the plan side alone
-     * has grown past 64 facts (`PLAN_DEREF` is bit 63), and a single word means the next fact
-     * cannot be added without rewriting every bit test. Bits are `(hi << 6) | lo` -- see
-     * `resultsBit` / `resultsSetBit` in results.c. */
+    /* Unset facts read as their defaults. PLAN_BIT_COUNT checks that the
+     * plan and analysis flags fit into these two words. */
     uint64_t loMask, hiMask;
     ResultKind kind;           /* which kind of node this slot belongs to (see ResultKind) */
     const FuncDef *owner;      /* the body whose results this slot holds (NULL = module level) */
@@ -330,28 +233,10 @@ NodeId nodeIdOf(const void *node, bool create);
 void resultsEnterOwner(const FuncDef *owner);
 
 /**
- * @brief Leave the current function body and go back to module-level work.
- */
-void resultsLeaveOwner(void);
-
-/**
  * @brief Get the current owner.
  * @return  The function body being checked; `NULL` for module-level work.
  */
 const FuncDef *resultsCurrentOwner(void);
-
-/**
- * @brief How many accesses came from outside the function body that created the slot.
- *
- * Every one is counted (one branch) so the compiler can use it as a compile-time signal. The
- * first crossing marks the slot `shared` and counts it; afterwards nothing is reported any more: a
- * node inside a generic body is reached by every instance of that body, which is by design -- the
- * tree is shared, so the answers live beside the tree. The check still catches the dangerous
- * variety: a slot only one body would reach, touched by a second one.
- *
- * @return  The cumulative number of first-crossing accesses.
- */
-size_t resultsOwnerMismatches(void);
 
 /**
  * @brief Get `node`'s result slot.
@@ -402,35 +287,5 @@ bool resultsBit(const NodeResults *r, uint64_t bit);
  * @param bit  Bit number.
  */
 void resultsSetBit(NodeResults *r, uint64_t bit);
-
-/**
- * @brief Turn result-write counting on or off.
- *
- * The level solve replays its fact table until a round changes nothing; counting writes during
- * the replay is what tells it "nothing changed".
- */
-void resultsCountMutations(bool on);
-
-/** @brief Number of result writes counted since the process started. */
-long long resultsMutationCount(void);
-
-/** @brief Note a write that does not go through `resultsSetBit`. */
-void resultsNoteMutation(void);
-
-/**
- * @brief Get a result slot by id.
- * @param id  The node id.
- * @return    The result slot; `NULL` when `id` is 0 or beyond the range handed out so far.
- */
-NodeResults *resultsById(NodeId id);
-
-/**
- * @brief How many ids have been handed out (the length of the dense range).
- *
- * Diagnostics and owner-partitioned work read it; nothing in the compiler depends on this number.
- *
- * @return  The number of ids handed out.
- */
-size_t resultsCount(void);
 
 #endif /* EXTC_RESULTS_H */

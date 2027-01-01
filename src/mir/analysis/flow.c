@@ -3,6 +3,7 @@
  * cross a function boundary. No object address is an analysis key. */
 #include "analysis_internal.h"
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 typedef MirSet Set;
@@ -15,7 +16,7 @@ typedef MirEffects Effects;
 typedef MirSite Site;
 typedef struct MirFlow MirFlow;
 /* Structural limits for a function and one flow state. */
-enum { MAX_CELLS = 8 * 1024 * 1024, MAX_NAMES = 65536 };
+enum { MAX_CELLS = MIR_FLOW_MAX_CELLS, MAX_NAMES = MIR_FLOW_MAX_NAMES };
 
 typedef struct {
     MirBody *fn;
@@ -25,7 +26,7 @@ typedef struct {
     MirProjection *projections;
     Set projectionSites, resultProjections, readSites, writeSites, exportedWrites;
     Set stable, usedPaths, results, historyOwners;
-    Set recursivePaths;
+    bool *recursivePaths; /* indexed by formal or projection site */
     Set *backEdges; /* additional parent sites for recursive field paths */
     Set repeatedReads, reusable, program;
     bool exportsProgram, checkOrigins, checkingLifetime;
@@ -39,9 +40,10 @@ typedef struct {
     const char **names, **fieldNames;
     Vec args; /* reused across calls during the fixed point */
     size_t siteCount, locals, width, cells, maxCode;
-    Set params, allocated, *work, *values;
+    Set params, formals, allocated, *work, *values;
     Vec *inputs; /* nonempty FlowCells per block, reused across solves */
     uint32_t *touched;
+    uint32_t *firstEdge, *nextEdge; /* nonempty heap cells at an exit */
     uint8_t *marks;
     size_t touchedCount;
     bool *seen, *pending;
@@ -53,6 +55,14 @@ typedef struct {
 
 struct MirFlow {
     Arena scratch; /* private block states through the final provenance replay */
+    /* One block runs at a time, including the lifetime and provenance passes.
+     * Only sparse input rows survive a switch to another body. */
+    Flow *active;
+    Set *work;
+    uint32_t *touched, *firstEdge, *nextEdge;
+    uint8_t *marks;
+    size_t capacity;
+    Vec reverse;
     MirModule *moduleIR;
     Flow *items;
     Vec *callers; /* reverse summary dependencies by body id */
@@ -272,7 +282,7 @@ static bool privateSlotAddress(MirModule *m, MirBlock *b, MirInst *addr) {
                 (i->opcode != MIR_STORE && (i->opcode != MIR_LOAD || i->isRef))) return false;
         }
         for (size_t t = 0; t < i->inputs.len; t++)
-            if (*(MirInst **)vecAt(&i->inputs, t) == addr) return false;
+            if (i->inputs.data[t] == addr) return false;
     }
     return true;
 }
@@ -283,12 +293,13 @@ static bool hasSite(MirModule *m, MirInst *i) {
         const MirType *t = mirType(m, i->typeId);
         return i->opcode == MIR_ADDR || mirIsView(t) || t->kind == MT_REF || mirBorrowedAggregate(m, i->typeId);
     }
-    return (i->opcode == MIR_SYNC && mirBorrowedAggregate(m, i->typeId)) ||
+    return (mirIndependentCall(i) && mirBorrowedAggregate(m, i->typeId)) ||
            (i->opcode == MIR_VARIANT && mirPayloadKeys(m, i)) ||
            (i->opcode == MIR_PAYLOAD && mirBorrowedAggregate(m, i->typeId)) ||
            (i->opcode == MIR_LOAD && (nestedField(m, i) ||
              ((i->place.kind == MP_LOCAL || i->place.kind == MP_DEREF) && mirBorrowedAggregate(m, i->typeId)))) || updatedSlot(m, i) ||
-           i->opcode == MIR_ALLOC || (i->opcode == MIR_CALL && !mirCallSite(m, i)->output) || i->opcode == MIR_ENV ||
+           i->opcode == MIR_ALLOC || i->opcode == MIR_ENV ||
+           (i->opcode == MIR_CALL && !mirProviderCall(i) && !mirCallSite(m, i)->output) ||
            i->opcode == MIR_AGGREGATE || (i->opcode == MIR_ADDR && i->place.kind == MP_LOCAL);
 }
 
@@ -297,7 +308,14 @@ static bool hasSite(MirModule *m, MirInst *i) {
  * Number fields before sizing the per-block state. Only reference
  * operations need a slot across a call. A forwarding function may never
  * mention the field in its own instructions. */
-static void collectKeys(MirFlow *unit) {
+static void collectKeys(MirFlow *unit, MirAnalyses *a) {
+    MirFieldWaves *old = NULL;
+    size_t wave = 0;
+    if (a->reuse) {
+        old = arenaAllocZero(&unit->scratch, unit->len * sizeof *old);
+        for (size_t j = 0; j < unit->len; ++j)
+            mirReplayFields(a, j, MAX_NAMES, &unit->items[j].fieldNames, &old[j]);
+    }
     bool changed;
     do {
         changed = false;
@@ -305,6 +323,13 @@ static void collectKeys(MirFlow *unit) {
             Flow *f = &unit->items[j];
             if (f->limit) continue;
             size_t before = f->width;
+            if (old && old[j].wave) {
+                /* Reveal only fields visible in this iteration. Otherwise
+                 * fresh callers may number new paths in a different order. */
+                while (f->width < old[j].width && old[j].wave[f->width] <= wave) ++f->width;
+                changed |= before != f->width;
+                continue;
+            }
             const char *backing = f->fn->decl->invalidatedField;
             if (backing && !intern(unit->moduleIR->arena, &f->fieldNames, &f->width, backing)) f->limit = "fields";
             for (size_t k = 0; k < f->fn->blocks.len; k++) {
@@ -319,16 +344,16 @@ static void collectKeys(MirFlow *unit) {
                         f->limit = "fields";
                     const char *const *keys = mirPayloadKeys(unit->moduleIR, i);
                     if (keys) {
-                        MirTypeId owner = i->opcode == MIR_VARIANT ? i->typeId : (*(MirInst **)i->inputs.data)->typeId;
+                        MirTypeId owner = i->opcode == MIR_VARIANT ? i->typeId : i->inputs.data[0]->typeId;
                         registerLeaves(unit, f, owner);
                         if (i->opcode == MIR_PAYLOAD) registerLeaves(unit, f, i->typeId);
                         else for (size_t p = 0; p < i->inputs.len; p++) {
-                            MirTypeId type = (*(MirInst **)vecAt(&i->inputs, p))->typeId;
+                            MirTypeId type = (i->inputs.data[p])->typeId;
                             if (keys[p] && mirBorrowedAggregate(unit->moduleIR, type))
                                 registerLeaves(unit, f, type);
                         }
                     }
-                    if (i->opcode == MIR_AGGREGATE || i->opcode == MIR_SYNC) registerLeaves(unit, f, i->typeId);
+                    if (i->opcode == MIR_AGGREGATE || mirIndependentCall(i)) registerLeaves(unit, f, i->typeId);
                     if (i->opcode == MIR_ADDR || i->opcode == MIR_ALLOC ||
                         (i->place.base && i->isRef && i->place.kind != MP_LOCAL))
                         registerLeaves(unit, f, objectType(unit->moduleIR, addressBase(i->place.base ? i->place.base : i)));
@@ -349,7 +374,7 @@ static void collectKeys(MirFlow *unit) {
                     if (i->opcode != MIR_CALL) continue;
                     Primitive op = mirMemoryOp(unit->moduleIR, i);
                     if (op == PRIM_COPY || op == PRIM_TAKE || op == PRIM_PUT || op == PRIM_DROP) {
-                        MirInst *base = *(MirInst **)i->inputs.data;
+                        MirInst *base = i->inputs.data[0];
                         registerLeaves(unit, f, base->typeId);
                         registerLeaves(unit, f, mirType(unit->moduleIR, base->typeId)->element);
                     }
@@ -361,7 +386,10 @@ static void collectKeys(MirFlow *unit) {
                 }
             }
             changed |= before != f->width;
+            if (old && (before != f->width || f->limit))
+                mirRecordFields(a, j, wave, before, f->width, f->limit ? NULL : f->fieldNames);
         }
+        ++wave;
     } while (changed);
 }
 
@@ -499,6 +527,7 @@ static const char *prepare(MirFlow *unit, Flow *f, MirOrigins *origins) {
     size_t addressCount = 0, *addressIds = arenaAllocZero(a, capacity * sizeof *addressIds);
     f->backEdges = arenaAllocZero(a, (1 + symbols) * sizeof *f->backEdges);
     f->projections = arenaAllocZero(a, (1 + symbols) * sizeof *f->projections);
+    f->recursivePaths = arenaAllocZero(&unit->scratch, (1 + symbols) * sizeof *f->recursivePaths);
     f->sites = arenaAllocZero(a, capacity * sizeof *f->sites);
     f->ownerTypes = arenaAllocZero(a, capacity * sizeof *f->ownerTypes);
     f->effects.stores = arenaAllocZero(a, (1 + params->len) * sizeof(Set));
@@ -525,7 +554,7 @@ static const char *prepare(MirFlow *unit, Flow *f, MirOrigins *origins) {
         for (size_t k = path.parent; path.object; k = f->projections[k].parent) {
             if (f->ownerTypes[k] == path.object) {
                 for (size_t n = id; n != k; n = f->projections[n].parent)
-                    mirInclude(&f->recursivePaths, mirOne(f->pool,n));
+                    f->recursivePaths[n] = true;
                 break;
             }
             if (k < params->len) break;
@@ -538,11 +567,12 @@ static const char *prepare(MirFlow *unit, Flow *f, MirOrigins *origins) {
     }
     size_t firstLocal = f->siteCount;
     for (size_t j = params->len; j < firstLocal; ++j)
-        if (mirHas(f->recursivePaths, f->projections[j].parent))
-            mirInclude(&f->recursivePaths, mirOne(f->pool,j));
+        if (f->recursivePaths[f->projections[j].parent])
+            f->recursivePaths[j] = true;
     /* Build contiguous ranges from the end to share sorted suffixes. */
     for (size_t k = firstLocal; k > params->len; k--)
         mirInclude(&f->projectionSites, mirOne(f->pool, k - 1));
+    f->formals = mirUnion(f->params, f->projectionSites);
     f->stable = f->params;
     size_t total = 0;
     for (size_t j = 0; j < n; j++) {
@@ -589,9 +619,6 @@ static const char *prepare(MirFlow *unit, Flow *f, MirOrigins *origins) {
     Arena *scratch = &unit->scratch;
     f->inputs = arenaAlloc(scratch, n * sizeof *f->inputs);
     for (size_t j = 0; j < n; j++) vecInit(&f->inputs[j], scratch, sizeof(FlowCell));
-    f->work = arenaAllocZero(scratch, f->cells * sizeof(Set));
-    f->marks = arenaAllocZero(scratch, f->cells * sizeof *f->marks);
-    f->touched = arenaAlloc(scratch, f->cells * sizeof *f->touched);
     f->values = arenaAlloc(scratch, (1 + f->maxCode + f->width) * sizeof(Set));
     f->seen = arenaAllocZero(scratch, n * sizeof(bool));
     f->pending = arenaAllocZero(scratch, n * sizeof(bool));
@@ -647,7 +674,9 @@ static const char *prepare(MirFlow *unit, Flow *f, MirOrigins *origins) {
                 arenaPrintf(a, "%s@L%d/b%zu.%zu", label ? label : "new", mirLine(origins, i->uid), j, k),
                 i->uid, origin, (recordSlot(m, i) || descriptorSlot(m, i) ||
                     (((i->opcode == MIR_ALLOC && !i->data.upgrade) || i->opcode == MIR_ENV) && !repeats(f, b))),
-                i->opcode == MIR_CALL, (i->opcode == MIR_STORE || i->opcode == MIR_VARIANT || i->opcode == MIR_PAYLOAD || i->opcode == MIR_LOAD) ? MIR_AGGREGATE : i->opcode, 0};
+                i->opcode == MIR_CALL && !mirProviderCall(i),
+                (mirIndependentCall(i) || i->opcode == MIR_STORE || i->opcode == MIR_VARIANT ||
+                 i->opcode == MIR_PAYLOAD || i->opcode == MIR_LOAD) ? MIR_AGGREGATE : i->opcode, 0};
             MirBodyId target = i->opcode == MIR_CALL ? mirCallee(m, i) : SIZE_MAX;
             if (target < unit->len && unit->split[target]) {
                 Site model = f->sites[--id];
@@ -688,9 +717,20 @@ static void clearWork(Flow *f) {
     }
 }
 
+/** @brief Lend the cleared temporary row to the next block. */
+static void beginBlock(MirFlow *unit, Flow *f) {
+    if (unit->active) clearWork(unit->active);
+    unit->active = f;
+    f->work = unit->work;
+    f->marks = unit->marks;
+    f->touched = unit->touched;
+    f->firstEdge = unit->firstEdge;
+    f->nextEdge = unit->nextEdge;
+}
+
 /** @brief Restore a block's sparse input row into the working state. */
-static void loadBlock(Flow *f, size_t id) {
-    clearWork(f);
+static void loadBlock(MirFlow *unit, Flow *f, size_t id) {
+    beginBlock(unit, f);
     Vec *row = &f->inputs[id];
     for (size_t j = 0; j < row->len; j++) {
         const FlowCell *cell = vecAt(row, j);
@@ -733,13 +773,56 @@ static const Set *edge(Flow *f, size_t obj, size_t field) {
     return &f->work[f->locals + obj * f->width + field];
 }
 
-/** @brief Close a root set over the current heap edges. */
+/** @brief Index only real, nonempty heap edges after a return block's
+ * transfer. Exclude the binding prefix and the synthetic preservation row.
+ * All root closures at this exit read the same immutable working state. */
+static void indexExit(Flow *f) {
+    memset(f->firstEdge, 0, f->siteCount * sizeof *f->firstEdge);
+    for (size_t n = 0; n < f->touchedCount; ++n) {
+        size_t i = f->touched[n];
+        if (i < f->locals || i >= f->cells - f->width || !f->work[i]) continue;
+        size_t owner = (i - f->locals) / f->width;
+        f->nextEdge[n] = f->firstEdge[owner];
+        f->firstEdge[owner] = (uint32_t)n + 1;
+    }
+}
+
+/** @brief Compare exit cells in the original row-major traversal order. */
+static int orderEdge(const void *left, const void *right) {
+    const MirExitEdge *a = left, *b = right;
+    if (a->site != b->site) return a->site < b->site ? -1 : 1;
+    return (a->field > b->field) - (a->field < b->field);
+}
+
+/** @brief Retain exactly the graph reachable from this exit's roots. Each
+ * touched cell occurs once. Restore field order for dumps and replay keys. */
+static void saveExit(Arena *arena, Flow *f, MirExit *x) {
+    size_t count = 0;
+    for (Set s = x->live; s; s = s->rest)
+        for (uint32_t e = f->firstEdge[s->id]; e; e = f->nextEdge[e-1]) ++count;
+    if (!count) return;
+    MirExitEdge *edges = arenaAlloc(arena, count * sizeof *edges);
+    for (Set s = x->live; s; s = s->rest) {
+        for (uint32_t e = f->firstEdge[s->id]; e; e = f->nextEdge[e-1]) {
+            size_t i = f->touched[e-1];
+            edges[x->edgeCount++] = (MirExitEdge){s->id, (i - f->locals) % f->width, f->work[i]};
+        }
+    }
+    if (count > 1) qsort(edges, count, sizeof *edges, orderEdge);
+    x->edges = edges;
+}
+
+/** @brief Close a root set over the indexed exit edges. */
 static Set reachable(Flow *f, Set roots) {
     Set seen = 0;
     for (Set todo; (todo = mirWithout(roots, seen)); ) {
-        size_t j = todo->id;
-        mirInclude(&seen, mirOne(f->pool, j));
-        for (size_t k = 0; k < f->width; k++) mirInclude(&roots, *edge(f, j, k));
+        /* The input sets are immutable and roots only grows. Consume the
+         * whole frontier, sharing the existing sorted tail instead of
+         * interning a different prefix for each successive site. */
+        seen = roots;
+        for (Set s = todo; s; s = s->rest)
+            for (uint32_t e = f->firstEdge[s->id]; e; e = f->nextEdge[e-1])
+                mirInclude(&roots, f->work[f->touched[e-1]]);
     }
     return roots;
 }
@@ -750,8 +833,10 @@ static Set reachable(Flow *f, Set roots) {
  * body-local field bit or mistake it for freshly allocated storage. */
 static Set parameterRoots(Flow *f, Set sites) {
     Set roots = mirIntersect(sites, f->params);
-    for (Set s = mirIntersect(sites, f->projectionSites); s; s = s->rest)
-        mirInclude(&roots, mirOne(f->pool, f->projections[s->id].parameter));
+    size_t begin = f->fn->params.len, end = begin + mirCount(f->projectionSites);
+    for (Set s = sites; s && s->id < end; s = s->rest)
+        if (s->id >= begin)
+            mirInclude(&roots, mirOne(f->pool, f->projections[s->id].parameter));
     return roots;
 }
 
@@ -763,10 +848,21 @@ static Set project(Flow *f, Set set) {
 }
 
 /** @brief Combine ABI parameters with all symbolic projections rooted at them. */
-static Set formalSites(Flow *f) { return mirUnion(f->params, f->projectionSites); }
+static Set formalSites(Flow *f) { return f->formals; }
+
+/** @brief Projection ids occupy the consecutive interval immediately after
+ * all parameters. Scalar parameters are not roots. */
+static size_t exportedId(Flow *f, size_t id) {
+    size_t start = f->fn->params.len;
+    bool formal = id < start ? mirHas(f->params, id) : id - start < mirCount(f->projectionSites);
+    return formal ? id : MIR_FRESH_SITE;
+}
 
 /** @brief Preserve formal field paths in a call summary and collapse private sites to fresh. */
 static Set exported(Flow *f, Set sites) {
+    if (!sites) return NULL;
+    if (mirSingle(sites)) return exportedId(f, sites->id) == sites->id ?
+                                 sites : mirOne(f->pool, MIR_FRESH_SITE);
     Set formal = mirIntersect(sites, formalSites(f));
     return formal == sites ? formal : mirUnion(formal, mirOne(f->pool, MIR_FRESH_SITE));
 }
@@ -798,7 +894,7 @@ static Set memberSources(Flow *f, MirInst *i, Set owners, const char *key) {
     }
     for (Set s = owners; s; s = s->rest) {
         size_t j = s->id;
-        if (mirHas(*edge(f, f->siteCount, field), j)) {
+        if (exportedId(f, j) != MIR_FRESH_SITE && mirHas(*edge(f, f->siteCount, field), j)) {
             Set path = projection(f, j, key);
             if (!path && mirHas(f->projectionSites, j) &&
                 f->ownerTypes[j] == f->ownerTypes[f->projections[j].parent] &&
@@ -830,26 +926,34 @@ static Set memberSources(Flow *f, MirInst *i, Set owners, const char *key) {
     }
     /* Different input names can denote one object. Include writes
      * through other formal roots when reading an incoming heap. */
-    if (mirOverlaps(owners, formalSites(f)))
-        for (Set s = mirWithout(formalSites(f), owners); s; s = s->rest) {
-            for (size_t k = 1; k < f->width; k++) {
-                Set writes = *edge(f, s->id, k);
-                if (!writes || !(k == field || pathSuffix(f->fieldNames[k], key) || pathSuffix(key, f->fieldNames[k])))
-                    continue;
-                /* A suffix may be common to two generic instantiations.
-                 * Distinct typed fields cannot alias just because both are
-                 * called vals. Retain all candidates with unknown layout. */
-                MirTypeId stored = leafObject(f->moduleIR, f->ownerTypes[s->id], f->fieldNames[k]);
-                if (!stored) stored = f->typedLeaves[k];
-                for (Set o = owners; o; o = o->rest) {
-                    MirTypeId read = leafObject(f->moduleIR, f->ownerTypes[o->id], key);
-                    if (!read) read = f->typedLeaves[field];
-                    if (read && stored && read != stored) continue;
-                    mirInclude(&result, writes);
-                    break;
-                }
+    if (mirOverlaps(owners, formalSites(f))) {
+        /* Every non-empty edge is in touched. Skip locals, non-formal
+         * owners and the final preservation row without scanning the
+         * entire product of formal projections and possible fields. */
+        size_t begin = f->fn->params.len, end = begin + mirCount(f->projectionSites);
+        for (size_t n = 0; n < f->touchedCount; n++) {
+            size_t index = f->touched[n];
+            Set writes = f->work[index];
+            if (!writes || index < f->locals || index >= f->locals + end * f->width) continue;
+            size_t id = (index - f->locals) / f->width;
+            size_t k = (index - f->locals) % f->width;
+            if (!k || (id < begin && !mirHas(f->params, id)) || mirHas(owners, id)) continue;
+            if (!(k == field || pathSuffix(f->fieldNames[k], key) || pathSuffix(key, f->fieldNames[k])))
+                continue;
+            /* A suffix may be common to two generic instantiations.
+             * Distinct typed fields cannot alias just because both are
+             * called vals. Retain all candidates with unknown layout. */
+            MirTypeId stored = leafObject(f->moduleIR, f->ownerTypes[id], f->fieldNames[k]);
+            if (!stored) stored = f->typedLeaves[k];
+            for (Set o = owners; o; o = o->rest) {
+                MirTypeId read = leafObject(f->moduleIR, f->ownerTypes[o->id], key);
+                if (!read) read = f->typedLeaves[field];
+                if (read && stored && read != stored) continue;
+                mirInclude(&result, writes);
+                break;
             }
         }
+    }
     return result;
 }
 
@@ -866,11 +970,12 @@ static void remember(Flow *f, Set owners, Set values) {
 static void replaceField(Flow *f, Set owners, size_t field) {
     if (!mirSingle(owners) || strstr(f->fieldNames[field], "[*]")) return;
     size_t j = owners->id;
-    if (!mirOverlaps(owners, formalSites(f)) && !f->sites[j].unique) return;
+    bool formal = exportedId(f, j) != MIR_FRESH_SITE;
+    if (!formal && !f->sites[j].unique) return;
     /* A recursive projection denotes every reachable hop. */
-    if (mirHas(f->recursivePaths,j)) return;
+    if (j < f->fn->params.len + mirCount(f->projectionSites) && f->recursivePaths[j]) return;
     *writeEdge(f, j, field) = 0;
-    *writeEdge(f, f->siteCount, field) = mirWithout(*edge(f, f->siteCount, field), owners);
+    if (formal) *writeEdge(f, f->siteCount, field) = mirWithout(*edge(f, f->siteCount, field), owners);
 }
 
 /** @brief Resolve a relative member against the actual containing site.
@@ -965,7 +1070,7 @@ static Set applyForeign(MirFlow *unit, Flow *f, MirInst *i, Set fresh, const Mir
     for (size_t n = 0; n < i->inputs.len; n++) {
         unsigned bits = mirForeignAccess(m, i, n);
         if (!bits) continue;
-        MirInst *arg = *(MirInst **)vecAt(&i->inputs, n);
+        MirInst *arg = i->inputs.data[n];
         Set sources = f->values[arg->id];
         Set formal = mirIntersect(sources, formalSites(f));
         if (bits & MIR_ACCESS_READ) {
@@ -1052,6 +1157,35 @@ static Set applyMemory(MirFlow *unit, Flow *f, MirInst *i, Primitive op, Set fre
     return NULL;
 }
 
+/** @brief A task result projects its ticket. A received message carries
+ * independent storage. Provider writes do not overwrite the caller's handle. */
+static Set applyProtocol(MirFlow *unit, Flow *f, MirInst *i, Set fresh) {
+    if (mirCompletesAccess(i)) return f->values[(i->inputs.data[0])->id];
+    Effects *e = &f->effects;
+    e->external |= MIR_EXT_SHARED;
+    for (size_t j = 0; j < i->inputs.len; j++) {
+        MirInst *arg = i->inputs.data[j];
+        unsigned access = mirProviderAccess(unit->moduleIR, i, j);
+        Set sources = mirIntersect(f->values[arg->id], formalSites(f));
+        if (access & MIR_ACCESS_READ) {
+            e->operations |= MIR_CAP_READ;
+            mirInclude(&f->readSites, sources);
+        }
+        if (access & MIR_ACCESS_WRITE) {
+            e->operations |= MIR_CAP_WRITE;
+            mirInclude(&f->writeSites, sources);
+        }
+    }
+    if (!mirBorrowedAggregate(unit->moduleIR, i->typeId)) return NULL;
+    Vec *paths = borrowPaths(unit, i->typeId);
+    for (size_t j = 0; j < paths->len; j++) {
+        size_t field = indexOf(f->fieldNames, f->width, *(const char **)vecAt(paths, j));
+        if (field == f->width) issue(f, i, MIR_GAP_HEAP);
+        else mirInclude(writeEdge(f, fresh->id, field), fresh);
+    }
+    return fresh;
+}
+
 /** @brief Interpret a call's effects and return the possible sources of its result. */
 static Set apply(MirFlow *unit, Flow *f, MirInst *i, Set fresh) {
     Effects *e = &f->effects;
@@ -1059,19 +1193,15 @@ static Set apply(MirFlow *unit, Flow *f, MirInst *i, Set fresh) {
     if (output) {
         e->external |= mirOutputEffects(output);
         if (i->inputs.len) {
-            MirInst *arg = *(MirInst **)vecAt(&i->inputs, i->inputs.len - 1);
+            MirInst *arg = i->inputs.data[i->inputs.len - 1];
             if (mirType(unit->moduleIR, arg->typeId)->kind == MT_BYTES) {
                 e->operations |= MIR_CAP_READ;
                 mirInclude(&f->readSites, mirIntersect(f->values[arg->id], formalSites(f)));
             }
         }
-        if (output == MIR_IO_OUT || output == MIR_IO_ERR) {
-            MirInst *self = *(MirInst **)vecAt(&i->inputs, 0);
-            e->operations |= MIR_CAP_READ;
-            mirInclude(&f->readSites, mirIntersect(f->values[self->id], formalSites(f)));
-        }
         return 0;
     }
+    if (mirProviderCall(i)) return applyProtocol(unit, f, i, fresh);
     Primitive op = mirMemoryOp(unit->moduleIR, i);
     if (op) return applyMemory(unit, f, i, op, fresh);
     const MirBoundary *foreign = mirForeign(unit->moduleIR, i);
@@ -1088,7 +1218,7 @@ static Set apply(MirFlow *unit, Flow *f, MirInst *i, Set fresh) {
     Set *args = (Set *)f->args.data;
     if (count) memset(args, 0, count * sizeof *args);
     for (size_t k = 0; k < i->inputs.len; k++) {
-        MirInst *arg = *(MirInst **)vecAt(&i->inputs, k);
+        MirInst *arg = i->inputs.data[k];
         args[k] = f->values[arg->id];
     }
     /* FRESH alone also describes aggregates returned by value. Only
@@ -1111,7 +1241,7 @@ static Set apply(MirFlow *unit, Flow *f, MirInst *i, Set fresh) {
         size_t id = paths->id;
         const MirProjection *path = &callee->projections[id];
         Set owner = args[path->parent];
-        MirInst *actual = path->parent < i->inputs.len ? *(MirInst **)vecAt(&i->inputs, path->parent) : NULL;
+        MirInst *actual = path->parent < i->inputs.len ? i->inputs.data[path->parent] : NULL;
         args[id] = readMember(unit, f, i, actual, owner, path->field);
         /* Expand against the caller's current heap, including cycles and
          * collapsed allocation sites. Each site enters the worklist once. */
@@ -1156,7 +1286,7 @@ static Set apply(MirFlow *unit, Flow *f, MirInst *i, Set fresh) {
             for (Set s = pass ? u->owners : u->replaced; s; s = s->rest) {
                 size_t id = s->id;
                 Set owners = id == MIR_FRESH_SITE ? fresh : args[id];
-                MirInst *base = id < i->inputs.len ? *(MirInst **)vecAt(&i->inputs, id) : NULL;
+                MirInst *base = id < i->inputs.len ? i->inputs.data[id] : NULL;
                 Set added = pass ? mirSubstituteSites(u->values[mirRow(id, callee->siteCount)], args,
                                                      outputSite(f, fresh, split, id)) : NULL;
                 writeMember(unit, f, i, base, owners, callee->fieldNames[k], !pass, added);
@@ -1250,7 +1380,7 @@ static void initializeArray(MirFlow *unit, Flow *f, MirInst *i, Set result) {
             continue;
         }
         for (size_t n = 0; n < i->inputs.len; n++) {
-            MirInst *arg = *(MirInst **)vecAt(&i->inputs, n);
+            MirInst *arg = i->inputs.data[n];
             Set values = f->values[arg->id];
             if (key[3]) values = memberSources(f, i, values, key + 4);
             mirInclude(writeEdge(f, result->id, k), values);
@@ -1280,7 +1410,7 @@ static void payloadFields(MirFlow *unit, Flow *f, MirInst *i, MirTypeId owner,
 
 /** @brief Simulate one reached block through its first call without a normal continuation. */
 static void transfer(MirFlow *unit, Flow *f, MirBlock *b) {
-    loadBlock(f, b->id);
+    loadBlock(unit, f, b->id);
     Effects *e = &f->effects;
     for (size_t k = 0; k < b->code.len; k++) {
         MirInst *i = *(MirInst **)vecAt(&b->code, k);
@@ -1325,7 +1455,7 @@ static void transfer(MirFlow *unit, Flow *f, MirBlock *b) {
             f->values[k] = result;
             continue;
         }
-        switch (i->opcode) {
+        switch (mirOperation(i->opcode)) {
         case MIR_ADDR:
             if (f->provenance[i->uid].gaps & MIR_GAP_HEAP) issue(f, i, MIR_GAP_HEAP);
             /* Interior references share their owner's region. They never
@@ -1342,7 +1472,27 @@ static void transfer(MirFlow *unit, Flow *f, MirBlock *b) {
             if (indexOf(f->names, f->locals, i->place.key) == f->locals) issue(f, i, MIR_GAP_BINDING);
             result = mirOne(f->pool, f->site[f->first[b->id] + k]);
             break;
-        case MIR_AGGREGATE: case MIR_ENV: case MIR_ALLOC:
+        case MIR_CONSTRUCT: case MIR_ALLOC:
+            if (i->opcode == MIR_VARIANT) {
+                const char *const *keys = mirPayloadKeys(unit->moduleIR, i);
+                if (!keys) break;
+                size_t id = f->site[f->first[b->id] + k];
+                result = mirOne(f->pool, id);
+                for (size_t n = 0; n < i->inputs.len; n++) {
+                    if (!keys[n]) continue;
+                    MirInst *arg = i->inputs.data[n];
+                    Set src = f->values[arg->id];
+                    if (mirBorrowedAggregate(unit->moduleIR, arg->typeId)) {
+                        payloadFields(unit, f, i, i->typeId, keys[n], result, src);
+                        continue;
+                    }
+                    size_t field = indexOf(f->fieldNames, f->width, keys[n]);
+                    if (field == f->width) { issue(f, i, MIR_GAP_HEAP); continue; }
+                    mirInclude(writeEdge(f, id, field), src);
+                    remember(f, result, src);
+                }
+                break;
+            }
             if (i->opcode == MIR_ALLOC) {
                 if (i->data.reuse) mirInclude(&f->reusable, mirOne(f->pool, i->uid));
                 e->allocates = true;
@@ -1395,78 +1545,29 @@ static void transfer(MirFlow *unit, Flow *f, MirBlock *b) {
             writeMember(unit, f, i, i->place.base, base, mirPlaceKey(&i->place), i->place.kind != MP_INDEX, v);
             break;
         }
-        case MIR_VARIANT: {
-            const char *const *keys = mirPayloadKeys(unit->moduleIR, i);
-            if (!keys) break;
-            size_t id = f->site[f->first[b->id] + k];
-            result = mirOne(f->pool, id);
-            for (size_t n = 0; n < i->inputs.len; n++) {
-                if (!keys[n]) continue;
-                MirInst *arg = *(MirInst **)vecAt(&i->inputs, n);
-                Set src = f->values[arg->id];
-                if (mirBorrowedAggregate(unit->moduleIR, arg->typeId)) {
-                    payloadFields(unit, f, i, i->typeId, keys[n], result, src);
-                    continue;
-                }
-                size_t field = indexOf(f->fieldNames, f->width, keys[n]);
-                if (field == f->width) { issue(f, i, MIR_GAP_HEAP); continue; }
-                mirInclude(writeEdge(f, id, field), src);
-                remember(f, result, src);
-            }
-            break;
-        }
         case MIR_PAYLOAD: {
             const char *const *keys = mirPayloadKeys(unit->moduleIR, i);
             const char *key = keys ? keys[i->data.payloadIndex] : NULL;
-            MirInst *arg = *(MirInst **)i->inputs.data;
+            MirInst *arg = i->inputs.data[0];
             if (key && mirBorrowedAggregate(unit->moduleIR, i->typeId)) {
                 result = mirOne(f->pool, f->site[f->first[b->id] + k]);
                 payloadFields(unit, f, i, arg->typeId, key, result, f->values[arg->id]);
             } else if (key) result = memberSources(f, i, f->values[arg->id], key);
             break;
         }
+        case MIR_RESERVE: case MIR_ACTIVE: case MIR_END: break;
+        case MIR_GAP: issue(f, i, MIR_GAP_OPERATION); break;
         case MIR_CALL:
             if (mirCallSite(unit->moduleIR, i)->partition) e->external |= MIR_EXT_SHARED;
             result = apply(unit, f, i, mirOne(f->pool, f->site[f->first[b->id] + k])); break;
-        case MIR_RESERVE: case MIR_ACTIVE: case MIR_END: break;
-        case MIR_UNKNOWN: issue(f, i, MIR_GAP_OPERATION); break;
-        case MIR_SYNC: {
-            /* Locking modifies the provider, never the caller's copy of
-             * the handle. A received value carries independent storage. */
-            e->external |= MIR_EXT_SHARED;
-            e->operations |= MIR_CAP_READ;
-            for (size_t j = 0; j < i->inputs.len; j++) {
-                MirInst *arg = *(MirInst **)vecAt(&i->inputs, j);
-                mirInclude(&f->readSites, mirIntersect(f->values[arg->id], formalSites(f)));
-            }
-            if (i->data.sync == MIR_SNAPSHOT_RELEASE) {
-                MirInst *arg = *(MirInst **)i->inputs.data;
-                e->operations |= MIR_CAP_WRITE;
-                mirInclude(&f->writeSites, mirIntersect(f->values[arg->id], formalSites(f)));
-            }
-            if (mirBorrowedAggregate(unit->moduleIR, i->typeId)) {
-                result = mirOne(f->pool, f->site[f->first[b->id] + k]);
-                Vec *paths = borrowPaths(unit, i->typeId);
-                for (size_t j = 0; j < paths->len; j++) {
-                    size_t field = indexOf(f->fieldNames, f->width, *(const char **)vecAt(paths, j));
-                    if (field == f->width) issue(f, i, MIR_GAP_HEAP);
-                    else mirInclude(writeEdge(f, result->id, field), result);
-                }
-            }
-            break;
-        }
-        case MIR_AWAIT:
         case MIR_VIEW:
             /* Taking a range borrows the base storage, including on a reslice. */
-            result = f->values[(*(MirInst **)vecAt(&i->inputs, 0))->id];
+            result = f->values[(i->inputs.data[0])->id];
             break;
-        case MIR_FORMAT: /* verified immediate byte consumer */
-        case MIR_STRING: /* static literal backing storage */
-        case MIR_INT: case MIR_FLOAT: case MIR_BOOL:
-        case MIR_UNARY: case MIR_BINARY: case MIR_CAST:
-        case MIR_ARENA_ENTER: case MIR_ARENA_EXIT: case MIR_QUIESCE:
+        case MIR_CONST: case MIR_COMPUTE: case MIR_CAST:
+        case MIR_SCOPE_EVENT:
         case MIR_IS_VARIANT:
-        case MIR_NULL: case MIR_SCALAR: break;
+            break;
         }
         f->values[k] = result;
         if (i == f->control[b->id].stop) return;
@@ -1514,7 +1615,7 @@ static void killMember(MirFlow *unit, Flow *f, MirInst *base, Set actual, const 
 
 /** @brief Track incoming fields still preserved through a block of stores and calls. */
 static void transferKills(MirFlow *unit, Flow *f, MirBlock *b) {
-    loadBlock(f, b->id);
+    loadBlock(unit, f, b->id);
     for (size_t j = 0; j < b->code.len; j++) {
         MirInst *i = *(MirInst **)vecAt(&b->code, j);
         if (i->opcode == MIR_STORE && i->place.kind == MP_DEREF && i->isRef) {
@@ -1536,7 +1637,7 @@ static void transferKills(MirFlow *unit, Flow *f, MirBlock *b) {
                 }
             } else killMember(unit, f, i->place.base, actual, i->place.key);
         }
-        if (i->opcode != MIR_CALL || mirCallSite(unit->moduleIR, i)->output) continue;
+        if (i->opcode != MIR_CALL || mirProviderCall(i) || mirCallSite(unit->moduleIR, i)->output) continue;
         MirBodyId id = mirCallee(unit->moduleIR, i);
         if (id >= unit->len) continue;
         Flow *callee = &unit->items[id];
@@ -1547,7 +1648,7 @@ static void transferKills(MirFlow *unit, Flow *f, MirBlock *b) {
             for (; kill; kill = kill->rest) {
                 size_t site = kill->id;
                 const MirProjection *path = site < i->inputs.len ? NULL : &callee->projections[site];
-                MirInst *arg = *(MirInst **)vecAt(&i->inputs, path ? path->parameter : site);
+                MirInst *arg = i->inputs.data[path ? path->parameter : site];
                 if (path && path->parent != path->parameter) continue;
                 Set actual = path ? stableMember(f, stableBase(f, arg), path->field) :
                                     stableOwner(f, addressBase(arg));
@@ -1565,7 +1666,7 @@ static void runBlocks(MirFlow *unit, Flow *f, bool kills) {
     size_t n = f->fn->blocks.len, stride = kills ? f->width : f->cells;
     memset(f->seen, 0, n * sizeof(bool));
     for (size_t j = 0; j < n; j++) f->inputs[j].len = 0;
-    clearWork(f);
+    beginBlock(unit, f);
     if (!kills)
         for (Set s = f->params; s; s = s->rest) *writeCell(f, s->id) = mirOne(f->pool, s->id);
     for (size_t k = 0; k < f->width; k++)
@@ -1617,7 +1718,7 @@ static bool proveKills(MirFlow *unit, Flow *f) {
     memset(preserved, 0, f->width * sizeof *preserved);
     for (size_t j = 0; j < f->fn->blocks.len; j++) {
         MirBlock *b = at(f, j);
-        if (!f->seen[j] || f->control[j].stop || b->term != MIR_RETURN) continue;
+        if (!f->seen[j] || f->control[j].stop || !mirFinalReturn(b)) continue;
         returns = true;
         transferKills(unit, f, b);
         for (size_t k = 1; k < f->width; k++) mirInclude(&preserved[k], f->work[k]);
@@ -1645,31 +1746,38 @@ static void grow(Flow *f, Set *dst, Set bits) {
 static void exportExit(MirFlow *unit, Flow *f, Set roots) {
     grow(f, &f->results, exported(f, roots));
     Set live = reachable(f, mirUnion(roots, formalSites(f)));
-    for (Set s = live; s; s = s->rest) {
-        size_t j = s->id;
-        Set owner = exported(f, mirOne(f->pool, j));
-        for (size_t k = 0; k < f->width; k++) {
-            Set values = *edge(f, j, k);
-            if (!values) continue;
+    /* Descending insertion shares canonical tails. Re-exporting an existing
+     * row need not intern (or even search for) its owner again. */
+    Vec *ids = &unit->reverse;
+    for (Set s = live; s; s = s->rest)
+        if (f->firstEdge[s->id]) *(size_t *)vecPush(ids) = s->id;
+    while (ids->len) {
+        size_t j = *(size_t *)vecAt(ids, ids->len - 1);
+        --ids->len;
+        size_t owner = exportedId(f, j), row = mirRow(owner, f->siteCount);
+        for (uint32_t e = f->firstEdge[j]; e; e = f->nextEdge[e-1]) {
+            size_t cell = f->touched[e-1], k = (cell - f->locals) % f->width;
+            Set values = f->work[cell];
             MirFieldEffect *u = &f->updates[k];
             if (!u->values)
                 u->values = arenaAllocZero(unit->moduleIR->arena, (f->siteCount + 1) * sizeof(Set));
-            mirInclude(&u->owners, owner);
-            grow(f, &u->values[mirRow(owner->id, f->siteCount)], exported(f, values));
+            if (!u->values[row]) mirInclude(&u->owners, mirOne(f->pool, owner));
+            grow(f, &u->values[row], exported(f, values));
         }
     }
     Set seen = 0;
     for (Set todo; (todo = mirWithout(live, seen)); ) {
-        size_t j = todo->id;
-        mirInclude(&seen, mirOne(f->pool, j));
-        Set values = f->writes[j];
-        if (!values) continue;
-        mirInclude(&live, values);
-        /* An overwritten write still has a full lifetime obligation. */
-        f->effects.escapesAllocation |= mirOverlaps(values, f->allocated);
-        Set owner = exported(f, mirOne(f->pool, j));
-        mirInclude(&f->historyOwners, owner);
-        grow(f, &f->history[mirRow(owner->id, f->siteCount)], exported(f, values));
+        seen = live;
+        for (Set s = todo; s; s = s->rest) {
+            Set values = f->writes[s->id];
+            if (!values) continue;
+            mirInclude(&live, values);
+            /* An overwritten write still has a full lifetime obligation. */
+            f->effects.escapesAllocation |= mirOverlaps(values, f->allocated);
+            size_t owner = exportedId(f, s->id), row = mirRow(owner, f->siteCount);
+            if (!f->history[row]) mirInclude(&f->historyOwners, mirOne(f->pool, owner));
+            grow(f, &f->history[row], exported(f, values));
+        }
     }
 }
 
@@ -1702,11 +1810,12 @@ static bool solve(MirFlow *unit, Flow *f) {
     /* Extract exit facts only after local convergence. */
     for (size_t j = 0; j < n; j++) {
         MirBlock *b = at(f, j);
-        if (!f->seen[j] || f->control[j].stop || b->term != MIR_RETURN) continue;
+        if (!f->seen[j] || f->control[j].stop || !mirFinalReturn(b)) continue;
         transfer(unit, f, b);
         Set roots = b->value ? f->values[b->value->id] : 0;
         if (b->value && b->value->opcode != MIR_NULL && (roots || !mirIsScalarOp(b->value->opcode)))
             f->effects.operations |= MIR_CAP_RETAIN;
+        indexExit(f);
         exportExit(unit, f, roots);
         mirInclude(&f->resultProjections, mirIntersect(roots, f->projectionSites));
         mirInclude(&f->effects.result, project(f, roots));
@@ -1718,8 +1827,10 @@ static bool solve(MirFlow *unit, Flow *f) {
         f->exportsProgram |= mirOverlaps(returned, f->program);
         for (Set s = formalSites(f); s; s = s->rest) {
             size_t k = (size_t)s->id;
-            Set stored = mirWithout(reachable(f, mirOne(f->pool, k)), mirOne(f->pool, k));
-            size_t root = parameterRoots(f, mirOne(f->pool, k))->id;
+            if (!f->firstEdge[k]) continue;
+            Set self = mirOne(f->pool, k);
+            Set stored = mirWithout(reachable(f, self), self);
+            size_t root = k < f->fn->params.len ? k : f->projections[k].parameter;
             grow(f, &f->effects.stores[root], project(f, stored));
             if (root && f->fn->decl->closure && mirOverlaps(stored, f->projectionSites)) {
                 MirTypeId id = *(MirTypeId *)vecAt(&f->fn->decl->parameterTypes, root);
@@ -1821,6 +1932,9 @@ static bool refineOutputs(MirFlow *unit, MirOrigins *origins) {
         if (unit->split[j]) mirInclude(&changed, mirOne(f->pool, j));
     }
     if (!changed) return false;
+    /* Refinement may replace the active body, including its touched count. */
+    if (unit->active) clearWork(unit->active);
+    unit->active = NULL;
     Set callers = NULL;
     for (Set s = changed; s; s = s->rest) {
         Vec *edges = &unit->callers[s->id];
@@ -1830,7 +1944,8 @@ static bool refineOutputs(MirFlow *unit, MirOrigins *origins) {
     for (Set s = callers; s; s = s->rest) {
         Flow *f = &unit->items[s->id];
         if (f->limit) continue;
-        *f = (Flow){.fn = f->fn, .control = f->control, .pool = f->pool, .provenance = f->provenance,
+        *f = (Flow){.fn = f->fn, .moduleIR = unit->moduleIR,
+                    .control = f->control, .pool = f->pool, .provenance = f->provenance,
                     .fieldNames = f->fieldNames, .width = f->width};
         f->limit = prepare(unit, f, origins);
     }
@@ -1838,9 +1953,14 @@ static bool refineOutputs(MirFlow *unit, MirOrigins *origins) {
 }
 
 /** @brief Solve interprocedural heap effects and retain provenance for reachable instructions. */
-MirFacts *mirSolve(MirModule *m, MirOrigins *origins, MirProvenance *values, const MirControl *returns) {
+MirFacts *mirSolve(MirAnalyses *a) {
+    MirModule *m = a->moduleIR;
+    MirOrigins *origins = a->origins;
+    MirProvenance *values = a->values;
+    const MirControl *returns = a->control;
     MirFlow *unit = arenaAllocZero(m->arena, sizeof *unit);
     arenaInit(&unit->scratch, 0);
+    vecInit(&unit->reverse, &unit->scratch, sizeof(size_t));
     unit->moduleIR = m;
     MirSetPool *pool = mirSetPool(m->arena);
     unit->len = m->bodies.len;
@@ -1856,13 +1976,27 @@ MirFacts *mirSolve(MirModule *m, MirOrigins *origins, MirProvenance *values, con
         f->pool = pool;
         intern(m->arena, &f->fieldNames, &f->width, "<call>");
     }
-    collectKeys(unit);
+    collectKeys(unit, a);
     for (size_t j = 0; j < unit->len; j++) {
         Flow *f = &unit->items[j];
         if (!f->limit) f->limit = prepare(unit, f, origins);
     }
     initSchedule(unit);
     do {
+        size_t cells = 0, sites = 0;
+        for (size_t j = 0; j < unit->len; ++j) {
+            Flow *f = &unit->items[j];
+            if (!f->limit && f->cells > cells) cells = f->cells;
+            if (!f->limit && f->siteCount > sites) sites = f->siteCount;
+        }
+        if (cells > unit->capacity) {
+            unit->capacity = cells;
+            unit->work = arenaAllocZero(&unit->scratch, cells * sizeof *unit->work);
+            unit->marks = arenaAllocZero(&unit->scratch, cells * sizeof *unit->marks);
+            unit->touched = arenaAlloc(&unit->scratch, cells * sizeof *unit->touched);
+            unit->nextEdge = arenaAlloc(&unit->scratch, cells * sizeof *unit->nextEdge);
+        }
+        unit->firstEdge = arenaAlloc(&unit->scratch, (sites + 1) * sizeof *unit->firstEdge);
         /* Refinement can replace a body's entire site universe. Seed both
          * passes afresh, then revisit only affected dependencies. The second
          * pass also restores forward block inputs overwritten by proveKills. */
@@ -1932,7 +2066,7 @@ MirFacts *mirSolve(MirModule *m, MirOrigins *origins, MirProvenance *values, con
                     const MirUseOrigin *u = v->uid < origins->uses.len ? vecAt(&origins->uses, v->uid) : NULL;
                     MirInst *binding = v;
                     if (u && u->form == MIR_FROM_CLONE && v->opcode == MIR_CALL && v->inputs.len)
-                        binding = *(MirInst **)vecAt(&v->inputs, 0);
+                        binding = v->inputs.data[0];
                     const MirType *type = mirType(m, v->typeId);
                     const MirRecord *env = mirRecord(m, i->place.base->typeId);
                     size_t field = mirFieldIndex(env, i->place.key);
@@ -1964,13 +2098,13 @@ MirFacts *mirSolve(MirModule *m, MirOrigins *origins, MirProvenance *values, con
                 v->bindingScope = scope;
                 if (i == f->control[j].stop) break;
             }
-            if (f->control[j].stop || b->term != MIR_RETURN) continue;
+            if (f->control[j].stop || !mirFinalReturn(b)) continue;
             Set result = b->value ? f->values[b->value->id] : 0;
+            indexExit(f);
             Set live = reachable(f, mirUnion(result, mirUnion(f->params, f->usedPaths)));
-            size_t bytes = f->siteCount * f->width * sizeof(Set);
-            Set *edges = bytes ? arenaAlloc(m->arena, bytes) : NULL;
-            if (bytes) memcpy(edges, edge(f, 0, 0), bytes);
-            *(MirExit *)vecPush(&exits) = (MirExit){j, result, live, edges};
+            MirExit *x = vecPush(&exits);
+            *x = (MirExit){.blockId = j, .result = result, .live = live};
+            saveExit(m->arena, f, x);
         }
         out->captureCount = captures.len;
         out->captureEntries = captures.len ? vecAt(&captures, 0) : NULL;

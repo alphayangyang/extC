@@ -5,7 +5,7 @@
  * anyway, so this is a streaming SHA-256 with no allocation and no I/O: the driver feeds
  * it a buffer or a file it just read.
  *
- * The implementation is plain FIPS 180-4; tests/sha256/ pins the published vectors.
+ * The implementation is plain FIPS 180-4; unit tests pin the published vectors.
  */
 #ifndef EXTC_SHA256_H
 #define EXTC_SHA256_H

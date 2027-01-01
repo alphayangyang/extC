@@ -14,7 +14,7 @@ static inline unsigned primitiveUnaryBit(const char *op) {
     }
 }
 
-/* Legacy generic spellings have one prelude lookup, after lexical resolution.
+/* Unqualified generic spellings have one prelude lookup, after lexical resolution.
  * The remaining operations need an explicitly marked library declaration. */
 typedef enum {
     PRIM_NONE,

@@ -17,9 +17,7 @@ bool mcExpression(Buf *out, MirModule *m, MirInst *i, const char *type,
             bufPrintf(out, "&extc_target%zu", i->data.function - 1);
             break;
         }
-        if (mirType(m, i->typeId)->kind != MT_STREAM) return false;
-        bufPrintf(out, "%lld", (long long)i->data.integer);
-        break;
+        return false;
     case MIR_NULL:
         if (!mirType(m, i->typeId)->nullable) return false;
         bufPuts(out, "NULL");

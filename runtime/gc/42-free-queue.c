@@ -10,6 +10,27 @@ __attribute__((unused)) static int64_t extc_rc_fqSlabBytes(const ExtcRcSlab *s) 
     if (s->ttab) b += (int64_t)s->ttabCap * 2;
     return b;
 }
+/* Both the synchronous and the queued paths have already unregistered the
+ * slab. Huge headers are separate allocations. Normal headers live at the
+ * start of the aligned block and must be returned with its original size. */
+static inline void extc_rc_releaseSlabStorage(ExtcRcSlab *s) {
+    extc_rt_free(s->occ);
+    extc_rt_free(s->mark);
+    extc_rt_free(s->rsbit);
+    extc_rt_free(s->hold);
+    extc_rt_free(s->rscnt);
+    extc_rt_free(s->wmark);
+    extc_rt_free(s->tid);
+    extc_rt_free(s->ttab);
+    extc_rt_free(s->thash);
+    if (s->big) {
+        extc_rc_bigPayloadRelease(s->data, s->ss);
+        extc_rt_free(s);
+    } else {
+        extc_rt_aligned_free(s, EXTC_RC_SLAB_SIZE, EXTC_RC_SLAB_SIZE);
+    }
+}
+
 /* Drain queued slabs. maxSlabs <= 0 means no slab limit, deadlineUs <= 0 means no time limit; whichever limit comes first stops the pass. */
 __attribute__((unused)) static long long extc_rc_fqDrainCore(long long maxSlabs, long long deadlineUs) {
     long long done = 0;
@@ -21,10 +42,7 @@ __attribute__((unused)) static long long extc_rc_fqDrainCore(long long maxSlabs,
         extc_rc_fqHead = s->next;
         extc_rc_fqSlabs--;
         extc_rc_fqBytes -= extc_rc_fqSlabBytes(s);
-        free(s->occ); free(s->mark); free(s->rsbit); free(s->hold); free(s->rscnt); free(s->wmark);
-        free(s->tid); free(s->ttab); free(s->thash);
-        if (s->big) extc_rc_bigPayloadRelease(s->data, s->ss);
-        extc_rc_slabStorageFree(s);
+        extc_rc_releaseSlabStorage(s);
         done++;
     }
     if (done > 0) __atomic_fetch_add(&extc_rc_fqDrained, done, __ATOMIC_RELAXED);
@@ -48,7 +66,8 @@ __attribute__((unused)) static void extc_rc_fqDrainAuto(void) {
  * in which case the OS reclaims it and [freequeue] reports the leftover. */
 __attribute__((unused)) static void extc_rc_freeQueueDrainAll(void) {
     while (extc_rc_cqHead) extc_rc_cqDrainCore(0, 0);   /* the closing queue must become empty too: its regions are dead */
-    if (extc_rc_bdHead) extc_rc_bigTrimStep((size_t)1 << 30);   /* the only unbounded drop: the exit path returns every pending payload */
-    if (!extc_rc_fqHead) return;   /* skip:freeq-empty */
-    extc_rc_fqDrainCore(0, 0);
+    if (extc_rc_fqHead) extc_rc_fqDrainCore(0, 0);
+    /* The slab drain can enqueue more huge blocks. Finish after it, even
+     * if the cumulative payload exceeds one batch. */
+    while (extc_rc_bdHead) extc_rc_bigTrimStep((size_t)1 << 30);
 }

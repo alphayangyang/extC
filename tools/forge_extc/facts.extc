@@ -1,0 +1,115 @@
+// Decode only selected streams. Stored facts are immutable. An iterator
+// reuses its parse nodes until the next record.
+use std::json
+use std::text::string
+use options
+
+struct stream {
+    bytes:slice<u8>
+    pos:i64
+    nodes:mut slice<json::node>
+    fn row(self:mut ref stream)->?slice<u8> {
+        if self.pos==self.bytes.len() {return none}
+        let begin=self.pos
+        let size=self.bytes.len()
+        let end=self.bytes.findFrom(begin,"\n") ?? size
+        let raw=self.bytes[begin..end]
+        self.pos=end
+        if end<size {self.pos+=1}
+        return some(raw)
+    }
+
+    fn decode(self:mut ref stream,raw:slice<u8>)->json::doc {
+        // Most rows fit in the existing buffer. Count delimiters only after
+        // a capacity failure. A syntax error is never a reason to retry.
+        var reader:json::parser
+        var parsed=reader.run(raw,self.nodes)
+        if reader.needsSpace() {
+            var need:i64=4
+            for b in raw {
+                if b==44 || b==58 || b==91 || b==123 {need+=1}
+            }
+            self.nodes=new json::node[need*2]
+            parsed=reader.run(raw,self.nodes)
+        }
+        return json::doc::of(raw,self.nodes,parsed)
+    }
+
+    fn next(self:mut ref stream)->?json::doc {
+        let raw=self.row()?
+        return some(self.decode(raw))
+    }
+}
+
+fn scan(bytes:slice<u8>)->stream {
+    return {bytes:bytes,pos:0,nodes:new json::node[128]}
+}
+
+fn count(bytes:slice<u8>)->i64 {
+    var lines:i64=0
+    for b in bytes {if b==10 {lines+=1}}
+    return lines
+}
+
+fn text(d:ref json::doc,k:slice<u8>)->slice<u8> {
+    if let some(v)=d.get(k) {
+        if !v.escaped() {return v.raw()}
+        var tmp:mut slice<u8> = new u8[v.raw().len()]
+        return v.str(tmp)
+    }
+    return ""
+}
+
+fn number(d:ref json::doc,k:slice<u8>)->i64 {
+    if let some(v)=d.get(k) {return v.integer() ?? i64(-1)}
+    return -1
+}
+
+fn yes(d:ref json::doc,k:slice<u8>)->bool {
+    if let some(v)=d.get(k) {return v.truth()}
+    return false
+}
+
+fn named(symbol:slice<u8>,name:slice<u8>)->bool {
+    if name.len()==0 || symbol.len()==0 {return false}
+    if symbol==name {return true}
+    var cut=symbol.len()
+    while cut>0 && symbol[cut-1]!=36 {cut-=1}
+    if symbol[cut..]==name {return true}
+    var i:i64=0
+    for c in symbol {
+        if i>=name.len() {return false}
+        if c==36 && i+1<name.len() && name[i]==58 && name[i+1]==58 {i+=2}
+        else if c==name[i] {i+=1}
+        else {return false}
+    }
+    return i==name.len()
+}
+
+fn at(r:ref options::request,d:ref json::doc)->bool {
+    if r.line==0 {return true}
+    if r.path!=text(d,"site.path") {return false}
+    if r.col==0 {return number(d,"site.line")==r.line}
+    return number(d,"site.begin")<=r.offset && r.offset<number(d,"site.end")
+}
+
+fn matches(r:ref options::request,d:ref json::doc)->bool {
+    if r.name.len()>0 {return named(text(d,"name"),r.name)}
+    return at(r,d)
+}
+
+struct binding {
+    path:slice<u8>
+    begin:i64
+    end:i64
+    fn same(self:ref binding,other:ref binding)->bool {
+        return self.begin==other.begin && self.end==other.end && self.path==other.path
+    }
+}
+
+fn key(d:ref json::doc,decl:bool)->binding {
+    if decl {
+        return {path:text(d,"site.path"),begin:number(d,"site.begin"),end:number(d,"site.end")}
+    }
+    return {path:text(d,"definition.path"),begin:number(d,"definition.begin"),end:number(d,"definition.end")}
+}

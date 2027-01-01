@@ -1,0 +1,78 @@
+
+// One window owns its display connection and the Xlib target surface.
+// Only the caller's image is borrowed during present().
+@private extern!("resource") fn extcWindowOpen(w: i32, h: i32, data: ?ref u8, len: i64) -> ?mut ref void effects Addr=0 Cont=0 Ret=0
+@private extern!("resource") fn extcWindowClose(p: mut ref void) -> void effects Addr=0 Cont=0 Trap=0
+@private extern!("resource") fn extcWindowFd(p: mut ref void) -> i32 effects Addr=0 Cont=0
+@private extern!("resource") fn extcWindowPresent(p: mut ref void, image: mut ref void) -> i32 effects Addr=0 Cont=0
+@private extern!("resource") fn extcWindowRead(p: mut ref void, ms: i32, coalesce: i32, a: mut ref i32, b: mut ref i32, c: mut ref i32, sym: mut ref u64) -> i32 effects Addr=0 Cont=0
+
+type windowEvent =
+    | timeout
+    | expose
+    | resize(i32, i32)
+    | motion(i32, i32)
+    | leave
+    | buttonDown(i32, i32, i32)
+    | buttonUp(i32, i32, i32)
+    | wheel(i32, i32, i32)
+    | key(u64, i32)
+    | closeRequested
+    | destroyed
+    | failed
+
+@noCopy
+struct window {
+    @private handle: mut ref void
+
+    @private @release(now)
+    fn dispose(self: mut ref window) {
+        extcWindowClose(self.handle)
+    }
+
+    fn connectionNumber(self: mut ref window) -> i32 {
+        return extcWindowFd(self.handle)
+    }
+
+    fn present(self: mut ref window, image: mut ref surface) -> bool {
+        return extcWindowPresent(self.handle, image.handle) != 0
+    }
+
+    // Zero drains ready input only. A negative timeout waits indefinitely.
+    fn poll(self: mut ref window, timeoutMs: i32) -> windowEvent {
+        return self.readEvent(timeoutMs, 0)
+    }
+
+    // Keep the last in each contiguous run of queued motion or resize events.
+    fn pollCoalesced(self: mut ref window, timeoutMs: i32) -> windowEvent {
+        return self.readEvent(timeoutMs, 1)
+    }
+
+    @private
+    fn readEvent(self: mut ref window, timeoutMs: i32, coalesce: i32) -> windowEvent {
+        var a: i32 = 0
+        var b: i32 = 0
+        var c: i32 = 0
+        var sym: u64 = 0
+        let tag = extcWindowRead(self.handle, timeoutMs, coalesce, ref a, ref b, ref c, ref sym)
+        if tag == 0 { return windowEvent.timeout }
+        if tag == 1 { return windowEvent.expose }
+        if tag == 2 { return windowEvent.resize(a, b) }
+        if tag == 3 { return windowEvent.motion(a, b) }
+        if tag == 4 { return windowEvent.leave }
+        if tag == 5 { return windowEvent.buttonDown(a, b, c) }
+        if tag == 6 { return windowEvent.buttonUp(a, b, c) }
+        if tag == 7 { return windowEvent.wheel(a, b, c) }
+        if tag == 8 { return windowEvent.key(sym, a) }
+        if tag == 9 { return windowEvent.closeRequested }
+        if tag == 10 { return windowEvent.destroyed }
+        if tag == 11 { return windowEvent.failed }
+        return windowEvent.failed
+    }
+}
+
+fn openWindow(w: i32, h: i32, title: slice<u8>) -> ?window {
+    var handle = extcWindowOpen(w, h, title.data, title.len)
+    if handle == null { return none }
+    return some(window{handle: handle})
+}

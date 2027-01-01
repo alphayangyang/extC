@@ -1,0 +1,239 @@
+/* One synchronous, single-owner plugin session. No code or object pointers leave it. */
+use std::dl
+
+@frozen struct descriptor {
+    revision: u32
+    length: u32
+    name: [64]u8
+}
+
+type pluginError = | invalidPath | openFailed | missingSymbol | incompatible
+                 | invalidDescriptor | notReady | failed(i64) | invalidLength
+
+@private struct dispatch {
+    describe: fn(u32, u32) -> u64
+    create: fn(u32) -> u64
+    invoke: fn(u64, u32, ?ref u8, i64, ?mut ref u8, i64) -> i64 effects Addr=0 Cont=0
+    destroy: fn(u64) -> i32 effects Addr=0 Cont=0 Trap=0
+    close: fn(?ref void) -> i32 effects Addr=0 Cont=0 Trap=0
+}
+
+@private
+fn compare(a: slice<u8>, b: slice<u8>) -> i32 {
+    var i: i64 = 0
+    while i < a.len() && i < b.len() {
+        if a[i] < b[i] { return -1 }
+        if a[i] > b[i] { return 1 }
+        i += 1
+    }
+    if a.len() < b.len() { return -1 }
+    if a.len() > b.len() { return 1 }
+    return 0
+}
+
+@private
+fn valid(d: ref descriptor) -> bool {
+    if d.revision == 0 || d.length == 0 || d.length > 64 { return false }
+    for i in 0..i64(d.length) {
+        if d.name[i] < 33 || d.name[i] > 126 { return false }
+    }
+    return true
+}
+
+/* The wire format is numeric. No C record tags, padding or target byte order
+ * participate in indirect calls between independently compiled units. */
+@private
+fn readType(api: dispatch, index: u32) -> descriptor {
+    var d: descriptor
+    let first = api.describe(index, 0)
+    d.revision = u32(first & u64(0xffffffff))
+    d.length = u32(first >> u64(32))
+    if d.revision == 0 || d.length > 64 { return d }
+    let parts = (i64(d.length) + 7) / 8
+    for i in 0..parts {
+        let chunk = api.describe(index, u32(i + 1))
+        for j in 0..8 {
+            d.name[i * 8 + j] = u8((chunk >> u64(j * 8)) & u64(255))
+        }
+    }
+    return d
+}
+
+/* Only called from the owner with the non-null slots verified by open().
+ * The v1 boundary requires synchronous, non-trapping teardown. A nonzero
+ * destroy result pins the library and keeps the token available for retry. */
+@private @unchecked
+fn destroyKnown(api: dispatch, token: u64) -> i32 { return api.destroy(token) }
+
+@private @unchecked
+fn closeKnown(api: dispatch, handle: ?ref void) -> i32 { return api.close(handle) }
+
+@noCopy
+struct library {
+    @private handle: ?ref void
+    @private api: dispatch
+    @private num: i64
+    @private token: u64
+    @private busy: bool
+
+    fn isOpen(self: ref library) -> bool { return self.handle != null }
+    fn count(self: ref library) -> i64 { return self.num }
+    fn describe(self: mut ref library, index: i64) -> ?descriptor {
+        if self.busy || self.handle == null || index < 0 || index >= self.num { return none }
+        self.busy = true
+        let api = self.api
+        let d = readType(api, u32(index))
+        self.busy = false
+        if !valid(ref d) { return none }
+        return some(d)
+    }
+    fn find(self: mut ref library, name: slice<u8>) -> ?i64 {
+        return self.search(name, u32(0))
+    }
+    @private
+    fn search(self: mut ref library, name: slice<u8>, required: u32) -> ?i64 {
+        var lo: i64 = 0
+        var hi: i64 = self.num
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            let d = self.describe(mid)?
+            let order = compare(name, d.name[0..i64(d.length)])
+            if order == 0 {
+                if required != 0 && d.revision != required { return none }
+                return some(mid)
+            }
+            if order < 0 { hi = mid } else { lo = mid + 1 }
+        }
+        return none
+    }
+    fn instantiate(self: mut ref library, name: slice<u8>, revision: u32) -> bool {
+        if self.busy || self.handle == null || self.token != 0 { return false }
+        if revision == 0 { return false }
+        let index = self.search(name, revision) ?? -1
+        if index < 0 { return false }
+        self.busy = true
+        let api = self.api
+        self.token = api.create(u32(index))
+        self.busy = false
+        return self.token != 0
+    }
+    fn invoke(self: mut ref library, method: u32, request: slice<u8>, response: mut slice<u8>) -> result<i64, pluginError> {
+        if self.busy || self.handle == null || self.token == 0 { return failure(pluginError.notReady) }
+        self.busy = true
+        let api = self.api
+        let n = api.invoke(self.token, method, request.data, request.len(), response.data, response.len())
+        self.busy = false
+        if n < 0 { return failure(pluginError.failed(n)) }
+        if n > response.len() { return failure(pluginError.invalidLength) }
+        return success(n)
+    }
+    fn destroy(self: mut ref library) -> bool {
+        if self.busy || self.handle == null || self.token == 0 { return false }
+        self.busy = true
+        if destroyKnown(self.api, self.token) != 0 {
+            self.busy = false
+            return false
+        }
+        self.token = 0
+        self.busy = false
+        return true
+    }
+    fn close(self: mut ref library) -> bool {
+        if self.busy || self.token != 0 { return false }
+        if self.handle == null { return true }
+        self.busy = true
+        let rc = closeKnown(self.api, self.handle)
+        self.handle = null
+        self.busy = false
+        return rc == 0
+    }
+    @private @release(now)
+    fn dispose(self: mut ref library) {
+        self.destroy()
+        self.close()
+    }
+}
+
+@private
+fn reject(h: ref void, reason: pluginError) -> result<library, pluginError> {
+    dl::close(h)
+    return failure(reason)
+}
+
+fn open(path: slice<u8>) -> result<library, pluginError> {
+    if path.len() == 0 { return failure(pluginError.invalidPath) }
+    for i in 0..path.len() {
+        if path[i] == 0 { return failure(pluginError.invalidPath) }
+    }
+    var file = dl::cstr(path)
+    let handle = dl::dlopen(file.data, dl::RTLD_NOW)
+    if handle == null { return failure(pluginError.openFailed) }
+    let version = dl::symOrNull(handle, "extc_plugin_v1_header")
+    if version == null { return reject(handle, pluginError.missingSymbol) }
+    let header = fn() -> u64(version)
+    let m = header()
+    let abi = m & u64(255)
+    let slots = (m >> u64(8)) & u64(255)
+    let flags = (m >> u64(16)) & u64(255)
+    let descriptorBytes = (m >> u64(24)) & u64(255)
+    let count = m >> u64(32)
+    if abi != 1 || slots < 5 || flags != 0 || descriptorBytes != 72 {
+        return reject(handle, pluginError.incompatible)
+    }
+    if count == 0 || count > 65536 { return reject(handle, pluginError.invalidDescriptor) }
+    let describe = dl::symOrNull(handle, "extc_plugin_v1_type_word")
+    let create = dl::symOrNull(handle, "extc_plugin_v1_create")
+    let invoke = dl::symOrNull(handle, "extc_plugin_v1_invoke")
+    let destroy = dl::symOrNull(handle, "extc_plugin_v1_destroy")
+    if describe == null { return reject(handle, pluginError.missingSymbol) }
+    if create == null { return reject(handle, pluginError.missingSymbol) }
+    if invoke == null { return reject(handle, pluginError.missingSymbol) }
+    if destroy == null { return reject(handle, pluginError.missingSymbol) }
+    let api = dispatch {
+        describe: fn(u32, u32) -> u64(describe),
+        create: fn(u32) -> u64(create),
+        invoke: fn(u64, u32, ?ref u8, i64, ?mut ref u8, i64) -> i64(invoke),
+        destroy: fn(u64) -> i32(destroy),
+        close: dl::dlclose
+    }
+    var prev: descriptor
+    for i in 0..i64(count) {
+        let d = readType(api, u32(i))
+        if !valid(ref d) { return reject(handle, pluginError.invalidDescriptor) }
+        if i > 0 {
+            if compare(prev.name[0..i64(prev.length)], d.name[0..i64(d.length)]) >= 0 {
+                return reject(handle, pluginError.invalidDescriptor)
+            }
+        }
+        prev = d
+    }
+    return success(library { handle: handle, api: api, num: i64(count), token: 0, busy: false })
+}
+
+@comptime fn v1(count: u32) -> u64 {
+    if count == 0 || count > 65536 { trap("invalid plugin type count") }
+    return u64(1) | (u64(5) << u64(8)) | (u64(72) << u64(24)) | (u64(count) << u64(32))
+}
+
+/* One header word and eight words of name bytes, low byte first. */
+struct exportedType {
+    @private words: [9]u64
+
+    fn word(self: ref exportedType, part: u32) -> u64 {
+        if part > 8 { return 0 }
+        return self.words[i64(part)]
+    }
+}
+
+@comptime fn exportType(name: slice<u8>, revision: u32) -> exportedType {
+    if name.len() > 64 { trap("plugin type name exceeds 64 bytes") }
+    if name.len() == 0 || revision == 0 { trap("invalid plugin type descriptor") }
+    var d: exportedType
+    d.words[0] = u64(revision) | (u64(name.len()) << u64(32))
+    for i in 0..name.len() {
+        if name[i] < 33 || name[i] > 126 { trap("invalid plugin type descriptor") }
+        let at = 1 + i / 8
+        d.words[at] = d.words[at] | (u64(name[i]) << u64(i % 8 * 8))
+    }
+    return d
+}

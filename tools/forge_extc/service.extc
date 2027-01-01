@@ -1,0 +1,124 @@
+// Each JSON request runs in its own child. The shared compiler process
+// retains parsed files only. Commands never consume the next request's stdin.
+use bindJson
+use bindUtil as b
+use config
+use host
+use jobutil as u
+use jobworker
+use process
+use std::io
+use std::text::ops
+use std::text::string
+
+extern!("query") fn fqRedirect(fd:i32,path:ref u8,n:i64)->i32 effects Addr=0 Cont=0
+
+fn problem(id:slice<u8>,message:slice<u8>)->i32 {
+    let msg=config::quote(message)
+    println(f"{{\"schema\":1,\"id\":{id},\"status\":2,\"diagnostics\":{msg}}}")
+    return 0
+}
+
+fn invoke<F>(args:slice<slice<u8>>,stamp:slice<u8>,raw:slice<u8>,dir:slice<u8>,dispatch:F)->i32 {
+    let request=config::json(raw) ?? return problem("null","invalid JSON")
+    if request.kind!=1 {return problem("null","expected a JSON object")}
+    let id=bindJson::canonical(request.get("id"))
+    if request.get("stop").kind==5 && request.get("stop").value=="true" {
+        println(f"{{\"schema\":1,\"id\":{id},\"status\":0}}")
+        return 1
+    }
+    let items=request.names("args")
+    if items.len()==0 || (items[0]!="check" && items[0]!="build" && items[0]!="query") {
+        return problem(id,"expected args for check, build or query")
+    }
+    var flags=b::words()
+    flags.extend(args[..2])
+    for arg in items {
+        if arg.contains("\0") || arg=="--" || arg=="--help" || arg=="-h" {return problem(id,"invalid argument")}
+        flags.push(arg)
+    }
+    if u::stamp(args[1])!=stamp {return problem(id,"compiler changed, restart extc serve")}
+    if request.has("text") || b::has(items,"--stdin") {
+        if items[0]!="query" || request.get("text").kind!=3 {return problem(id,"text is required for an unsaved query")}
+        if !b::has(items,"--stdin") {flags.push("--stdin")}
+    }
+    if !b::has(items,"--json") {flags.push("--json")}
+    let input=host::join(dir,"/stdin")
+    let output=host::join(dir,"/stdout")
+    let errors=host::join(dir,"/stderr")
+    if !host::publish(input,request.str("text")) {return problem(id,"cannot stage input")}
+    let start=process::now()
+    let ein=fqRedirect(0,input.data,input.len())
+    let err=fqRedirect(2,errors.data,errors.len())
+    let out=fqRedirect(1,output.data,output.len())
+    if ein<0 || out<0 || err<0 {return 2}
+    let code=dispatch(flags.values(),dir)
+    io::stdout.flush()
+    jobworker::fqRestore(1,out)
+    jobworker::fqRestore(2,err)
+    jobworker::fqRestore(0,ein)
+    let data=host::load(output,0) ?? ""
+    let diagnostics=config::quote(host::load(errors,0) ?? "")
+    let workers=jobworker::stats()
+    let ms=u::duration(process::now()-start)
+    var result:slice<u8>="null"
+    if data.len()>0 {
+        if let some(parsed)=config::json(data) {
+            if parsed.kind==1 {result=data.trimAscii(" \t\n\r")}
+        }
+    }
+    println(f"{{\"schema\":1,\"id\":{id},\"status\":{code},\"result\":{result},\"diagnostics\":{diagnostics},\"workers\":{workers},\"ms\":{ms}}}")
+    return 0
+}
+
+fn request<F>(args:slice<slice<u8>>,stamp:slice<u8>,data:slice<u8>,dispatch:F)->i32 {
+    let dir=u::temporary("/tmp")
+    if dir=="" {return 2}
+    let pid=u::fork("")
+    if pid==0 {
+        let code=invoke(args,stamp,data,dir,dispatch)
+        io::stdout.flush()
+        u::finish(code)
+    }
+    var status:i32=2
+    if pid>0 {u::wait(pid,ref status)}
+    b::discard(dir)
+    return status
+}
+
+fn run<F>(args:slice<slice<u8>>,dispatch:F)->i32 {
+    if args.len()!=3 {
+        println("usage: extc serve\nOne JSON object per line, e.g. {\"id\":1,\"args\":[\"check\",\"main.extc\"]}")
+        return if args.len()==4 && args[3]=="--help" {0} else {2}
+    }
+    let compiler=args[1]
+    let stamp=u::stamp(compiler)
+    let pid=jobworker::open(compiler)
+    if pid<0 {return process::error("cannot start compiler worker")}
+    var line=string::withCap(512)
+    var bytes=new u8[16384]
+    var status:i32=0
+    while status==0 {
+        var n:i64=0
+        match io::stdin.readSome(bytes) {
+            success(size)=>{n=size}
+            failure(_e)=>{status=2 break}
+        }
+        if n==0 {
+            if line.len()>0 {status=request(args,stamp,line.view(),dispatch)}
+            break
+        }
+        var start:i64=0
+        for i in 0..n {
+            if bytes[i]!=10 {continue}
+            line.append(bytes[start..i])
+            status=request(args,stamp,line.view(),dispatch)
+            if status!=0 {break}
+            line.clear()
+            start=i+1
+        }
+        if status==0 {line.append(bytes[start..n])}
+    }
+    jobworker::close(pid)
+    return if status==1 {0} else {status}
+}

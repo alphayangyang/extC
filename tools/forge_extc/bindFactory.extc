@@ -1,0 +1,206 @@
+// A factory is a review candidate. Neither a matching prototype nor a sample
+// call proves that the result is owned or that the input domain is total.
+use bindComments as docs
+use bindJson as j
+use bindTree as tree
+use bindUtil as b
+use config
+use pkgtypes as t
+use std::text::ops
+use std::text::string
+
+struct factory {
+    acquire:slice<u8>
+    drop:slice<u8>
+    ctype:slice<u8>
+    inputs:i64
+    evidence:slice<u8>
+    args:slice<slice<u8>>
+    dropArg:slice<u8>
+}
+
+struct declaration {
+    name:slice<u8>
+    result:slice<u8>
+    args:slice<slice<u8>>
+    node:config::node
+    pos:i64
+    doc:slice<u8>
+    text:slice<u8>
+    lower:slice<u8>
+
+    fn cite(self:ref declaration,source:slice<u8>)->slice<u8> {
+        var row=b::table<slice<u8>>()
+        row.put("symbol",j::quote(self.name))
+        row.put("prototype",j::quote(tree::ctype(self.node)))
+        row.put("comment",j::quote(self.doc))
+        let line=source[..self.pos].count("\n")+1
+        row.put("line",f"{line}".snapshot())
+        return j::object(ref row)
+    }
+}
+
+// Offsets always refer to the selected header. Reject displaced comments
+// (including those in a different file), not just ambiguous declarations.
+fn inspect(h:ref tree::header,source:slice<u8>,name:slice<u8>)->?declaration {
+    let node=tree::prototype(h,name)?
+    let heading=tree::secondaryDoc(h,name,source)?
+    if heading!="" {
+        let extra=docs::clean(heading).lowerAscii().snapshot()
+        if docs::veto(extra) || conflicts(extra) ||
+           docs::contains(extra,"free*|release*|destroy*|consume*|invalidat*|not|only|must") {return none}
+    }
+    let pos=node.get("loc").get("offset").value.toI64() ?? -1
+    if pos<0 || pos>source.len()-name.len() || source[pos..pos+name.len()]!=name {return none}
+    let (result,signature)=tree::splitArgs(tree::ctype(node))
+    let args=tree::params(node)
+    if args.len()==0 && signature!="void" {return none}
+    var left=pos
+    var right=pos
+    for n in tree::inner(node) {
+        if n.str("kind")!="FullComment" {continue}
+        if left!=pos {return none}
+        let bounds=n.get("range")
+        let end=bounds.get("end")
+        left=bounds.get("begin").get("offset").value.toI64() ?? -1
+        right=(end.get("offset").value.toI64() ?? -1)+(end.get("tokLen").value.toI64() ?? 0)
+        if left<0 || right<=left || right>pos {return none}
+    }
+    let doc=docs::clean(source[left..right])
+    // Normalize common documentation markup for phrase matching. Keep the
+    // original spelling for evidence and case-sensitive symbol references.
+    let text=b::replace(doc,"`","")
+    return some(declaration{name:name,result:result,args:args,node:node,pos:pos,
+        doc:doc,text:text,lower:text.lowerAscii().snapshot()})
+}
+
+fn record(h:ref tree::header,ptr:slice<u8>)->?slice<u8> {
+    let ty=ptr.stripSuffix(" *")?
+    let name=ty.stripPrefix("struct ") ?? ty
+    if !b::ident(name) || h.macro(name) {return none}
+    let info=h.types.get(ty)?
+    if info.tag!="struct" {return none}
+    return some(ty)
+}
+
+// Preserve exact typedefs for generated ABI checks. Resolve only a bounded
+// chain of identifiers; never pass a declarator or expression as a typedef.
+fn underlying(h:ref tree::header,ty:slice<u8>)->slice<u8> {
+    var current=ty
+    for i in 0..16 {
+        if !b::ident(current) {return current}
+        if h.macro(current) {return ""}
+        current=h.aliases.get(current) ?? return current
+    }
+    return ""
+}
+
+fn flagParameter(h:ref tree::header,d:ref declaration)->bool {
+    let ty=d.args[2]
+    if underlying(h,ty)!="unsigned int" {return false}
+    var name:slice<u8>=""
+    for n in tree::inner(d.node) {
+        if n.str("kind")=="ParmVarDecl" {name=n.str("name")}
+    }
+    for token in [ty,name] {
+        for part in token.lowerAscii().snapshot().pieces("_") {
+            if docs::choice(part,"flag|flags|flg|flgs|options|option|opt|opts") {return true}
+        }
+    }
+    return false
+}
+
+fn supported(h:ref tree::header,d:ref declaration)->bool {
+    if d.args.len()==0 {return true}
+    if d.args.len()>3 || d.args[0]!="const char *" {return false}
+    if d.args.len()==1 {return true}
+    if d.args[1]!="size_t" || h.macro("size_t") {return false}
+    return d.args.len()==2 || flagParameter(h,d)
+}
+
+fn conflicts(text:slice<u8>)->bool {
+    return docs::contains(text,"consume*|steal*|takes ownership|non-null terminated|nul padding|padding bytes|must remain|must contain|undefined behavior|undefined behaviour|only valid|precondition*|no longer valid until|only for|do not use|cannot use|not suitable|if and only if|do not call|not to be used|must be positive|must be greater|larger than|smaller than|at least one|at least two|thread-local|thread local|thread-bound|other thread|same thread|must be nonzero|must not be zero|cannot be zero|non-zero flags|nonzero flags|requires|asynchronous*|not thread-safe|deprecat*|no need to free|need not free|need not be freed|not necessary to free|not to be freed|conditionally|unless|only if|only when") || docs::ambiguous(text)
+}
+
+// Recognize a narrow passive complement to "free it with drop()". We also
+// collect conflicting targets when an explicit --pair was supplied.
+fn passive(d:ref declaration,targets:mut ref b::rows<slice<u8>>) {
+    let text=d.lower
+    for verb in ["free","release","destroy","freed","released","destroyed"] {
+        var pos:i64=0
+        while pos<text.len() {
+            let start=text.findFrom(pos,verb) ?? break
+            pos=start+verb.len()
+            if start>0 && b::part(text[start-1]) || pos>=text.len() || text[pos]!=32 {continue}
+            let prep=docs::wordEnd(text,pos+1)
+            if !docs::choice(text[pos+1..prep],"with|using|via|by") || prep>=text.len() || text[prep]!=32 {continue}
+            let end=docs::wordEnd(text,prep+1)
+            if end==prep+1 {continue}
+            let call=text[end..].trimStart().stripPrefix("(") ?? continue
+            if call.trimStart().startsWith(")") {t::unique(targets,d.text[prep+1..end])}
+        }
+    }
+}
+
+// A release comment can constrain another declaration. Index it once for
+// all candidates; conflicting reverse links are represented by an empty target.
+fn reverseLinks(h:ref tree::header,source:slice<u8>)->b::index<slice<u8>> {
+    var links=b::table<slice<u8>>()
+    for name in h.direct {
+        let e=h.item(name)
+        if e.kind!="function" || !tree::ctype(e.node).startsWith("void (") {continue}
+        let d=inspect(h,source,name) ?? continue
+        for owner in docs::related(d.text,d.lower,true) {
+            let prev=links.get(owner) ?? name
+            links.put(owner,if prev==name {name} else {""})
+        }
+    }
+    return links
+}
+
+fn candidate(h:ref tree::header,source:slice<u8>,d:ref declaration,pairs:ref b::index<slice<u8>>,
+             reverse:ref b::index<slice<u8>>)->?factory {
+    let ty=record(h,d.result)?
+    if !supported(h,d) || conflicts(d.lower) || docs::veto(d.lower) {return none}
+    let explicit=pairs.has(d.name)
+    if !explicit && !docs::contains(d.lower,"allocate a new|allocates a new|create a new|creates a new|return a new|returns a new|newly created|newly allocated") {return none}
+    var targets=b::words()
+    for name in docs::related(d.text,d.lower,false) {t::unique(ref targets,name)}
+    passive(d,ref targets)
+    if let some(drop)=reverse.get(d.name) {
+        if drop=="" {return none}
+        t::unique(ref targets,drop)
+    }
+    if let some(drop)=pairs.get(d.name) {t::unique(ref targets,drop)}
+    if targets.n!=1 || targets.data[0]==d.name {return none}
+    let release=inspect(h,source,targets.data[0])?
+    if release.result!="void" || release.args.len()!=1 || release.args[0]!=d.result {return none}
+    // "After calling this function, the object is invalid" is normal here.
+    // Do not apply that exemption to the constructor.
+    let lower=b::replace(release.lower,"after calling this function","afterwards")
+    if conflicts(lower) || docs::veto(lower) {return none}
+    if !explicit && !docs::contains(lower,"release|releases|destroy|destroys|free|frees") {return none}
+    for from in docs::related(release.text,release.lower,true) {
+        if from!=d.name {return none}
+    }
+    var ev=b::table<slice<u8>>()
+    ev.put("relation",if explicit {"\"explicit-pair\""} else {"\"documented-release\""})
+    ev.put("acquire",d.cite(source))
+    ev.put("drop",release.cite(source))
+    return some(factory{acquire:d.name,drop:release.name,ctype:ty,inputs:d.args.len(),
+        evidence:j::object(ref ev),args:d.args,dropArg:release.args[0]})
+}
+
+fn scan(h:ref tree::header,source:slice<u8>,pairs:ref b::index<slice<u8>>)->slice<factory> {
+    var out=b::list<factory>()
+    let reverse=reverseLinks(h,source)
+    for name in h.direct {
+        let e=h.item(name)
+        if e.kind!="function" {continue}
+        let (ret,_)=tree::splitArgs(tree::ctype(e.node))
+        if !ret.endsWith(" *") {continue}
+        let d=inspect(h,source,name) ?? continue
+        if let some(f)=candidate(h,source,ref d,pairs,ref reverse) {out.push(f)}
+    }
+    return out.values()
+}

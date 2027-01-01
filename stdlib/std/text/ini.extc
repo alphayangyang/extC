@@ -1,0 +1,37 @@
+/* Small, literal INI dialect. Keys are scoped to sections. The empty section
+ * selects keys before the first header. Positions are one-based line numbers. */
+use std::text::ops
+use std::text::split
+use std::text::string
+
+type issue = | malformedSection(i64) | malformedKey(i64) | duplicate(i64)
+
+/** @brief Borrow a value from the original bytes. Missing and empty are distinct.
+ * Validate every line and reject duplicate definitions of the requested key. */
+fn get(data: slice<u8>, section: slice<u8>, key: slice<u8>) -> result<?slice<u8>, issue> {
+    var active = section.isEmpty()
+    var found: ?slice<u8> = none
+    var number: i64 = 0
+    for line in data.lines() {
+        number += 1
+        let item = line.bytes.trimAscii(" \t")
+        if item.isEmpty() || item.startsWith("#") || item.startsWith(";") { continue }
+        if item.startsWith("[") {
+            if item.len() < 3 || !item.endsWith("]") { return failure(issue.malformedSection(number)) }
+            let name = item[1..item.len()-1].trimAscii(" \t")
+            if name.isEmpty() || name.contains("[") || name.contains("]") {
+                return failure(issue.malformedSection(number))
+            }
+            active = name == section
+        } else {
+            let pair = item.splitOnce("=") ?? return failure(issue.malformedKey(number))
+            let name = pair.before.trimAscii(" \t")
+            if name.isEmpty() { return failure(issue.malformedKey(number)) }
+            if active && name == key {
+                if let some(_) = found { return failure(issue.duplicate(number)) }
+                found = some(pair.after.trimAscii(" \t"))
+            }
+        }
+    }
+    return success(found)
+}

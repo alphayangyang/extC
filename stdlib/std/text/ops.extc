@@ -1,0 +1,329 @@
+/** @file ops.extc
+ * @brief Borrowed byte operations shared by slices and owning strings.
+ * Only transformations that produce a new string copy or allocate bytes.
+ */
+use std::text::string
+use std::text::split
+use std::data::flow
+
+// The characters in a literal describe a set, never a byte subsequence.
+// The only constructor is checked when the literal is built.
+type asciiSet: slice<u8>
+
+impl asciiSet {
+    comptime fn literal(s: slice<u8>) -> ?asciiSet {
+        // Leave the upper half zero so every byte needs just one lookup.
+        var table = new u8[256]
+        for b in s {
+            if b > 127 { return none }
+            table[i64(b)] = 1
+        }
+        return some(asciiSet(table))
+    }
+
+    @inline
+    fn has(self: ref asciiSet, b: u8) -> bool {
+        return asciiSet::repr(*self)[i64(b)] != 0
+    }
+}
+
+@private
+@inline
+fn lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { return b + u8(32) }
+    return b
+}
+
+/** @brief Parse one or more ASCII decimal digits, with no sign or whitespace. */
+@inline
+fn digits(comptime T: type, data: slice<u8>) -> ?T {
+    comptime assert(T == u8 || T == u16 || T == u32 || T == u64, "unsigned word required")
+    // toU64 already rejects empty input, non-digits and overflow.
+    if !data.isEmpty() && data[0] == '+' { return none }
+    let n = data.toU64()?
+    if n > u64(~T(0)) { return none }
+    return some(T(n))
+}
+
+impl slice<u8> {
+    /** @brief Strip exactly one prefix. Empty matches, missing returns none. */
+    @inline
+    fn stripPrefix(self: ref slice<u8>, prefix: slice<u8>) -> ?slice<u8> {
+        if !self.startsWith(prefix) { return none }
+        return some(self[prefix.len()..])
+    }
+
+    @inline
+    fn stripSuffix(self: ref slice<u8>, suffix: slice<u8>) -> ?slice<u8> {
+        if !self.endsWith(suffix) { return none }
+        return some(self[..self.len()-suffix.len()])
+    }
+
+    /** @brief Borrow one side. Use splitOnce for both sides in one search. */
+    @inline
+    fn before(self: ref slice<u8>, sep: slice<u8>) -> ?slice<u8> {
+        let pair = self.splitOnce(sep)?
+        return some(pair.before)
+    }
+
+    @inline
+    fn after(self: ref slice<u8>, sep: slice<u8>) -> ?slice<u8> {
+        let pair = self.splitOnce(sep)?
+        return some(pair.after)
+    }
+
+    /** @brief Use the rightmost complete match, including overlapping matches. */
+    @inline
+    fn afterLast(self: ref slice<u8>, sep: slice<u8>) -> ?slice<u8> {
+        if sep.isEmpty() { return none }
+        let at = self.rfind(sep)?
+        return some(self[at+sep.len()..])
+    }
+
+    @inline
+    fn trimAscii(self: ref slice<u8>, set: asciiSet) -> slice<u8> {
+        var a: i64 = 0
+        var b = self.len()
+        while a < b && set.has(self[a]) { a += 1 }
+        while b > a && set.has(self[b-1]) { b -= 1 }
+        return self[a..b]
+    }
+
+    /** @brief Fold only A through Z, comparing all other bytes verbatim. */
+    @inline
+    fn eqIgnoreAsciiCase(self: ref slice<u8>, other: slice<u8>) -> bool {
+        if self.len() != other.len() { return false }
+        for i in 0..self.len() {
+            if lower(self[i]) != lower(other[i]) { return false }
+        }
+        return true
+    }
+
+    /** @brief Return an independent owner, even if already lowercase. */
+    fn lowerAscii(self: ref slice<u8>) -> string {
+        var out = string::from(self[..])
+        out.toLower()
+        return out
+    }
+
+    /** @brief Keep every field, including empty ones. Empty sep yields no fields. */
+    @inline
+    fn pieces(self: ref slice<u8>, sep: slice<u8>) -> pieces {
+        return { data: self[..], sep: sep }
+    }
+
+    /** @brief Split on any byte of set. Each word is nonempty. */
+    @inline
+    fn words(self: ref slice<u8>, set: asciiSet) -> words {
+        return { data: self[..], set: set }
+    }
+}
+
+// Mirror common read-only operations explicitly, as std::text::split does.
+// These forwarders do not implicitly convert arbitrary owners to views.
+impl string::string {
+    @inline
+    fn stripPrefix(self: ref string, p: slice<u8>) -> ?slice<u8> {
+        return self.view().stripPrefix(p)
+    }
+
+    @inline
+    fn stripSuffix(self: ref string, p: slice<u8>) -> ?slice<u8> {
+        return self.view().stripSuffix(p)
+    }
+
+    @inline
+    fn before(self: ref string, sep: slice<u8>) -> ?slice<u8> {
+        return self.view().before(sep)
+    }
+
+    @inline
+    fn after(self: ref string, sep: slice<u8>) -> ?slice<u8> {
+        return self.view().after(sep)
+    }
+
+    @inline
+    fn afterLast(self: ref string, sep: slice<u8>) -> ?slice<u8> {
+        return self.view().afterLast(sep)
+    }
+
+    @inline
+    fn trimAscii(self: ref string, set: asciiSet) -> slice<u8> {
+        return self.view().trimAscii(set)
+    }
+
+    @inline
+    fn eqIgnoreAsciiCase(self: ref string, other: slice<u8>) -> bool {
+        return self.view().eqIgnoreAsciiCase(other)
+    }
+
+    @inline
+    fn lowerAscii(self: ref string) -> string { return self.view().lowerAscii() }
+
+    @inline
+    fn pieces(self: ref string, sep: slice<u8>) -> pieces {
+        return self.view().pieces(sep)
+    }
+
+    @inline
+    fn words(self: ref string, set: asciiSet) -> words {
+        return self.view().words(set)
+    }
+}
+
+struct pieces {
+    @private data: slice<u8>
+    @private sep: slice<u8>
+
+    @inline
+    fn iter(self: ref pieces) -> pieceIter {
+        return { src: *self, lo: 0, hi: 0, pos: 0, done: self.sep.len() == 0 }
+    }
+
+    @inline
+    fn nth(self: ref pieces, i: i64) -> ?slice<u8> {
+        if i < 0 { return none }
+        var n: i64 = 0
+        // With no user callbacks during nth, read a single-byte delimiter
+        // once and reuse the span scanner, even for very long records.
+        if self.sep.len() == 1 {
+            for part in self.data.splitByte(self.sep[0]) {
+                if n == i { return some(part.bytes) }
+                n += 1
+            }
+            return none
+        }
+        var it = self.iter()
+        while it.next() {
+            if n == i { return some(it.value()) }
+            n += 1
+        }
+        return none
+    }
+}
+
+struct pieceIter {
+    @private src: pieces
+    @private lo: i64
+    @private hi: i64
+    @private pos: i64
+    @private done: bool
+
+    @inline
+    fn next(self: mut ref pieceIter) -> bool {
+        if self.done { return false }
+        self.lo = self.pos
+        // Avoid an out-of-line search on short, single-byte records.
+        if self.src.sep.len() == 1 && self.src.data.len() - self.pos <= 64 {
+            let key = self.src.sep[0]
+            let data = self.src.data
+            var end = self.pos
+            while end < data.len() && data[end] != key { end += 1 }
+            self.hi = end
+            if end < data.len() { self.pos = end + 1 }
+            else { self.done = true }
+            return true
+        }
+        if let some(i) = self.src.data[self.pos..].find(self.src.sep) {
+            self.hi = self.pos + i
+            self.pos = self.hi + self.src.sep.len()
+        } else {
+            self.hi = self.src.data.len()
+            self.done = true
+        }
+        return true
+    }
+
+    @inline
+    fn value(self: ref pieceIter) -> slice<u8> { return self.src.data[self.lo..self.hi] }
+}
+
+struct words {
+    @private data: slice<u8>
+    @private set: asciiSet
+
+    @inline
+    fn iter(self: ref words) -> wordIter { return { src: *self, lo: 0, hi: 0 } }
+}
+
+struct wordIter {
+    @private src: words
+    @private lo: i64
+    @private hi: i64
+
+    @inline
+    fn next(self: mut ref wordIter) -> bool {
+        let s = self.src.data
+        // The byte that ended a word has already been consumed.
+        var i = self.hi
+        if i > 0 && i < s.len() { i += 1 }
+        while i < s.len() && self.src.set.has(s[i]) { i += 1 }
+        if i == s.len() { return false }
+        self.lo = i
+        i += 1
+        while i < s.len() && !self.src.set.has(s[i]) { i += 1 }
+        self.hi = i
+        return true
+    }
+
+    @inline
+    fn value(self: ref wordIter) -> slice<u8> { return self.src.data[self.lo..self.hi] }
+}
+
+/** @brief Consume the flow once. Empty fields still count for separators. */
+fn join(run: flow::source<slice<u8>>, sep: slice<u8>) -> string {
+    var out: string
+    var first = true
+    run(macro(v) {
+        let part = v
+        if !first {
+            if sep.len() == 1 { out.push(sep[0]) }
+            else { out.append(sep) }
+        }
+        first = false
+        // Same short-run policy as string.appendInput.
+        if part.len() <= 8 {
+            for b in part { out.push(b) }
+        } else { out.append(part) }
+    })
+    return take out
+}
+
+/** @brief Decimal thousands groups in caller storage. A sign and six separators
+ * fit in 26 bytes even at the two 64-bit limits. */
+@inline
+fn groupedInto<T>(value: T, out: mut ref [26]u8, separator: u8 = ',') -> slice<u8> {
+    comptime assert(T.kind == "int", "decimal grouping requires an integer")
+    var negative = false
+    var n: u64 = 0
+    comptime if T == u64 || T == u32 || T == u16 || T == u8 {
+        n = u64(value)
+    } else {
+        negative = value < 0
+        n = u64(i64(value))
+        if negative { n = u64(0) - n }
+    }
+    var at: i64 = 26
+    while true {
+        at -= 1
+        out[at] = u8(n % 10 + 48)
+        n /= 10
+        if n == 0 { break }
+        // Three digits then a separator, counting from the right.
+        if (26 - at) % 4 == 3 {
+            at -= 1
+            out[at] = separator
+        }
+    }
+    if negative {
+        at -= 1
+        out[at] = '-'
+    }
+    return out[at..]
+}
+
+/** @brief Format an integer with one separator between each group of three digits. */
+fn grouped<T>(value: T, separator: u8 = ',') -> string {
+    var buf: [26]u8
+    return string::from(groupedInto(value, ref buf, separator))
+}

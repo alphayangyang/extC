@@ -1,0 +1,100 @@
+// Keep the compiler's native argv in order. Split only the ordinary hosted
+// single-translation-unit shape. A .link file can request arbitrary flags;
+// an unrecognised job is executed verbatim on every build.
+use host
+use link
+use options
+use process
+use std::text::string
+
+struct action {
+    cc:slice<u8>
+    link:slice<u8>
+}
+
+fn split(argv:slice<u8>,source:slice<u8>,output:slice<u8>,obj:slice<u8>,a:mut ref action)->bool {
+    let args=process::unpack(argv)
+    if args.len()<4 {return false}
+    var compile=string::withCap(256)
+    var link=string::withCap(256)
+    options::push(ref compile,args[0])
+    options::push(ref link,args[0])
+    var haveSource=false
+    var haveOutput=false
+    var i:i64=1
+    while i<args.len() {
+        let arg=args[i]
+        i+=1
+        if arg==source && !haveSource {
+            haveSource=true
+            options::push(ref link,obj)
+        } else if arg=="-o" && !haveOutput && i<args.len() && args[i]==output {
+            haveOutput=true
+            options::push(ref link,arg)
+            options::push(ref link,output)
+            i+=1
+        } else if arg=="-std=c11" || arg=="-O0" || arg=="-O1" || arg=="-O2" ||
+                  arg=="-O3" || arg=="-fwrapv" || arg=="-ffunction-sections" || arg=="-fdata-sections" {
+            options::push(ref compile,arg)
+        } else if arg=="-Wl,--gc-sections" || arg=="-Wl,-dead_strip" ||
+                  arg.len()>2 && (arg[..2]=="-l" || arg[..2]=="-L") {
+            options::push(ref link,arg)
+        } else if arg=="-pthread" {
+            options::push(ref compile,arg)
+            options::push(ref link,arg)
+        } else {return false}
+    }
+    a.cc=compile.snapshot()
+    a.link=link.snapshot()
+    return haveSource && haveOutput
+}
+
+fn invocation(prefix:slice<u8>,mode:slice<u8>,input:slice<u8>,output:slice<u8>)->slice<u8> {
+    var cmd=string::withCap(512)
+    cmd.append(prefix)
+    options::push(ref cmd,mode)
+    options::push(ref cmd,input)
+    options::push(ref cmd,"-o")
+    options::push(ref cmd,output)
+    return cmd.snapshot()
+}
+
+fn reuse(index:slice<u8>,key:slice<u8>,obj:slice<u8>)->bool {
+    if let some(data)=host::load(index,0) {
+        return data.len()==192 && data[..64]==host::digest(data[64..],0) &&
+               data[64..128]==key && process::kind(obj)==1 && data[128..]==host::digest(obj,1)
+    }
+    return false
+}
+
+fn run(root:slice<u8>,env:slice<u8>,argv:slice<u8>,output:slice<u8>)->i32 {
+    if !process::clear(output) {return process::error("cannot stage native output")}
+    let code=process::exec(root,argv,env,"",0)
+    if code!=0 {return process::status(code)}
+    if process::kind(output)!=1 {return process::error("native tool produced no output")}
+    return 0
+}
+
+fn build(root:slice<u8>,work:slice<u8>,env:slice<u8>,source:slice<u8>,argv:slice<u8>)->i32 {
+    let output=host::join(work,"/output")
+    let obj=host::join(work,"/native.o")
+    var a:action={cc:"",link:""}
+    if !split(argv,source,output,obj,ref a) {return run(root,env,argv,output)}
+    // Re-probe headers and macros even when no extC source has changed.
+    let pp=host::join(work,"/native.i")
+    let first=run(root,env,invocation(a.cc,"-E",source,pp),pp)
+    if first!=0 {return first}
+    let index=host::join(work,"/object-index")
+    let digest=host::digest(pp,1)
+    if digest.len()!=64 {return process::error("cannot verify preprocessed source")}
+    let key=host::digest(host::join(a.cc,digest),0)
+    if !reuse(index,key,obj) {
+        let code=run(root,env,invocation(a.cc,"-c",pp,obj),obj)
+        if code!=0 {return code}
+        let body=host::join(key,host::digest(obj,1))
+        if body.len()!=128 || !host::publish(index,host::join(host::digest(body,0),body)) {
+            return process::error("cannot cache native object")
+        }
+    }
+    return link::run(root,work,env,a.link,output,obj)
+}

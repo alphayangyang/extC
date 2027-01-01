@@ -11,7 +11,7 @@
  * diagnostic:, `#56`). This pair is the standard library's own
  * regression test for it: `std::proc::exit` wraps `std::sys::proc::exit` and declares the
  * same name, so if the loader ever binds the qualified call back to this module,
- * `proc::exit(7)` recurses instead of exiting and `tests/io/exit-code.extc` fails loudly ✓
+ * `proc::exit(7)` recurses instead of exiting and `exit-code case` fails loudly ✓
  */
 extern!("libc") fn exit(code: i32) -> void
     effects Addr=0 Cont=0
@@ -75,3 +75,28 @@ const WNOHANG: i32 = 1
 const SIGPIPE: i32 = 13
 const SIGTERM: i32 = 15
 const SIGKILL: i32 = 9
+
+/* Provide exactly this environment. Both pointer arrays include a trailing NULL. */
+extern!("libc") fn execve(path: ref u8, argv: ref ?ref u8, envp: ref ?ref u8) -> i32
+    effects Addr=0 Cont=0
+
+/* Never flush copies of the parent's stdio buffers on a failed exec. */
+extern!("libc") fn _exit(code: i32) -> void
+    effects Addr=0 Cont=0
+
+/* Close-on-exec pipes with descriptors >= 3. */
+extern!("extc-runtime") fn extc_proc_pipe(fds: mut ref i32) -> i32
+    effects Addr=0 Cont=0
+extern!("extc-runtime") fn extc_proc_nonblock(fd: i32) -> i32
+    effects Addr=0 Cont=0
+
+/* poll returns read=1, write=2, both=3 or timeout=0. poll/read/write use
+ * -2 to retry with the remaining budget, -1 for permanent errors. */
+extern!("extc-runtime") fn extc_proc_poll(readFd: i32, writeFd: i32, ms: i32) -> i32
+    effects Addr=0 Cont=0
+extern!("extc-runtime") fn extc_proc_read(fd: i32, buf: mut ref u8, n: i64) -> i64
+    effects Addr=0 Cont=0
+extern!("extc-runtime") fn extc_proc_write(fd: i32, buf: ref u8, n: i64) -> i64
+    effects Addr=0 Cont=0
+extern!("extc-runtime") fn extc_proc_interrupted() -> i32
+    effects Addr=0 Cont=0

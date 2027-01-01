@@ -1,4 +1,4 @@
-/* Solve lifetime requirements before consulting the legacy allocation plan.
+/* Solve lifetime requirements over the MIR region graph.
  * Edges are may-writes over the entire body. In particular, an overwrite can
  * kill a reference in the exit graph without erasing its earlier store. */
 #include "analysis_internal.h"
@@ -29,7 +29,7 @@ static void checkCallStores(MirAnalyses *a, MirBody *fn, MirBlock *b, MirInst *i
             if (mirHas(callee->projectionSites,k)) {
                 const MirProjection *path = &callee->projections[k];
                 if (path->parent < i->inputs.len &&
-                    mirEmptyField(a->moduleIR,fn,b,i,*(MirInst **)vecAt(&i->inputs,path->parent),path->field))
+                    mirEmptyField(a->moduleIR,fn,b,i,i->inputs.data[path->parent],path->field))
                     continue;
             }
             out->globalGaps |= MIR_GAP_SOURCE;
@@ -77,7 +77,7 @@ static void callGaps(MirAnalyses *a, const MirFacts *f, MirRequirement *q,
     MirSet exposed = mirUnion(mirUnion(f->params, f->projectionSites),
                               mirUnion(mirOne(f->pool, site), a->values[i->uid].sources));
     for (size_t j = 0; j < i->inputs.len; j++) {
-        MirInst *arg = *(MirInst **)vecAt(&i->inputs, j);
+        MirInst *arg = i->inputs.data[j];
         MirSet sources = a->values[arg->uid].sources;
         const MirType *type = mirType(a->moduleIR, arg->typeId);
         if (!sources && arg->opcode != MIR_NULL && (!type || type->kind != MT_BUILTIN)) {
@@ -91,8 +91,8 @@ static void callGaps(MirAnalyses *a, const MirFacts *f, MirRequirement *q,
 
 /** @brief Build lifetime requirements from reached bindings, operations and call mappings.
  *
- * Record binding and retention edges before solving. No source placement
- * is consulted when selecting a scope or an owner slot. */
+ * Record binding and retention edges before selecting a scope or
+ * an owner slot. */
 static void collect(MirAnalyses *a, MirBody *fn, const MirFacts *f,
                     MirRequirement *q, MirConstraints *out) {
     bool addressTaken = false;
@@ -107,10 +107,7 @@ static void collect(MirAnalyses *a, MirBody *fn, const MirFacts *f,
             const MirProvenance *v = &a->values[i->uid];
             if (!v->reached) continue;
             if (i->opcode == MIR_ADDR && i->place.kind == MP_LOCAL) {
-                const MirType *ref = mirType(a->moduleIR, i->typeId);
-                const MirType *slot = mirType(a->moduleIR, ref->element);
-                /* A stream handle contains no references to Arena objects. */
-                if (!slot || slot->kind != MT_STREAM) addressTaken = true;
+                addressTaken = true;
             }
             if (i->opcode != MIR_CALL && v->gaps) {
                 if (v->gaps == MIR_GAP_HEAP && i->place.base &&
@@ -147,7 +144,7 @@ static void collect(MirAnalyses *a, MirBody *fn, const MirFacts *f,
                 break;
             }
             case MIR_CALL: {
-                if (mirCallSite(a->moduleIR, i)->output) break;
+                if (mirProviderCall(i) || mirCallSite(a->moduleIR, i)->output) break;
                 if (mirForeign(a->moduleIR, i) || mirMemoryOp(a->moduleIR, i)) {
                     out->globalGaps |= v->gaps;
                     break;
@@ -253,12 +250,12 @@ static const char *checkHomeBody(MirAnalyses *a, MirBody *fn, const MirFacts *f,
             MirInst *i = *(MirInst **)vecAt(&b->code, k);
             if (!a->values[i->uid].reached || a->values[i->uid].gaps) return "incomplete";
             switch (i->opcode) {
-            case MIR_ARENA_ENTER: case MIR_ARENA_EXIT: case MIR_QUIESCE: continue;
+            case MIR_SCOPE_EVENT: continue;
             case MIR_CALL:
                 if (*call || !mirFlowCall(a, i->callId) || mirCallSite(m, i)->abi != MIR_ABI_NATIVE)
                     return "other-call";
                 for (size_t t = 0; t < i->inputs.len; t++) {
-                    MirInst *arg = *(MirInst **)vecAt(&i->inputs, t);
+                    MirInst *arg = i->inputs.data[t];
                     const MirType *type = mirType(m, arg->typeId);
                     if (!type || type->kind != MT_BUILTIN || a->values[arg->uid].sources)
                         return "non-scalar-input";
@@ -353,15 +350,6 @@ MirArenaArg mirCallTarget(const MirConstraints *solution, const MirCallRegions *
     return (MirArenaArg){map->home, 0};
 }
 
-/** @brief Compare a proposed Arena with the solved lifetime for diagnostics only. */
-static MirPlanComparison comparePlacement(MirBody *fn, const MirRequirement *s, size_t plan) {
-    if (s->gaps || s->candidate.kind == MIR_DOMAIN_UNKNOWN) return MIR_PLAN_PARTIAL;
-    if (s->roots) return MIR_PLAN_SYMBOLIC;
-    if (plan == SIZE_MAX) return MIR_PLAN_MISSING;
-    if (s->candidate.index == plan) return MIR_PLAN_MATCH;
-    return mirOutlives(fn, plan, s->candidate.index) ? MIR_PLAN_WIDER : MIR_PLAN_SHORT;
-}
-
 /** @brief Derive per-site storage choices and retain any unsolved obligations. */
 MirConstraints *mirSolveConstraints(MirAnalyses *a, MirBody *fn, const MirRegions *r) {
     Arena *mem = a->moduleIR->arena;
@@ -399,7 +387,11 @@ MirConstraints *mirSolveConstraints(MirAnalyses *a, MirBody *fn, const MirRegion
          * an activation-local cell, including a cell lent to its callee. */
         if (q[j].reuse) q[j].lexical = mirCommonScope(fn, q[j].lexical, fn->root);
     }
-    propagate(fn, q, f->siteCount);
+    Buf key = {0};
+    if (!a->reuse || !mirReplayLifetimes(a, fn, f, q, &key)) {
+        propagate(fn, q, f->siteCount);
+        if (key.len) mirRecordLifetimes(a, fn, f, q, &key);
+    }
     for (size_t j = 0; j < f->siteCount; j++) {
         MirRequirement *s = &q[j];
         const MirSite *site = &f->sites[j];
@@ -407,7 +399,6 @@ MirConstraints *mirSolveConstraints(MirAnalyses *a, MirBody *fn, const MirRegion
         s->selected = s->fresh ? SIZE_MAX : site->originScope;
         if (!s->fresh) continue;
         if (!a->values[site->uid].reached) continue;
-        s->comparison = comparePlacement(fn, s, r->sites[j].placement);
         /* A parameter retains its own allocation authority. Multiple
          * owners or a return require the common caller lifetime. */
         size_t scope = s->roots || s->result ? MIR_CALLER_REGION : s->lexical;

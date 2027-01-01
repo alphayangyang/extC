@@ -33,12 +33,9 @@ size_t mirCommonScope(MirBody *fn, size_t x, size_t y) {
 static void inferExit(Arena *mem, const MirFacts *f, const MirExit *x,
                       MirRegion *sites, MirRegionExit *out) {
     MirSet *reach = arenaAllocZero(mem, (f->siteCount + 1) * sizeof *reach);
-    for (MirSet s = x->live; s; s = s->rest) {
-        size_t j = s->id;
-        reach[j] = mirOne(f->pool, j);
-        for (size_t k = 0; k < f->width; k++)
-            mirInclude(&reach[j], x->edges[j * f->width + k]);
-    }
+    for (MirSet s = x->live; s; s = s->rest) reach[s->id] = mirOne(f->pool, s->id);
+    for (size_t e = 0; e < x->edgeCount; ++e)
+        mirInclude(&reach[x->edges[e].site], x->edges[e].targets);
     for (MirSet s = x->live; s; s = s->rest) {
         size_t k = s->id;
         for (MirSet t = x->live; t; t = t->rest) {
@@ -62,20 +59,14 @@ static void inferExit(Arena *mem, const MirFacts *f, const MirExit *x,
     }
 }
 
-/** @brief Combine per-exit ownership with lexical uses and optional placement comparisons. */
+/** @brief Combine per-exit ownership with lexical uses. */
 MirRegions *mirInferRegions(MirAnalyses *a, MirBody *fn, const MirFacts *f) {
     Arena *mem = a->moduleIR->arena;
     MirRegions *r = arenaAlloc(mem, sizeof *r);
     MirRegion *sites = arenaAllocZero(mem, (1 + f->siteCount) * sizeof *sites);
     MirRegionExit *exits = arenaAllocZero(mem, (1 + f->exitCount) * sizeof *exits);
     *r = (MirRegions){f, sites, exits};
-    for (size_t j = 0; j < f->siteCount; j++) {
-        const MirSite *s = &f->sites[j];
-        sites[j].useScope = SIZE_MAX;
-        sites[j].placement = SIZE_MAX;
-        if (a->origins->comparePlan && (s->producer == MIR_ALLOC || s->producer == MIR_CALL))
-            sites[j].placement = mirArenaOperand(fn, a->origins, s->originScope, s->uid);
-    }
+    for (size_t j = 0; j < f->siteCount; j++) sites[j].useScope = SIZE_MAX;
     /* Values are block-local. Every operand has a defining instruction
      * in the same scope, including the read of a cross-block binding. */
     for (size_t j = 0; j < fn->blocks.len; j++) {
@@ -87,7 +78,7 @@ MirRegions *mirInferRegions(MirAnalyses *a, MirBody *fn, const MirFacts *f) {
              * if this registration took place inside an inner loop. */
             if (call && call->group) {
                 for (size_t n = 0; n < i->inputs.len; n++) {
-                    const MirInst *arg = *(MirInst **)vecAt(&i->inputs, n);
+                    const MirInst *arg = i->inputs.data[n];
                     for (MirSet s = a->values[arg->uid].sources; s; s = s->rest) {
                         MirRegion *site = &sites[s->id];
                         site->useScope = mirCommonScope(fn, site->useScope, call->group);
@@ -100,7 +91,11 @@ MirRegions *mirInferRegions(MirAnalyses *a, MirBody *fn, const MirFacts *f) {
             }
         }
     }
-    for (size_t j = 0; j < f->exitCount; j++)
-        inferExit(mem, f, &f->exits[j], sites, &exits[j]);
+    Buf key = {0};
+    if (!a->reuse || !mirReplayEscapes(a, fn, f, sites, exits, &key)) {
+        for (size_t j = 0; j < f->exitCount; j++)
+            inferExit(mem, f, &f->exits[j], sites, &exits[j]);
+        if (key.len) mirRecordEscapes(a, fn, f, exits, &key);
+    }
     return r;
 }

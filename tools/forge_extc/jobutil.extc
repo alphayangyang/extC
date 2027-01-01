@@ -1,0 +1,317 @@
+// Byte-oriented records and process operations shared by the build stages.
+// A path or argv component cannot contain NUL. Never split arguments on spaces.
+use config
+use std::data::seq
+use create
+use host
+use options
+use process
+use std::io
+use std::text::ops
+use std::text::string
+
+extern!("query") fn fqStamp(p:ref u8,n:i64,buf:mut ref u8,cap:i64)->i64 effects Addr=0 Cont=0
+extern!("query") fn fqPlatform(buf:mut ref u8,cap:i64)->i64 effects Addr=0 Cont=0
+extern!("query") fn fqFork(err:ref u8,n:i64)->i32 effects Addr=0 Cont=0
+extern!("query") fn fqFinish(status:i32)->void effects Addr=0 Cont=0
+extern!("query") fn fqWait(pid:i32,code:mut ref i32)->i32 effects Addr=0 Cont=0
+
+struct request {
+    cmd:slice<u8>
+    compiler:slice<u8>
+    project:slice<u8>
+    manifest:slice<u8>
+    target:slice<u8>
+    plan:bool
+    locked:bool
+    offline:bool
+    json:bool
+    why:bool
+    graph:bool
+    fresh:bool
+    bare:bool
+    units:i64
+    jobs:i64
+    repeat:i64
+    cc:slice<u8>
+    hostCC:slice<u8>
+    opt:slice<u8>
+    out:slice<u8>
+    flags:slice<u8>
+    program:slice<u8>
+    ccflags:slice<slice<u8>>
+    contracts:slice<slice<u8>>
+}
+
+struct job {
+    opts:request
+    name:slice<u8>
+    root:slice<u8>
+    base:slice<u8>
+    work:slice<u8>
+    exe:slice<u8>
+    env:slice<u8>
+    context:slice<u8>
+    system:slice<u8>
+    source:slice<u8>
+    generated:slice<u8>
+    language:slice<u8>
+    contracts:bool
+    events:slice<u8>
+    analysis:slice<u8>
+    graph:slice<u8>
+    built:bool
+    clock:i64
+}
+
+struct artifact {
+    path:slice<u8>
+    token:slice<u8>
+    data:slice<u8>
+}
+
+fn stamp(path:slice<u8>)->slice<u8> {
+    var buf=new u8[192]
+    if path=="" {return ""}
+    let n=fqStamp(path.data,path.len(),buf.data,buf.len())
+    if n<=0 {return ""}
+    return buf[..n]
+}
+
+fn platform()->slice<u8> {
+    var buf=new u8[512]
+    let n=fqPlatform(buf.data,buf.len())
+    if n<=0 {return ""}
+    return buf[..n]
+}
+
+fn dir(path:slice<u8>)->slice<u8> {
+    let i=path.rfind("/") ?? return "."
+    if i==0 {return "/"}
+    return path[..i]
+}
+fn file(path:slice<u8>)->slice<u8> {return path.afterLast("/") ?? path}
+fn inside(path:slice<u8>,root:slice<u8>)->bool {
+    return path==root || path.len()>root.len() && path.startsWith(root) && (root=="/" || path[root.len()]==47)
+}
+fn stem(path:slice<u8>)->slice<u8> {
+    let index=path.rfind(".") ?? return path
+    if index<=0 || path[index-1]==47 || path[index..].contains("/") {return path}
+    return path[..index]
+}
+fn has(items:slice<slice<u8>>,value:slice<u8>)->bool {
+    for item in items {if item==value {return true}}
+    return false
+}
+fn packed(items:slice<slice<u8>>)->slice<u8> {
+    let size=items |> .fold(i64(0),$1+$2.len()+1)
+    var out=string::withCap(size)
+    for s in items {options::push(ref out,s)}
+    return out.snapshot()
+}
+fn sorted(items:slice<slice<u8>>)->slice<slice<u8>> {
+    var out=new slice<u8>[items.len()]
+    for i in 0..items.len() {out[i]=items[i]}
+    seq::sortBy(out) fn(a,b) {return after(b,a)}
+    return out
+}
+
+fn array(items:slice<slice<u8>>)->slice<u8> {
+    var out=string::from("[")
+    for i in 0..items.len() {
+        if i>0 {out.push(44)}
+        out.append(config::quote(items[i]))
+    }
+    out.push(93)
+    return out.snapshot()
+}
+
+fn add(out:mut ref string,s:slice<u8>) {
+    if out.len()>0 {out.push(44)}
+    out.append(s)
+}
+fn join(a:slice<u8>,b:slice<u8>)->slice<u8> {
+    if a=="" {return b}
+    if b=="" {return a}
+    return f"{a},{b}".snapshot()
+}
+
+fn fail(message:slice<u8>)->i32 {
+    io::stderr.println(f"extc: {message}")
+    return 1
+}
+
+fn duration(ns:i64)->slice<u8> {
+    let us=(ns+500)/1000
+    let low=us%1000
+    let pad=if low<10 {"00"} else {if low<100 {"0"} else {""}}
+    return f"{us/1000}.{pad}{low}".snapshot()
+}
+
+fn note(j:mut ref job,stage:slice<u8>,state:slice<u8>,reason:slice<u8>,facts:slice<u8>) {
+    let now=process::now()
+    let ms=duration(now-j.clock)
+    j.clock=now
+    if j.opts.why {io::stderr.println(f"{j.name}  {stage} {state}  {ms} ms  {reason}")}
+    if state!="hit" {j.built=true}
+    if j.opts.json {
+        let detail=if facts=="" {""} else {f",{facts}".snapshot()}
+        let why=config::quote(reason)
+        let row=f"{{\"stage\":\"{stage}\",\"state\":\"{state}\",\"ms\":{ms},\"reason\":{why}{detail}}}"
+        j.events=join(j.events,row.snapshot())
+    }
+}
+
+fn environment(root:slice<u8>)->slice<u8> {
+    var buf=string::withCap(512)
+    for key in ["_","OLDPWD","SHLVL","EXTC_RUN_DIR","EXTC_COMPTIME_CACHE_DIR","EXTC_FORGE_DIR",
+                "EXTC_FORGE_HOST_DIR","EXTC_FORGE_PROCEDURES","EXTC_FORGE_MIR","EXTC_FORGE_PARTITIONED",
+                "EXTC_FORGE_LOWER","EXTC_FORGE_GRAPH","CODEX_TOOL_CALL_ID"] {
+        options::push(ref buf,key)
+        buf.push(0)
+    }
+    options::push(ref buf,"PWD")
+    options::push(ref buf,root)
+    return buf.snapshot()
+}
+
+fn tool(root:slice<u8>,name:slice<u8>)->slice<u8> {
+    let path=process::find(root,name)
+    let hash=host::digest(path,1)
+    if path=="" || hash=="" {
+        fail(f"missing build tool {name}")
+        return ""
+    }
+    return f"{path}\0{hash}".snapshot()
+}
+
+fn command(j:ref job,argv:slice<u8>,out:slice<u8>)->i32 {
+    let code=process::capture(j.root,argv,j.env,"",out,0)
+    if code!=0 {
+        if out!="" {io::stderr.print(host::load(out,0) ?? "")}
+        let binary=file(argv.before("\0") ?? argv)
+        fail(f"{binary} exited with {code}")
+    }
+    return process::status(code)
+}
+
+fn base(root:slice<u8>)->slice<u8> {
+    let explicit=host::location(1)
+    if explicit!="" {return process::resolve(explicit)}
+    return process::resolve(f"{root}/build/.forge")
+}
+
+fn hex(token:slice<u8>)->bool {
+    if token.len()!=64 {return false}
+    for c in token {if !(c>=48 && c<=57 || c>=97 && c<=102) {return false}}
+    return true
+}
+
+fn blob(root:slice<u8>,token:slice<u8>)->slice<u8> {
+    return f"{root}/objects/{token[..2]}/{token[2..]}".snapshot()
+}
+
+fn get(root:slice<u8>,token:slice<u8>)->?slice<u8> {
+    if !hex(token) {return none}
+    let data=host::load(blob(root,token),0)?
+    if host::digest(data,0)!=token {return none}
+    return some(data)
+}
+
+fn put(root:slice<u8>,data:slice<u8>)->slice<u8> {
+    let token=host::digest(data,0)
+    let path=blob(root,token)
+    if host::digest(path,1)!=token && !host::publish(path,data) {return ""}
+    return token
+}
+
+// Version the action separately from its payload. Readers accept no record
+// until the reference, record digest, identity and referenced data all agree.
+fn save(root:slice<u8>,action:slice<u8>,result:slice<u8>)->bool {
+    if !hex(action) {return false}
+    let record=f"{{\"version\":2,\"action\":\"{action}\",\"result\":{result}}}"
+    let token=put(root,record)
+    return token!="" && host::publish(f"{root}/refs/{action}",token)
+}
+fn load(root:slice<u8>,action:slice<u8>)->config::node {
+    let zero=config::empty()
+    if !hex(action) {return zero}
+    let token=host::load(f"{root}/refs/{action}",0) ?? return zero
+    let bytes=get(root,token) ?? return zero
+    let record=config::json(bytes) ?? return zero
+    if record.str("action")!=action || record.get("version").value!="2" {return zero}
+    return record.get("result")
+}
+
+fn install(path:slice<u8>,bytes:slice<u8>,executable:bool)->bool {
+    if executable {return process::executable(path,bytes)}
+    if process::kind(path)==1 && host::digest(path,1)==host::digest(bytes,0) {return true}
+    return host::publish(path,bytes)
+}
+
+fn fork(err:slice<u8>)->i32 {
+    if err=="" {return fqFork(".".data,0)}
+    if !process::clear(err) {return -1}
+    return fqFork(err.data,err.len())
+}
+
+fn finish(code:i32) {fqFinish(code)}
+fn wait(pid:i32,code:mut ref i32)->i32 {return fqWait(pid,code)}
+
+fn after(a:slice<u8>,b:slice<u8>)->bool {
+    for i in 0..a.len() {
+        if i==b.len() {return true}
+        if a[i]!=b[i] {return a[i]>b[i]}
+    }
+    return false
+}
+
+fn emptyRequest()->request {
+    var noneArgs=new slice<u8>[0]
+    return {cmd:"",compiler:"",project:"",manifest:"",target:"",cc:"",hostCC:"",opt:"",out:"",
+            flags:"",program:"",ccflags:noneArgs,contracts:noneArgs}
+}
+fn start(r:ref request)->job {
+    return {opts:*r,name:"",root:"",base:"",work:"",exe:"",env:"",context:"",system:"",source:"",
+            generated:"",language:"",events:"",analysis:"",graph:"",clock:process::now()}
+}
+fn emptyArtifact()->artifact {return {path:"",data:"",token:""}}
+
+extern!("query") fn fqEnvironment(buf:mut ref u8,n:i64)->i64 effects Addr=0 Cont=0
+
+// Hash only the environment passed through to tools, in stable name order.
+fn envKey(root:slice<u8>)->slice<u8> {
+    var bytes=new u8[32768]
+    var n=fqEnvironment(bytes.data,bytes.len())
+    if n>bytes.len() {
+        bytes=new u8[n]
+        n=fqEnvironment(bytes.data,bytes.len())
+    }
+    if n<0 || n>bytes.len() {return host::digest("",3)}
+    let keys=process::unpack(environment(root))
+    var data=string::withCap(n)
+    for item in sorted(process::unpack(bytes[..n])) {
+        let key=item.before("=") ?? continue
+        var ignored=false
+        var i:i64=0
+        while i<keys.len() {
+            if keys[i]==key {ignored=true break}
+            i+=2
+        }
+        if !ignored {options::push(ref data,item)}
+    }
+    return host::digest(data.view(),0)
+}
+
+fn temporary(dir:slice<u8>)->slice<u8> {
+    let template=f"{dir}/.forge-XXXXXX"
+    var buf=new u8[template.len()]
+    let name=template.view()
+    for i in 0..name.len() {buf[i]=name[i]}
+    if create::fqStage(buf.data,buf.len())==0 {return ""}
+    return buf
+}
+
+fn discard(path:slice<u8>) {
+    if path!="" {create::fqDiscard(path.data,path.len())}
+}

@@ -1,0 +1,26 @@
+// UTF-8 in, owned Arena bytes out. Invalid UTF-8 returns none.
+@private extern!("resource") fn extcUcTransform(p: ?ref u8, n: i64, upper: i32, size: mut ref i64) -> ?mut ref void effects Addr=0 Cont=0 Ret=0
+@private extern!("resource") fn extcUcCopy(p: mut ref void, dst: ?mut ref u8, n: i64) -> void effects Addr=0 Cont=0
+@private extern!("resource") fn extcUcFree(p: mut ref void) -> void effects Addr=0 Cont=0 Trap=0
+
+@private @noCopy
+struct converted {
+    @private handle: mut ref void
+    @private @release(now)
+    fn dispose(self: mut ref converted) { extcUcFree(self.handle) }
+}
+
+@private
+fn transform(s: slice<u8>, upper: i32) -> ?slice<u8> {
+    var n: i64 = 0
+    var p = extcUcTransform(s.data, s.len(), upper, ref n)
+    if p == null { return none }
+    let bytes = converted{handle:p}
+    if n == 0 { return some("") }
+    var out: mut slice<u8> = new u8[n]
+    extcUcCopy(bytes.handle, out.data, n)
+    return some(out[..])
+}
+
+fn nfc(s: slice<u8>) -> ?slice<u8> { return transform(s, 0) }
+fn upper(s: slice<u8>) -> ?slice<u8> { return transform(s, 1) }

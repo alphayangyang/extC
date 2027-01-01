@@ -15,6 +15,7 @@ typedef struct {
 #include <unistd.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <time.h>
 #include <sys/un.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -50,8 +51,8 @@ static inline ExtcEndpoint **extc_endpoint_bucket(int64_t fd) {
 static int extc_endpoint_release(ExtcEndpoint *e) {
 #ifdef _WIN32
     if (e->loop) {
-        free(e->set.poll);
-        free(e->set.tags);
+        extc_rt_free(e->set.poll);
+        extc_rt_free(e->set.tags);
     }
     return extc_socket_detach(&e->socket);
 #else
@@ -124,10 +125,10 @@ static int extc_watch(int64_t ep, int64_t fd, bool read, int64_t tag, bool repla
         size_t cap = i ? i * 2 : 8;
         if (cap < i || cap > ULONG_MAX || cap > SIZE_MAX / sizeof *s->poll ||
             cap > SIZE_MAX / sizeof *s->tags) return -1;
-        WSAPOLLFD *poll = realloc(s->poll, cap * sizeof *poll);
+        WSAPOLLFD *poll = extc_rt_realloc(s->poll, cap * sizeof *poll);
         if (!poll) return -1;
         s->poll = poll;
-        struct ExtcWatch *tags = realloc(s->tags, cap * sizeof *tags);
+        struct ExtcWatch *tags = extc_rt_realloc(s->tags, cap * sizeof *tags);
         if (!tags) return -1;
         s->tags = tags;
         s->capacity = cap;
@@ -211,5 +212,27 @@ int64_t extc_epoll_arm(int64_t ep, int64_t fd, int64_t readable, int64_t tag) {
 int64_t extc_epoll_wait_into(int64_t ep, int64_t *out, int64_t cap, int64_t timeout_ms) {
     if (ep < 0 || !out || cap <= 0) return -1;
     int timeout = timeout_ms < 0 ? -1 : timeout_ms > INT_MAX ? INT_MAX : (int)timeout_ms;
-    return extc_wait_tags(ep, out, cap > 64 ? 64 : (int)cap, timeout);
+    int count = cap > 64 ? 64 : (int)cap;
+#ifdef _WIN32
+    return extc_wait_tags(ep, out, count, timeout);
+#else
+    /* A signal (including stop/resume on Linux) can interrupt a valid wait.
+     * Only a finite, blocking wait needs a clock. Charge every interruption
+     * to the original budget, not to the last rounded kernel timeout. */
+    struct timespec start;
+    if (timeout > 0 && clock_gettime(CLOCK_MONOTONIC, &start)) return -1;
+    int remaining = timeout;
+    for (;;) {
+        int n = extc_wait_tags(ep, out, count, remaining);
+        if (n >= 0 || errno != EINTR) return n;
+        if (timeout < 0) continue;
+        if (timeout == 0) return 0;
+        struct timespec now;
+        if (clock_gettime(CLOCK_MONOTONIC, &now)) return -1;
+        int64_t elapsed = ((int64_t)now.tv_sec - start.tv_sec) * 1000000000LL
+                        + now.tv_nsec - start.tv_nsec;
+        if (elapsed >= (int64_t)timeout * 1000000) return 0;
+        remaining = timeout - (int)(elapsed / 1000000);
+    }
+#endif
 }

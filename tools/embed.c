@@ -45,8 +45,9 @@ static void emitBytes(FILE *out, const char *inPath, const char *sym, const unsi
 }
 
 int main(int argc, char **argv) {
-    if (argc != 4) {
-        fprintf(stderr, "usage: %s <input> <output.c> <symbol> | %s --lines <input> <output.inc>\n", argv[0], argv[0]);
+    int append = argc == 5 && !strcmp(argv[4], "--append") && strcmp(argv[1], "--lines");
+    if (argc != 4 && !append) {
+        fprintf(stderr, "usage: %s <input> <output.c> <symbol> [--append] | %s --lines <input> <output.inc>\n", argv[0], argv[0]);
         return 2;
     }
     int lines = strcmp(argv[1], "--lines") == 0;
@@ -77,7 +78,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "embed: incomplete read or invalid line endings in `%s`\n", inPath);
         return 1;
     }
-    FILE *out = fopen(outPath, "wb");
+    FILE *out = fopen(outPath, append ? "ab" : "wb");
     if (!out) {
         free(buf);
         fprintf(stderr, "embed: cannot write `%s`\n", outPath);

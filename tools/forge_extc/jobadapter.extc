@@ -1,0 +1,318 @@
+// One ready target. The only inputs crossing an edge are checked exports
+// and completed artifacts, never another target's intermediate files.
+use abigen
+use bindHeader
+use bindUtil as b
+use config
+use host
+use jobbuild
+use jobcc as cc
+use jobdeps as deps
+use jobmanifest as m
+use jobutil as u
+use options
+use pkgresolve
+use process
+use std::text::ops
+use std::text::string
+
+fn opt(r:ref u::request)->slice<u8> {return if r.opt=="" {"-O2"} else {r.opt}}
+
+fn check(n:ref m::node,data:slice<u8>,elf:slice<u8>)->bool {
+    if n.kind=="data" || n.kind=="tool" && data.startsWith("#!") {return true}
+    if data.len()<20 || elf.len()<20 || data[0]!=127 || data[1..4]!="ELF" ||
+       data[..6]!=elf[..6] || data[18..20]!=elf[18..20] {return b::fail(f"{n.name}: incompatible native ELF target")}
+    let kind=if elf[5]==1 {i32(data[16])+256*i32(data[17])} else {i32(data[17])+256*i32(data[16])}
+    if kind!=3 && (n.kind=="shared" || kind!=2) {return b::fail(f"{n.name}: wrong ELF type")}
+    return true
+}
+
+fn interface(r:ref u::request,g:ref m::graph,n:ref m::node)->?m::binding {
+    var module=n.module
+    var source:slice<u8>=""
+    var adapter:slice<u8>=""
+    if n.only.len()>0 {
+        let flags=[opt(r),host::join("-I",u::dir(n.header))]
+        let generated=bindHeader::project(g.root,n.module,u::file(n.header),n.only,r.cc,flags[..],false,n.header)?
+        source=generated.source
+        adapter=generated.adapter
+    } else {
+        let data=host::load(n.contract,0)?
+        let generated=abigen::renderResolved(data,n.name,"1",n.header)?
+        module=generated.module
+        source=generated.source
+        adapter=generated.adapter
+    }
+    let header=host::digest(n.header,1)
+    if header=="" || !b::ident(module) {return none}
+    let token=host::digest(f"{header}\0{module}\0{host::digest(source,0)}\0{host::digest(adapter,0)}",0)
+    let dir=f"{g.work}/bindings/{n.name}/{token}"
+    let path=f"{dir}/{module}.extc".snapshot()
+    var extra:slice<u8>=""
+    if !u::install(path,source,false) {return none}
+    if adapter!="" {
+        extra=host::join(dir.view(),"/adapter.c")
+        if !u::install(extra,adapter,false) {return none}
+    }
+    return some(m::binding{module:path,adapter:extra,token:token})
+}
+
+struct inputs {
+    headers:slice<slice<u8>>
+    libraries:slice<slice<u8>>
+    includes:slice<slice<u8>>
+    links:slice<slice<u8>>
+    source:slice<u8>
+}
+fn gather(g:ref m::graph,n:ref m::node)->inputs {
+    var includes=b::words()
+    var headers=b::words()
+    var libraries=b::words()
+    var links=b::words()
+    if n.header!="" && (n.lang.name=="c" || n.lang.name=="cpp") {
+        includes.push(host::join("-I",u::dir(n.header)))
+    }
+    let direct=b::both(n.link,n.bind)
+    if direct.len()>0 {links.push("-Wl,-rpath,$ORIGIN")}
+    for name in direct {
+        let other=g.nodes[g.index(name)]
+        if other.header!="" {
+            headers.push(other.header)
+            let flag=host::join("-I",u::dir(other.header))
+            if !b::has(includes.values(),flag) {includes.push(flag)}
+        }
+        let file=g.artifact(name)
+        libraries.push(file)
+        links.push(host::join("-L",u::dir(file)))
+        links.push(host::join("-l:",u::file(file)))
+    }
+    for name in n.runtime {
+        if b::has(direct,name) {continue}
+        let file=g.artifact(name)
+        links.push("-Xlinker")
+        links.push(host::join("-rpath-link=",u::dir(file)))
+        libraries.push(file)
+    }
+    let source=if n.generated!="" {g.artifact(n.generated)} else {n.source}
+    return {headers:headers.values(),libraries:libraries.values(),includes:includes.values(),
+            links:links.values(),source:source}
+}
+
+fn native(j:mut ref u::job,n:ref m::node,deps:ref inputs,out:mut ref u::artifact)->i32 {
+    let cpp=n.lang.name=="cpp"
+    j.language=if cpp {"c++"} else {"c"}
+    if cpp {
+        j.opts.cc=host::env("CXX")
+        if j.opts.cc=="" {j.opts.cc="c++"}
+        if n.kind=="tool" && host::env("EXTC_HOST_CXX")!="" {j.opts.cc=host::env("EXTC_HOST_CXX")}
+    }
+    let tool=u::tool(j.root,j.opts.cc)
+    if tool=="" {return 1}
+    let env=u::envKey(j.root)
+    j.context=host::digest(f"mixed-cc-2\0{j.root}\0{j.opts.cc}\0{tool}\0{j.language}\0{env}",0)
+    var flags=string::withCap(256)
+    options::push(ref flags,if cpp {"-std=c++17"} else {"-std=c11"})
+    options::push(ref flags,opt(ref j.opts))
+    flags.append(u::packed(deps.includes))
+    var ld=string::from(u::packed(deps.links))
+    if n.kind=="shared" {
+        options::push(ref flags,"-fPIC")
+        let filename=n.filename()
+        ld.append(f"-shared\0-Wl,-soname,{filename}\0-Wl,-z,defs\0")
+    }
+    var obj=u::emptyArtifact()
+    let code=cc::object(j,deps.source,flags.view(),1,ref obj)
+    if code!=0 {return code}
+    let objects=[obj]
+    return cc::link(j,objects[..],ld.view(),deps.libraries,"",out)
+}
+
+fn extc(j:mut ref u::job,g:ref m::graph,n:ref m::node,inputs:ref inputs,bindings:slice<m::binding>,
+        out:mut ref u::artifact)->i32 {
+    var empty=new slice<u8>[0]
+    let jobs=pkgresolve::resolve(inputs.source,"build",j.opts.locked,true,j.opts.cc,empty,empty,1) ?? return 2
+    if jobs.len()!=1 {return process::error(f"{n.name}: expected one extC entry")}
+    var t=jobs[0]
+    var flags=b::words()
+    var modules=b::words()
+    var adapters=b::words()
+    var contracts=string::from(t.nativeIdentity)
+    for name in n.bind {
+        let item=bindings[g.index(name)]
+        for prior in modules.values() {
+            if u::file(prior)==u::file(item.module) {return process::error("duplicate binding module")}
+        }
+        modules.push(item.module)
+        if item.adapter!="" {adapters.push(item.adapter)}
+        flags.push("-I")
+        flags.push(u::dir(item.module))
+        contracts.append(f"\0{name}\0{item.token}")
+    }
+    for group in [adapters.values(),inputs.includes,inputs.links] {
+        for item in group {flags.push("--ccflag") flags.push(item)}
+    }
+    t.name=n.name
+    t.out=g.output(n)
+    t.flags=b::both(flags.values(),t.flags)
+    t.sources=b::both(t.sources,adapters.values())
+    t.headers=b::both(t.headers,inputs.headers)
+    t.libraries=b::both(t.libraries,inputs.libraries)
+    t.nativeIdentity=host::digest(contracts.view(),0)
+    let level=opt(ref j.opts)
+    j.opts.flags=f"{level}\0--target-cc={j.opts.cc}\0--host-cc={j.opts.hostCC}\0".snapshot()
+    return jobbuild::execute(j,ref t,modules.values(),false,out)
+}
+
+fn cached(j:mut ref u::job,key:slice<u8>,stage:slice<u8>,out:mut ref u::artifact)->bool {
+    if !j.opts.fresh && key!="" {
+        let token=u::load(j.base,key).str("token")
+        if let some(data)=u::get(j.base,token) {
+            *out={path:j.exe,token:token,data:data}
+            u::note(j,stage,"hit","tool and inputs match","")
+            return true
+        }
+    }
+    return false
+}
+
+fn store(j:mut ref u::job,n:ref m::node,key:slice<u8>,stage:slice<u8>,reason:slice<u8>,
+         elf:slice<u8>,out:mut ref u::artifact)->i32 {
+    if !check(n,out.data,elf) {return 1}
+    if key!="" {
+        let token=u::put(j.base,out.data)
+        if token=="" || !u::save(j.base,key,f"{{\"token\":\"{token}\"}}") {return u::fail("cannot cache mixed artifact")}
+    }
+    u::note(j,stage,"built",if j.opts.fresh {"fresh requested"} else {reason},"")
+    return 0
+}
+
+fn rustFiles(root:slice<u8>,path:slice<u8>,source:slice<u8>)->slice<u8> {
+    let text=host::load(path,0) ?? return ""
+    let rows=text.stripPrefix(host::join(path,": ")) ?? return ""
+    let row=rows.before("\n") ?? rows
+    var files=string::withCap(512)
+    var start:i64=0
+    var found=false
+    for i in 0..row.len()+1 {
+        if i!=row.len() && (row[i]!=32 || i>0 && row[i-1]==92) {continue}
+        let name=b::replace(row[start..i],"\\ "," ")
+        if name=="" || name.contains("\\") {return ""}
+        let file=host::absolute(root,name)
+        if file==source {found=true}
+        if !deps::pin(ref files,file) {return ""}
+        start=i+1
+    }
+    if !found {return ""}
+    return files.snapshot()
+}
+fn rust(j:mut ref u::job,n:ref m::node,inputs:ref inputs,elf:slice<u8>,out:mut ref u::artifact)->i32 {
+    var rustc=host::env("RUSTC")
+    if rustc=="" {rustc="rustc"}
+    let info=u::tool(j.root,rustc)
+    let linker=u::tool(j.root,j.opts.cc)
+    if info=="" || linker=="" {return 1}
+    let log=host::join(j.work,"/rust.log")
+    let code=u::command(j,process::command(rustc,"-vV\0"),log)
+    if code!=0 {return code}
+    let version=host::digest(log,1)
+    let crate=if n.kind=="shared" {"cdylib"} else {"bin"}
+    let level=opt(ref j.opts)[2..]
+    var cmd=string::withCap(512)
+    cmd.append(f"{rustc}\0--edition=2021\0--crate-type={crate}\0--crate-name\0{n.name}\0-C\0opt-level={level}\0")
+    cmd.append(f"-C\0linker={j.opts.cc}\0{inputs.source}\0")
+    if n.kind=="shared" {
+        let filename=n.filename()
+        cmd.append(f"-C\0panic=abort\0-C\0link-arg=-Wl,-soname,{filename}\0")
+    }
+    for flag in inputs.links {cmd.append(f"-C\0link-arg={flag}\0")}
+    let dep=host::join(j.work,"/rust.d")
+    if !process::clear(dep) {return u::fail("cannot stage Rust dependencies")}
+    let status=u::command(j,f"{cmd}--emit=dep-info\0-o\0{dep}\0",log)
+    if status!=0 {return status}
+    let files=rustFiles(j.root,dep,inputs.source)
+    var key:slice<u8>=""
+    var reason:slice<u8>="incomplete Rust dependencies"
+    if files!="" {
+        var libs=string::withCap(256)
+        for p in inputs.libraries {if !deps::pin(ref libs,p) {return u::fail("missing Rust link input")}}
+        let env=u::envKey(j.root)
+        key=host::digest(f"rust-2\0{j.root}\0{version}\0{info}\0{linker}\0{env}\0{cmd}{files}{libs}",0)
+        reason="new Rust inputs"
+    }
+    if cached(j,key,"rustc",out) {return 0}
+    if !process::clear(j.exe) {return u::fail("cannot stage Rust executable")}
+    let result=u::command(j,f"{cmd}-o\0{j.exe}\0",log)
+    if result!=0 {return result}
+    if files!="" && deps::changed(files)!="" {return u::fail("Rust input changed during compilation")}
+    out.data=host::load(j.exe,0) ?? return u::fail("missing Rust output")
+    return store(j,n,key,"rustc",reason,elf,out)
+}
+
+fn external(j:mut ref u::job,g:ref m::graph,n:ref m::node,inputs:ref inputs,elf:slice<u8>,out:mut ref u::artifact)->i32 {
+    var argv=b::words()
+    for item in n.lang.argv {
+        match item {
+            "{source}"=>{argv.push(inputs.source)}
+            "{inputs}"=>{argv.extend(n.inputs)}
+            "{opt}"=>{argv.push(opt(ref j.opts))}
+            "{includes}"=>{argv.extend(inputs.includes)}
+            "{links}"=>{argv.extend(inputs.links)}
+            "{tool}"=>{argv.push(g.artifact(n.tool))}
+            _=>{argv.push(item)}
+        }
+    }
+    var key:slice<u8>=""
+    var reason:slice<u8>="adapter did not declare complete inputs"
+    var files=string::withCap(256)
+    if n.lang.declared {
+        let info=u::tool(j.root,argv.data[0])
+        if info=="" {return 1}
+        if !deps::pin(ref files,inputs.source) {return u::fail("missing adapter source")}
+        if n.tool!="" && !deps::pin(ref files,g.artifact(n.tool)) {return u::fail("missing adapter tool")}
+        for group in [n.inputs,inputs.headers,inputs.libraries] {
+            for path in group {if !deps::pin(ref files,path) {return u::fail("missing adapter input")}}
+        }
+        let env=u::envKey(j.root)
+        let cmd=u::packed(argv.values())
+        key=host::digest(f"adapter-2\0{j.root}\0{n.kind}\0{n.name}\0{info}\0{env}\0{cmd}\0{files}",0)
+        reason="declared inputs changed"
+    }
+    if cached(j,key,"adapter",out) {return 0}
+    let dir=u::temporary(j.work)
+    if dir=="" {return u::fail("cannot stage adapter output")}
+    let path=host::absolute(dir,n.filename())
+    for i in 0..argv.n {if argv.data[i]=="{out}" {argv.data[i]=path}}
+    let status=u::command(j,u::packed(argv.values()),host::join(j.work,"/adapter.log"))
+    let regular=process::kind(path)==1
+    let bytes=if regular {host::load(path,0)} else {none}
+    b::discard(dir)
+    if status!=0 {return status}
+    out.data=bytes ?? return u::fail("missing regular adapter output")
+    if n.lang.declared && deps::changed(files.view())!="" {return u::fail("declared adapter inputs changed during compilation")}
+    return store(j,n,key,"adapter",reason,elf,out)
+}
+
+fn build(j:mut ref u::job,g:ref m::graph,n:ref m::node,bindings:slice<m::binding>,elf:slice<u8>,
+         out:mut ref u::artifact)->i32 {
+    j.name=n.name
+    j.root=g.root
+    j.base=g.base
+    j.system=u::platform()
+    j.work=f"{g.work}/jobs/{n.name}".snapshot()
+    j.exe=host::join(j.work,"/output")
+    if n.kind=="tool" {j.opts.cc=j.opts.hostCC}
+    j.env=u::environment(g.root)
+    let inputs=gather(g,n)
+    if process::fqParents(j.exe.data,j.exe.len())==0 {return u::fail("cannot create adapter work directory")}
+    var status:i32=0
+    if n.lang.name=="extc" {status=extc(j,g,n,ref inputs,bindings,out)}
+    else if n.lang.name=="rust" {status=rust(j,n,ref inputs,elf,out)}
+    else if n.lang.argv.len()==0 {status=native(j,n,ref inputs,out)}
+    else {status=external(j,g,n,ref inputs,elf,out)}
+    if status!=0 {return status}
+    if !check(n,out.data,elf) {return 1}
+    let path=g.artifact(n.name)
+    if !u::install(path,out.data,n.executable()) {return u::fail("cannot save private artifact")}
+    out.token=host::digest(out.data,0)
+    return 0
+}

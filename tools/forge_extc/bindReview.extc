@@ -1,0 +1,255 @@
+// The proposal, input closure and generated source share one review token.
+// A confirmation from an earlier invocation never skips revalidation.
+use abigen
+use bindArgs as args
+use bindJson as j
+use bindProbe as probe
+use bindRecipe
+use bindRun
+use bindSurface
+use bindTree as tree
+use bindUtil as b
+use config
+use host
+use pkgNative as sdk
+use pkgtypes as t
+use process
+use std::text::ops
+use std::text::string
+
+struct selection {
+    names:slice<slice<u8>>
+    pairs:b::index<slice<u8>>
+    module:slice<u8>
+    output:slice<u8>
+}
+struct closure {
+    primary:slice<u8>
+    paths:slice<slice<u8>>
+}
+struct inputs {
+    libs:slice<slice<u8>>
+    files:b::index<slice<u8>>
+}
+
+fn choose(q:ref args::request,input:args::inputs)->?selection {
+    var output:slice<u8>=""
+    if q.has("-o") {
+        let path=host::absolute(q.root,q.arg("-o"))
+        output=process::resolve(path)
+        let kind=process::kind(path)
+        if kind<0 || kind>1 || !b::projectPath(q.root,output) || !bindRecipe::allowed(output) || process::kind(b::parent(output))!=2 {
+            b::fail("expected a project-owned .toml contract outside vendor") return none
+        }
+    }
+    var pairs=b::table<slice<u8>>()
+    var names=b::words()
+    names.extend(input.only)
+    for pair in q.pairs {
+        let name=pair.before("=") ?? ""
+        let drop=pair.after("=") ?? ""
+        if name==drop || !b::ident(name) || !b::ident(drop) || pairs.has(name) {
+            b::fail("--pair needs distinct CREATE=DROP identifiers and one drop per constructor")
+            return none
+        }
+        pairs.put(name,drop)
+        names.push(name)
+        names.push(drop)
+    }
+    var id=string::withCap(q.pkg.len())
+    for c in q.pkg {id.push(if b::part(c) {c} else {u8(95)})}
+    let module=id.snapshot()
+    if !b::publicName(module) {b::fail(f"'{module}' is not a valid extC module name, choose one with --as") return none}
+    return some(selection{names:b::sorted(names.values()),pairs:pairs,module:module,output:output})
+}
+
+fn headers(q:ref args::request,input:args::inputs)->?closure {
+    let source=tree::includes(input.header,"")?
+    let targetFlags=[q.cc]
+    let targetCompiler=b::both(targetFlags[..],input.flags)
+    let targetArg=["-dumpmachine"]
+    let target=bindRun::run(q.root,b::both(targetCompiler,targetArg[..]),"")?
+    let clang=["clang","-target",target]
+    let compilers=[targetCompiler,b::both(clang[..],input.flags)]
+    var headers=b::words()
+    var primary:slice<u8>=""
+    let std=["-std=c11"]
+    for compiler in compilers {
+        let files=sdk::headers(q.root,b::both(compiler,std[..]),source)?
+        var found=b::words()
+        for file in files {
+            let path=sdk::path(q.root,file,1)?
+            if tree::inHeader(file,input.header) {t::unique(ref found,path)}
+            headers.push(path)
+        }
+        if found.n!=1 {b::fail(f"cannot identify a unique SDK header for {input.header}") return none}
+        if primary!="" && primary!=found.data[0] {b::fail("Clang and the target compiler selected different headers") return none}
+        primary=found.data[0]
+    }
+    return some(closure{primary:primary,paths:b::sorted(headers.values())})
+}
+
+fn linked(q:ref args::request,input:args::inputs,headers:closure)->?inputs {
+    let pkg=config::quote(q.pkg)
+    let header=config::quote(input.header)
+    var body=f"[native.{pkg}]\nheaders = [{header}]\n"
+    if input.version!="" {
+        let v=config::quote(input.version)
+        body.append(f"pkg-config = {pkg}\nversion = {v}\n")
+    } else {
+        let inc=t::array(q.includes)
+        let src=t::array(q.sources)
+        let libs=t::array(q.libs)
+        body.append(f"include = {inc}\nsources = {src}\nlibraries = {libs}\n")
+    }
+    let manifest=config::parse(body.view())?
+    let native=sdk::resolve(q.root,manifest,q.cc,q.flags,1,new slice<u8>[0])?
+    if !t::equal(input.flags,b::both(q.flags,native.cflags)) {b::fail("SDK search flags changed during inference") return none}
+    var paths=b::words()
+    paths.extend(headers.paths)
+    paths.extend(native.headers)
+    paths.extend(native.libraries)
+    paths.extend(native.sources)
+    var compiler=b::words()
+    compiler.push(q.cc)
+    compiler.extend(input.flags)
+    compiler.push("-std=c11")
+    for src in native.sources {
+        if src.contains("\"") || src.contains("\\") || src.contains("\n") || src.contains("\r") {
+            b::fail("invalid resolved native header") return none
+        }
+        let files=sdk::headers(q.root,compiler.values(),f"#include \"{src}\"\n")?
+        for p in files {paths.push(sdk::path(q.root,p,1)?)}
+    }
+    var hashes=b::table<slice<u8>>()
+    for path in b::sorted(paths.values()) {
+        let hash=host::digest(path,1)
+        if hash.len()!=64 {b::fail(f"cannot hash {path}") return none}
+        hashes.put(path,hash)
+    }
+    return some(inputs{libs:b::both(native.sources,native.ldflags),files:hashes})
+}
+
+fn searchPaths(root:slice<u8>,items:slice<slice<u8>>)->slice<slice<u8>> {
+    var values=b::words()
+    for arg in items {
+        var value=arg
+        for prefix in ["-I","-isystem","-iquote","-L"] {
+            if arg.startsWith(prefix) && arg.len()>prefix.len() {
+                value=host::join(prefix,host::absolute(root,arg[prefix.len()..]))
+                break
+            }
+        }
+        values.push(value)
+    }
+    return values.values()
+}
+
+fn shellArg(s:slice<u8>)->slice<u8> {
+    if s=="" {return "''"}
+    for c in s {
+        if !b::part(c) && c!=64 && c!=37 && c!=43 && c!=61 && c!=58 && c!=44 && c!=46 && c!=47 && c!=45 {
+            let escaped=b::replace(s,"'","'\"'\"'")
+            return f"'{escaped}'".snapshot()
+        }
+    }
+    return s
+}
+fn addCommand(q:ref args::request,out:slice<u8>)->slice<u8> {
+    var argsList=b::words()
+    for arg in ["extc","add",q.pkg,"--contract",t::rel(q.root,out)] {argsList.push(shellArg(arg))}
+    for arg in q.includes {argsList.push(shellArg(host::join("--include=",arg)))}
+    for arg in q.sources {argsList.push(shellArg(host::join("--c-source=",arg)))}
+    for arg in q.libs {argsList.push(shellArg(host::join("--library=",arg)))}
+    return b::join(argsList.values()," ")
+}
+
+fn preview(work:slice<u8>,q:ref args::request,input:args::inputs,module:slice<u8>,draft:slice<u8>,
+           report:mut ref b::index<slice<u8>>)->?abigen::rendered {
+    let version=if input.version=="" {"local"} else {input.version}
+    let files=abigen::render(draft,q.pkg,version) ?? {
+        b::fail("invalid generated resource contract")
+        return none
+    }
+    var cmd=b::words()
+    cmd.push(q.cc)
+    cmd.extend(input.flags)
+    for s in ["-std=c11","-fsyntax-only","-x","c","-"] {cmd.push(s)}
+    let _=bindRun::run(q.root,cmd.values(),files.adapter)?
+    var modules:mut slice<bindSurface::module> = new bindSurface::module[1]
+    modules[0]=bindSurface::moduleOf(module)
+    let sources=[t::file{name:host::join(files.module,".extc"),data:files.source}]
+    if !bindSurface::project(work,q.compiler,modules,sources[..]) {return none}
+    var api=b::words()
+    for member in modules[0].api.values() {api.push(member.signature)}
+    report.put("api",j::array(api.values()))
+    return some(files)
+}
+fn stamp(q:ref args::request,input:args::inputs,selected:selection,snapshot:inputs,report:ref b::index<slice<u8>>,
+         plan:ref probe::witnesses,draft:slice<u8>,files:abigen::rendered)->?slice<u8> {
+    let argsList=[q.cc,"--version"]
+    let version=bindRun::run(q.root,argsList[..],"")?
+    var paths=b::words()
+    for path in snapshot.files.keys.values() {
+        let p=config::quote(path)
+        let hash=snapshot.files.get(path)?
+        paths.push(f"[{p},\"{hash}\"]".snapshot())
+    }
+    let hashes=b::join(paths.values(),",")
+    let values=[j::object(report),j::array(selected.names),config::quote(q.cc),config::quote(version),
+        j::array(input.flags),j::array(snapshot.libs),f"[{hashes}]".snapshot(),config::quote(plan.identity(selected.module)),
+        config::quote(draft),config::quote(files.adapter),config::quote(files.source)]
+    let data=b::join(values[..],",")
+    return some(host::digest(j::ascii(f"[{data}]"),0))
+}
+
+fn approve(work:slice<u8>,q:ref args::request,input:args::inputs,selected:selection,snapshot:inputs,
+           plan:ref probe::witnesses,draft:slice<u8>,report:mut ref b::index<slice<u8>>)->bool {
+    let module=selected.module
+    let files=preview(work,q,input,module,draft,report) ?? return false
+    let paths=plan.paths.len()
+    let events=plan.events()
+    report.put("paths",f"{paths}".snapshot())
+    report.put("events",f"{events}".snapshot())
+    report.put("sequences",plan.sequences())
+    let digest=stamp(q,input,selected,snapshot,report,plan,draft,files) ?? return false
+    if digest.len()!=64 {return b::fail("cannot hash the reviewed plan")}
+    let token=digest[..16]
+    report.put("id",config::quote(token))
+    report.put("state","\"review\"")
+    report.put("approve",config::quote(f"--confirm {token} -o {module}.toml"))
+    if q.has("--confirm") && q.arg("--confirm")!=token {return b::fail("stale or incorrect inference ID. Review the current --infer plan again")}
+    let data=f"# extc bind --infer {digest}\n{draft}".snapshot()
+    let out=selected.output
+    if out!="" && process::kind(out)!=0 && (host::load(out,0) ?? "")!=data {
+        if q.has("--check") {return b::fail(f"{out}: out of date")}
+        return b::fail(f"{out}: refusing to replace a different file")
+    }
+    if q.has("--check") && process::kind(out)!=1 {return b::fail(f"missing inferred contract {out}")}
+    if q.has("--probe") {
+        let flags=searchPaths(q.root,input.flags)
+        let libs=searchPaths(q.root,snapshot.libs)
+        if !probe::verify(work,q.compiler,q.cc,flags,libs,files.adapter,module,plan) {return false}
+        report.put("verified",f"{{\"paths\":{paths},\"events\":{events},\"optimizations\":[\"-O0\",\"-O3\"]}}".snapshot())
+        report.put("state","\"verified\"")
+    }
+    for path in snapshot.files.keys.values() {
+        if host::digest(path,1)!=(snapshot.files.get(path) ?? "") {return b::fail("SDK changed during inference, review again")}
+    }
+    if out!="" {
+        let kind=process::kind(out)
+        if process::real(b::parent(out))!=b::parent(out) || kind<0 || kind>1 || kind==1 && (host::load(out,0) ?? "")!=data {
+            return b::fail(f"output changed during inference: {out}")
+        }
+        if q.has("--check") {
+            if kind!=1 {return b::fail(f"missing inferred contract {out}")}
+            report.put("state","\"current\"")
+        } else {
+            if kind==0 && !bindRun::publish(out,data,false) {return b::fail(f"cannot create {out}")}
+            report.put("state","\"confirmed\"")
+            report.put("add",config::quote(addCommand(q,out)))
+        }
+    }
+    if q.has("--json") {report.put("sources",plan.sources(module))}
+    return true
+}

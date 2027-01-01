@@ -1,0 +1,250 @@
+// A snapshot contains six independently verified streams. Only the selected
+// groups cross the parser on a warm query. Publish the index last.
+use host
+use jobworker
+use std::io
+use options
+use std::text::string
+
+const SYMBOL=0
+const MODULE=1
+const BODY=2
+const CALL=3
+const OP=4
+const DIAG=5
+const GROUPS=6
+const WIDTH=64
+const HEADER=(GROUPS+2)*WIDTH
+
+struct snapshot {
+    status:i32
+    cache:slice<u8>
+    token:slice<u8>
+    parts:mut slice<slice<u8>>
+    error:slice<u8>
+}
+
+fn wants(cmd:slice<u8>,group:i64)->bool {
+    if group==DIAG {return true}
+    if cmd=="type" || cmd=="references" || cmd=="definition" || cmd=="api" {
+        return group==SYMBOL || group==MODULE
+    }
+    if cmd=="dependencies" {return group==MODULE}
+    if cmd=="diagnostics" {return false}
+    if cmd=="origins" {return group==OP}
+    if group==BODY {return true}
+    if group==CALL {return cmd=="callers" || cmd=="impact" || cmd=="lifetime" || cmd=="why"}
+    return group==OP && cmd!="callers" && cmd!="impact" && cmd!="effects" && cmd!="inline"
+}
+
+fn category(kind:slice<u8>)->i64 {
+    if kind=="native-input" {return -1}
+    if kind=="input" || kind=="import" || kind=="reexport" {return MODULE}
+    if kind=="body" {return BODY}
+    if kind=="call" {return CALL}
+    if kind=="diagnostic" {return DIAG}
+    if kind=="transfer" || kind=="guard" || kind=="proof" ||
+       kind=="allocation" || kind=="comptime" {return OP}
+    return SYMBOL
+}
+
+fn identity(r:ref options::request)->slice<u8> {
+    let binary=host::digest(r.compiler,1)
+    if binary.len()!=WIDTH {return ""}
+    var meta=string::withCap(256)
+    options::push(ref meta,"query-v3")
+    options::push(ref meta,r.cwd)
+    meta.append(r.argv)
+    meta.append(r.pins)
+    meta.append(binary)
+    meta.append(host::digest("",2))
+    return host::digest(meta.view(),0)
+}
+
+// Read the exact compiler probes, including absent higher-priority modules.
+// A volatile record can still answer this request, but cannot be reused.
+fn verify(record:slice<u8>,overlay:bool)->i32 {
+    return verifyInputs(record,overlay,"")
+}
+
+fn verifyInputs(record:slice<u8>,overlay:bool,root:slice<u8>)->i32 {
+    let build=root.len()>0
+    var i:i64=0
+    var fingerprint:slice<u8>=""
+    var version=false
+    var complete=false
+    var volatile=false
+    while i<record.len() {
+        let first=i
+        while i<record.len() && record[i]!=0 {i+=1}
+        let kind=record[first..i]
+        i+=1
+        if i>=record.len() {return -1}
+        let start=i
+        while i<record.len() && record[i]!=0 {i+=1}
+        if i==record.len() || complete {return -1}
+        var value=record[start..i]
+        i+=1
+        if build && (kind=="input" || kind=="resource" || kind=="present" || kind=="absent") {
+            if value.len()==0 {return -1}
+            if value[0]!=47 {value=host::absolute(root,value)}
+        }
+        if kind=="version" && first==0 {version=value=="1"}
+        else if kind=="complete" {complete=value=="1"}
+        else if kind=="sha256" {fingerprint=value}
+        else if kind=="input" || kind=="resource" {
+            if fingerprint.len()!=WIDTH {return -1}
+            if !overlay && host::digest(value,1)!=fingerprint {return -1}
+            fingerprint=""
+        } else if kind=="absent" {
+            if !overlay && !host::absent(value) {return -1}
+        } else if kind=="present" {
+            if !overlay && !host::exists(value,1) {return -1}
+        } else if build && (kind=="arg" || kind=="source" || kind=="output" ||
+                           kind=="ct-hit" || kind=="ct-run" || kind=="procedures" ||
+                           kind=="semantic-trace" || kind=="incremental" || kind=="mir_reuse" || kind=="lower_reuse") {
+            continue
+        } else {volatile=true}
+    }
+    if !version || !complete || fingerprint.len()!=0 {return -1}
+    if volatile {return 1}
+    return 0
+}
+
+fn object(root:slice<u8>,digest:slice<u8>)->slice<u8> {
+    var path=string::withCap(root.len()+80)
+    path.append(root)
+    path.append("/objects/")
+    path.append(digest[..2])
+    path.append("/")
+    path.append(digest[2..])
+    return path.snapshot()
+}
+
+fn validHex(id:slice<u8>)->bool {
+    for c in id {if !(c>=48 && c<=57) && !(c>=97 && c<=102) {return false}}
+    return true
+}
+
+fn reuse(cmd:slice<u8>,root:slice<u8>,index:slice<u8>,id:slice<u8>,s:mut ref snapshot)->bool {
+    if let some(data)=host::load(index,0) {
+        if data.len()<HEADER || data[WIDTH..2*WIDTH]!=id ||
+           data[..WIDTH]!=host::digest(data[WIDTH..],0) || !validHex(data[2*WIDTH..HEADER]) ||
+           verify(data[HEADER..],false)!=0 {return false}
+        for g in 0..GROUPS {
+            if !wants(cmd,g) {continue}
+            let pos=(2+g)*WIDTH
+            let sum=data[pos..pos+WIDTH]
+            if let some(bytes)=host::load(object(root,sum),0) {
+                if host::digest(bytes,0)!=sum {return false}
+                s.parts[g]=bytes
+            } else {return false}
+        }
+        s.cache="hit"
+        s.token=data[..WIDTH]
+        return true
+    }
+    return false
+}
+
+// The private worker always writes the JSON kind first. Preserve its bytes,
+// including the compiler's diagnostic payloads, when separating the streams.
+fn partition(raw:slice<u8>,s:mut ref snapshot)->bool {
+    var size:[GROUPS]i64
+    var begin:[GROUPS]i64
+    var slab:mut slice<u8> = new u8[raw.len()]
+    for pass in 0..2 {
+        var at:i64=0
+        while at<raw.len() {
+            let start=at
+            while at<raw.len() && raw[at]!=10 {at+=1}
+            if at==raw.len() || at-start<12 || raw[start..start+9]!="{\"kind\":\"" {return false}
+            var end=start+9
+            while end<at && raw[end]!=34 {end+=1}
+            let g=category(raw[start+9..end])
+            at+=1
+            if g<0 {s.cache="volatile" continue}
+            if pass==0 {size[g]+=at-start}
+            else {
+                let n=size[g]
+                for i in start..at {slab[n+i-start]=raw[i]}
+                size[g]+=at-start
+            }
+        }
+        if pass==0 {
+            var pos:i64=0
+            for g in 0..GROUPS {
+                begin[g]=pos
+                pos+=size[g]
+                size[g]=begin[g]
+            }
+        }
+    }
+    for g in 0..GROUPS {s.parts[g]=slab[begin[g]..size[g]]}
+    return true
+}
+
+fn obtain(r:ref options::request,s:mut ref snapshot,dir:slice<u8>) {
+    if !r.overlay && !host::exists(r.entry,1) {s.error="cannot read entry file" return}
+    let id=identity(r)
+    if id.len()==0 {s.error="cannot read compiler executable" return}
+    let directory=host::location(1)
+    var root=host::join(r.cwd,"/build/.forge/query")
+    if directory.len()>0 {root=host::join(directory,"/query")}
+    let index=host::join(host::join(root,"/refs/"),id)
+    s.cache="disabled"
+    if !r.fresh {
+        if reuse(r.cmd,root,index,id,s) {return}
+        s.cache="miss"
+    }
+    var overlay:i32=0
+    if r.overlay {overlay=1}
+    // Pinned contracts and explicit fresh requests have separate authority.
+    // Never hand either to a previously warmed compiler.
+    let resident=dir!="" && !r.noCache && r.contracts==""
+    if resident {
+        s.status=jobworker::query(r,dir)
+        if let some(msg)=host::load(host::join(dir,"/diagnostics"),0) {io::stderr.print(msg)}
+    } else {s.status=host::worker(r.workerArgs,overlay)}
+    if s.status!=0 && s.status!=1 {s.error="could not read input or launch semantic worker" return}
+    let raw=if resident {host::load(host::join(dir,"/facts"),0) ?? ""} else {host::load(".",1) ?? ""}
+    if !partition(raw,s) {s.error="invalid semantic worker stream" return}
+    let record=if resident {host::load(host::join(dir,"/manifest"),0) ?? ""} else {host::load(".",2) ?? ""}
+    if s.status!=0 {
+        if s.parts[DIAG].len()==0 {s.error="semantic worker failed without a diagnostic" return}
+        s.cache="rejected"
+    } else {
+        if r.pins!="" && !matchesPins(record,r.pins) {s.error="unconfirmed or changed native process contract" return}
+        let validity=verify(record,r.overlay)
+        if validity<0 {s.error="missing or changed semantic input" return}
+        if validity>0 {s.cache="volatile"}
+    }
+    var meta=string::withCap(HEADER+record.len())
+    meta.append(id)
+    for g in 0..GROUPS {
+        let payload=s.parts[g]
+        let sum=host::digest(payload,0)
+        meta.append(sum)
+        if s.cache=="miss" && !host::publish(object(root,sum),payload) {s.cache="disabled"}
+    }
+    meta.append(record)
+    s.token=host::digest(meta.view(),0)
+    if s.cache=="miss" && !host::publish(index,host::join(s.token,meta.view())) {s.cache="disabled"}
+}
+
+
+// Pairs in the compiler's record are NUL-terminated and binary-safe.
+fn matchesPins(record:slice<u8>,pins:slice<u8>)->bool {
+    var pos:i64=0
+    while pos<pins.len() {
+        let end=pins.findFrom(pos,"\0") ?? return false
+        let next=pins.findFrom(end+1,"\0") ?? return false
+        let name=pins[pos..end]
+        let sum=pins[end+1..next]
+        let input=f"sha256\0{sum}\0input\0{name}\0"
+        let resource=f"sha256\0{sum}\0resource\0{name}\0"
+        if !record.contains(input.view()) && !record.contains(resource.view()) {return false}
+        pos=next+1
+    }
+    return true
+}

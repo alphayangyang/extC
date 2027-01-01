@@ -11,6 +11,9 @@
 #include "rt_terminal.inc"
 #include "rt_mode.inc"
 #include "rt_file_open.inc"
+#include "rt_files.inc"
+#include "rt_process.inc"
+#include "rt_path.inc"
 #include <string.h>
 
 /** @brief Enable accounting only for the explicit runtime query. */
@@ -34,7 +37,7 @@ void mirEmitRuntime(MirModule *m, Buf *out, MirRuntime *rt) {
                   EXTC_CT_MEMORY_EXIT);
 #endif
     bool plate = false, event = false, clock = false, dns = false, terminal = false;
-    bool openOnly = false, dimensions = false;
+    bool openOnly = false, dimensions = false, files = false, path = false, process = false;
     bool file = false, env = false, sigpipe = false, wait = false, search = false, copy = false, storage = false;
     for (size_t j = 0; j < m->declarations.len; j++) {
         const MirBoundary *c = mirDecl(m, j)->boundary;
@@ -49,6 +52,9 @@ void mirEmitRuntime(MirModule *m, Buf *out, MirRuntime *rt) {
                         !strcmp(c->symbol, "cfmakeraw");
         if (strcmp(c->library, "extc-runtime")) continue;
         const char *s = c->symbol;
+        process |= !strncmp(s, "extc_proc_", 10);
+        files |= !strncmp(s, "extc_fs_", 8);
+        path |= !strncmp(s, "extc_path_", 10);
         event |= !strncmp(s, "extc_epoll_", 11) || !strncmp(s, "extc_sock_", 10) ||
                  !strncmp(s, "extc_unix_", 10) || !strncmp(s, "extc_tcp_", 9);
         rt->raw |= !strcmp(s, "extc_raw_enter") || !strcmp(s, "extc_raw_leave");
@@ -69,9 +75,14 @@ void mirEmitRuntime(MirModule *m, Buf *out, MirRuntime *rt) {
     if (terminal || rt->raw) bufPutn(out, (const char *)extc_rt_mode, extc_rt_mode_len);
     if (rt->raw) bufPutn(out, (const char *)extc_rt_terminal, extc_rt_terminal_len);
     if (file || env || search || copy) bufPuts(out, "#include <string.h>\n");
-    if (file || openOnly || env || clock) {
+    if (file || openOnly || env || clock || files) {
         bufPuts(out, "#define extc_die exit\n#define EXTC_NORETURN _Noreturn\n" EXTC_SOURCE_MODE "\n");
-        if (env || clock) bufPuts(out, EXTC_SOURCE_ALLOWED "\n" EXTC_SOURCE_FORBID "\n");
+        if (env || clock) {
+            bufPuts(out, EXTC_SOURCE_ALLOWED "\n");
+            bufPuts(out, m->runnerSlots ? EXTC_SOURCE_FORBID(
+                "    snprintf(extc_ct_reason, sizeof extc_ct_reason, \"build-time code cannot %s (--comptime-allow=%s)\", what, flag);\n")
+                "\n" : EXTC_SOURCE_FORBID("") "\n");
+        }
         if (file || openOnly) {
             if (file) {
                 bufPuts(out, EXTC_SOURCE_INBUILDDIR "\n");
@@ -84,6 +95,9 @@ void mirEmitRuntime(MirModule *m, Buf *out, MirRuntime *rt) {
         }
         bufPuts(out, "#undef EXTC_NORETURN\n#undef extc_die\n");
     }
+    if (path) bufPutn(out, (const char *)extc_rt_path, extc_rt_path_len);
+    if (process) bufPutn(out, (const char *)extc_rt_process, extc_rt_process_len);
+    if (files) bufPutn(out, (const char *)extc_rt_files, extc_rt_files_len);
     if (storage) bufRtEmitRuntime(m->arena, out, rt->threads, 0);
     if (plate) plateRtEmitRuntime(out, storage);
     if (clock) bufPutn(out, (const char *)extc_rt_clock, extc_rt_clock_len);
@@ -94,6 +108,7 @@ void mirEmitRuntime(MirModule *m, Buf *out, MirRuntime *rt) {
     rt->wait = wait;
     if (copy) plateEmitMemCopy(m->arena, out);
     if (search) memfindEmitRuntime(m->arena, out);
+    rt->clock = clock;
     rt->pool = storage;
     rt->plate = plate;
 }

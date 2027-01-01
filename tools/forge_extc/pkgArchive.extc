@@ -1,0 +1,355 @@
+// A tar is data, never a command to extract in the workspace. Parse member
+// names and sizes, reject links and non-files, and stage only validated bytes.
+use bindRun
+use bindJson
+use bindUtil as b
+use pkgtypes as t
+use pkgstore as s
+use create
+use config
+use host
+use process
+use std::io
+use std::text::ops
+use std::text::string
+use std::text::utf8
+
+struct archive {top:slice<u8> files:slice<t::file> hash:slice<u8>}
+fn valid(name:slice<u8>)->bool {
+    if !t::plain(name) || !utf8::valid(name) || name.contains("\\") || name==s::STAMP || name.startsWith(".extpkg-source/") {return false}
+    if name.len()>1 && name[1]==58 && b::alpha(name[0]) {return false}
+    for component in name.pieces("/") {
+        if component=="" || component=="." || component==".." {return false}
+    }
+    return true
+}
+fn octal(field:slice<u8>)->?i64 {
+    var value:i64=0
+    var end=false
+    for x in field {
+        if x==0 || x==32 {
+            if x==0 || value>0 {end=true}
+            continue
+        }
+        if end || x<48 || x>55 {return none}
+        value=value*8+i64(x-48)
+    }
+    return some(value)
+}
+fn field(bytes:slice<u8>)->slice<u8> {
+    let end=bytes.findByte(0) ?? bytes.len()
+    return bytes[..end]
+}
+fn sum(block:slice<u8>)->i64 {
+    var value:i64=0
+    for i in 0..block.len() {
+        value+=if i>=148 && i<156 {i64(32)} else {i64(block[i])}
+    }
+    return value
+}
+fn pax(bytes:slice<u8>)->?slice<u8> {
+    var pos:i64=0
+    var name:slice<u8>=""
+    while pos<bytes.len() {
+        let count=bytes[pos..].before(" ")?
+        let n=count.toI64()?
+        if n<=count.len()+2 || n>bytes.len()-pos || bytes[pos+n-1]!=10 {return none}
+        let record=bytes[pos+count.len()+1..pos+n-1]
+        let key=record.before("=")?
+        if key=="path" {
+            if name!="" {return none}
+            name=record.after("=")?
+            if !valid(name) {return none}
+        } else if key=="size" || key=="linkpath" || key.startsWith("GNU.sparse") {return none}
+        pos+=n
+    }
+    return some(name)
+}
+fn parse(bytes:slice<u8>,hash:slice<u8>)->?archive {
+    var pos:i64=0
+    var top:slice<u8>=""
+    var override:slice<u8>=""
+    var files=b::list<t::file>()
+    var paths=b::table<bool>()
+    var end=false
+    while bytes.len()-pos>=512 {
+        let block=bytes[pos..pos+512]
+        pos+=512
+        if block[0]==0 {
+            for c in bytes[pos-512..] {if c!=0 {return none}}
+            end=true
+            break
+        }
+        let checksum=octal(block[148..156])?
+        if checksum!=sum(block) {return none}
+        let size=octal(block[124..136])?
+        let padded=((size+511)/512)*512
+        if padded>bytes.len()-pos {return none}
+        let data=bytes[pos..pos+size]
+        pos+=padded
+        let kind=block[156]
+        if kind==120 || kind==103 || kind==76 {
+            if override!="" {return none}
+            if kind==76 {override=field(data)}
+            else {override=pax(data)?}
+            if kind==103 && override!="" {return none}
+            continue
+        }
+        if kind!=0 && kind!=48 && kind!=53 {return none}
+        var name=field(block[..100])
+        if override!="" {name=override override=""}
+        else if field(block[257..263])=="ustar" {
+            let prefix=field(block[345..500])
+            if prefix!="" {name=f"{prefix}/{name}".snapshot()}
+        }
+        if kind==53 {
+            if size!=0 {return none}
+            if name.endsWith("/") {name=name[..name.len()-1]}
+        }
+        while name.startsWith("./") {name=name[2..]}
+        if !valid(name) {return none}
+        let base=name.before("/") ?? name
+        if top=="" {top=base}
+        if top!=base {return none}
+        if kind==53 {continue}
+        let rel=name.after("/")?
+        if !valid(rel) || paths.has(rel) {return none}
+        paths.put(rel,true)
+        files.push(t::file{name:rel,data:data})
+    }
+    if !end || override!="" || files.n==0 {return none}
+    for file in files.values() {
+        var parent=t::parent(file.name)
+        while parent!="." {
+            if paths.has(parent) {return none}
+            parent=t::parent(parent)
+        }
+    }
+    return some(archive{top:top,files:files.values(),hash:hash})
+}
+fn filter(args:slice<slice<u8>>,data:slice<u8>)->?slice<u8> {
+    let reply=bindRun::capture("",args,data,130)?
+    if reply.code!=0 {process::error(bindRun::describe(args,reply.err,"")) return none}
+    return some(reply.out)
+}
+fn decode(name:slice<u8>,bytes:slice<u8>,want:slice<u8>)->?archive {
+    let checksum=host::digest(bytes,0)
+    if !s::checkHash(name,want,checksum) {return none}
+    var raw=bytes
+    if bytes.len()>=2 && bytes[0]==31 && bytes[1]==139 {
+        let cmd=["gzip","-dc"]
+        raw=filter(cmd[..],bytes)?
+    } else if bytes.startsWith("BZh") {
+        let cmd=["bzip2","-dc"]
+        raw=filter(cmd[..],bytes)?
+    } else if bytes.len()>=6 && bytes[0]==253 && bytes[1..5]=="7zXZ" {
+        let cmd=["xz","-dc"]
+        raw=filter(cmd[..],bytes)?
+    }
+    if let some(item)=parse(raw,checksum) {return some(item)}
+    process::error(f"cannot extract {name}: expected one top-level directory and regular package files")
+    return none
+}
+fn inspect(root:slice<u8>,name:slice<u8>,source:slice<u8>,expected:slice<u8>)->?archive {
+    let path=host::absolute(root,source)
+    if !source.contains("://") && process::kind(path)==1 {
+        if let some(data)=host::load(path,0) {return decode(name,data,expected)}
+    }
+    process::error(f"--archive needs a local file, got {source}") return none
+}
+fn metadata(item:archive)->?config::node {
+    for file in item.files {
+        if file.name=="extpkg.toml" {
+            if let some(info)=config::parse(file.data) {return some(info)}
+            process::error("invalid extpkg.toml in archive") return none
+        }
+    }
+    return some(config::empty())
+}
+fn hexDigit(c:u8)->?u8 {
+    if c>=48 && c<=57 {return some(u8(c-48))}
+    if c>=65 && c<=70 {return some(u8(c-55))}
+    if c>=97 && c<=102 {return some(u8(c-87))}
+    return none
+}
+fn fileURL(url:slice<u8>)->?slice<u8> {
+    let data=url.stripPrefix("file://")?
+    if !data.startsWith("/") {return none}
+    var s=string::withCap(data.len())
+    var i:i64=0
+    while i<data.len() {
+        if data[i]==37 {
+            if i+3>data.len() {return none}
+            let hi=hexDigit(data[i+1])?
+            let lo=hexDigit(data[i+2])?
+            if hi==0 && lo==0 {return none}
+            s.push(u8(i32(hi)*16+i32(lo)))
+            i+=3
+        } else {s.push(data[i]) i+=1}
+    }
+    return some(s.snapshot())
+}
+fn obtain(root:slice<u8>,d:t::dep,want:slice<u8>,offline:bool,update:bool,supplied:bool)->?archive {
+    let url=s::origin(root,d)
+    let cache=host::env("EXTPKG_CACHE")
+    let home=host::env("HOME")
+    if cache=="" && home=="" {process::error("EXTPKG_CACHE or HOME must name the archive cache") return none}
+    let base=if cache=="" {host::absolute(home,".cache/extpkg")} else {process::resolve(cache)}
+    if base=="" {process::error("invalid EXTPKG_CACHE") return none}
+    let key=[d.name,d.version,url]
+    let id=host::digest(bindJson::ascii(t::array(key[..])),0)
+    let dir=f"{base}/archives/{id}".snapshot()
+    if !update || offline && want!="" {
+        var name:slice<u8>=""
+        if want!="" {name=host::join(want,".download")}
+        else {
+            for candidate in process::unpack(process::list(dir)) {
+                if !candidate.endsWith(".download") {continue}
+                if name!="" {process::error(f"multiple cached versions of {d.name}, specify sha256 or use fetch --update {d.name}") return none}
+                name=candidate
+            }
+        }
+        if name!="" {
+            let cached=host::absolute(dir,name)
+            if process::kind(cached)==1 {
+                let expected=name[..name.len()-9]
+                if !t::digest(expected) {process::error("invalid archive cache entry") return none}
+                return decode(d.name,host::load(cached,0)?,expected)
+            }
+        }
+        if want!="" && (create::valid(d.version) || d.version=="?") {
+            let legacy=f"{base}/{d.name}-{d.version}.download".snapshot()
+            if process::kind(legacy)==1 && host::digest(legacy,1)==want {return decode(d.name,host::load(legacy,0)?,want)}
+        }
+    }
+    var bytes:slice<u8>=""
+    if supplied || !offline && url.startsWith("file://") {
+        let file=fileURL(url) ?? ""
+        if process::kind(file)!=1 {process::error(f"missing local archive {url}") return none}
+        bytes=host::load(file,0)?
+    } else if offline {
+        process::error(f"--offline cache missing {d.name}-{d.version}, run extc fetch") return none
+    } else {
+        if !url.startsWith("https://") && !url.startsWith("http://") {process::error("unsupported archive source") return none}
+        let cmd=["curl","-q","-fsSL","--globoff","--max-time","120","--proto","=http,https","--proto-redir","=http,https","--",url]
+        bytes=filter(cmd[..],"")?
+    }
+    let item=decode(d.name,bytes,want)?
+    let target=f"{dir}/{item.hash}.download".snapshot()
+    if !host::publish(target,bytes) {process::error(f"cannot publish cached archive {target}") return none}
+    return some(item)
+}
+
+// Deterministic ustar headers. PAX carries long and non-ASCII paths.
+// Only the gzip codec is external. Neither packing nor extraction invokes tar.
+fn put(block:mut slice<u8>,at:i64,s:slice<u8>) {
+    for i in 0..s.len() {block[at+i]=s[i]}
+}
+fn number(field:mut slice<u8>,value:i64) {
+    var i=field.len()-1
+    while i>0 {
+        i-=1
+        field[i]=u8(48+value%8)
+        value/=8
+    }
+}
+fn addMember(out:mut ref string,path:slice<u8>,kind:u8,data:slice<u8>) {
+    var block:mut slice<u8> = new u8[512]
+    put(block,0,path)
+    number(block[100..108],420)
+    number(block[108..116],0)
+    number(block[116..124],0)
+    number(block[124..136],data.len())
+    number(block[136..148],0)
+    block[156]=kind
+    put(block,257,"ustar")
+    put(block,263,"00")
+    let checksum=sum(block)
+    number(block[148..155],checksum)
+    block[155]=32
+    out.append(block)
+    out.append(data)
+    let extra=data.len()%512
+    if extra!=0 {out.append(new u8[512-extra])}
+}
+fn encode(root:slice<u8>,name:slice<u8>,files:slice<slice<u8>>)->?slice<u8> {
+    var out=string::withCap(10240)
+    for rel in files {
+        let path=host::absolute(root,rel)
+        let data=host::load(path,0)?
+        if data.len()>=8589934592 {process::error(f"package file too large: {path}") return none}
+        var member=host::absolute(name,rel)
+        var extended=member.len()>100
+        for ch in member {if ch>=128 {extended=true}}
+        if extended {
+            let suffix=f" path={member}\n".snapshot()
+            var length=suffix.len()+1
+            var record=f"{length}{suffix}".snapshot()
+            while record.len()!=length {
+                length=record.len()
+                record=f"{length}{suffix}".snapshot()
+            }
+            addMember(ref out,"././@PaxHeader",120,record)
+            member="extpkg-member"
+        }
+        addMember(ref out,member,48,data)
+    }
+    out.append(new u8[1024])
+    if out.len()%10240!=0 {
+        let pad=10240-out.len()%10240
+        out.append(new u8[pad])
+    }
+    let cmd=["gzip","-n","-9","-c"]
+    return filter(cmd[..],out.view())
+}
+fn pack(root:slice<u8>,output:slice<u8>,plan:bool,json:bool)->bool {
+    let meta=t::load(host::absolute(root,"extpkg.toml")) ?? return false
+    let pkg=meta.get("package")
+    let name=pkg.str("name")
+    let version=t::version(pkg,"")
+    if !create::valid(name) {return t::fail("set [package] name in extpkg.toml")}
+    if !t::plain(version) || version=="?" {return t::fail("set an exact [package] version in extpkg.toml")}
+    let selected=t::names(pkg,"files") ?? return false
+    if selected.len()==0 {return t::fail("list the files to include in [package] files in extpkg.toml")}
+    if !t::distinct(selected) {return t::fail("duplicate file in [package] files")}
+    let manifest=["extpkg.toml"]
+    let files=b::sorted(b::both(manifest[..],selected))
+    for rel in files {
+        if !valid(rel) {return t::fail(f"expected a relative package file, got {rel}")}
+        let path=t::local(root,rel) ?? return false
+        if process::kind(path)!=1 {return t::fail(f"expected a regular package file: {path}")}
+    }
+    if meta.has("sources") && meta.get("sources").kind!=1 {return t::fail("expected [sources] table")}
+    let sources=t::names(meta.get("sources"),"c") ?? return false
+    for src in sources {
+        if !src.endsWith(".c") || !b::has(files,src) {return t::fail(f"include C source {src} in [package] files")}
+    }
+    let requires=s::requirements(name,meta) ?? return false
+    var digest:slice<u8>=""
+    if !plan {
+        if output=="" {return t::fail("use -o FILE.tar.gz or --plan")}
+        if process::kind(output)!=0 {return t::fail(f"{output} already exists")}
+        let bytes=encode(root,name,files) ?? return false
+        digest=host::digest(bytes,0)
+        if !bindRun::publish(output,bytes,false) {return t::fail(f"cannot publish archive {output}")}
+    }
+    if json {
+        let versionText=config::quote(version)
+        let paths=t::array(files)
+        let deps=t::array(requires)
+        var text=f"{{\"schema\":1,\"plan\":{plan},\"name\":\"{name}\",\"version\":{versionText},\"files\":{paths},\"requires\":{deps}"
+        if !plan {
+            text.append(",\"archive\":") text.append(config::quote(output))
+            text.append(f",\"sha256\":\"{digest}\"")
+        }
+        text.push(125)
+        println(text)
+    } else {
+        let count=files.len()
+        println(f"{name} {version} ({count} files)")
+        for rel in files {println("  ",rel)}
+        if requires.len()!=0 {println("requires ",b::join(requires,", "))}
+        if !plan {println(f"{output}  sha256={digest}")}
+    }
+    return true
+}

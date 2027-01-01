@@ -1,0 +1,107 @@
+schema = 2
+name = "database"
+ctype = "sqlite3"
+header = "sqlite3.h"
+ownership = "unique"
+
+[acquire]
+symbol = "sqlite3_open"
+args = ["borrow-cstr", "owned-out"]
+params = ["path"]
+success = 0
+failure = "release-if-set"
+
+[release]
+symbol = "sqlite3_close_v2"
+consumes = "always"
+nothrow = true
+returns = "status"
+success = 0
+
+[methods.exec]
+symbol = "sqlite3_exec"
+args = ["borrow", "borrow-cstr", "null:int(void*,int,char**,char**)", "null:void*", "null:char**"]
+params = ["sql"]
+returns = "status"
+success = 0
+
+[methods.changes]
+symbol = "sqlite3_changes"
+args = ["borrow"]
+returns = "int"
+
+[methods.message]
+symbol = "sqlite3_errmsg"
+args = ["borrow"]
+returns = "copy-cstr"
+
+[methods.busyTimeout]
+symbol = "sqlite3_busy_timeout"
+args = ["borrow", "int"]
+params = ["ms"]
+returns = "status"
+success = 0
+
+[children.statement]
+ctype = "sqlite3_stmt"
+ownership = "unique"
+parent = "exclusive"
+
+[children.statement.acquire]
+method = "prepare"
+symbol = "sqlite3_prepare_v2"
+args = ["parent", "borrow-text-int", "owned-out", "null:const char**"]
+params = ["sql"]
+success = 0
+failure = "release-if-set"
+
+[children.statement.release]
+symbol = "sqlite3_finalize"
+consumes = "always"
+nothrow = true
+returns = "status"
+success = 0
+
+[children.statement.methods.bindInt]
+symbol = "sqlite3_bind_int"
+args = ["borrow", "int", "int"]
+params = ["index", "value"]
+returns = "status"
+success = 0
+
+[children.statement.methods.bindBytes]
+symbol = "sqlite3_bind_blob"
+args = ["borrow", "int", "copy-blob:SQLITE_TRANSIENT"]
+params = ["index", "value"]
+returns = "status"
+success = 0
+
+[children.statement.methods.step]
+symbol = "sqlite3_step"
+args = ["borrow"]
+returns = "branch"
+success = 100
+done = 101
+
+[children.statement.methods.reset]
+symbol = "sqlite3_reset"
+args = ["borrow"]
+returns = "status"
+success = 0
+
+[children.statement.methods.integer]
+symbol = "sqlite3_column_int"
+args = ["borrow", "index"]
+params = ["column"]
+bounds = "sqlite3_data_count"
+returns = "int"
+
+[children.statement.methods.bytes]
+symbol = "sqlite3_column_blob"
+args = ["borrow", "index"]
+params = ["column", "output"]
+bounds = "sqlite3_data_count"
+returns = "copy-bytes"
+length = "sqlite3_column_bytes"
+null = "empty"
+null_error = { symbol = "sqlite3_errcode", code = 7 }

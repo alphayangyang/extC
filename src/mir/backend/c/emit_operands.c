@@ -4,24 +4,23 @@
  * paths. Only fuse a single-use scalar tree with at most one call. No
  * address, write, check, cleanup or ordered pair of calls can move. */
 /** @brief Build an inline scalar term while preserving evaluation order. */
-const char *mcScalarTerm(MirModule *m, MirBlock *b, Vec *locals, const MirStorage *storage,
-                         const MirCallSite *spareCall) {
+const char *mcScalarTerm(MirModule *m, MirBlock *b, size_t codeLen, Vec *locals, const MirStorage *storage,
+                         const MirCallSite *spareCall, bool parameter) {
     enum { MAX_TREE = 32 };
-    if (b->term == MIR_TRAP || !b->value || b->code.len > MAX_TREE) return NULL;
+    if (b->term == MIR_TRAP || !b->value || codeLen > MAX_TREE) return NULL;
     const char *terms[MAX_TREE] = {0};
     bool used[MAX_TREE] = {0}, called = false;
     used[b->value->id] = true;
-    for (size_t k = b->code.len; k-- > 0;) {
+    for (size_t k = codeLen; k-- > 0;) {
         MirInst *i = *(MirInst **)vecAt(&b->code, k);
-        if (i->opcode == MIR_ARENA_ENTER || i->opcode == MIR_ARENA_EXIT || i->opcode == MIR_QUIESCE) {
-            if (storage->scopes[i->data.arenaId] != MIR_STORAGE_OMIT) return NULL;
-            continue;
-        }
+        /* An omitted Arena may still contain a group wait. Never fold a
+         * branch across it, even when the scope exit is in another block. */
+        if (mirScopeDrain(i)) return NULL;
         if (!used[k] || !mcScalarType(mirType(m, i->typeId))) return NULL;
         if (i->opcode == MIR_CALL) {
             /* Emit the cache operand before the caller releases the spare. */
             const MirCallSite *call = mirCallSite(m, i);
-            if (called || call == spareCall || call->partition || call->output ||
+            if (called || call == spareCall || mirProviderCall(i) || call->partition || call->output ||
                 storage->targets[i->uid] != SIZE_MAX) return NULL;
             called = true;
         } else if (i->opcode == MIR_LOAD) {
@@ -35,7 +34,7 @@ const char *mcScalarTerm(MirModule *m, MirBlock *b, Vec *locals, const MirStorag
             used[id] = true;
         }
     }
-    for (size_t k = 0; k < b->code.len; k++) {
+    for (size_t k = 0; k < codeLen; k++) {
         if (!used[k]) continue;
         MirInst *i = *(MirInst **)vecAt(&b->code, k);
         if (mirNominalCast(m, i)) {
@@ -45,14 +44,22 @@ const char *mcScalarTerm(MirModule *m, MirBlock *b, Vec *locals, const MirStorag
         const char *type = mcScalarType(mirType(m, i->typeId));
         const char *loc = NULL;
         if (i->opcode == MIR_LOAD) {
-            size_t slot = mcLocalId(locals, i->place.key);
+            size_t slot = mcSlot(locals, i);
             if (slot == SIZE_MAX || ((Local *)vecAt(locals, slot))->typeId != i->typeId) return NULL;
-            loc = arenaPrintf(m->arena, "x%zu", slot);
+            loc = parameter && k == 0 ? arenaPrintf(m->arena, "v%zu", i->uid) :
+                                      arenaPrintf(m->arena, "x%zu", slot);
         }
         Buf value;
         bufInit(&value, m->arena);
         if (!mcExpression(&value, m, i, type, loc, NULL, terms, NULL)) return NULL;
-        terms[k] = arenaPrintf(m->arena, "((%s)(%s))", type, bufCstr(&value));
+        /* The local's exact scalar type was checked above. A branch
+         * consumes truth directly, with no result conversion to preserve. */
+        if (mcReadable && i->opcode == MIR_LOAD && !mcFloatType(mirType(m, i->typeId)))
+            terms[k] = loc;
+        else if (mcReadable && b->term == MIR_BRANCH && i == b->value &&
+                 i->opcode == MIR_BINARY && !strcmp(type, "bool"))
+            terms[k] = bufCstr(&value);
+        else terms[k] = arenaPrintf(m->arena, "((%s)(%s))", type, bufCstr(&value));
     }
     return terms[b->value->id];
 }
@@ -73,10 +80,13 @@ bool mcViewValue(Buf *out, MirModule *m, const char **types, MirInst *i,
     if (checked && !(proven & MIR_PROVEN_BOUNDS)) {
         bufPrintf(out, "    if (%s < 0 || %s < %s", lo, hi, lo);
         if (i->inputs.len == 3) bufPrintf(out, " || %s > %s", hi, len);
-        bufPuts(out, ") { trap_begin(");
-        mirCString(out, path);
-        bufPrintf(out, ", %d); fprintf(stderr, \"slice %%lld..%%lld is out of range (length %%lld)\", "
-                  "(long long)%s, (long long)%s, (long long)%s); trap_end(); }\n", mirLine(o, i->uid), lo, hi, len);
+        if (m->freestanding) mcEmitTrap(out, path, mirLine(o, i->uid), "slice out of range");
+        else {
+            bufPuts(out, ") { trap_begin(");
+            mirCString(out, path);
+            bufPrintf(out, ", %d); fprintf(stderr, \"slice %%lld..%%lld is out of range (length %%lld)\", "
+                      "(long long)%s, (long long)%s, (long long)%s); trap_end(); }\n", mirLine(o, i->uid), lo, hi, len);
+        }
     }
     const char *item = mirType(m, i->typeId)->kind == MT_BYTES ? "uint8_t" :
                        types[mirType(m, i->typeId)->element];
@@ -94,12 +104,12 @@ bool mcViewValue(Buf *out, MirModule *m, const char **types, MirInst *i,
     if (mirIsView(src) && mirSlotPayload(m, src->element))
         bufPrintf(out, ", .owner = v%zu.owner, .cells = v%zu.cells ? v%zu.cells + %s : NULL,"
                        " .active = v%zu.active ? v%zu.active + %s : NULL", base, base, base, lo, base, base, lo);
-    if (mirIsView(src) && mirManagedElement(m, src->element))
+    if (mirIsView(src) && (mirManagedElement(m, src->element) || (gc->jointSlots && gc->jointSlots[src->element])))
         bufPrintf(out, ", .slots = v%zu.slots", base);
     if (tracked && src->kind == MT_REF && mcInput(i, 0)->opcode == MIR_ADDR &&
         mcInput(i, 0)->place.kind == MP_LOCAL) {
         MirInst *addr = mcInput(i, 0);
-        size_t slot = mcLocalId(locals, addr->place.key);
+        size_t slot = mcSlot(locals, addr);
         if (slot == SIZE_MAX) return false;
         bufPrintf(out, ", .epoch = &epoch%zu, .stamp = epoch%zu", slot, slot);
     }
@@ -145,6 +155,17 @@ static void planArrayBase(MirModule *m, const MirInst *base, size_t stable, Oper
     }
 }
 
+/** @brief Avoid a second stack buffer and a large read-only initializer.
+ * Only fixed-width integers have the required byte representation here.
+ * Leave small initializers, other types and bare targets to the C compiler. */
+static bool zeroBuffer(MirModule *m, MirTypeId id) {
+    const MirType *t = mirType(m, id);
+    if (m->freestanding || !t || t->kind != MT_ARRAY || t->nominal) return false;
+    const MirType *item = mirType(m, t->element);
+    return mcIntegerType(item) && !item->nominal && mirPackedWidth(m, id) >= 512 &&
+           !mirValueObligations(m, id).effective && mirZeroArray(m, id);
+}
+
 /** @brief Plan pointer temporaries only for single-use loads stable until the call.
  * Any other argument with reachable storage may alias the source during the
  * call. Keep the original load as a snapshot in that case. */
@@ -163,14 +184,19 @@ void mcPlanOperands(MirModule *m, MirAnalyses *a, MirBlock *b, Vec *locals, Oper
         MirInst *i = *(MirInst **)vecAt(&b->code, k);
         if (i->opcode == MIR_ADDR) {
             if (i->place.kind == MP_LOCAL) {
-                size_t n = mcLocalId(locals, i->place.key);
+                size_t n = mcSlot(locals, i);
                 plan[k].constant = n != SIZE_MAX && ((Local *)vecAt(locals, n))->indirect;
             } else if (i->place.base) plan[k].constant = plan[i->place.base->id].constant;
         }
         if (i->opcode == MIR_STORE && i->place.kind == MP_FIELD && i->place.base &&
             i->place.base->opcode == MIR_ADDR && plan[i->place.base->id].uses == 1)
             plan[i->place.base->id].fieldWrite = true;
-        if (i->place.kind == MP_INDEX)
+        if (i->opcode == MIR_STORE && i->declaration && !i->isRef && !i->data.join &&
+            i->place.kind == MP_LOCAL && i->value->opcode == MIR_AGGREGATE &&
+            !i->value->inputs.len && i->value->id + 1 == k && plan[i->value->id].uses == 1 &&
+            i->value->typeId == i->typeId && zeroBuffer(m, i->typeId))
+            plan[i->value->id].zeroLocal = true;
+        if (i->place.kind == MP_INDEX && !mirReclamation(a)->jointTypes)
             planArrayBase(m, i->place.base, stable, plan);
         if (i->opcode == MIR_CALL && mirCallee(m, i) < m->bodies.len) {
             const MirAbiLayout *layout = mirAbiLayout(a, mirCallSite(m, i)->declId);
@@ -183,7 +209,7 @@ void mcPlanOperands(MirModule *m, MirAnalyses *a, MirBlock *b, Vec *locals, Oper
             /* A borrowed payload address would hide its owner from
              * the caller's root table while the callee can collect. */
             const MirGcOp *ops = mirReclamation(a)->ops;
-            if (ops && ops[i->uid] == MIR_GC_SAVE) safe = false;
+            if ((ops && ops[i->uid] == MIR_GC_SAVE) || mirReclamation(a)->jointTypes) safe = false;
             for (size_t j = 0; safe && j < i->inputs.len; j++) {
                 MirInst *arg = mcInput(i, j);
                 if (mirAbiIndirect(layout, j) && arg->opcode == MIR_LOAD &&
@@ -191,7 +217,7 @@ void mcPlanOperands(MirModule *m, MirAnalyses *a, MirBlock *b, Vec *locals, Oper
                     plan[arg->id].borrow = true;
             }
         }
-        if (i->opcode == MIR_STORE || i->opcode == MIR_CALL || i->opcode == MIR_ARENA_EXIT)
+        if (i->opcode == MIR_STORE || i->opcode == MIR_CALL || mirScopeExit(i))
             stable = k + 1;
     }
 }

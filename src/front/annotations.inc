@@ -78,7 +78,7 @@ static AnnotationTarget annotationTarget(Parser *p, AnnotationScope scope) {
     if (at(p, "struct")) return AD_STRUCT;
     if (at(p, "impl")) return AD_IMPL;
     if (at(p, "trait")) return AD_TRAIT;
-    if (at(p, "type")) return AD_TYPE;
+    if (at(p, "type") || at(p, "alias")) return AD_TYPE;
     if (at(p, "extern")) return AD_EXTERN;
     if (at(p, "inline_c")) return AD_CTEXT;
     if (at(p, "global") || at(p, "let") || at(p, "var") || at(p, "const")) return AD_GLOBAL;
@@ -185,14 +185,26 @@ static bool moduleArguments(Parser *p, Annotations *out) {
     return expect(p, ")", "Use `@module(\"name\", \"description\")`.");
 }
 
-/** @brief Parse names once, then validate against the actual declaration and backend.
+/** @brief Bare comptime is contextual. Quoted text is always data. */
+static bool stageKeyword(Parser *p) {
+    return cur(p)->kind == TK_IDENT && at(p, "comptime");
+}
+
+/** @brief A declaration modifier is contextual. A field named comptime
+ * keeps its usual spelling, as does a parameter with the same name. */
+static bool stageDeclaration(Parser *p, AnnotationScope scope) {
+    if (scope == AS_LOCAL || !stageKeyword(p)) return false;
+    return scope == AS_TOP || strcmp(pk(p, 1)->text, ":");
+}
+
+/** @brief Parse names once, then validate against the actual declaration.
  * The saved tokens are local to this call and never enter the AST. */
 static bool parseAnnotations(Parser *p, AnnotationScope scope, Annotations *out) {
     AnnotationSite sites[A_COUNT];
     size_t count = 0;
-    while (at(p, "@")) {
+    while (at(p, "@") || stageDeclaration(p, scope)) {
         Token *a = take(p);
-        Token *name = expectIdent(p, "an annotation name");
+        Token *name = !strcmp(a->text, "comptime") ? a : expectIdent(p, "an annotation name");
         if (!name) return false;
         SourceSpan span = {a->span.begin, name->span.end};
         AnnotationTag tag = 0;
@@ -246,16 +258,6 @@ static bool parseAnnotations(Parser *p, AnnotationScope scope, Annotations *out)
         if (target && !(spec->targets & target)) {
             misplacedAnnotation(p, tag, target, line, span);
             return false;
-        }
-        if (!p->ctx->mirTransfers && (target == AD_METHOD || target == AD_EXT_FN)) {
-            if (tag == A_COMPTIME) {
-                ctxErrorAt(p->ctx, line, span, NULL, "`comptime` goes on a free function, not on a method");
-                return false;
-            }
-            if ((spec->role && tag != A_EMPTY) || (tag == A_DISPLAY && target == AD_EXT_FN)) {
-                ctxErrorAt(p->ctx, line, span, NULL, "`@%s` requires the MIR backend", spec->name);
-                return false;
-            }
         }
         if (out->has[A_BUILTIN] && target == AD_FUNC &&
             (tag == A_INLINE || tag == A_UNCHECKED || tag == A_MODULE || tag == A_EXPORT)) {

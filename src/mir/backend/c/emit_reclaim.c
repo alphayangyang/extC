@@ -450,25 +450,31 @@ const char *mcRootTable(MirModule *m, const MirReclamation *gc, Vec *locals,
 
 /* A stack slot outlives its lexical Arena in the generated C. Never
  * seed the next round from a pointer into a retired or recycled chunk. */
-/** @brief Remove roots belonging to scopes left by a control-flow edge. */
-void mcClearExitedRoots(Buf *out, const MirReclamation *gc,
-                             Vec *locals, MirBody *fn, size_t scope, bool retired) {
+/** @brief Clear expired roots, or test for work when out is NULL. */
+bool mcClearExitedRoots(Buf *out, const MirReclamation *gc,
+                        Vec *locals, MirBody *fn, size_t scope, bool retired) {
+    bool cleared = false;
     for (size_t j = fn->params.len; j < locals->len; ++j) {
         Local *x = vecAt(locals, j);
         if (!mirOutlives(fn, scope, x->scope)) continue;
         const MirTraceLayout *layout = &gc->layouts[x->typeId];
-        if (gc->externalOption && x->typeId == gc->externalOption) {
-            bufPrintf(out, "    x%zu.tag = 0;\n", j);
-            continue;
-        }
-        if (gc->tier == MIR_GC_EVENT && layout->width) {
-            bufPrintf(out, "    if (x%zu) { extc_rc_dec((void *)x%zu); x%zu = NULL; }\n", j, j, j);
-            continue;
-        }
+        bool option = gc->externalOption && x->typeId == gc->externalOption;
+        bool counted = gc->tier == MIR_GC_EVENT && layout->width;
         /* Even when storage was hoisted, an expired pointer binding can
          * retain an entire graph. Keep inline storage and view descriptors
          * intact unless their physical region itself was retired. */
-        if (!retired && (!layout->count || layout->paths[0].length || layout->paths[0].view)) continue;
+        if (!option && !counted && (!layout->count ||
+            (!retired && (layout->paths[0].length || layout->paths[0].view)))) continue;
+        if (!out) return true;
+        cleared = true;
+        if (option) {
+            bufPrintf(out, "    x%zu.tag = 0;\n", j);
+            continue;
+        }
+        if (counted) {
+            bufPrintf(out, "    if (x%zu) { extc_rc_dec((void *)x%zu); x%zu = NULL; }\n", j, j, j);
+            continue;
+        }
         for (size_t k = 0; k < layout->count; ++k) {
             mcTraceLoop(out, &layout->paths[k]);
             bufPrintf(out, "    x%zu", j);
@@ -476,4 +482,5 @@ void mcClearExitedRoots(Buf *out, const MirReclamation *gc,
             bufPuts(out, layout->paths[k].option ? ".tag = 0;\n" : " = NULL;\n");
         }
     }
+    return cleared;
 }

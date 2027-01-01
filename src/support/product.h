@@ -27,6 +27,9 @@ typedef struct {
     Buf *constantData;
     size_t constantThreshold;
     bool threads, winsock;
+    bool externalNative; /* Contains trusted package C with potentially untracked inputs. */
+    Buf *hostReport;  /* Optional requirements of the final target, never the build runner. */
+    bool partitioned;  /* Keep private constant names stable across unrelated body edits. */
     bool allowNoEntry;  /* Standalone translation unit for compilation to an object. */
     CSourceOptions source;
 } CProduct;

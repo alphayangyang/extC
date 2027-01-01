@@ -27,7 +27,7 @@ bool ckDerivedUse(Checker *c, Type *t, Expr *e, int line, DerivedUse use) {
 bool ckConcreteUse(Checker *c, Type *t, const char *scope, int line, DerivedUse use) {
     if (use == DERIVE_DISPLAY) {
         t = ttBase(t);
-        if (c->ctx->mirTransfers && t && t->kind == TY_PARAM) return true;
+        if (t && t->kind == TY_PARAM) return true;
         if (!isPrintable(t) || ttIs(t, "void")) {
             ckError(c, line, NULL, "cannot print a value of type `%s`", typeStr(c, t));
             return false;

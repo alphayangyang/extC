@@ -1,0 +1,78 @@
+use bindUtil as b
+use pkgtypes as t
+use host
+use process
+use std::text::string
+use std::text::ops
+
+struct item {key:slice<u8> value:slice<u8>}
+struct args {
+    cmd:slice<u8>
+    names:slice<slice<u8>>
+    options:slice<item>
+
+    fn get(self:ref args,key:slice<u8>)->slice<u8> {
+        for opt in self.options {if opt.key==key {return opt.value}}
+        return ""
+    }
+    fn has(self:ref args,key:slice<u8>)->bool {
+        for opt in self.options {if opt.key==key {return true}}
+        return false
+    }
+    fn many(self:ref args,key:slice<u8>)->slice<slice<u8>> {
+        var items=b::words()
+        for opt in self.options {if opt.key==key {items.push(opt.value)}}
+        return items.values()
+    }
+    fn tool(self:ref args)->t::compiler {
+        var cc=self.get("--cc")
+        if cc=="" {cc=host::env("CC")}
+        if cc=="" {cc="cc"}
+        return {cc:cc,flags:self.many("--ccflag"),jobs:1}
+    }
+}
+fn mode(cmd:slice<u8>,key:slice<u8>)->i32 {
+    if cmd=="pack" {return match key {"--plan"|"--json"=>1,"-o"=>2,_=>0}}
+    if key=="--project" || key=="--cc" || key=="--ccflag" {return 2}
+    if cmd=="add" {
+        return match key {
+            "--native-only"|"--raw"|"--plan"|"--json"=>1,
+            "--path"|"--archive"|"--sha256"|"--version"|"--header"|"--include"|"--c-source"|"--library"|
+                "--only"|"--as"|"--contract"|"--catalog"|"--native-contract"=>2,
+            _=>0
+        }
+    }
+    if key=="--locked" || key=="--offline" {return 1}
+    if key=="--update" && cmd!="vendor" {return 2}
+    return 0
+}
+fn parse(cmd:slice<u8>,argv:slice<slice<u8>>)->?args {
+    var names=b::words()
+    var opts=b::list<item>()
+    var i:i64=0
+    var positional=false
+    while i<argv.len() {
+        let arg=argv[i]
+        i+=1
+        if !positional && arg=="--" {positional=true continue}
+        if positional || !arg.startsWith("-") {names.push(arg) continue}
+        let key=arg.before("=") ?? arg
+        let kind=mode(cmd,key)
+        if kind==0 || kind==1 && arg!=key {process::error(f"unknown {cmd} option {arg}") return none}
+        var value:slice<u8>="true"
+        if kind==2 {
+            if let some(v)=arg.after("=") {value=v}
+            else if i<argv.len() {value=argv[i] i+=1}
+            else {process::error(f"expected an argument after {key}") return none}
+            if key=="--only" && value=="" {process::error("--only needs a comma-separated list of C identifiers") return none}
+            if !t::plain(value) {process::error(f"expected a non-empty value for {key}") return none}
+        }
+        opts.push(item{key:key,value:value})
+    }
+    let result=args{cmd:cmd,names:names.values(),options:opts.values()}
+    if cmd!="add" && (names.n>1 || names.n>0 && result.has("--project")) {
+        process::error("choose either a project directory or --project") return none
+    }
+    if result.has("--locked") && result.has("--update") {process::error("--locked does not allow --update") return none}
+    return some(result)
+}

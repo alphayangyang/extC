@@ -1,0 +1,197 @@
+// Small loopback HTTP/1.1 server. One 4 KiB request window per connection,
+// including the body. No chunked coding, upgrade, TLS or proxying.
+use std::net
+use std::text::ops
+use std::stream
+use std::mem
+
+struct reply {
+    status: i64
+    body: slice<u8>
+}
+
+fn ok(body: slice<u8>) -> reply { return reply{status:200, body:body} }
+fn notFound() -> reply { return reply{status:404, body:""} }
+
+@private struct frame {
+    code: i64
+    length: i64
+    closing: bool
+}
+
+@private fn space(c: u8) -> bool { return c == 32 || c == 9 }
+
+@private fn token(c: u8) -> bool {
+    if (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) { return true }
+    for ch in "!#$%&'*+-.^_`|~" { if ch == c { return true } }
+    return false
+}
+
+@private fn closeToken(value: slice<u8>) -> bool {
+    for field in value.pieces(",") {
+        if field.trimAscii(" \t").eqIgnoreAsciiCase("close") { return true }
+    }
+    return false
+}
+
+// Inspect every header once, before accepting a body or advancing the
+// pipeline. Reject ambiguous lengths and unsupported coding, then close.
+@private fn inspect(req: ref net::request, room: i64) -> frame {
+    let bad = frame{code:400, closing:true}
+    if !req.complete || req.version != "HTTP/1.1" || req.target.len() == 0 || req.target[0] != 47 { return bad }
+    for c in req.method { if !token(c) { return bad } }
+    for c in req.target { if c <= 32 || c == 127 { return bad } }
+    var result: frame
+    var sized = false
+    var host = false
+    let h = req.headers
+    var pos: i64 = 0
+    while pos < h.len() {
+        let start = pos
+        while pos < h.len() && token(h[pos]) { pos += 1 }
+        if pos == start || pos == h.len() || h[pos] != 58 { return bad }
+        let name = h[start..pos]
+        pos += 1
+        while pos < h.len() && space(h[pos]) { pos += 1 }
+        let first = pos
+        while pos < h.len() && h[pos] != 13 {
+            if (h[pos] < 32 && h[pos] != 9) || h[pos] == 127 { return bad }
+            pos += 1
+        }
+        var last = pos
+        while last > first && space(h[last-1]) { last -= 1 }
+        let value = h[first..last]
+        if pos < h.len() {
+            if pos + 1 >= h.len() || h[pos+1] != 10 { return bad }
+            pos += 2
+        }
+        if net::eqCI(name, "Host") {
+            if host || value.len() == 0 { return bad }
+            host = true
+        } else if net::eqCI(name, "Content-Length") {
+            if sized || value.len() == 0 { return bad }
+            sized = true
+            for digit in value {
+                if digit < 48 || digit > 57 { return bad }
+                result.length = result.length * 10 + (i64(digit) - 48)
+                if result.length > room { return frame{code:413, closing:true} }
+            }
+        } else if net::eqCI(name, "Connection") {
+            if closeToken(value) { result.closing = true }
+        } else if net::eqCI(name, "Transfer-Encoding") || net::eqCI(name, "Expect") ||
+                  net::eqCI(name, "Upgrade") { return bad }
+    }
+    if !host { return bad }
+    if req.method != "GET" && req.method != "HEAD" && req.method != "POST" {
+        return frame{code:405, closing:true}
+    }
+    return result
+}
+
+@private fn header(out: mut slice<u8>, status: i64, length: i64, closing: bool) -> i64 {
+    var p = net::beginResponse(out, 0, status)
+    if status != 204 && status != 304 {
+        p = net::putHeaderI64(out, p, "Content-Length", length)
+    }
+    if closing { p = net::putHeader(out, p, "Connection", "close") }
+    if status == 405 { p = net::putHeader(out, p, "Allow", "GET, HEAD, POST") }
+    return net::endHeaders(out, p)
+}
+
+// Both drivers expand the same protocol. Keep storage outside the request
+// loop. Don't slide the input until the entire borrowed response is sent.
+@private
+fn exchange(read: stream::reader, writeAll: stream::writer, route: macro(net::request) -> reply) {
+    var storage = new u8[4352]
+    var buf = storage[..4096]
+    var out = storage[4096..]
+    var used: i64 = 0
+    var scan: i64 = 0
+    var end: i64 = 0
+    var info: frame
+    var req = net::parseRequest(buf[..0])
+    while true {
+        if end == 0 {
+            let mark = mem::find(buf[scan..used], "\r\n\r\n") ?? -1
+            if mark >= 0 {
+                end = scan + mark + 4
+                req = net::parseRequest(buf[..end])
+                info = inspect(ref req, buf.len() - end)
+            } else if used == buf.len() {
+                info = frame{code:431, closing:true}
+            } else {
+                scan = if used > 3 { used - 3 } else { i64(0) }
+            }
+        }
+        let total = end + info.length
+        if info.code == 0 && (end == 0 || used < total) {
+            let n = read(buf[used..]) ?? break
+            if n == 0 { break }
+            used += n
+            continue
+        }
+        var answer = reply{status:info.code, body:""}
+        if info.code == 0 {
+            req.body = buf[end..total]
+            answer = route(req)
+        }
+        var status = answer.status
+        if status < 200 || status > 599 { status = 500 }
+        let head = header(out, status, answer.body.len(), info.closing)
+        let size = if req.method == "HEAD" || status == 204 || status == 304 { i64(0) } else { answer.body.len() }
+        var count = head
+        if size > 0 && size <= out.len() - head {
+            count += mem::copy(out[head..], answer.body)
+        }
+        // One write continuation for errors, small packets and split bodies.
+        // The second slice may still refer to the input window.
+        var part: slice<u8> = out[..count]
+        var more = size > 0 && count == head
+        while true {
+            if let failure(_) = writeAll(part) { info.closing = true  break }
+            if !more { break }
+            part = answer.body
+            more = false
+        }
+        if info.closing { break }
+        used -= total
+        if used > 0 { mem::copy(buf[..used], buf[total..total+used]) }
+        end = 0
+        scan = 0
+    }
+}
+
+@private
+fn session<F>(fd: i64, handler: F) -> coroutine<i64> {
+    stream::scheduled(fd) macro(read, writeAll) {
+        exchange(read, writeAll) macro(req) { handler(req) }
+    }
+}
+
+// Borrow a blocking socket. Caller retains ownership.
+fn blocking<F>(fd: i64, handler: F) {
+    stream::blocking(fd) macro(read, writeAll) {
+        exchange(read, writeAll) macro(req) { handler(req) }
+    }
+}
+
+// Adopt a nonblocking TCP listener. A negative descriptor fails startup.
+fn serve<F>(listener: i64, limit: i64, handler: F) -> i32 {
+    return serveTimed(listener, limit, 30000, handler)
+}
+
+// Idle timeout in milliseconds per wait for read or write readiness.
+// Zero disables it. Synchronous handler CPU time is never interrupted.
+fn serveTimed<F>(listener: i64, limit: i64, idleMs: i64, handler: F) -> i32 {
+    return stream::serveTimed(listener, limit, idleMs) macro(fd) { session(fd, handler) }
+}
+
+fn listen<F>(port: i64, handler: F) -> i32 {
+    return serve(net::tcpListen(port, 4096), 8192, handler)
+}
+
+// One loop per process. The platform distributes new connections among
+// listeners using SO_REUSEPORT. Fail startup if sharing is unavailable.
+fn listenShared<F>(port: i64, handler: F) -> i32 {
+    return serve(net::tcpListenShared(port, 4096), 8192, handler)
+}

@@ -1,0 +1,113 @@
+/** @file chunks.extc
+ * @brief Incremental HTTP/1.1 chunk framing for bodies without extensions
+ * or trailers. This module never reads a socket or retains the input.
+ */
+
+type decodeError = | invalidSize(i64) | badDelimiter(i64) | limitExceeded(i64)
+                 | unsupported(i64) | truncated(i64) | failed(i64)
+@private type phase = | readingSize | sizeLF | body | bodyCR | bodyLF | endCR | endLF | done | bad
+
+struct decoder {
+    @private state: phase
+    @private room: i64
+    @private offset: i64
+    @private left: i64
+    @private seen: bool
+
+    /** @brief Bound total decoded bytes. Zero permits only an empty body. */
+    fn start(limit: i64) -> ?decoder {
+        if limit < 0 { return none }
+        return some(decoder{state:phase.readingSize, room:limit, offset:0, left:0, seen:false})
+    }
+
+    fn complete(self: ref decoder) -> bool { return self.state == phase.done }
+
+    /** @brief Signal end of stream. A partial body or delimiter is an error. */
+    fn finish(self: mut ref decoder) -> result<unit, decodeError> {
+        if self.complete() { return success(unit{}) }
+        if self.state == phase.bad { return failure(decodeError.failed(self.offset)) }
+        self.state = phase.bad
+        return failure(decodeError.truncated(self.offset))
+    }
+
+    @private
+    fn reject(self: mut ref decoder, e: decodeError) -> result<i64, decodeError> {
+        self.state = phase.bad
+        return failure(e)
+    }
+}
+
+@private
+@inline
+fn digit(b: u8) -> i64 {
+    if b >= '0' && b <= '9' { return i64(b) - 48 }
+    if b >= 'A' && b <= 'F' { return i64(b) - 55 }
+    if b >= 'a' && b <= 'f' { return i64(b) - 87 }
+    return -1
+}
+
+/** @brief Return the number of bytes consumed from this fragment, leaving
+ * the next message untouched. The visitor borrows a contiguous body span
+ * for this call only. Previously delivered spans survive a later error. */
+fn feed<F>(d: mut ref decoder, input: slice<u8>, visit: F) -> result<i64, decodeError> {
+    if d.state == phase.bad { return failure(decodeError.failed(d.offset)) }
+    var i: i64 = 0
+    while i < input.len() && !d.complete() {
+        let at = d.offset
+        if at == 9223372036854775807 { return d.reject(decodeError.limitExceeded(at)) }
+        if d.state == phase.body {
+            let n = d.left.min(input.len() - i)
+            if n > 9223372036854775807 - at { return d.reject(decodeError.limitExceeded(at)) }
+            d.left -= n
+            d.offset += n
+            if d.left == 0 { d.state = phase.bodyCR }
+            visit(input[i..i+n])
+            i += n
+            continue
+        }
+        let b = input[i]
+        match d.state {
+            readingSize => {
+                if b == 13 && d.seen {
+                    d.state = phase.sizeLF
+                } else if b == ';' && d.seen {
+                    return d.reject(decodeError.unsupported(at))
+                } else {
+                    let k = digit(b)
+                    if k < 0 { return d.reject(decodeError.invalidSize(at)) }
+                    if k > d.room || d.left > (d.room - k) / 16 {
+                        return d.reject(decodeError.limitExceeded(at))
+                    }
+                    d.left = 16 * d.left + k
+                    d.seen = true
+                }
+            }
+            sizeLF => {
+                if b != 10 { return d.reject(decodeError.badDelimiter(at)) }
+                d.room -= d.left
+                d.state = if d.left == 0 { phase.endCR } else { phase.body }
+            }
+            bodyCR => {
+                if b != 13 { return d.reject(decodeError.badDelimiter(at)) }
+                d.state = phase.bodyLF
+            }
+            bodyLF => {
+                if b != 10 { return d.reject(decodeError.badDelimiter(at)) }
+                d.seen = false
+                d.state = phase.readingSize
+            }
+            endCR => {
+                if b != 13 { return d.reject(decodeError.unsupported(at)) }
+                d.state = phase.endLF
+            }
+            endLF => {
+                if b != 10 { return d.reject(decodeError.badDelimiter(at)) }
+                d.state = phase.done
+            }
+            _ => { return d.reject(decodeError.failed(at)) }
+        }
+        i += 1
+        d.offset += 1
+    }
+    return success(i)
+}

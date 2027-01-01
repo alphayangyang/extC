@@ -40,6 +40,10 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "modules.h"
+#include "forge_worker.h"
+#include "sha256.h"
+#include "forge_record.h"
+#include "forge_facts.h"
 #include "lexer.h"
 #include "check.h"     /* hintIndexSetStdDir: the checker's INDEX hint */
 #include "parser.h"
@@ -52,6 +56,11 @@
 #include <unistd.h>
 #endif
 #include <time.h>
+#include "staged_image.inc"
+#include "constfold.h"
+#include "semantic_image.h"
+#include "module_binary.inc"
+#include "token_image.inc"
 
 /* Loader phase timings: the split `EXTC_DBG_TIME` reports. */
 /**
@@ -94,6 +103,12 @@ static void ldCount(void) {
                 g_usCalls, g_usCmps, g_utCalls, g_utCmps);
     }
 }
+
+/** @brief Keep the qualified identity when substitution changes the node address. */
+static void copyMacroName(const Expr *src, Expr *dst) {
+    if (anQualified(src)) anSetQualified(dst, true);
+}
+
 typedef struct { const char *name; double sec; } LdAcc;
 static LdAcc ldAccs[8];
 
@@ -133,9 +148,13 @@ static void ldReport(void) {
 static bool fileExists(EditorInputs *inputs, const char *path) {
     if (inputs) {
         editorCandidate(inputs, path);
-        if (editorSource(inputs, path, NULL)) return true;
+        if (editorSource(inputs, path, NULL)) {
+            forgeEvent("present", path);
+            return true;
+        }
     }
     FILE *f = hostOpen(path, "rb");
+    forgeEvent(f ? "present" : "absent", path);
     if (!f) return false;
     fclose(f);
     return true;
@@ -230,11 +249,12 @@ Module *loadedDeclarations(const UseDecl *use) {
 /* Everything one call to `loadModules` needs while it runs. */
 typedef struct {
     Arena     *a;           /* arena that owns every unit and every generated name */
+    const ExtcRequest *editor;
     EditorInputs *inputs;   /* optional overlay for unsaved files */
     Module    *out;         /* the merged module; the prelude is already in it */
     Vec        units;       /* ModUnit* - every unit loaded so far, for the duplicate check */
     Vec        order;       /* ModUnit* - post-order, which is a topological order */
-    bool mirTransfers;
+    bool expandFragments; /* at least one parsed unit contains lexical fragments */
     Vec       *ctxs;        /* Ctx* - the source context of each loaded unit, so the
                              * caller can render their diagnostics. Kept as a pointer:
                              * the length has to reach the caller, so it must not be
@@ -243,8 +263,6 @@ typedef struct {
     const char *rootDir;    /* project root, the directory of the entry file; every
                              * `use a::b` is resolved relative to it */
     const char *stdDir;     /* standard library directory holding `std/io.extc` */
-    bool        needRt;     /* some unit mentions a channel, so `std::sys::rt` is loaded too */
-    bool        needThr;    /* some unit starts a task, so `std::sys::thr` is loaded too */
     int         errors;     /* number of errors reported; non-zero means the load failed */
 } Loader;
 
@@ -336,7 +354,9 @@ static const char *mangleName(Loader *L, ModUnit *u, const char *name) {
 static bool externKeepsName(Module *src, const char *name) {
     for (size_t i = 0; i < src->funcs.len; i++) {
         FuncDef *f = *(FuncDef **)vecAt(&src->funcs, i);
-        if (f->isExtern && strcmp(f->name, name) == 0) return true;
+        /* Native SDK declarations carry a separate ABI symbol. Their extC names
+         * must still participate in ordinary module qualification. */
+        if (f->isExtern && !f->nativeSymbol && strcmp(f->name, name) == 0) return true;
     }
     return false;
 }
@@ -908,6 +928,7 @@ static const char *rwTypeName(Loader *L, ModUnit *self, const char *name, bool p
  */
 static void rwType(Loader *L, ModUnit *self, Type *t) {
     if (!t) return;
+    if (t->kind == TY_ARRAY && t->bound) rwExpr(L, self, t->bound->expr);
     if (t->inner) rwType(L, self, t->inner);
     if (t->kind == TY_FN) {
         for (size_t i = 0; i < t->params.len; i++) rwType(L, self, *(Type **)vecAt(&t->params, i));
@@ -1303,8 +1324,9 @@ static void rwQualified(Loader *L, ModUnit *self, Expr *e) {
             ModUnit *rt = pubNameOwner(L, target, nm);
             if (rt && rt != target) { towner = rt; td = unitType(rt, nm); }
         }
-        if (td) {
-            if (td->isPrivate) {
+        StructDef *record = !td && !isCall ? unitStruct(towner, nm) : NULL;
+        if (td || record) {
+            if (td ? td->isPrivate : record->isPrivate) {
                 ctxErrorAt(self->ctx, e->line, e->focus.end ? e->focus : e->span,
                          "`@private` hides it from other modules. Drop the annotation if it is meant"
                          " to be used from here.",
@@ -1314,7 +1336,13 @@ static void rwQualified(Loader *L, ModUnit *self, Expr *e) {
             }
             /* Read out before the union is written: `renOfTarget` does not touch `e`. */
             const char *ren = renOfTarget(towner, nm);
-            if ((td->scalarName || td->representation) && isCall) {
+            if (td && td->aliasTarget && isCall && saveTargs) {
+                /* The checker resolves the alias application before selecting new. */
+                e->u.assoc.typeName = ren;
+                e->u.assoc.name = "new";
+                return;
+            }
+            if (td && (td->scalarName || td->representation || td->aliasTarget) && isCall) {
                 Vec args = e->u.assoc.args;
                 e->kind = EX_CALL;
                 e->u.call.callee = exprIdent(L->a, ren, e->line);
@@ -1323,13 +1351,12 @@ static void rwQualified(Loader *L, ModUnit *self, Expr *e) {
                 anSetQualified(e, true);
                 return;
             }
-            e->kind = EX_IDENT;
-            e->u.ident.name = ren;
+            exprResolvedName(e, ren, nm);
             anSetQualified(e, true);            /* the source wrote a qualified name */
             return;
         }
     }
-    if (isCall && !modPrefix && L->mirTransfers) {
+    if (isCall && !modPrefix) {
         const char *ownerType = primaryDerived(target, tn);
         if (ownerType) {
             e->u.assoc.typeName = ownerType;
@@ -1403,6 +1430,8 @@ static void rwExpr(Loader *L, ModUnit *self, Expr *e) {
         e->u.enumval.typeName = expressionTypeName(L, self, e->u.enumval.typeName);
         break;
     case EX_CONV:
+        /* A code-address cast carries its signature as a type tree. */
+        rwType(L, self, e->u.conv.type);
         e->u.conv.typeName = expressionTypeName(L, self, e->u.conv.typeName);
         break;
     /* `mod::Type.variant`: the parser built `mod::Type` as a plain identifier, since
@@ -1478,7 +1507,7 @@ static void rwExpr(Loader *L, ModUnit *self, Expr *e) {
          * `call to undefined function \`twice\`` while `greet$twice` sits in the table. */
         rwExpr(L, self, e->u.call.callee);
         Expr *id = e->u.call.callee;
-        if (L->mirTransfers && id && id->kind == EX_IDENT && !anQualified(id) && id->u.ident.name) {
+        if (id && id->kind == EX_IDENT && !anQualified(id) && id->u.ident.name) {
             /* A constructor can use the handle of a directly imported module.
              * The regular rewrite already handled lexical and opened names. */
             const char *name = id->u.ident.name;
@@ -1626,7 +1655,12 @@ static void rwStmt(Loader *L, ModUnit *self, Stmt *s) {
         if (s->u.ret.value && s->u.ret.value->typeArg) rwType(L, self, s->u.ret.value->typeArg);
         else rwExpr(L, self, s->u.ret.value);
         break;
-    case ST_EXPR:  rwExpr(L, self, s->u.expr.expr); break;
+    case ST_EXPR:
+        rwExpr(L, self, s->u.expr.expr);
+        if (s->control)
+            for (size_t j = 0; j < s->control->message.len; j++)
+                rwExpr(L, self, *(Expr **)vecAt(&s->control->message, j));
+        break;
     case ST_BLOCK: {
         size_t mark = rwLocalsMark();
         if (s->control && s->control->binding) {
@@ -2163,6 +2197,7 @@ static bool isStdlibFile(Loader *L, const char *file);
 static void mergeUnit(Loader *L, ModUnit *u) {
     const bool fromStdlib = isStdlibFile(L, u->file);
     Module *src = &u->mod;
+    if (src->hasMacros) L->expandFragments = true;
     mangleUnitDecls(L, u);
     importTypes(L, u);
     rwLocalsBegin(L);
@@ -2176,13 +2211,11 @@ static void mergeUnit(Loader *L, ModUnit *u) {
             rwType(L, u, (*(FieldDef **)vecAt(&s->fields, j))->type);
         for (size_t j = 0; j < s->methods.len; j++) {
             FuncDef *method = *(FuncDef **)vecAt(&s->methods, j);
-            if (fromStdlib && !strcmp(method->name, "<<")) {
-                if (!strcmp(s->name, "io$ostream")) planSetDeclaredOutput(method, OUTPUT_COUT);
-                if (!strcmp(s->name, "io$errStream")) planSetDeclaredOutput(method, OUTPUT_CERR);
-            }
             if (fromStdlib && !strcmp(s->name, "string$string")) {
                 if (!strcmp(method->name, "+")) planSetDeclaredOutput(method, OUTPUT_STRING_APPEND);
                 if (!strcmp(method->name, "view")) planSetDeclaredOutput(method, OUTPUT_STRING_VIEW);
+                if (!strcmp(method->name, "append")) planSetDeclaredOutput(method, OUTPUT_STRING_WRITE);
+                if (!strcmp(method->name, "appendParts")) planSetDeclaredOutput(method, OUTPUT_STRING_PARTS);
             }
             if (fromStdlib && !strcmp(s->name, "io$stdoutStream")) {
                 if (!strcmp(method->name, "print")) planSetDeclaredOutput(method, OUTPUT_STDOUT_PRINT);
@@ -2234,6 +2267,7 @@ static void mergeUnit(Loader *L, ModUnit *u) {
         t->modName = u->modName;
         t->ctx     = u->ctx;
         if (t->representation) rwType(L, u, t->representation);
+        if (t->aliasTarget) rwType(L, u, t->aliasTarget);
         rwBounds(L, u, t->bounds);
         rwSet(L, u, t->members);
         if (t->predicate) {
@@ -2255,11 +2289,6 @@ static void mergeUnit(Loader *L, ModUnit *u) {
         g->ctx     = u->ctx;
         if (g->ann) rwType(L, u, g->ann);
         rwExpr(L, u, g->init);
-        if (fromStdlib && g->init && g->modName && !strcmp(g->modName, "io")) {
-            if (!strcmp(g->name, "io$cout")) planSetOutput(g->init, OUTPUT_COUT);
-            if (!strcmp(g->name, "io$cerr")) planSetOutput(g->init, OUTPUT_CERR);
-            if (!strcmp(g->name, "io$endl")) planSetOutput(g->init, OUTPUT_ENDL);
-        }
         *(GlobalDef **)vecPush(&L->out->globals) = g;
     }
     double t_fn = ldNow();
@@ -2449,6 +2478,7 @@ static bool stdDirHoldsLib(const char *dir) {
     int n = snprintf(buf, sizeof buf, "%s/std/io.extc", dir);
     if (n < 0 || (size_t)n >= sizeof buf) return false;
     FILE *fp = hostOpen(buf, "r");
+    forgeEvent(fp ? "present" : "absent", buf);
     if (!fp) return false;
     fclose(fp);
     return true;
@@ -2471,78 +2501,7 @@ bool driverSamePath(Arena *a, const char *x, const char *y) {
     if (!x || !y) return false;
     return strcmp(absDir(a, x), absDir(a, y)) == 0;
 }
-/**
- * @brief Does this token stream name a channel or a snapshot?
- *
- * The concurrency runtime's leaf C lives in `std::sys::rt`, and its C bodies are emitted only when
- * that module is loaded. A single-threaded program must carry none of it, and a program that only
- * starts tasks (no channel, no snapshot) needs none of it either, so the words that decide the load
- * are the feature names: `chan`, `shared`, and `snapshot` directly before `<`. None of them can be
- * redeclared, so a match is a real use of the feature; a string or a comment is not an identifier
- * and cannot trigger it. `snapshot` alone is not enough: it is also a method name on strings and
- * vectors (`fn snapshot(self: ref string)`), so only the type spelling triggers the load.
- *
- * @param toks  token stream of one unit, straight from the lexer.
- * @return      true when the unit names one of the runtime handles.
- */
 
-static bool usesRuntimeVocabulary(Vec *toks) {
-    for (size_t i = 0; i < toks->len; i++) {
-        const Token *t = (const Token *)vecAt(toks, i);
-        if (t->kind != TK_IDENT) continue;
-        if (strcmp(t->text, "chan") == 0 || strcmp(t->text, "shared") == 0) return true;
-        if (strcmp(t->text, "snapshot") == 0 && i + 1 < toks->len) {
-            const Token *n = (const Token *)vecAt(toks, i + 1);
-            if (n->kind == TK_PUNCT && strcmp(n->text, "<") == 0) return true;
-        }
-    }
-    return false;
-}
-
-/**
- * @brief Next token that is not a newline, or NULL at the end of the stream.
- *
- * @param toks  token stream of one unit.
- * @param i     index of the token before it.
- * @return      the next token, skipping newlines; NULL when the stream ends.
- */
-static const Token *nextOnLine(Vec *toks, size_t i) {
-    for (size_t j = i + 1; j < toks->len; j++) {
-        const Token *t = (const Token *)vecAt(toks, j);
-        if (t->kind == TK_NEWLINE) continue;
-        return t;
-    }
-    return NULL;
-}
-
-/**
- * @brief Does this token stream start a task?
- *
- * The thread runtime's leaf C lives in `std::sys::thr`, and its C bodies are emitted only when that
- * module is loaded. `spawn` and `nursery` are the two spellings that bring the runtime in, and both
- * are soft keywords: they are recognised from an identifier's position, so the scan looks at the
- * token that follows. `spawn` is followed by a function name or an opening brace, `nursery` by an
- * opening brace. A name that `use`s another module's function called `spawn` is followed by `(`,
- * which is how `child::spawn(...)` stays out.
- *
- * @param toks  token stream of one unit, straight from the lexer.
- * @return      true when the unit may start a task.
- */
-static bool usesThreadVocabulary(Vec *toks) {
-    for (size_t i = 0; i < toks->len; i++) {
-        const Token *t = (const Token *)vecAt(toks, i);
-        if (t->kind != TK_IDENT) continue;
-        const Token *n = nextOnLine(toks, i);
-        bool brace = n && n->kind == TK_PUNCT && strcmp(n->text, "{") == 0;
-        if (strcmp(t->text, "nursery") == 0) {
-            if (brace) return true;
-            continue;
-        }
-        if (strcmp(t->text, "spawn") != 0) continue;
-        if (brace || (n && n->kind == TK_IDENT)) return true;
-    }
-    return false;
-}
 /**
  * @brief Load a module and everything it imports, or return the unit already loaded.
  *
@@ -2596,6 +2555,16 @@ static ModUnit *loadUnit(Loader *L, const char *modPath, Ctx *importer, int line
         return NULL;
     }
 
+    forgeSource(file, src, len);
+    if (!strncmp(src, "!extc-staged-v1 ", sizeof("!extc-staged-v1 ") - 1)) {
+        src = expandImage(L->a, src, &len);
+        if (!src) {
+            ctxReport(importer, (Diag){.line=line, .span=span, .category="module", .code="E0506",
+                .msg=arenaPrintf(L->a, "invalid staged module `%s`", file)});
+            L->errors++;
+            return NULL;
+        }
+    }
     u = (ModUnit *)arenaAllocZero(L->a, sizeof(ModUnit));
     u->file    = file;
     u->modName = baseNameNoExt(L->a, file);
@@ -2605,21 +2574,58 @@ static ModUnit *loadUnit(Loader *L, const char *modPath, Ctx *importer, int line
     moduleInit(&u->mod, L->a);
     u->ctx = (Ctx *)arenaAllocZero(L->a, sizeof(Ctx));
     ctxInit(u->ctx, L->a, file, src, len);
-    u->ctx->mirTransfers = L->mirTransfers;
+    u->ctx->editor = L->editor;
     u->ctx->noWarn = importer->noWarn;
     u->ctx->noNarrowArith = importer->noNarrowArith;
     u->ctx->warnOwnedView = importer->warnOwnedView;
     *(ModUnit **)vecPush(&L->units) = u;
-    *(Ctx **)vecPush(L->ctxs) = u->ctx;
 
     Vec toks;
     Arena tokens;
     arenaInit(&tokens, 0);
     vecInit(&toks, &tokens, sizeof(Token));
-    lexAll(u->ctx, &toks);
-    if (!L->mirTransfers && !L->needRt && usesRuntimeVocabulary(&toks)) L->needRt = true;
-    if (!L->mirTransfers && !L->needThr && usesThreadVocabulary(&toks)) L->needThr = true;
-    if (!u->ctx->hasError) parseModule(u->ctx, L->a, &toks, &u->mod);
+    static const char binary[] = "!extc-native-v2\n";
+    static const char ir[] = "!extc-mir-v1\n";
+    bool mir = len >= sizeof ir-1 && !memcmp(src, ir, sizeof ir-1);
+    static const char blueprint[] = "!extc-template-v1\n";
+    bool open = len >= sizeof blueprint-1 && !memcmp(src, blueprint, sizeof blueprint-1);
+    static const char table[] = "!extc-data-v1\n";
+    bool data = len >= sizeof table-1 && !memcmp(src, table, sizeof table-1);
+    if (data || open || mir || (len >= sizeof binary - 1 && !memcmp(src, binary, sizeof binary - 1))) {
+        size_t header = data ? sizeof table-1 : open ? sizeof blueprint-1 : mir ? sizeof ir-1 : sizeof binary-1;
+        if (!moduleBinary(u->ctx, &u->mod, header, mir, open, data)) {
+            ctxReport(importer, (Diag){.line=line, .span=span, .category="module", .code="E0506",
+                .msg=arenaPrintf(L->a, "invalid or stale %s interface `%s`",
+                                 data ? "data" : open ? "template" : mir ? "MIR" : "native", file)});
+            L->errors++;
+            return NULL;
+        }
+        if (ldTimeOn()) fprintf(stderr, "[module] %s bytes=%zu signatures=%zu lex=0 parse=0 bodies=%zu\n",
+                                file, len, u->mod.funcs.len, open ? u->mod.funcs.len : (size_t)0);
+    } else if (!strncmp(src, SDK_AST_MAGIC, sizeof SDK_AST_MAGIC-1)) {
+        if (!isStdlibFile(L, file) || (!forgeParsed(&u->ctx, &u->mod, &toks.len) && !sdkRead(u->ctx, &u->mod))) {
+            ctxReport(importer, (Diag){.line=line,.span=span,.category="module",.code="E0506",
+                .msg=arenaPrintf(L->a, "invalid SDK syntax image `%s`",file)});
+            L->errors++;
+            return NULL;
+        }
+        if (ldTimeOn()) fprintf(stderr, "[module] %s bytes=%zu lex=0 parse=0\n",file,len);
+    } else if (forgeParsed(&u->ctx, &u->mod, &toks.len)) {
+        /* Worker returned a private copy of a parsed source or SDK module. */
+    } else if (!strncmp(src, TAPE_MAGIC, sizeof TAPE_MAGIC-1)) {
+        if (!tapeRead(u->ctx, &toks)) {
+            ctxReport(importer, (Diag){.line=line, .span=span, .category="module", .code="E0506",
+                .msg=arenaPrintf(L->a, "invalid token image `%s`", file)});
+            arenaReset(&tokens);
+            L->errors++;
+            return NULL;
+        }
+        parseModule(u->ctx, L->a, &toks, &u->mod);
+    } else {
+        lexAll(u->ctx, &toks);
+        if (!u->ctx->hasError) parseModule(u->ctx, L->a, &toks, &u->mod);
+    }
+    *(Ctx **)vecPush(L->ctxs) = u->ctx;
     /* `module a::b` declares what the module is **called**: identity (diagnostics, bare-name
      * visibility) uses that name, and generated C names use its flat form with `::` replaced
      * by `$`. Without a declaration, the last segment of the file name is used. */
@@ -2714,10 +2720,11 @@ static ModUnit *loadUnit(Loader *L, const char *modPath, Ctx *importer, int line
  * @param L        loader.
  * @param out      the merged module being built (the host of `opens`).
  * @param importer the module doing the import (`NULL` for the root file).
+ * @param ctx      source context of the importing file for semantic queries.
  * @param u        the `use`; nothing is recorded when it resolved no file or is only a handle
  *                 import.
  */
-static void addOpensFor(Loader *L, Module *out, const char *importer, UseDecl *u) {
+static void addOpensFor(Loader *L, Module *out, const char *importer, Ctx *ctx, UseDecl *u) {
     if (!u || !u->file || (!u->wildcard && u->names.len == 0)) return;
     ModUnit *opened = findUnit(L, u->file);
     if (!opened) return;
@@ -2745,73 +2752,12 @@ static void addOpensFor(Loader *L, Module *out, const char *importer, UseDecl *u
     for (size_t k = 0; k < u->names.len; k++) {
         const char *nm = *(const char **)vecAt(&u->names, k);
         ModUnit *owner = pubNameOwner(L, opened, nm);
+        if (L->editor && u->isPub)
+            forgeReexport(ctx, u->span, nm, owner ? owner->file : opened->file);
         Open *o = (Open *)vecPush(&out->opens);
         o->importer = importer;
         o->opened   = owner ? owner->modName : opened->modName;
         o->name     = nm;
-    }
-}
-
-/* Lengths are needed before declaration type checking. The loader has
- * already resolved module names and merged dependencies before importers.
- * Cache each primitive word once in that order. A name cannot recursively
- * expand an initializer or silently use a later declaration. */
-typedef struct {
-    const GlobalDef *decl;
-    CxFoldValue word;
-} LengthWord;
-
-typedef struct {
-    LengthWord *words;
-    size_t mask;
-} LengthTable;
-
-/** @brief Look up a merged name or the empty slot where its declaration will go. */
-static LengthWord *lengthSlot(const LengthTable *table, const char *name) {
-    size_t k = ownHash(NULL, name) & table->mask;
-    while (table->words[k].decl && strcmp(table->words[k].decl->name, name))
-        k = (k + 1) & table->mask;
-    return &table->words[k];
-}
-
-/** @brief Expose a resolved earlier integer declaration to the array-length evaluator. */
-static bool lengthName(void *ctx, const Expr *id, CxFoldValue *out, const char **why) {
-    (void)why;
-    LengthWord *slot = lengthSlot(ctx, id->u.ident.name);
-    if (!slot->decl) return false;
-    *out = slot->word;
-    return true;
-}
-
-/** @brief Fold integer declarations in dependency order and index deferred lengths by source site. */
-static LengthTable mergedLengths(TypeTable *tt, Arena *a, Module *m) {
-    size_t capacity = 16;
-    while (capacity < 2 * m->globals.len) capacity *= 2;
-    LengthTable table = {arenaAllocZero(a, capacity * sizeof(LengthWord)), capacity - 1};
-    CxFoldEnv env = {.arena = a, .ctx = &table, .lookup = lengthName};
-    for (size_t i = 0; i < m->globals.len; i++) {
-        GlobalDef *g = *(GlobalDef **)vecAt(&m->globals, i);
-        if (!g->isConst || !g->init) continue;
-        CxFoldValue word;
-        if (g->foldKnown && g->ann && cxIntTypeName(g->ann->name, &word.bits, &word.isSigned)) {
-            word.name = g->ann->name;
-            word.v = (uint64_t)g->foldValue;
-        } else if (!cxDeclaredWord(g, cxFoldExpr(&env, g->init), &word)) continue;
-        *lengthSlot(&table, g->name) = (LengthWord){g, word};
-        if (!g->foldKnown && g->ctx) ttConstRegister(tt, cxLengthKey(a, g->ctx, g), (long long)word.v);
-    }
-    return table;
-}
-
-/** @brief Register only public constants under the import path the parser recorded. */
-static void registerUseConsts(TypeTable *tt, Arena *a, const UseDecl *u, const LengthTable *table) {
-    if (!tt || !u || !u->unit) return;
-    ModUnit *dep = (ModUnit *)u->unit;
-    for (size_t i = 0; i < dep->ren.len; i++) {
-        Ren *r = vecAt(&dep->ren, i);
-        LengthWord *slot = lengthSlot(table, r->to);
-        if (!slot->decl || slot->decl->ctx != dep->ctx || slot->decl->isPrivate) continue;
-        ttConstRegister(tt, arenaPrintf(a, "%s::%s", u->importPath, r->from), (long long)slot->word.v);
     }
 }
 
@@ -2833,8 +2779,8 @@ static void registerUseConsts(TypeTable *tt, Arena *a, const UseDecl *u, const L
  * @return            false when any error was reported; the diagnostics are already printed
  *                    and compilation must stop.
  */
-bool loadModules(Arena *a, Module *out, Module *rootm, Ctx *rootCtx, Vec *rootTokens,
-                 const char *rootPath, Vec *searchDirs, Vec *outCtxs, TypeTable *tt,
+bool loadModules(Arena *a, Module *out, Module *rootm, Ctx *rootCtx,
+                 const char *rootPath, Vec *searchDirs, Vec *outCtxs,
                  EditorInputs *inputs) {
     Loader L;
     memset(&L, 0, sizeof L);
@@ -2842,11 +2788,7 @@ bool loadModules(Arena *a, Module *out, Module *rootm, Ctx *rootCtx, Vec *rootTo
     L.a = a;
     L.out = out;
     L.inputs = inputs;
-    L.mirTransfers = rootCtx->mirTransfers;
-    if (!L.mirTransfers) {
-        L.needRt = usesRuntimeVocabulary(rootTokens);
-        L.needThr = usesThreadVocabulary(rootTokens);
-    }
+    L.editor = rootCtx->editor;
     L.rootDir = dirOf(a, rootPath);          /* project root */
     /* The standard library directory: `$EXTC_STD` wins, otherwise it is
      * `<directory of the extc binary>/../stdlib`. The prelude is embedded and is not
@@ -2937,23 +2879,6 @@ bool loadModules(Arena *a, Module *out, Module *rootm, Ctx *rootCtx, Vec *rootTo
             }
         }
     }
-    /* The concurrency runtime: leaf functions whose C bodies the channel runtime calls. It is a
-     * module like any other, so the checker and the inline-C gate see the C; it is loaded only when
-     * a channel is in the unit, so nothing else grows a byte. */
-    if (L.needRt && !rootCtx->mirTransfers) {
-        /* Compiling the runtime module itself is the one case where the load would be a second copy:
-         * the entry file is already the unit, so the bodies would be defined twice. */
-        char *rtFile = resolveModFile(&L, "std::sys::rt", rootCtx, 1, (SourceSpan){0});
-        if (rtFile && !driverSamePath(a, rtFile, rootPath)) loadUnit(&L, "std::sys::rt", rootCtx, 1, (SourceSpan){0});
-    }
-    /* The thread runtime, on the same arrangement: the C bodies that need the thread entry's own
-     * state live there, while the entry itself stays in the emitted text because its shape (a
-     * function pointer argument, a jump out of the middle of a function) is not a signature the
-     * inline-C subset can write. */
-    if (L.needThr && !rootCtx->mirTransfers) {
-        char *thrFile = resolveModFile(&L, "std::sys::thr", rootCtx, 1, (SourceSpan){0});
-        if (thrFile && !driverSamePath(a, thrFile, rootPath)) loadUnit(&L, "std::sys::thr", rootCtx, 1, (SourceSpan){0});
-    }
     if (dbgOn("EXTC_DBG_MOD")) fprintf(stderr, "[mod] load done: errors=%d units=%zu order=%zu\n",
                                          L.errors, L.units.len, L.order.len);
     if (L.errors) return false;
@@ -3033,10 +2958,10 @@ bool loadModules(Arena *a, Module *out, Module *rootm, Ctx *rootCtx, Vec *rootTo
     for (size_t i = 0; i < L.order.len; i++) {
         ModUnit *dep = *(ModUnit **)vecAt(&L.order, i);
         for (size_t j = 0; j < dep->mod.uses.len; j++)
-            addOpensFor(&L, out, dep->modName, *(UseDecl **)vecAt(&dep->mod.uses, j));
+            addOpensFor(&L, out, dep->modName, dep->ctx, *(UseDecl **)vecAt(&dep->mod.uses, j));
     }
     for (size_t j = 0; j < rootm->uses.len; j++)
-        addOpensFor(&L, out, NULL, *(UseDecl **)vecAt(&rootm->uses, j));
+        addOpensFor(&L, out, NULL, rootCtx, *(UseDecl **)vecAt(&rootm->uses, j));
 
     /* The root file's declarations are merged last, and through the **same path** every other
      * unit takes. Its names are never renamed (`modName == NULL` makes `mangleUnitDecls` return
@@ -3055,21 +2980,11 @@ bool loadModules(Arena *a, Module *out, Module *rootm, Ctx *rootCtx, Vec *rootTo
         root.modName = NULL;      /* the root module: never renamed */
         mergeUnit(&L, &root);
     }
-    if (tt && !L.errors && rootm->uses.len) {
-        LengthTable lengths = mergedLengths(tt, a, out);
-        for (size_t i = 0; i < L.units.len; i++) {
-            ModUnit *u = *(ModUnit **)vecAt(&L.units, i);
-            for (size_t j = 0; j < u->mod.uses.len; j++)
-                registerUseConsts(tt, a, *(UseDecl **)vecAt(&u->mod.uses, j), &lengths);
-        }
-        for (size_t j = 0; j < rootm->uses.len; j++)
-            registerUseConsts(tt, a, *(UseDecl **)vecAt(&rootm->uses, j), &lengths);
-    }
     ldPhase("ld-root", t_root);   /* the root unit's own merge */
     ldCount();
     if (dbgOn("EXTC_DBG_MOD")) fprintf(stderr, "[mod] merge done: errors=%d declarations funcs=%zu globals=%zu\n",
                                          L.errors, out->funcs.len, out->globals.len);
     if (L.errors) return false;
 
-    return true;
+    return !L.expandFragments || expandMacros(rootCtx, a, out, copyMacroName);
 }

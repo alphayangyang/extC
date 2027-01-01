@@ -1,0 +1,50 @@
+use config
+use create
+use pkgargs
+use pkgtypes as t
+use pkgArchive
+use pkgAdd
+use pkglock
+use process
+use host
+
+fn usage(cmd:slice<u8>)->i32 {
+    if cmd=="add" {
+        println("extc add NAME... [--project DIR] [--plan] [--json] [--version VERSION]")
+        println("  --path DIR [--native-contract FILE] | --archive FILE [--sha256 HASH]")
+        println("  --catalog FILE | --native-only | --contract FILE | --header HEADER")
+        println("  [--raw | --only NAMES] [--as MODULE] [--include DIR] [--c-source FILE] [--library FILE]")
+    } else if cmd=="pack" {println("extc pack [DIR] [-o FILE.tar.gz | --plan] [--json]")}
+    else {
+        println(f"extc {cmd} [DIR | --project DIR] [--locked] [--offline] [--cc CC] [--ccflag FLAG]")
+        if cmd!="vendor" {println("  --update NAME  Review and replace one pin, retaining all others.")}
+    }
+    return 0
+}
+fn run(argv:slice<slice<u8>>)->i32 {
+    let cmd=argv[2]
+    if cmd=="new" {return create::run(argv)}
+    for arg in argv[3..] {if arg=="--help" || arg=="-h" {return usage(cmd)}}
+    let args=pkgargs::parse(cmd,argv[3..]) ?? return 2
+    var dir=args.get("--project")
+    if cmd!="add" && args.names.len()>0 {dir=args.names[0]}
+    if dir=="" {dir="."}
+    let root=process::real(dir)
+    if process::kind(root)!=2 {return process::error(f"cannot find project directory {dir}")}
+    if cmd=="pack" {
+        return if pkgArchive::pack(root,args.get("-o"),args.has("--plan"),args.has("--json")) {0} else {2}
+    }
+    if cmd=="add" {return if pkgAdd::run(root,args) {0} else {2}}
+    if !(cmd=="fetch" || cmd=="lock" || cmd=="vendor") {return process::error(f"unknown package command {cmd}")}
+    let manifest=t::load(host::absolute(root,"packages.toml")) ?? return 2
+    let projects=t::members(root,manifest) ?? return 2
+    let opts=pkglock::settings{cmd:cmd,tool:args.tool(),locked:args.has("--locked"),offline:cmd!="fetch" || args.has("--offline"),
+        update:args.many("--update"),edit:"",archive:""}
+    for p in projects {
+        if cmd=="vendor" || opts.locked && cmd=="lock" {
+            if let none=pkglock::verify(p,opts.tool,true,cmd) {return 2}
+        } else if !pkglock::update(p,opts) {return 2}
+        println(f"{cmd} {p.root}")
+    }
+    return 0
+}

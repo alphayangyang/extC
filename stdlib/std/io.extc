@@ -1,6 +1,6 @@
 /* std/io.extc -- a plain library, written in extC, with no privileged access.
  *
- * The C boundary takes `s.data` and `s.len` separately. Reader and writer
+ * The C boundary takes `s.data` and `s.len()` separately. Reader and writer
  * state, text handling and buffering are implemented in this module.
  *
  * ================================================================ two input styles
@@ -88,12 +88,12 @@ fn flushOut() { flush() }
 /* Buffered together with println and cout. Only writeBytesRaw bypasses it. */
 fn writeBytes(buf: slice<u8>) -> i64 {
     /* 走同一个缓冲：控制台输出只有一个出口，顺序才不需要人操心 ✓ */
-    if buf.len > 0 { extc_cout_put(buf.data, buf.len) }
-    return buf.len
+    if buf.len() > 0 { extc_cout_put(buf.data, buf.len()) }
+    return buf.len()
 }
 fn writeBytesRaw(buf: slice<u8>) -> i64 {
     flush()
-    return sysio::write(sysio::STDOUT, buf.data, buf.len)
+    return sysio::write(sysio::STDOUT, buf.data, buf.len())
 }
 
 /* ================================================================ writer */
@@ -127,18 +127,18 @@ struct writer {
      * Do not replay the whole input blindly. */
     @inline
     fn write(self: mut ref writer, data: slice<u8>) -> result<i64, ioError> {
-        if self.buf.len == 0 {
-            if data.len == 0 { return success(0) }
+        if self.buf.len() == 0 {
+            if data.len() == 0 { return success(0) }
             if self.fd == sysio::STDOUT || self.fd == sysio::STDERR { flush() }
             let sent = sysio::writeSpan(self.fd, data)
-            if sent != data.len { return failure(ioError.writeFailed(self.fd)) }
+            if sent != data.len() { return failure(ioError.writeFailed(self.fd)) }
             return success(sent)
         }
         var done: i64 = 0
-        while done < data.len {
-            if self.len >= self.buf.len { self.flush()? }
-            var n = self.buf.len - self.len
-            if data.len - done < n { n = data.len - done }
+        while done < data.len() {
+            if self.len >= self.buf.len() { self.flush()? }
+            var n = self.buf.len() - self.len
+            if data.len() - done < n { n = data.len() - done }
             copyInto<u8>(self.buf[self.len..], data[done..], n)
             self.len += n
             done += n
@@ -164,7 +164,7 @@ fn writerOf(fd: i32) -> writer {
  * NOTE: this is the bare primitive layer, so the caller inspects the return
  * value; use `reader` for a shape that is easier to use. */
 fn readSome(fd: i32, buf: mut slice<u8>) -> i64 {
-    return sysio::read(fd, buf.data, buf.len)
+    return sysio::read(fd, buf.data, buf.len())
 }
 
 /* Would a read on `fd` return without blocking?
@@ -191,7 +191,7 @@ fn waitReadable(fd: i32, timeoutMs: i32) -> bool {
  */
 @inline
 @private fn fillState(fd: i32, buf: mut slice<u8>, len: mut ref i64, pos: mut ref i64) -> result<i64, ioError> {
-    let n = sysio::read(fd, buf.data, buf.len)
+    let n = sysio::read(fd, buf.data, buf.len())
     if n < 0 { return failure(ioError.readFailed(fd)) }
     *len = n
     *pos = 0
@@ -292,6 +292,7 @@ fn nextI64StateSlow(fd: i32, buf: mut slice<u8>, len: mut ref i64, pos: mut ref 
         break
     }
     if strict && neg && digits == 0 { return failure(ioError.notANumber) }
+    if strict && digits == 0 { return failure(ioError.atEof) }
     *got = digits != 0
     if !neg { v = 0 - v }
     return success(v)
@@ -319,26 +320,10 @@ fn nextI64StateSlow(fd: i32, buf: mut slice<u8>, len: mut ref i64, pos: mut ref 
      * NOTE: this enters the kernel once to get a whole block rather than once
      * per byte, which is where the speed comes from. */
     fn fill(self: mut ref reader) -> result<i64, ioError> {
-        let n = sysio::read(self.fd, self.chunk.data, self.chunk.len)
+        let n = sysio::read(self.fd, self.chunk.data, self.chunk.len())
         if n < 0 { return failure(ioError.readFailed(self.fd)) }
         self.len = n
         self.pos = 0
-        return success(n)
-    }
-
-    /** @brief Read a prefix of the pending bytes, refilling at most once.
-     * An empty destination never touches the descriptor. A nonempty one gets
-     * zero bytes only at EOF. Keep the remainder for all other reader methods. */
-    fn readSome(self: mut ref reader, out: mut slice<u8>) -> result<i64, ioError> {
-        if out.len == 0 { return success(0) }
-        if self.pos >= self.len {
-            let got = self.fill()?
-            if got == 0 { return success(0) }
-        }
-        var n = self.avail()
-        if n > out.len { n = out.len }
-        copyInto<u8>(out, self.chunk[self.pos..self.len], n)
-        self.pos = self.pos + n
         return success(n)
     }
 
@@ -362,7 +347,7 @@ fn nextI64StateSlow(fd: i32, buf: mut slice<u8>, len: mut ref i64, pos: mut ref 
      * over-long line into two. */
     fn eof(self: mut ref reader) -> result<bool, ioError> {
         if self.pos < self.len { return success(false) }
-        if self.chunk.len == 0 { return success(true) }
+        if self.chunk.len() == 0 { return success(true) }
         let n = self.fill()?
         return success(n == 0)
     }
@@ -427,7 +412,7 @@ fn nextI64StateSlow(fd: i32, buf: mut slice<u8>, len: mut ref i64, pos: mut ref 
                     started = true
                 }
                 if isSpaceByte(b) { return success(n) }          /* word ends: space unconsumed */
-                if n >= out.len { return failure(ioError.lineTooLong(n + 1)) }
+                if n >= out.len() { return failure(ioError.lineTooLong(n + 1)) }
                 out[n] = u8(b)
                 n = n + 1
                 self.pos = self.pos + 1
@@ -463,7 +448,7 @@ fn readFixedLine(r: mut ref reader, out: mut slice<u8>, trim: bool) -> result<i6
             if got == 0 { break }
         }
         var count = r.avail()
-        if count > out.len - n { count = out.len - n }
+        if count > out.len() - n { count = out.len() - n }
         if let some(k) = mem::find(r.chunk[r.pos..r.pos + count], "\n") { count = k }
         if count > 0 {
             copyInto<u8>(out[n..], r.chunk[r.pos..r.pos + count], count)
@@ -492,7 +477,7 @@ fn readFixedLine(r: mut ref reader, out: mut slice<u8>, trim: bool) -> result<i6
  * empty storage once at construction, before touching the descriptor. */
 @inline
 fn readerOn(fd: i32, storage: mut slice<u8>) -> ?reader {
-    if storage.len == 0 { return none }
+    if storage.len() == 0 { return none }
     return some(reader { fd: fd, chunk: storage, len: 0, pos: 0 })
 }
 
@@ -551,67 +536,32 @@ fn readerOf(fd: i32) -> reader {
  * refused for the same reason). `1` is what `STDOUT_FD` holds.
  */
 struct ostream { fd: i32
-    /* 与 stdout 和内建打印共用标准库的控制台缓冲。 */
     @inline
-    /* `i64` 的最小值要单独照顾：`fmtI64Fast` 里的 `0 - v` 在 `2^63` 上溢出，
-     * 而带检查的算术会当场抓住它（换 C 会安静地打出错的数）。那个函数从
-     * **负数一侧**取位，永不取绝对值 —— 与 `std::text::string::fromI64` 同一招。 */
-    fn <<(self: ref ostream, v: i64) -> ostream {
-        pairsReady()
-        let st = fmtI64Fast(v)
-        let n = 24 - st
-        extc_cout_put(fmt.text[st..24].data, n)
-        return { fd: self.fd }
-    }
+    fn <<(self: ref ostream, v: i64) -> ostream { print(v)  return *self }
     @inline
-    /* `i32`：没有隐式转换，所以 `io::cout << 7` 这种字面量必须有自己的重载
-     * （从前它报 "does not define `<<`" —— 数字字面量默认是 i32）。 */
-    fn <<(self: ref ostream, v: i32) -> ostream {
-      return self << i64(v)
-    }
-    /* 其余整数宽度同理：位宽比 `i64` 窄的都无损加宽过去，一个字面量/窄变量都能直接打。 */
+    fn <<(self: ref ostream, v: i32) -> ostream { print(v)  return *self }
     @inline
-    fn <<(self: ref ostream, v: i8) -> ostream { return self << i64(v) }
+    fn <<(self: ref ostream, v: i8) -> ostream { print(v)  return *self }
     @inline
-    fn <<(self: ref ostream, v: i16) -> ostream { return self << i64(v) }
+    fn <<(self: ref ostream, v: i16) -> ostream { print(v)  return *self }
     @inline
-    fn <<(self: ref ostream, v: u8) -> ostream { return self << i64(v) }
+    fn <<(self: ref ostream, v: u8) -> ostream { print(v)  return *self }
     @inline
-    fn <<(self: ref ostream, v: u16) -> ostream { return self << i64(v) }
+    fn <<(self: ref ostream, v: u16) -> ostream { print(v)  return *self }
     @inline
-    fn <<(self: ref ostream, v: u32) -> ostream { return self << i64(v) }
+    fn <<(self: ref ostream, v: u32) -> ostream { print(v)  return *self }
     @inline
-    /* `u64` 单独一条：加宽到 `i64` 会丢上界（`2^64-1` 变负数），所以有自己的格式化路径。 */
-    fn <<(self: ref ostream, v: u64) -> ostream {
-        pairsReady()
-        let st = fmtU64Fast(v)
-        let n = 24 - st
-        extc_cout_put(fmt.text[st..24].data, n)
-        return { fd: self.fd }
-    }
+    fn <<(self: ref ostream, v: u64) -> ostream { print(v)  return *self }
     @inline
-    fn <<(self: ref ostream, v: f32) -> ostream { return self << f64(v) }
-    fn <<(self: ref ostream, v: f64) -> ostream {
-        /* 用 %g 格式化后追加到同一缓冲。 */
-        extc_cout_f64(v)
-        return { fd: self.fd }
-    }
+    fn <<(self: ref ostream, v: f32) -> ostream { print(v)  return *self }
     @inline
-    fn <<(self: ref ostream, v: bool) -> ostream {
-        if v { extc_cout_put("true".data, 4) } else { extc_cout_put("false".data, 5) }
-        return { fd: self.fd }
-    }
+    fn <<(self: ref ostream, v: f64) -> ostream { print(v)  return *self }
     @inline
-    fn <<(self: ref ostream, v: slice<u8>) -> ostream {
-        if v.len > 0 { extc_cout_put(v.data, v.len) }
-        return { fd: self.fd }
-    }
-    /* 同 `fs::outStream`：可变视图与只读视图是两种类型 ⇒ 两份 ✓ */
+    fn <<(self: ref ostream, v: bool) -> ostream { print(v)  return *self }
     @inline
-    fn <<(self: ref ostream, v: mut slice<u8>) -> ostream {
-        if v.len > 0 { extc_cout_put(v.data, v.len) }
-        return { fd: self.fd }
-    }
+    fn <<(self: ref ostream, v: slice<u8>) -> ostream { writeBytes(v)  return *self }
+    @inline
+    fn <<(self: ref ostream, v: mut slice<u8>) -> ostream { writeBytes(v)  return *self }
     /* `f"{s:>8}"` / `{s:<8}` / `{s:^8}` / `{s:*^8}`：宽度按**字节**算。
      * **三个名字而不是重载**：普通方法**不能重载**（只有 `<<` 这类运算符由运算符解析处理）
      * —— 这条决定了 v2 的形状：选哪个名字要看槽的**静态类型**，而解析器不看类型
@@ -653,6 +603,26 @@ struct ostream { fd: i32
         } else {
             padText(fmt.text[st..24], width, fill, align)
         }
+        return { fd: self.fd }
+    }
+    @inline
+    fn padHexI64(self: ref ostream, v: i64, width: i64, fill: u8, align: i64) -> ostream {
+        writeHex(if v < 0 { u64(0) - u64(v) } else { u64(v) }, v < 0, false, width, fill, align)
+        return { fd: self.fd }
+    }
+    @inline
+    fn padHexU64(self: ref ostream, v: u64, width: i64, fill: u8, align: i64) -> ostream {
+        writeHex(v, false, false, width, fill, align)
+        return { fd: self.fd }
+    }
+    @inline
+    fn padUpperHexI64(self: ref ostream, v: i64, width: i64, fill: u8, align: i64) -> ostream {
+        writeHex(if v < 0 { u64(0) - u64(v) } else { u64(v) }, v < 0, true, width, fill, align)
+        return { fd: self.fd }
+    }
+    @inline
+    fn padUpperHexU64(self: ref ostream, v: u64, width: i64, fill: u8, align: i64) -> ostream {
+        writeHex(v, false, true, width, fill, align)
         return { fd: self.fd }
     }
     /* 浮点：`{:.2f}` / `{:8.2f}`（`prec` 必须 >= 0）*/
@@ -781,9 +751,8 @@ struct errStream {
     fn <<(self: ref errStream, v: slice<u8>) -> errStream { errWrite(v)  return { } }
     fn <<(self: ref errStream, v: mut slice<u8>) -> errStream { errWrite(v)  return { } }
     fn <<(self: ref errStream, v: i64) -> errStream {
-        pairsReady()
-        let st = fmtI64Fast(v)
-        errWrite(fmt.text[st..24])
+        if v < 0 { errNumber(u64(0) - u64(v), true) }
+        else { errNumber(u64(v), false) }
         return { }
     }
     fn <<(self: ref errStream, v: bool) -> errStream {
@@ -798,21 +767,45 @@ struct errStream {
     fn <<(self: ref errStream, v: u16) -> errStream { return (*self) << i64(v) }
     fn <<(self: ref errStream, v: u32) -> errStream { return (*self) << i64(v) }
     fn <<(self: ref errStream, v: u64) -> errStream {
-        pairsReady()
-        let st = fmtU64Fast(v)
-        errWrite(fmt.text[st..24])
+        errNumber(v, false)
         return { }
+    }
+}
+
+// Per-call storage avoids sharing a scratch buffer between tasks.
+@private
+fn errNumber(value:u64, negative:bool) {
+    var text:[20]u8
+    var n=value
+    var pos:i64=20
+    while true {
+        pos-=1
+        text[pos]=u8(48+n%10)
+        n/=10
+        if n==0 {break}
+    }
+    if negative {pos-=1 text[pos]=45}
+    flush()
+    while pos < 20 {
+        let sent = sysio::write(sysio::STDERR, ref text[pos], 20-pos)
+        if sent <= 0 { break }
+        pos += sent
     }
 }
 
 let cerr: errStream = errStream { }
 
 @private fn errWrite(s: slice<u8>) {
-    if s.len == 0 { return }
-    flushCout()                                /* 先放 stdout 缓冲，见上面的 ⚠️ */
+    if s.len() == 0 { return }
     flush()
     /* 返回值丢弃：stderr 写失败也没有别的地方可报（这正是"诊断通道"的处境 ✓）*/
-    sysio::writeSpan(sysio::STDERR, s)
+    var pos = sysio::write(sysio::STDERR, s.data, s.len())
+    if pos <= 0 { return }
+    while pos < s.len() {
+        let ch = s[pos]
+        if sysio::write(sysio::STDERR, ref ch, 1) != 1 { break }
+        pos += 1
+    }
 }
 
 /* 诊断输出的一句版：`io::eprint("x")` / `io::eprintln("x")`。
@@ -941,23 +934,65 @@ fn fillBytes(n: i64, fill: u8) -> void {
     }
 }
 
+/** @brief Write an integer magnitude in a fixed caller buffer, returning the starting offset.
+ * Even the minimum signed integer fits with its leading minus sign. */
+@inline
+fn hexDigits(value: u64, negative: bool, comptime upper: bool, dst: mut ref [17]u8) -> i64 {
+    return hexDigitsTo(value, negative, upper, dst, 17)
+}
+
+/* Keep writing zero digits until pos <= stop. The caller reserves the
+ * sign byte by keeping stop >= 1 for a negative value. */
+@private @inline
+fn hexDigitsTo(value: u64, negative: bool, comptime upper: bool, dst: mut ref [17]u8, stop: i64) -> i64 {
+    let digits = if upper { "0123456789ABCDEF" } else { "0123456789abcdef" }
+    var n = value
+    var pos: i64 = 17
+    while true {
+        pos -= 1
+        dst[pos] = digits[n & 15]
+        n = n >> 4
+        if n == 0 && pos <= stop { break }
+    }
+    if negative { pos -= 1  dst[pos] = 45 }
+    return pos
+}
+
+@inline
+fn writeHex(value: u64, negative: bool, comptime upper: bool, width: i64, fill: u8, align: i64) {
+    var buf: [17]u8
+    let zeroPad = fill == 48 && align == RIGHT && width > 0 && width <= 17
+    let stop = if zeroPad { 17 - width + if negative { 1 } else { 0 } } else { 17 }
+    let first = hexDigitsTo(value, negative, upper, ref buf, stop)
+    if zeroPad {
+        sysio::extc_cout_put(buf[first..].data, 17 - first)
+        return
+    }
+    if negative && fill == 48 && align == RIGHT && width > 17 - first {
+        sysio::extc_cout_put(buf[first..].data, 1)
+        padText(buf[first + 1..], width - 1, fill, align)
+    } else {
+        padText(buf[first..], width, fill, align)
+    }
+}
+
 /* 已经格式化好的文本按 宽度/填充/对齐 写出去。 */
 @inline
 fn padText(t: slice<u8>, width: i64, fill: u8, align: i64) -> void {
-    var n: i64 = width - t.len
+    var n: i64 = width - t.len()
     if n <= 0 {
-        sysio::extc_cout_put(t.data, t.len)
+        sysio::extc_cout_put(t.data, t.len())
     } else if align == CENTER {
         let l: i64 = n / 2
         fillBytes(l, fill)
-        sysio::extc_cout_put(t.data, t.len)
+        sysio::extc_cout_put(t.data, t.len())
         fillBytes(n - l, fill)
     } else if align == LEFT {
-        sysio::extc_cout_put(t.data, t.len)
+        sysio::extc_cout_put(t.data, t.len())
         fillBytes(n, fill)
     } else {
         fillBytes(n, fill)
-        sysio::extc_cout_put(t.data, t.len)
+        sysio::extc_cout_put(t.data, t.len())
     }
 }
 
@@ -978,7 +1013,7 @@ fn pExactFraction(x: f64, out: mut slice<u8>) -> bool {
         used += 1
     }
     var pos: i64 = 0
-    while pos < out.len {
+    while pos < out.len() {
         var j = used
         var carry: u64 = 0
         while j > 0 {
@@ -1008,11 +1043,11 @@ fn pExactFraction(x: f64, out: mut slice<u8>) -> bool {
 @private
 @inline
 fn pFraction(x: f64, out: mut slice<u8>) -> bool {
-    if out.len == 0 { return x >= 0.5 }
-    if out.len > 15 { return pExactFraction(x, out) }
+    if out.len() == 0 { return x >= 0.5 }
+    if out.len() > 15 { return pExactFraction(x, out) }
     var scale: i64 = 1
     var i: i64 = 0
-    while i < out.len { scale *= 10  i += 1 }
+    while i < out.len() { scale *= 10  i += 1 }
     let scaled = x * f64(scale)
     var digits = i64(scaled)
     let tail = scaled - f64(digits)
@@ -1056,7 +1091,7 @@ fn fmtF(v: f64, prec: i64, out: mut slice<u8>) -> i64 {
     }
     if v < 0.0 { start -= 1  text[start] = 45 }
     let n = end - start
-    if out.len < n { trap("io::fmtF: output buffer is too small") }
+    if out.len() < n { trap("io::fmtF: output buffer is too small") }
     copyInto<u8>(out, text[start..end], n)
     return n
 }
@@ -1110,7 +1145,7 @@ fn fmtU64Fast(v: u64) -> i64 {
     }
     if neg { tmp[n] = u8(45)  n = n + 1 }
     var k: i64 = 0
-    while k < n && k < out.len {
+    while k < n && k < out.len() {
         out[k] = tmp[n - 1 - k]
         k = k + 1
     }
@@ -1127,7 +1162,7 @@ fn flushCout() { sysio::extc_cout_flush() }
  * 与 prelude 里弃置的全局 `println` 不同命名空间（这里显式写 `io::`）。
  */
 fn print(s: slice<u8>) {
-    if s.len > 0 { sysio::extc_cout_put(s.data, s.len) }
+    if s.len() > 0 { sysio::extc_cout_put(s.data, s.len()) }
 }
 
 fn println(s: slice<u8>) {
@@ -1158,7 +1193,7 @@ use std::sys::term as sys
  * settings it found to the runtime as well (`extc_raw_enter`), and the runtime's trap
  * path calls them back through a dying hook before `exit`. That is the only code still
  * running at that point -- this type, this frame, are already gone.
- * `tests/io/raw-trap.extc` covers that path. */
+ * `raw-trap case` covers that path. */
 struct terminal {
     fd:     i32
     @private saved:  [128]u8         /* opaque: `struct termios` **as it was**, untouched by extC */
@@ -1170,7 +1205,7 @@ struct terminal {
      * ⚠️ Two buffers, and that is not tidiness: `cfmakeraw` modifies the buffer **in
      * place**, so deriving raw settings in `saved` would leave nothing to restore --
      * `restore()` would put *raw* back, and the terminal would stay broken.
-     * (`tests/io/raw-mode.extc` compares the bytes instead of trusting the return value.)
+     * (`raw-mode case` compares the bytes instead of trusting the return value.)
      *
      * A `failure` is the normal answer when the descriptor is not a terminal (a pipe, a
      * file, a CI runner with no tty): `tcgetattr` returns -1 there, and that is a
@@ -1262,21 +1297,7 @@ struct stdinStream {
     @inline
     fn nextInt(self: ref stdinStream) -> result<i64, ioError> {
         var got = false
-        let n = scanInteger(sysio::STDIN, inBuf[..], ref inLen, ref inPos, ref got, true)?
-        if !got { return failure(ioError.atEof) }
-        return success(n)
-    }
-
-    /* 与 nextInt 同一件事：读一个 i64。两个名字都在，因为「整数」在调用点是 i64 还是 i32
-     * 常常决定了写哪一个（与 cout 同时接受 i32 与 i64 同一个理由）。 */
-    @inline
-    fn nextI64(self: ref stdinStream) -> result<i64, ioError> { return self.nextInt() }
-
-    /* 读一个 i32；超出 i32 范围报 ioError.outOfRange（不静默截断，也不让 ! 变成错的值）。 */
-    fn nextI32(self: ref stdinStream) -> result<i32, ioError> {
-        let v = self.nextInt()?
-        if v < -2147483648 || v > 2147483647 { return failure(ioError.outOfRange(v)) }
-        return success(i32(v))
+        return scanInteger(sysio::STDIN, inBuf[..], ref inLen, ref inPos, ref got, true)
     }
 
     /* 读一行，行尾的换行（含 CRLF 里的 CR）不算内容；0 表示第一字节就是 EOF。 */
@@ -1337,7 +1358,7 @@ struct stdinStream {
 /* 与 println 和 cout 共用缓冲。程序或任务退出时刷新。 */
 struct stdoutStream {
     fn print(self: ref stdoutStream, s: slice<u8>) {
-        if s.len > 0 { sysio::extc_cout_put(s.data, s.len) }
+        if s.len() > 0 { sysio::extc_cout_put(s.data, s.len()) }
     }
     fn println(self: ref stdoutStream, s: slice<u8>) {
         self.print(s)
@@ -1360,3 +1381,180 @@ struct stderrStream {
 let stdin: stdinStream = stdinStream { }
 let stdout: stdoutStream = stdoutStream { }
 let stderr: stderrStream = stderrStream { }
+
+// A nonempty read may return zero only at EOF. A nonempty write must
+// advance or fail. Neither operation may retain the supplied slice.
+trait Reader {
+    fn readSome(self: mut ref Self, out: mut slice<u8>) -> result<i64, ioError>
+}
+
+trait Writer {
+    fn writeSome(self: mut ref Self, data: slice<u8>) -> result<i64, ioError>
+}
+
+impl Writer for writer {
+    fn writeSome(self: mut ref writer, data: slice<u8>) -> result<i64, ioError> {
+        if data.len() == 0 { return success(0) }
+        if self.buf.len() == 0 {
+            if self.fd == sysio::STDOUT || self.fd == sysio::STDERR { flush() }
+            let sent = sysio::write(self.fd, data.data, data.len())
+            if sent <= 0 { return failure(ioError.writeFailed(self.fd)) }
+            return success(sent)
+        }
+        if self.len == self.buf.len() { self.flush()? }
+        let n = (self.buf.len() - self.len).min(data.len())
+        copyInto<u8>(self.buf[self.len..], data, n)
+        self.len += n
+        return success(n)
+    }
+}
+
+impl Reader for reader {
+    /** @brief Read a prefix of the pending bytes, refilling at most once.
+     * An empty destination never touches the descriptor. A nonempty one gets
+     * zero bytes only at EOF. Keep the remainder for all other reader methods. */
+    fn readSome(self: mut ref reader, out: mut slice<u8>) -> result<i64, ioError> {
+        if out.len() == 0 { return success(0) }
+        if self.pos >= self.len {
+            let got = self.fill()?
+            if got == 0 { return success(0) }
+        }
+        var n = self.avail()
+        if n > out.len() { n = out.len() }
+        copyInto<u8>(out, self.chunk[self.pos..self.len], n)
+        self.pos = self.pos + n
+        return success(n)
+    }
+}
+// Static byte streams. A cursor counts bytes already accepted, including
+// buffered bytes. Resume only on the same data and device.
+
+struct cursor { done: i64 }
+
+fn resumeWrite<W: Writer>(w: mut ref W, src: slice<u8>, c: mut ref cursor) -> result<i64, ioError> {
+    if c.done < 0 || c.done > src.len() { return failure(ioError.outOfRange(c.done)) }
+    while c.done < src.len() {
+        let n = w.writeSome(src[c.done..])?
+        if n <= 0 || n > src.len() - c.done { return failure(ioError.outOfRange(n)) }
+        c.done += n
+    }
+    return success(c.done)
+}
+
+fn writeAll<W: Writer>(w: mut ref W, src: slice<u8>) -> result<i64, ioError> {
+    var c: cursor
+    return resumeWrite(w, src, ref c)
+}
+
+fn resumeRead<R: Reader>(r: mut ref R, dst: mut slice<u8>, c: mut ref cursor) -> result<i64, ioError> {
+    if c.done < 0 || c.done > dst.len() { return failure(ioError.outOfRange(c.done)) }
+    while c.done < dst.len() {
+        let n = r.readSome(dst[c.done..])?
+        if n == 0 { return failure(ioError.atEof) }
+        if n < 0 || n > dst.len() - c.done { return failure(ioError.outOfRange(n)) }
+        c.done += n
+    }
+    return success(c.done)
+}
+
+fn readExact<R: Reader>(r: mut ref R, dst: mut slice<u8>) -> result<i64, ioError> {
+    var c: cursor
+    return resumeRead(r, dst, ref c)
+}
+
+// Borrowed descriptor. No implicit ownership transfer or close.
+struct descriptor { fd: i32 }
+
+impl Reader for descriptor {
+    fn readSome(self: mut ref descriptor, out: mut slice<u8>) -> result<i64, ioError> {
+        if out.len() == 0 { return success(0) }
+        let n = sysio::read(self.fd, out.data, out.len())
+        if n < 0 { return failure(ioError.readFailed(self.fd)) }
+        return success(n)
+    }
+}
+
+impl Writer for descriptor {
+    fn writeSome(self: mut ref descriptor, data: slice<u8>) -> result<i64, ioError> {
+        if data.len() == 0 { return success(0) }
+        if self.fd == 1 || self.fd == 2 { flush() }
+        let n = sysio::write(self.fd, data.data, data.len())
+        if n <= 0 { return failure(ioError.writeFailed(self.fd)) }
+        return success(n)
+    }
+}
+
+struct source { data: slice<u8> pos: i64 }
+impl Reader for source {
+    fn readSome(self: mut ref source, out: mut slice<u8>) -> result<i64, ioError> {
+        if self.pos < 0 || self.pos > self.data.len() { return failure(ioError.outOfRange(self.pos)) }
+        let n = (self.data.len() - self.pos).min(out.len())
+        if n > 0 { copyInto<u8>(out, self.data[self.pos..], n) self.pos += n }
+        return success(n)
+    }
+}
+
+struct sink { data: mut slice<u8> used: i64 }
+impl Writer for sink {
+    fn writeSome(self: mut ref sink, data: slice<u8>) -> result<i64, ioError> {
+        if self.used < 0 || self.used > self.data.len() { return failure(ioError.outOfRange(self.used)) }
+        if data.len() == 0 { return success(0) }
+        let n = (self.data.len() - self.used).min(data.len())
+        if n == 0 { return failure(ioError.destFull(self.used)) }
+        copyInto<u8>(self.data[self.used..], data, n)
+        self.used += n
+        return success(n)
+    }
+}
+
+/** @brief Read one LF-delimited line without reading ahead. CRLF loses
+ * both terminators. Drain excess bytes so the next request starts cleanly.
+ * Pass a buffered reader for files to avoid an OS call per byte. */
+fn readLineInto<R: Reader>(r: mut ref R, dst: mut slice<u8>) -> result<i64, ioError> {
+    var byte: [1]u8
+    var length: i64 = 0
+    var cr = false
+    while true {
+        let n = r.readSome(byte[..])?
+        if n == 0 {
+            if length == 0 { return failure(ioError.atEof) }
+            break
+        }
+        if n != 1 { return failure(ioError.outOfRange(n)) }
+        if byte[0] == 10 {
+            if cr { length -= 1 }
+            break
+        }
+        cr = byte[0] == 13
+        if length < dst.len() { dst[length] = byte[0] }
+        if length == I64_MAX { return failure(ioError.lineTooLong(length)) }
+        length += 1
+    }
+    if length > dst.len() { return failure(ioError.lineTooLong(length)) }
+    return success(length)
+}
+
+/** @brief Accept an entire span. A complete-write adapter must account
+ * for every byte. Partial devices use the checked progress loop. */
+@inline
+fn send<W>(out: mut ref W, data: slice<u8>) -> result<i64, ioError> {
+    comptime if W == type(writer) {
+        return out.write(data)
+    } else if W in Writer {
+        return writeAll(out, data)
+    } else {
+        if data.len() == 0 { return success(0) }
+        let n = out.write(data)?
+        if n != data.len() { return failure(ioError.outOfRange(n)) }
+        return success(n)
+    }
+}
+
+impl reader {
+    /** @brief Strict decimal token. EOF is distinct from a valid zero. */
+    @inline
+    fn readInteger(self: mut ref reader) -> result<i64, ioError> {
+        var got = false
+        return scanInteger(self.fd, self.chunk, ref self.len, ref self.pos, ref got, true)
+    }
+}

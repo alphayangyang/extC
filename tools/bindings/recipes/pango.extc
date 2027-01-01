@@ -1,0 +1,14 @@
+use std::forge
+
+fn bindings(b: mut ref forge::bindings) {
+    b.library("pango", "pango/pango.h")
+    b.owner("font", "PangoFontDescription", "pango_font_description_free")
+    b.owner("layout", "PangoLayout", "g_object_unref", erasedDrop:true)
+    b.call("fontDescription", "pango_font_description_new", result:"font")
+    b.call("setFamily", "pango_font_description_set_family", "family:cstr", receiver:"font")
+    b.call("setWeight", "pango_font_description_set_weight", "weight:enum:PangoWeight", receiver:"font")
+    b.call("setAbsoluteSize", "pango_font_description_set_absolute_size", "size:f64", receiver:"font")
+    b.call("setFontDescription", "pango_layout_set_font_description", "description:const:font", receiver:"layout")
+    b.call("setText", "pango_layout_set_text", "text:text", receiver:"layout")
+    b.call("pixelSize", "pango_layout_get_pixel_size", "width:out:i32 height:out:i32", receiver:"layout")
+}

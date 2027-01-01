@@ -1,4 +1,7 @@
 #include "analysis_internal.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <time.h>
 
 /** @brief Allocate an initially empty analysis cache owned by the MIR module. */
 MirAnalyses *mirAnalyses(MirModule *unit, MirOrigins *origins) {
@@ -27,6 +30,8 @@ static void refresh(MirAnalyses *a) {
         a->activity = NULL;
         a->suspension = NULL;
         a->execution = NULL;
+        a->completed = NULL;
+        a->outcomes = NULL;
         a->borrows = NULL;
         a->storage = NULL;
         a->valueCaps = NULL;
@@ -42,7 +47,12 @@ static void refresh(MirAnalyses *a) {
 /** @brief Share one reclamation decision across the current module revision. */
 const MirReclamation *mirReclamation(MirAnalyses *a) {
     refresh(a);
-    if (!a->reclamation) a->reclamation = mirInferReclamation(a);
+    if (!a->reclamation) {
+        bool timing = getenv("EXTC_DBG_TIME") != NULL;
+        clock_t t = timing ? clock() : 0;
+        a->reclamation = mirInferReclamation(a);
+        if (timing) fprintf(stderr, "[gc-time] plan %.6f s\n", (double)(clock() - t) / CLOCKS_PER_SEC);
+    }
     return a->reclamation;
 }
 
@@ -82,7 +92,7 @@ const MirTransfers *mirTransfers(MirAnalyses *a, MirBodyId id) {
 
 /** @brief Share the same normal exits between heap flow and full control queries. */
 static void ensureReturns(MirAnalyses *a) {
-    if (!a->control) a->control = mirInferReturns(a->moduleIR);
+    if (!a->control) a->control = mirInferReturns(a);
 }
 
 /** @brief Compute heap exits after return reachability and before access checks. */
@@ -91,7 +101,7 @@ static void ensureFlow(MirAnalyses *a) {
         MirModule *m = a->moduleIR;
         a->values = arenaAllocZero(m->arena, (m->instructionCount + 1) * sizeof *a->values);
         ensureReturns(a);
-        a->facts = mirSolve(m, a->origins, a->values, a->control);
+        a->facts = mirSolve(a);
     }
 }
 
@@ -256,7 +266,7 @@ static void mapCalls(MirAnalyses *a) {
                 else if (count) {
                     MirSet *plain = arenaAlloc(m->arena, count * sizeof *plain);
                     for (size_t t = 0; t < count; t++) {
-                        MirInst *arg = *(MirInst **)vecAt(&i->inputs, t);
+                        MirInst *arg = i->inputs.data[t];
                         plain[t] = a->values[arg->uid].sources;
                     }
                     args = plain;
@@ -326,4 +336,12 @@ const MirAbiLayout *mirAbiLayout(MirAnalyses *a, MirDeclId id) {
     }
     a->layouts[id] = l;
     return l;
+}
+
+/** @brief Check the final storage demand for both check-only clients and C export wrappers. */
+const char *mirExportError(MirAnalyses *a, const MirBody *fn) {
+    if (!mirAbiLayout(a, fn->decl->id)->firstParam &&
+        mirStorage(a, fn->id)->scopes[0] == MIR_STORAGE_OMIT) return NULL;
+    return arenaPrintf(a->moduleIR->arena, "`@export` on `%s`, which takes a hidden arena parameter"
+                       " that C callers cannot supply", fn->decl->boundary->symbol);
 }

@@ -1,0 +1,276 @@
+// Only a successful, input-verified plan may authorize future snapshot reuse.
+// Private scratch files can be overwritten at any time. They never authorize a hit.
+use config
+use host
+use jobdeps as deps
+use jobutil as u
+use jobworker
+use options
+use pkgresolve
+use process
+use std::io
+use std::text::ops
+use std::text::string
+
+struct plan {
+    raw:slice<u8>
+    inputs:slice<u8>
+    argv:slice<u8>
+    source:slice<u8>
+    volatile:slice<u8>
+    procedures:slice<u8>
+    mir:slice<u8>
+    lower:slice<u8>
+    graph:slice<u8>
+    comptimeEvents:slice<u8>
+    hostEvents:slice<u8>
+    trace:slice<u8>
+    analysis:slice<u8>
+}
+
+fn configure(j:mut ref u::job,t:ref pkgresolve::target)->bool {
+    let r=j.opts
+    j.name=t.name
+    j.root=t.root
+    j.system=u::platform()
+    j.clock=process::now()
+    j.contracts=t.contracts.len()>0
+    let target=u::tool(t.root,r.cc)
+    var evaluator=target
+    if r.cc!=r.hostCC {evaluator=u::tool(t.root,r.hostCC)}
+    let compiler=host::digest(r.compiler,1)
+    if compiler=="" || target=="" || evaluator=="" || t.contracts.len()!=t.hashes.len() || j.base=="" {return false}
+    let envKey=u::envKey(t.root)
+    let pins=host::digest(u::packed(t.contracts),0)
+    let hashes=host::digest(u::packed(t.hashes),0)
+    let context=f"extc-jobs-2\0{t.root}\0{j.base}\0{r.compiler}\0{compiler}\0{target}\0{evaluator}\0{j.system}\0{envKey}\0{pins}\0{hashes}"
+    j.context=host::digest(context.view(),0)
+    let flags=host::join(u::packed(t.flags),r.flags)
+    let check=r.cmd=="check"
+    let unit=host::digest(f"{t.entry}\0{t.root}\0{check}\0{r.bare}\0{r.units}\0{r.cc}\0{flags}",0)
+    j.work=f"{j.base}/jobs/{unit}".snapshot()
+    j.exe=host::join(j.work,if r.bare {"/output.o"} else {"/output"})
+    var env=string::from(u::environment(t.root))
+    env.append(f"EXTC_RUN_DIR\0{j.work}\0EXTC_COMPTIME_CACHE_DIR\0{j.base}/comptime/{j.context}\0")
+    if r.units!=0 {options::push(ref env,"EXTC_FORGE_PARTITIONED") options::push(ref env,"1")}
+    if !r.fresh {env.append(f"EXTC_FORGE_HOST_DIR\0{j.work}/host/{j.context}\0")}
+    j.env=env.snapshot()
+    return true
+}
+
+fn decode(j:ref u::job,p:mut ref plan,raw:slice<u8>)->bool {
+    if raw.len()==0 || raw[raw.len()-1]!=0 {return false}
+    let fields=process::unpack(raw)
+    if fields.len()<4 || fields.len()%2!=0 || fields[0]!="version" || fields[1]!="1" ||
+       fields[fields.len()-2]!="complete" || fields[fields.len()-1]!="1" {return false}
+    var checks=string::withCap(1024)
+    var argv=string::withCap(256)
+    var graph=string::withCap(256)
+    var ct=string::withCap(128)
+    var objects=string::withCap(128)
+    var reasons=string::withCap(128)
+    var sha:slice<u8>=""
+    var output:slice<u8>=""
+    var i:i64=2
+    while i<fields.len()-2 {
+        let k=fields[i]
+        let v=fields[i+1]
+        i+=2
+        if k=="sha256" {
+            if sha!="" || !u::hex(v) {return false}
+            sha=v
+        } else if k=="input" || k=="resource" || k=="present" || k=="absent" {
+            if v=="" {return false}
+            options::push(ref checks,host::absolute(j.root,v))
+            if k=="input" || k=="resource" {
+                if sha=="" {return false}
+                options::push(ref checks,sha)
+                sha=""
+            } else {options::push(ref checks,k)}
+        } else if k=="arg" {options::push(ref argv,v)}
+        else if k=="source" {p.source=v}
+        else if k=="output" {output=v}
+        else if k=="semantic-trace" {p.trace=v}
+        else if k=="volatile" {u::add(ref reasons,config::quote(v))}
+        else if k=="analysis" {p.analysis=v}
+        else if k=="graph" {u::add(ref graph,v)}
+        else if k=="procedures" {p.procedures=v}
+        else if k=="mir_reuse" {p.mir=v}
+        else if k=="lower_reuse" {p.lower=v}
+        else if k=="ct-object-hit" || k=="ct-object-built" {
+            let value=config::quote(v)
+            u::add(ref objects,f"[\"{k}\",{value}]")
+        } else if k=="ct-hit" || k=="ct-run" {
+            let value=config::quote(v)
+            u::add(ref ct,f"[\"{k}\",{value}]")
+        } else {return false}
+    }
+    if sha!="" || checks.len()==0 {return false}
+    if j.opts.cmd!="check" {
+        if output!=j.exe || u::dir(p.source)!=j.work || argv.len()==0 {return false}
+    }
+    p.raw=raw
+    p.inputs=checks.snapshot()
+    p.argv=argv.snapshot()
+    p.graph=graph.snapshot()
+    p.comptimeEvents=ct.snapshot()
+    p.hostEvents=objects.snapshot()
+    p.volatile=reasons.snapshot()
+    return true
+}
+
+fn verify(t:ref pkgresolve::target,p:ref plan)->slice<u8> {
+    for i in 0..t.contracts.len() {
+        if !deps::contains(p.inputs,t.contracts[i],t.hashes[i]) {
+            return f"unconfirmed or changed native process contract: {t.contracts[i]}".snapshot()
+        }
+    }
+    return deps::changed(p.inputs)
+}
+
+fn restore(j:mut ref u::job,t:ref pkgresolve::target,old:config::node,p:mut ref plan)->slice<u8> {
+    if j.opts.fresh {return "fresh requested"}
+    let raw=u::get(j.base,old.str("plan")) ?? return "no verified result"
+    if !decode(j,p,raw) || p.volatile!="" {return "invalid cached plan"}
+    let stale=verify(t,p)
+    if stale!="" {return stale}
+    if j.opts.graph && p.graph=="" {return "procedure graph requested"}
+    if j.opts.cmd!="check" {
+        let sum=old.str("c")
+        if !u::hex(sum) {return "missing or damaged generated C"}
+        if process::kind(p.source)!=1 || u::stamp(p.source)!=old.str("stamp") {
+            let cached=u::get(j.base,sum) ?? return "missing or damaged generated C"
+            if !u::install(p.source,cached,false) {return "cannot restore generated C"}
+        }
+        j.source=p.source
+        j.generated=sum
+    }
+    let warnings=u::get(j.base,old.str("warnings")) ?? return "missing diagnostics"
+    io::stderr.print(warnings)
+    return ""
+}
+
+fn command(j:ref u::job,t:ref pkgresolve::target,path:slice<u8>)->slice<u8> {
+    var cmd=string::withCap(512)
+    cmd.append(f"{j.opts.compiler}\0--forge-plan\0{path}\0")
+    if j.opts.cmd=="check" {options::push(ref cmd,"--check-only")}
+    else {cmd.append(f"--build\0-o\0{j.exe}\0")}
+    cmd.append(u::packed(t.flags))
+    cmd.append(j.opts.flags)
+    if j.opts.fresh {options::push(ref cmd,"--no-comptime-cache")}
+    options::push(ref cmd,t.entry)
+    return cmd.snapshot()
+}
+
+fn stats(value:slice<u8>)->slice<u8> {return if value=="" {"{}"} else {value}}
+
+fn save(j:mut ref u::job,p:ref plan,action:slice<u8>,warnings:slice<u8>)->bool {
+    var fields=string::withCap(512)
+    if j.opts.cmd!="check" {
+        if process::kind(p.source)!=1 {return false}
+        let data=host::load(p.source,0) ?? return false
+        let token=u::put(j.base,data)
+        let stamp=u::stamp(p.source)
+        if token=="" || stamp=="" {return false}
+        j.source=p.source
+        j.generated=token
+        fields.append(f",\"c\":\"{token}\",\"stamp\":\"{stamp}\"")
+    }
+    if p.volatile!="" {return true}
+    let names=["procedures","mir-analysis","mir-lower"]
+    let keys=["snapshot","mir_snapshot","lower_snapshot"]
+    let events=[p.procedures,p.mir,p.lower]
+    for i in 0..names.len() {
+        if events[i]=="" {continue}
+        let data=host::load(f"{j.work}/{names[i]}",0) ?? return false
+        let token=u::put(j.base,data)
+        if token=="" {return false}
+        fields.append(f",\"{keys[i]}\":\"{token}\"")
+    }
+    let raw=u::put(j.base,p.raw)
+    let warn=u::put(j.base,warnings)
+    if raw=="" || warn=="" {return false}
+    let more=fields.view()
+    return u::save(j.base,action,f"{{\"plan\":\"{raw}\",\"warnings\":\"{warn}\"{more}}}")
+}
+
+fn frontend(j:mut ref u::job,t:ref pkgresolve::target,p:mut ref plan)->i32 {
+    let stage=if j.opts.cmd=="check" {"check"} else {"mir"}
+    let action=host::digest(f"{stage}\0{j.work}\0{j.context}\0{t.identity}\0{t.nativeIdentity}",0)
+    var old=config::empty()
+    if !j.opts.fresh {old=u::load(j.base,action)}
+    let reason=restore(j,t,old,p)
+    let resident=!j.opts.fresh && !j.contracts
+    if reason=="" {
+        u::note(j,stage,"hit","all observed inputs match","")
+        if resident {jobworker::prime(j.root,p.raw,t.entry)}
+        j.graph=p.graph
+        j.analysis=p.analysis
+        return 0
+    }
+    var fresh=empty()
+    let path=host::join(j.work,"/plan")
+    let err=host::join(j.work,"/warnings")
+    if !process::clear(path) || !process::clear(err) {return u::fail("cannot prepare frontend work files")}
+    var env=string::from(j.env)
+    let names=["procedures","mir-analysis","mir-lower"]
+    let keys=["snapshot","mir_snapshot","lower_snapshot"]
+    let vars=["EXTC_FORGE_PROCEDURES","EXTC_FORGE_MIR","EXTC_FORGE_LOWER"]
+    for i in 0..names.len() {
+        let file=f"{j.work}/{names[i]}"
+        let prior=u::get(j.base,old.str(keys[i])) ?? ""
+        if !host::publish(file.view(),prior) {return u::fail("cannot stage procedure snapshot")}
+        options::push(ref env,vars[i])
+        options::push(ref env,file.view())
+    }
+    // Include the original diagnostic rows in the verified plan. A subsequent
+    // JSON hit must not need another compilation to reconstruct the positions.
+    options::push(ref env,"EXTC_FORGE_DIAGNOSTICS")
+    options::push(ref env,"1")
+    if j.opts.graph {options::push(ref env,"EXTC_FORGE_GRAPH") options::push(ref env,"1")}
+    let cmd=command(j,t,path)
+    let code=if resident {jobworker::compile(j.opts.compiler,j.root,cmd,env.view(),err)}
+             else {process::exec(j.root,cmd,env.view(),err,0)}
+    let warnings=host::load(err,0) ?? ""
+    io::stderr.print(warnings)
+    if code!=0 {
+        // A failed plan cannot authorize a build or a cache hit. Only expose
+        // its final diagnostic event to the caller.
+        if j.opts.json {
+            let fields=process::unpack(host::load(path,0) ?? "")
+            let n=fields.len()
+            if n>=4 && n%2==0 && fields[n-2]=="analysis" {j.analysis=fields[n-1]}
+        }
+        u::fail("extC compilation failed")
+        return process::status(code)
+    }
+    let raw=host::load(path,0) ?? return u::fail("missing compiler record")
+    if !decode(j,ref fresh,raw) {return u::fail("incomplete or incompatible compiler record")}
+    let stale=verify(t,ref fresh)
+    if stale!="" {return u::fail(f"input changed during compilation: {stale}")}
+    if resident {jobworker::prime(j.root,raw,t.entry)}
+    if fresh.trace!="" {io::stderr.println(f"semantic: {fresh.trace}")}
+    if !save(j,ref fresh,action,warnings) {return u::fail("cannot save frontend result")}
+    let procs=stats(fresh.procedures)
+    let mir=stats(fresh.mir)
+    let lower=stats(fresh.lower)
+    if j.opts.why && fresh.procedures!="" {
+        if let some(row)=config::json(procs) {
+            let reused=row.get("reused").value
+            let checked=row.get("checked").value
+            io::stderr.println(f"{j.name}  procedures  {reused} reused, {checked} checked")
+        }
+        if fresh.mir!="" {io::stderr.println(f"{j.name}  mir reuse  {mir}")}
+    }
+    let facts=f"\"volatile\":[{fresh.volatile}],\"procedures\":{procs},\"mir_reuse\":{mir},\"lower_reuse\":{lower},\"comptime\":[{fresh.comptimeEvents}],\"host\":[{fresh.hostEvents}]"
+    u::note(j,stage,"built",reason,facts.view())
+    j.graph=fresh.graph
+    j.analysis=fresh.analysis
+    *p=fresh
+    return 0
+}
+
+fn empty()->plan {
+    return {raw:"",inputs:"",argv:"",source:"",volatile:"",procedures:"",mir:"",lower:"",
+            graph:"",comptimeEvents:"",hostEvents:"",trace:"",analysis:""}
+}

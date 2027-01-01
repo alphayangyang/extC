@@ -17,6 +17,13 @@ void mcGroupLocals(Buf *out, MirBody *fn, bool frame) {
     }
 }
 
+/** @brief Only the isolated members of a mixed program need a second heap.
+ * The generated Work object owns that heap until the native join. */
+static bool privateWorker(const MirReclamation *gc, const MirCallSite *site) {
+    return gc->jointPrivate && gc->jointShared && !site->partition &&
+           !gc->jointGroups[site->caller][site->group].reason;
+}
+
 /** @brief Build a native thread entry whose signature matches the checked
  * function, including hidden storage and indirect value arguments. */
 static const char *taskAdapter(Buf *out, MirModule *m, const char **types, MirAnalyses *a,
@@ -30,7 +37,7 @@ static const char *taskAdapter(Buf *out, MirModule *m, const char **types, MirAn
     if (unit) {
         for (size_t n = 1; n < m->types.len; n++) {
             const MirRecord *r = mirRecord(m, n);
-            if (r && r->role == MIR_ROLE_UNIT) { result = n; break; }
+            if (r && r->role == PROVIDER_UNIT) { result = n; break; }
         }
     }
     if (!types[result] || !strcmp(types[result], "void")) return "invalid task result";
@@ -40,6 +47,9 @@ static const char *taskAdapter(Buf *out, MirModule *m, const char **types, MirAn
         if (!type) return "invalid task argument";
         bufPrintf(out, " %s arg%zu;", type, n);
     }
+    const MirReclamation *gc = mirReclamation(a);
+    if (privateWorker(gc, site)) bufPuts(out, " JHeap private_heap;");
+    if (gc->jointShared && gc->jointTypes[d->returnType]) bufPuts(out, " JHold result_root;");
     bufPrintf(out, " } Work%zu;\nstatic inline void work%zu(Task *raw) {\n"
                    "    Work%zu *w = (Work%zu *)raw; (void)w;\n    %sf%zu(",
               k, k, k, k, unit ? "" : "w->out = ", d->bodyId);
@@ -69,18 +79,10 @@ const char *mcEmitGroups(Buf *out, MirModule *m, const char **types, MirAnalyses
         for (size_t n = 0; n < fn->groups.len; n++)
             domain |= ((MirGroup *)vecAt(&fn->groups, n))->kind == MIR_GROUP_DOMAIN;
     }
-    if (domain) bufPuts(out,
-        "typedef struct Job Job;\n"
-        "struct Job { Job *next; void (*run)(Job *); };\n"
-        "typedef struct { Job *first, *last; } Domain;\n"
-        "static inline void domain_add(Domain *d, Job *j) {\n"
-        "    if (d->last) d->last->next = j; else d->first = j;\n"
-        "    d->last = j;\n}\n"
-        "static inline void domain_wait(Domain *d, bool cancel) {\n"
-        "    while (d->first) { Job *j = d->first; d->first = j->next;\n"
-        "        if (!cancel) j->run(j);\n"
-        "        extc_disown(j);\n    }\n"
-        "    d->last = NULL;\n}\n");
+    bool joint = mirReclamation(a)->jointTypes != NULL;
+    if (domain) bufPrintf(out,
+#include "../../../../stdlib/std/sys/domain.inc"
+        , joint ? "Arena roots; " : "", joint ? "j_leave(&j->roots); " : "");
     for (size_t k = 0; k < m->calls.len; k++) {
         const MirCallSite *site = vecAt(&m->calls, k);
         if (!site->group && !site->partition) continue;
@@ -104,24 +106,54 @@ const char *mcEmitGroups(Buf *out, MirModule *m, const char **types, MirAnalyses
     return NULL;
 }
 
+/** @brief Erase only exact single-argument forwarding bodies ending in a
+ * wait. A completion guarantee alone does not imply a call has no effects.
+ * The caller has already evaluated the argument. No helper frame is made. */
+static bool forwardsWait(MirModule *m, MirInst *call) {
+    if (call->inputs.len != 1 || !call->typeId ||
+        mirCapabilityElement(m, mcInput(call, 0)->typeId, PF_COMPLETION) != call->typeId ||
+        !mirPublishable(m, call->typeId)) return false;
+    for (size_t depth = 0; depth < m->bodies.len; depth++) {
+        MirBodyId id = mirCallee(m, call);
+        if (id >= m->bodies.len) return false;
+        const MirCallSite *site = mirCallSite(m, call);
+        MirBody *fn = vecAt(&m->bodies, id);
+        if (site->abi != MIR_ABI_NATIVE || site->group || site->deferScope || site->partition || site->boxedFrame ||
+            fn->decl->inlinePolicy == MIR_INLINE_NEVER || fn->decl->abi != MIR_ABI_NATIVE ||
+            fn->params.len != 1 || fn->groups.len || fn->blocks.len != 2) return false;
+        MirBlock **blocks = (MirBlock **)fn->blocks.data;
+        MirBlock *entry = blocks[0], *body = blocks[1];
+        if (entry->term != MIR_JUMP || entry->yes != body || entry->code.len != 1 ||
+            !mirScopeEnter(*(MirInst **)entry->code.data) ||
+            !mirFinalReturn(body) || body->code.len != 3) return false;
+        MirInst **ops = (MirInst **)body->code.data;
+        if (ops[0]->opcode != MIR_LOAD || mirSourceParameter(m, fn, ops[0]) != 0 ||
+            ops[0]->typeId != mcInput(call, 0)->typeId || !mirScopeExit(ops[2]) ||
+            body->value != ops[1] || ops[1]->typeId != call->typeId ||
+            ops[1]->inputs.len != 1 || mcInput(ops[1], 0) != ops[0]) return false;
+        if (mirCompletesAccess(ops[1])) return true;
+        if (ops[1]->opcode != MIR_CALL) return false;
+        call = ops[1];
+    }
+    return false;
+}
+
 /** @brief Save captured arguments, or finish work before the owner's cleanup. */
 bool mcGroupOperation(Buf *out, MirModule *m, const char **types, MirBody *fn, MirInst *i,
-                           const MirStorage *storage, const char *path, int line) {
+                           const MirStorage *storage, const MirReclamation *gc, const char *path, int line) {
     const MirCallSite *call = mirCallSite(m, i);
     const char *prefix = fn->decl->resumes ? "state->" : "";
-    if (i->opcode == MIR_ARENA_ENTER && mirGroup(fn, i->data.arenaId) == MIR_GROUP_NURSERY)
-        bufPrintf(out, "    nursery_open(&%sgroup%zu);\n", prefix, i->data.arenaId);
-    if (i->opcode == MIR_QUIESCE && mirGroup(fn, i->data.arenaId) == MIR_GROUP_NURSERY)
+    if (mirScopeDrain(i) && mirGroup(fn, i->data.arenaId) == MIR_GROUP_NURSERY)
         bufPrintf(out, "    if (!nursery_close(&%sgroup%zu, %s)) task_abort();\n",
                   prefix, i->data.arenaId, i->data.cancel ? "true" : "false");
-    if (i->opcode == MIR_AWAIT) {
-        const char *type = types[i->typeId];
-        bool once = mirValueObligations(m, i->typeId).effective & MIR_VALUE_RESOURCE;
-        bufPrintf(out, "    %s v%zu = *(%s *)task_value(v%zu.handle, %s, ",
-                  type, i->uid, type, mcInput(i, 0)->uid, once ? "true" : "false");
-        mirCString(out, path);
-        bufPrintf(out, ", %d); (void)v%zu;\n", line, i->uid);
-        return true;
+    if (mirCompletesAccess(i) ||
+        (call && !gc->jointTypes && (!gc->ops || gc->ops[i->uid] == MIR_GC_SKIP) &&
+         forwardsWait(m, i))) {
+        /* Forwarding may erase a chain of checked wrappers. Select the same
+         * completion contract without changing the caller's operand or uid. */
+        MirInst wait = *i;
+        if (!mirCompletesAccess(i)) wait.data.provider = mirOwnerHook(m, mcInput(i, 0)->typeId, PH_COMPLETE);
+        return mcProviderOperation(out, m, types, &wait, storage, true, path, line);
     }
     if (call && call->group && mirGroup(fn, call->group) == MIR_GROUP_NURSERY) {
         const char *dest = mcArenaOperands(m, storage->operands[i->uid]);
@@ -133,7 +165,14 @@ bool mcGroupOperation(Buf *out, MirModule *m, const char **types, MirBody *fn, M
             bufPrintf(out, "      w->arg%zu = v%zu;\n", n, mcInput(i, n)->uid);
         bufPrintf(out, "      w->task.out = &w->out; w->task.run = work%zu;\n", i->callId);
         bufPrintf(out, "      w->task.abandon = abandon%zu;\n", i->callId);
-        MirTypeId result = mirHandleElement(m, i->typeId, MIR_ROLE_TASK);
+        MirTypeId result = mirCapabilityElement(m, i->typeId, PF_COMPLETION);
+        if (privateWorker(gc, call))
+            bufPuts(out, "      w->task.heap = &w->private_heap;\n"
+                         "      atomic_flag_clear(&w->private_heap.guard); atomic_init(&w->private_heap.parallel, 0);\n");
+        if (gc->jointShared && gc->jointTypes[mirDecl(m, call->declId)->returnType])
+            bufPrintf(out, "      w->task.result = &w->result_root; w->result_root.type = %zu;\n", result);
+        else if (!gc->jointShared && gc->jointTypes && gc->jointTypes[result])
+            bufPrintf(out, "#ifdef EXTC_JOINT_ISOLATED\n      w->task.result_type = %zu;\n#endif\n", result);
         if (mirValueObligations(m, result).effective & MIR_VALUE_RELEASE)
             bufPrintf(out, "      w->task.release = drop_element%zu;\n", result);
         bufPrintf(out, "      v%zu = (%s){.handle=&w->task}; (void)v%zu;\n"
@@ -143,7 +182,7 @@ bool mcGroupOperation(Buf *out, MirModule *m, const char **types, MirBody *fn, M
         bufPrintf(out, ", %d);\n    }\n", line);
         return true;
     }
-    if (i->opcode == MIR_QUIESCE && mirGroup(fn, i->data.arenaId) == MIR_GROUP_DOMAIN) {
+    if (mirScopeDrain(i) && mirGroup(fn, i->data.arenaId) == MIR_GROUP_DOMAIN) {
         bufPrintf(out, "    domain_wait(&%sgroup%zu, %s);\n", prefix, i->data.arenaId,
                   i->data.cancel ? "true" : "false");
     }
@@ -151,6 +190,9 @@ bool mcGroupOperation(Buf *out, MirModule *m, const char **types, MirBody *fn, M
     bufPrintf(out, "    { Job%zu *j = extc_record(sizeof *j, true, ", i->callId);
     mirCString(out, path);
     bufPrintf(out, ", %d);\n", line);
+    MirTypeId arg = mcInput(i, 0)->typeId;
+    if (gc->jointTypes && gc->jointTypes[arg])
+        bufPrintf(out, "      j_watch(&j->link.roots, &j->arg, 1, sizeof j->arg, %zu, false);\n", arg);
     bufPrintf(out, "      j->arg = v%zu; j->link.run = drive%zu; domain_add(&%sgroup%zu, &j->link); }\n",
               mcInput(i, 0)->uid, i->callId, prefix, call->group);
     return true;

@@ -1,7 +1,7 @@
 /* Target provider for std::json's two dynamic operations. The native type
  * dictionary supplies member names and tags. No host offsets or descriptors
  * escape into the target, including for recursive types. */
-#include "mir_c.h"
+#include "emit_internal.h"
 #include <string.h>
 
 /** @brief Validate an imported encoder before defining its C symbol. */
@@ -141,8 +141,8 @@ static void jsonValue(MirModule *m, Buf *out, MirTypeId id) {
             first = false;
             bufPuts(out, "    json_string(j, (const uint8_t *)");
             mirCString(out, r->fields[k].name);
-            bufPrintf(out, ", %zu);\n    json_put(j, ':'); json_t%zu(j, &v->m%zu, depth+1);\n",
-                      strlen(r->fields[k].name), r->fields[k].type, k);
+            bufPrintf(out, ", %zu);\n    json_put(j, ':'); json_t%zu(j, &v->%s, depth+1);\n",
+                      strlen(r->fields[k].name), r->fields[k].type, MC_MEMBER(r, k));
         }
         bufPuts(out, "    json_put(j, '}');\n");
     } else if (t->kind == MT_ARRAY || t->kind == MT_VIEW) {

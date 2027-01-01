@@ -77,8 +77,8 @@ __attribute__((unused)) static ExtcRcSlab **extc_rc_ownSlotOf(ExtcRcSlab **tab, 
  * Publishing is done by the caller under the lock (see ownAdd / ownDel); this only builds the new generation. */
 __attribute__((unused)) static ExtcRcReg *extc_rc_ownNextReg(ExtcRcReg *cur, int big) {
     size_t oc = cur->cap, nc = oc ? oc * 2 : (big ? 16u : 64u);
-    ExtcRcReg *nr = (ExtcRcReg *)calloc(1, sizeof *nr);
-    ExtcRcSlab **nt = (ExtcRcSlab **)calloc(nc, sizeof *nt);
+    ExtcRcReg *nr = (ExtcRcReg *)extc_rt_calloc(1, sizeof *nr);
+    ExtcRcSlab **nt = (ExtcRcSlab **)extc_rt_calloc(nc, sizeof *nt);
     if (!nr || !nt) extc_rc_oops("slab registry allocation failed");
     for (size_t i = 0; i < oc; i++) {
         if (!cur->tab[i]) continue;
@@ -335,14 +335,14 @@ __attribute__((unused)) static size_t extc_rc_ttabProbeOf(const ExtcRcType *td, 
     return (size_t)(((uintptr_t)td >> 3) * 2654435761u) & (cap - 1);
 }
 __attribute__((unused)) static void extc_rc_ttabIndexBuild(ExtcRcSlab *s, size_t cap) {
-    uint16_t *nt = (uint16_t *)calloc(cap, sizeof *nt);
+    uint16_t *nt = (uint16_t *)extc_rt_calloc(cap, sizeof *nt);
     if (!nt) extc_rc_oops("slab type index allocation failed");
     for (uint32_t k = 2; k < s->ttabN; k++) {
         size_t i = extc_rc_ttabProbeOf(s->ttab[k], cap);
         while (nt[i]) i = (i + 1) & (cap - 1);
         nt[i] = (uint16_t)k;
     }
-    free(s->thash);
+    extc_rt_free(s->thash);
     s->thash = nt;
     s->thashCap = (uint32_t)cap;
 }
@@ -360,7 +360,7 @@ __attribute__((unused)) static uint16_t extc_rc_typeIdxSlow(ExtcRcSlab *s, const
     if (s->ttabN == 0xFFFFu) extc_rc_oops("slab type table overflow");
     if (s->ttabN == s->ttabCap) {
         uint32_t nc = s->ttabCap * 2;
-        const ExtcRcType **nt = (const ExtcRcType **)realloc(s->ttab, nc * sizeof *nt);
+        const ExtcRcType **nt = (const ExtcRcType **)extc_rt_realloc(s->ttab, nc * sizeof *nt);
         if (!nt) extc_rc_oops("slab type table allocation failed");
         s->ttab = nt;
         s->ttabCap = nc;

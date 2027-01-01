@@ -1,0 +1,219 @@
+/* CSV records over a caller-owned writer. The caller decides buffer size and flush policy.
+ * A failure can leave a prefix of the record already written. */
+use std::io
+use std::text::string
+
+@private
+alias status = result<unit, io::ioError>
+
+@private
+fn text<W>(out: mut ref W, field: slice<u8>, single: bool) -> status {
+    var quote = single && field.len() == 0
+    for b in field {
+        if b == ',' || b == '"' || b == '\r' || b == '\n' {
+            quote = true
+            break
+        }
+    }
+    if !quote {
+        io::send(out, field)?
+        return success(())
+    }
+    io::send(out, "\"")?
+    var start: i64 = 0
+    for i in 0..field.len() {
+        if field[i] == '"' {
+            io::send(out, field[start..i])?
+            io::send(out, "\"\"")?
+            start = i + 1
+        }
+    }
+    io::send(out, field[start..])?
+    io::send(out, "\"")?
+    return success(())
+}
+
+/** @brief Write one record from a variable number of byte fields. */
+fn fields<W>(out: mut ref W, cells: slice<slice<u8>>) -> status {
+    for i in 0..cells.len() {
+        if i != 0 { io::send(out, ",")? }
+        text(out, cells[i], cells.len() == 1)?
+    }
+    io::send(out, "\r\n")?
+    return success(())
+}
+
+@private
+fn cell(W: type, T: type)(out: mut ref W, v: ref T, single: bool) -> status {
+    @comptime if T == type(string::string) {
+        return text(out, v.view(), single)
+    } else if T == type(slice<u8>) || T == type(mut slice<u8>) {
+        return text(out, *v, single)
+    } else if T.kind == "int" {
+        var buf: [20]u8
+        @comptime if T == u64 { io::send(out, string::decimalU64(*v, ref buf))? }
+        else { io::send(out, string::decimalI64(i64(*v), ref buf))? }
+    } else if T.kind == "bool" {
+        if *v { io::send(out, "true")? } else { io::send(out, "false")? }
+    } else {
+        @comptime assert(false, "CSV columns require byte slices, string, integers or bool")
+    }
+    return success(())
+}
+
+/** @brief Specialize field order and formatting at compile time, ending each row in CRLF. */
+fn row<T, W>(out: mut ref W, record: T) -> status {
+    @comptime assert(T.kind == "tuple" || T.kind == "struct", "CSV row requires a tuple or a record")
+    @comptime assert(T.fields.complete, "CSV row requires visible fields")
+    @comptime for f in T.fields {
+        @comptime if f.index != 0 { io::send(out, ",")? }
+        cell(W, f.type)(out, record.(f), T.fields.len == 1)?
+    }
+    io::send(out, "\r\n")?
+    return success(())
+}
+
+/* Incremental CSV. Rows, columns and absolute byte offsets start at zero.
+ * A quote that ends a chunk remains undecided until the next byte or EOF. */
+type decodeError = | badQuote(i64) | unterminated(i64) | fieldLimit(i64)
+                 | invalidLimit | finished | missingColumn | multipleRecords
+
+struct field {
+    row: i64
+    column: i64
+    bytes: slice<u8>
+    last: bool
+}
+
+@private type phase = | initial | ordinary | quoted | closing
+
+@noCopy
+struct decoder {
+    @private state: phase
+    @private offset: i64
+    @private row: i64
+    @private column: i64
+    @private skipLf: bool
+    @private stopped: bool
+    @private pending: string::string
+    @private limit: i64
+
+    /** @brief The limit applies to each decoded field, excluding CSV delimiters. */
+    fn init(limit: i64 = 1048576) -> decoder {
+        return decoder{state: phase.initial, offset: 0, row: 0, column: 0, skipLf: false,
+                       stopped: false, pending: string::withCap(0), limit}
+    }
+
+    @private
+    fn save(self: mut ref decoder, bytes: slice<u8>, at: i64) -> result<unit, decodeError> {
+        let room = self.limit - self.pending.len()
+        if bytes.len() > room { return failure(decodeError.fieldLimit(at + room)) }
+        self.pending.append(bytes)
+        return success(())
+    }
+}
+
+/** @brief Pass each decoded field to visit for the duration of the call.
+ * Set final on the last chunk, which can be empty. Errors are terminal. */
+fn feed<F>(d: mut ref decoder, chunk: slice<u8>, final: bool, visit: F) -> result<unit, decodeError> {
+    if d.stopped { return failure(decodeError.finished) }
+    d.stopped = true
+    if d.limit < 0 { return failure(decodeError.invalidLimit) }
+    var start: i64 = 0
+    for i in 0..chunk.len() {
+        let b = chunk[i]
+        if d.skipLf {
+            d.skipLf = false
+            if b == '\n' { start = i + 1 continue }
+        }
+        if d.state == phase.initial {
+            if b == '"' {
+                d.state = phase.quoted
+                start = i + 1
+                continue
+            }
+            d.state = phase.ordinary
+        }
+        if d.state == phase.quoted {
+            if b == '"' { d.state = phase.closing }
+            continue
+        }
+        var end = i
+        if d.state == phase.closing {
+            if b == '"' {
+                // Retain exactly one quote even when the pair straddles chunks.
+                if i == start { d.save("\"", d.offset + i - 1)? }
+                else { d.save(chunk[start..i], d.offset + start)? }
+                start = i + 1
+                d.state = phase.quoted
+                continue
+            }
+            if end > start { end -= 1 }
+        }
+        if b == ',' || b == '\n' || b == '\r' {
+            emit(d, chunk[start..end], d.offset + start, b != ',', visit)?
+            d.skipLf = b == '\r'
+            start = i + 1
+        } else if b == '"' || d.state == phase.closing {
+            // An earlier field limit must win regardless of chunk boundaries.
+            let room = d.limit - d.pending.len()
+            if end - start > room { return failure(decodeError.fieldLimit(d.offset + start + room)) }
+            return failure(decodeError.badQuote(d.offset + i))
+        }
+    }
+    var end = chunk.len()
+    if d.state == phase.closing && end > start { end -= 1 }
+    if final {
+        if d.state == phase.quoted {
+            let room = d.limit - d.pending.len()
+            if end - start > room { return failure(decodeError.fieldLimit(d.offset + start + room)) }
+            return failure(decodeError.unterminated(d.offset + end))
+        }
+        if d.state != phase.initial || d.column != 0 {
+            emit(d, chunk[start..end], d.offset + start, true, visit)?
+        }
+    } else if start < end {
+        d.save(chunk[start..end], d.offset + start)?
+    }
+    d.offset += chunk.len()
+    d.stopped = final
+    return success(())
+}
+
+@private
+fn emit<F>(d: mut ref decoder, bytes: slice<u8>, at: i64, last: bool,
+           visit: F) -> result<unit, decodeError> {
+    if d.pending.isEmpty() {
+        if bytes.len() > d.limit { return failure(decodeError.fieldLimit(at + d.limit)) }
+        visit(field{row: d.row, column: d.column, bytes, last})
+    } else {
+        d.save(bytes, at)?
+        visit(field{row: d.row, column: d.column, bytes: d.pending.view(), last})
+        d.pending.clear()
+    }
+    d.state = phase.initial
+    if last {
+        d.row += 1
+        d.column = 0
+    } else {
+        d.column += 1
+    }
+    return success(())
+}
+
+/** @brief Decode a single record and keep one owned field. */
+fn column(record: slice<u8>, index: i64, limit: i64 = 1048576) -> result<string::string, decodeError> {
+    var parser = decoder::init(limit)
+    var found = false
+    var value: string::string
+    let status = feed(ref parser, record, true) fn(f: field)[mut ref found, mut ref value] {
+        if f.row == 0 && f.column == index {
+            value.append(f.bytes)
+            found = true
+        }
+    }
+    status?
+    if parser.row > 1 { return failure(decodeError.multipleRecords) }
+    if !found { return failure(decodeError.missingColumn) }
+    return success(take value)
+}

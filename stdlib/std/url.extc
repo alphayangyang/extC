@@ -1,0 +1,167 @@
+/** @file url.extc
+ * @brief Byte components of hierarchical URLs. The caller chooses form
+ * or path semantics explicitly. No locale, Unicode tables or network I/O.
+ */
+use std::text::string
+use std::text::ops
+use std::text::split
+
+type decodeError = | badEscape(i64) | shortBuffer(i64)
+
+@private
+@inline
+fn unreserved(b: u8) -> bool {
+    return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') ||
+           (b >= '0' && b <= '9') || b == '-' || b == '.' || b == '_' || b == '~'
+}
+
+/** @brief Encode one field or path segment. A slash inside it is always data. */
+fn appendEncoded(dst: mut ref string, bytes: slice<u8>, comptime form: bool) {
+    let hex = "0123456789ABCDEF"
+    var start: i64 = 0
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if unreserved(b) { continue }
+        if start < i { dst.append(bytes[start..i]) }
+        start = i + 1
+        comptime if form {
+            if b == 32 { dst.push('+')  continue }
+        }
+        dst.push('%')
+        dst.push(hex[b >> 4])
+        dst.push(hex[b & 15])
+    }
+    if start < bytes.len() { dst.append(bytes[start..]) }
+}
+
+fn encode(bytes: slice<u8>, comptime form: bool) -> string {
+    var dst = string::withCap(bytes.len())
+    appendEncoded(ref dst, bytes, form)
+    return dst
+}
+
+@private
+@inline
+fn digit(b: u8) -> u8 {
+    if b >= '0' && b <= '9' { return b - u8(48) }
+    if b >= 'a' && b <= 'f' { return b - u8(87) }
+    if b >= 'A' && b <= 'F' { return b - u8(55) }
+    return 255
+}
+
+/** @brief Decode one component into separate storage. Error offsets refer
+ * to the encoded input. Earlier bytes may already have been written. */
+fn decode(src: slice<u8>, dst: mut slice<u8>, comptime form: bool) -> result<i64,decodeError> {
+    var i: i64 = 0
+    var n: i64 = 0
+    while i < src.len() {
+        let at = i
+        var b = src[i]
+        i += 1
+        if b == '%' {
+            if src.len() - i < 2 { return failure(decodeError.badEscape(at)) }
+            let hi = digit(src[i])
+            let lo = digit(src[i+1])
+            if hi > 15 || lo > 15 { return failure(decodeError.badEscape(at)) }
+            b = (hi << 4) | lo
+            i += 2
+        } else {
+            comptime if form { if b == '+' { b = 32 } }
+        }
+        if n == dst.len() { return failure(decodeError.shortBuffer(at)) }
+        dst[n] = b
+        n += 1
+    }
+    return success(n)
+}
+
+/** @brief Visit raw query pairs in order, including repeated and empty values.
+ * Split before decoding. An empty field is skipped, a bare key has empty value. */
+fn pairs(query: slice<u8>, visit: macro(slice<u8>,slice<u8>)) {
+    for item in query.pieces("&") {
+        if item.isEmpty() { continue }
+        let at = item.findByte('=') ?? item.len()
+        let next = if at < item.len() { at + 1 } else { at }
+        visit(item[..at], item[next..])
+    }
+}
+
+/** @brief Exact byte comparison on undecoded keys. Values borrow query. */
+fn values(query: slice<u8>, key: slice<u8>, visit: macro(slice<u8>)) {
+    pairs(query) macro(name, value) {
+        if name == key { visit(value) }
+    }
+}
+
+@private
+fn schemeEnd(s: slice<u8>) -> i64 {
+    for i in 0..s.len() {
+        let b = s[i]
+        if b == '/' || b == '?' || b == '#' { break }
+        if b == ':' { return i }
+    }
+    return -1
+}
+
+@private
+fn pathEnd(s: slice<u8>) -> i64 {
+    for i in 0..s.len() { if s[i] == '?' || s[i] == '#' { return i } }
+    return s.len()
+}
+
+// The output already ends in '/'. Only actual dot components have meaning.
+// Preserve repeated slashes, empty components, and encoded separators.
+@private
+fn segments(dst: mut ref string, root: i64, path: slice<u8>) {
+    var i: i64 = 0
+    while i < path.len() {
+        let start = i
+        while i < path.len() && path[i] != '/' { i += 1 }
+        let part = path[start..i]
+        if part == ".." {
+            if dst.len() > root {
+                let prev = dst.view()[root..dst.len()-1].rfind("/") ?? i64(-1)
+                dst.erase(root + prev + 1, dst.len())
+            }
+        } else if part != "." {
+            dst.append(part)
+            if i < path.len() { dst.push('/') }
+        }
+        if i < path.len() { i += 1 }
+    }
+}
+
+/** @brief Resolve a relative path, query or fragment against a hierarchical
+ * scheme://authority base. Reject origin changes and backslashes. This is
+ * lexical composition of already encoded URLs, not authority validation. */
+fn resolve(base: slice<u8>, target: slice<u8>) -> ?string {
+    let colon = schemeEnd(base)
+    if colon <= 0 || !base[colon..].startsWith("://") { return none }
+    if schemeEnd(target) >= 0 || target.startsWith("//") { return none }
+    if base.contains("\\") || target.contains("\\") { return none }
+    let start = colon + 3
+    let end = pathEnd(base)
+    if start >= end || base[start] == '/' { return none }
+    let cut = pathEnd(target)
+    if cut == 0 {
+        let n = if target.startsWith("?") { end } else { base.findByte('#') ?? base.len() }
+        var same = string::from(base[..n])
+        same.append(target)
+        return some(move same)
+    }
+    let hostEnd = start + (base[start..end].findByte('/') ?? (end-start))
+    var out = string::from(base[..hostEnd])
+    out.push('/')
+    let root = out.len()
+    if target[0] == '/' {
+        segments(ref out, root, target[1..cut])
+    } else {
+        if hostEnd < end {
+            let path = base[hostEnd+1..end]
+            if let some(i) = path.rfind("/") { segments(ref out, root, path[..i+1]) }
+        }
+        segments(ref out, root, target[..cut])
+    }
+    out.append(target[cut..])
+    return some(take out)
+}

@@ -18,21 +18,25 @@
 #include "lexer.h"
 #include "constfold.h"
 
-/* One module-level `const` whose value the parser already knows: `const N: i64 = 15`, or
- * `const N: i64 = 1 + 2` now that integer initializers are folded here. A fixed array length
- * has to be decided in `parseType`, which runs before the checker, so this table is the only
- * source of those numbers; `bits` and `isSigned` are kept so a later length is normalized
- * exactly as the checker would normalize it. Everything else about the declaration (type,
- * evaluation order, code generation) is an ordinary global. */
+/* Fold already known module constants at parse time. Names that need the
+ * module graph and member counts are bound once declarations are available. */
 typedef struct {
 
     const char *name;
     long long   value;
-    const char *pending;  /* initialized through an import, resolved by the loader */
     bool        usable;   /* an integer type and a constant initializer: a length may use it */
     int         bits;     /* the value width, when usable */
     bool        isSigned; /* the value signedness, when usable */
 } ConstInt;
+
+/* Shared with subparsers (including interpolation), shadowed while reading
+ * the RHS of a nested stage. Expression closures bind their own parameters. */
+typedef struct {
+    const char *name;
+    size_t start;
+    bool used;
+    Vec *parameters; /* Token* occurrences inside fn { ... }, NULL for a pipeline */
+} PipeScope;
 
 typedef struct {
     Ctx   *ctx;
@@ -66,6 +70,7 @@ typedef struct {
     /* Counter for synthesized `__extc_t<N>` names: one block may hold several parallel
      * assignments, whose names must not collide. */
     int    sugarSeq;
+    PipeScope *pipe;
     /* Counter for the private function a `spawn { ... }` block becomes
      * (`__extc_taskblk<N>`). One number per file is enough: the loader prefixes a module's
      * declarations with its name, so two files cannot collide. */
@@ -77,6 +82,7 @@ typedef struct {
     bool buildDeclaration;
     Vec *methodParams; /* surrounding struct or extension */
     FuncDef *staging; /* declaration owning the current body */
+    bool inDimension; /* structural lengths have their own resolution phase */
     FuncDef *signatureGenerator; /* lexical owner of T.element or T.representation */
     Vec    constParams;
     /* Module-level `const` declarations seen so far in this file (`ConstInt`). A length may
@@ -406,6 +412,7 @@ static bool   startsUpper(const char *s);
 static Token *expectTypeName(Parser *p, const char *what);
 
 static Expr *parseExpr(Parser *p);
+static Expr *parseCoalesce(Parser *p);
 /* The bodies behind the three nesting-budget wrappers (see `parseTooDeep`). */
 static Type    *parseTypeInner(Parser *p, bool setAtom);
 static Stmt    *parseBlockInner(Parser *p);
@@ -478,77 +485,6 @@ static const ConstInt *constFind(Parser *p, const char *name) {
     return NULL;
 }
 
-/**
- * @brief Report whether this `use` lists this name (`use mod::{a, b}`).
- *
- * A wildcard import answers false here: it is a separate question (does the module export the
- * name), and the imported-`const` table answers it later.
- *
- * @param u     The import.
- * @param name  The bare name being looked for.
- * @return      true when the name list contains it.
- */
-static bool useListsName(UseDecl *u, const char *name) {
-    for (size_t i = 0; i < vecLen(&u->names); i++)
-        if (strcmp(*(const char **)vecAt(&u->names, i), name) == 0) return true;
-    return false;
-}
-
-/**
- * @brief Decide whether an array length written as a plain name could come from an import.
- *
- * The parser cannot see another file, so it records what the name **means** and lets the type
- * table settle the value: one import that could supply it gives the key `path::name`, several
- * give a name-only marker (the type table then reports the ambiguity, or finds the one module
- * that really declares it).
- *
- * @param p           Parser; `p->mod` is the module being parsed.
- * @param name        The length as written.
- * @param outMarker   Receives `-2` (one exact key) or `-3` (name only).
- * @return            The key to record, or `NULL` when no import can be the source.
- */
-static const char *importedLenKey(Parser *p, const char *name, int *outMarker) {
-    if (!p->mod) return NULL;
-    const char *onlyPath = NULL;
-    size_t matches = 0;
-    for (size_t i = 0; i < p->mod->uses.len; i++) {
-        UseDecl *u = *(UseDecl **)vecAt(&p->mod->uses, i);
-        if (!u->wildcard && !useListsName(u, name)) continue;
-        if (matches == 0) onlyPath = u->importPath;
-        matches++;
-    }
-    if (matches == 0) return NULL;
-    if (matches == 1) {
-        *outMarker = -2;
-        return arenaPrintf(p->arena, "%s::%s", onlyPath, name);
-    }
-    *outMarker = -3;
-    return name;
-}
-
-/**
- * @brief Build the lookup key of a length written with its module: `[board::N]`.
- *
- * Qualified names use a module's **short** name (`vector`, not `std::data::vector`), while the
- * imported-`const` table is keyed by the full `use` path; this maps one to the other, and
- * falls back to the written path when no import matches (the type table then reports that no
- * such `const` was registered, which covers "the module was not imported").
- *
- * @param p     Parser.
- * @param path  The module part, as written (`board`, or `a::b`).
- * @param name  The `const`'s name.
- * @return      The key, in the parser's arena.
- */
-static const char *qualifiedLenKey(Parser *p, const char *path, const char *name) {
-    if (p->mod && !strstr(path, "::")) {
-        for (size_t i = 0; i < p->mod->uses.len; i++) {
-            UseDecl *u = *(UseDecl **)vecAt(&p->mod->uses, i);
-            if (strcmp(u->shortName, path) == 0)
-                return arenaPrintf(p->arena, "%s::%s", u->importPath, name);
-        }
-    }
-    return arenaPrintf(p->arena, "%s::%s", path, name);
-}
 /* ---- constant folding for array lengths and global initializers ---------------------- */
 
 /**
@@ -596,71 +532,77 @@ static CxFold parserFold(Parser *p, Expr *e) {
     return cxFoldExpr(&env, e);
 }
 
-/**
- * @brief Parse and evaluate one `[...]` dimension written as an expression.
- *
- * @param p    Parser, positioned at the first token of the length.
- * @param out  Receives the positive length.
- * @return     `true` on success; otherwise the diagnostic has been reported.
- */
-static bool parseArrayLength(Parser *p, int64_t *out) {
+/** @brief Detect member-dependent signatures before generic bodies are checked. */
+static bool memberDimension(Expr *e) {
+    if (e->kind == EX_BIN) return memberDimension(e->u.bin.left) || memberDimension(e->u.bin.right);
+    if (e->kind == EX_UN) return memberDimension(e->u.un.operand);
+    if (e->kind == EX_CONV) return memberDimension(e->u.conv.operand);
+    return e->kind == EX_FIELD;
+}
+
+/** @brief Keep simple constant parameters symbolic for inference. Arithmetic
+ * with reflected counts or imported constants waits for module resolution. */
+static Type *parseDimension(Parser *p) {
     Token *start = cur(p);
+    if (atKind(p, TK_IDENT) && (!strcmp(pk(p, 1)->text, ",") || !strcmp(pk(p, 1)->text, "]"))) {
+        for (size_t i = 0; i < p->constParams.len; ++i)
+            if (!strcmp(*(const char **)vecAt(&p->constParams, i), start->text))
+                return typeArraySym(p->arena, take(p)->text, NULL);
+    }
+    bool nested = p->inDimension;
+    p->inDimension = true;
     Expr *e = parseExpr(p);
-    if (!e) return false;
+    p->inDimension = nested;
+    if (!e) return NULL;
     CxFold f = parserFold(p, e);
+    if (f.status == CXF_NOT_CONST) {
+        /* A member query in the signature may need a concrete type
+         * before the body can use its array length or indices. */
+        if (memberDimension(e) ||
+            (e->kind == EX_IDENT && startsUpper(e->u.ident.name) && !constFind(p, e->u.ident.name)))
+            p->typeApplications++;
+        Type *array = typeArray(p->arena, -1, NULL);
+        array->bound = arenaAlloc(p->arena, sizeof *array->bound);
+        *array->bound = (ArrayBound){e, p->ctx};
+        return array;
+    }
     if (f.status == CXF_TRAP) {
         ctxError(p->ctx, start->line, start->col,
                  "A length is computed before the program runs, so a value that would trap at"
                  " run time is a compile error here.",
                  "array length would trap: %s", f.why);
-        return false;
+        return NULL;
     }
     if (f.status != CXF_OK) {
         ctxError(p->ctx, start->line, start->col,
                  "A fixed array length is a number known before the program runs: an integer"
                  " literal, a `const` with a constant initializer, or arithmetic on those.",
                  "array length: %s", f.why);
-        return false;
+        return NULL;
     }
     if (f.value.bits == 64 && !f.value.isSigned && f.value.v > 9223372036854775807ULL) {
         ctxError(p->ctx, start->line, start->col, NULL,
                  "array length is too large: the longest length this compiler supports is %lld",
                  (long long)9223372036854775807LL);
-        return false;
+        return NULL;
     }
     long long v = (long long)f.value.v;
     if (v <= 0) {
         ctxError(p->ctx, start->line, start->col, NULL, "array length must be positive, got %lld", v);
-        return false;
+        return NULL;
     }
-    *out = (int64_t)v;
-    return true;
+    return typeArray(p->arena, (int64_t)v, NULL);
 }
 
-/**
- * @brief Check that a dimension written as a name is the whole dimension.
- *
- * Arithmetic over a name needs a value the parser can read; an imported `const` has none until
- * the modules are loaded, so the shape is refused here instead of half-evaluated.
- *
- * @param p  Parser, positioned after the name.
- * @return   `true` when the next token ends the dimension.
- */
-static bool arrayLengthNameIsWhole(Parser *p) {
-    if (at(p, ",") || at(p, "]")) return true;
-    ctxError(p->ctx, cur(p)->line, cur(p)->col,
-             "A length written as a name has to be the whole length. Arithmetic is evaluated"
-             " here only over `const`s of this file; the value of an imported `const` is not"
-             " known until the modules are loaded.",
-             "array length: arithmetic after a name is not evaluated here");
-    return false;
-}
 static Expr *parseStructLit(Parser *p, const char *name, SourceSpan focus);
 static int   looksLikeAssoc(Parser *p);
 static Expr *parseAssoc(Parser *p, const char *name, int line, size_t startPos,
-                        const char **modPrefixOut);
-static bool  parseArgs(Parser *p, Vec *out);
+                        const char **modPrefixOut, Stmt **binding);
+static bool lambdaTypeDepends(Type *t, Vec *params);
+static bool parseCallArgs(Parser *p, Vec *out, Stmt **binding);
+static bool parseArgs(Parser *p, Vec *out) { return parseCallArgs(p, out, NULL); }
 static Expr *parseListElement(Parser *p);
+static bool fmtParts(Parser *p, Token *ft, Vec *out, bool diagnostic);
 
 /**
  * @brief Build a binary-operator Expr node.
@@ -1138,7 +1080,7 @@ bool parseModule(Ctx *ctx, Arena *arena, Vec *toks, Module *out) {
             continue;
         }
         Annotations tags = {0};
-        if (at(&p, "@") && !parseAnnotations(&p, AS_TOP, &tags)) return false;
+        if ((at(&p, "@") || stageKeyword(&p)) && !parseAnnotations(&p, AS_TOP, &tags)) return false;
         bool isPrivate = tags.has[A_PRIVATE];
         if (at(&p, "struct")) {
             bool valueCopy = tags.has[A_VALUE];
@@ -1164,7 +1106,6 @@ bool parseModule(Ctx *ctx, Arena *arena, Vec *toks, Module *out) {
             if (valueCopy) {
                 /* Resolve this spelling once. Later checks and lowering see the
                  * same read-only protocol as for a method marked `@clone`. */
-                s->legacyValueCopy = !ctx->mirTransfers;
                 for (size_t i = 0; i < s->methods.len; i++) {
                     FuncDef *m = *(FuncDef **)vecAt(&s->methods, i);
                     if (!m || strcmp(m->name, "clone")) continue;
@@ -1212,7 +1153,7 @@ bool parseModule(Ctx *ctx, Arena *arena, Vec *toks, Module *out) {
                              "duplicate trait `%s` (first at line %d)", tr->name, prev->line);
             }
             *(TraitDef **)vecPush(&out->traits) = tr;
-        } else if (at(&p, "type")) {
+        } else if (at(&p, "type") || at(&p, "alias")) {
             TypeDef *td = parseTypeDecl(&p);
             if (!td) return false;
             td->isPrivate = isPrivate;
@@ -1248,7 +1189,7 @@ bool parseModule(Ctx *ctx, Arena *arena, Vec *toks, Module *out) {
             /* A file-level C body: text that goes before the generated program, for an include or
              * a helper the module's C bodies share. It is not a declaration, so every annotation
              * above is refused rather than silently dropped. */
-            take(&p);
+            Token *keyword = take(&p);
             Token *cb = cur(&p);
             if (cb->kind != TK_CBODY) {
                 ctxError(ctx, cb->line, cb->col, NULL,
@@ -1258,7 +1199,8 @@ bool parseModule(Ctx *ctx, Arena *arena, Vec *toks, Module *out) {
             take(&p);
             CBodyDecl *d = (CBodyDecl *)arenaAllocZero(p.arena, sizeof(CBodyDecl));
             d->cText = cb->text;
-            d->line = cb->line;
+            d->line = keyword->line;
+            d->keyword = keyword->span;
             d->cPath = p.ctx ? p.ctx->path : NULL;
             d->ctx = p.ctx;
             *(CBodyDecl **)vecPush(&out->cprologues) = d;
@@ -1271,7 +1213,7 @@ bool parseModule(Ctx *ctx, Arena *arena, Vec *toks, Module *out) {
             bool unchk = tags.has[A_UNCHECKED];
             bool savedNoBody = p.noBody;
             if (builtin) p.noBody = true;      /* `@builtin`, like `extern!`: signature only */
-            p.buildDeclaration = ctDecl && ctx->mirTransfers;
+            p.buildDeclaration = ctDecl;
             FuncDef *f = parseFunc(&p, exported);
             p.buildDeclaration = false;
             p.noBody = savedNoBody;
@@ -1281,29 +1223,18 @@ bool parseModule(Ctx *ctx, Arena *arena, Vec *toks, Module *out) {
             f->isPrivate = isPrivate;
             f->isBuiltin = builtin;
             /* Only the free entry function defaults to a process status. */
-            if (ctx->mirTransfers && f->body && !f->ret && !ctDecl && !strcmp(f->name, "main"))
+            if (f->body && !f->ret && !ctDecl && !strcmp(f->name, "main"))
                 f->ret = typeNamed(p.arena, "i32");
-            if (ctDecl && f->typeParams.len && ctx->mirTransfers) f->stagedBody = true;
+            if (ctDecl && f->typeParams.len) f->stagedBody = true;
             f->isComptime = ctDecl;
             if (f->codeProcedure && (unchk || exported || moduleEntry || builtin)) {
                 ctxErrorAt(ctx, f->line, f->nameSpan, NULL,
                            "a code generator requires a checked, internal extC definition");
                 return false;
             }
-            /* Three shapes have no single value to compute. A generic has one body per
-             * instantiation; a coroutine's value is a frame handle; `export` and `module` hand a
-             * C symbol or a command-line entry out, and neither can point at code that is not
-             * emitted. Each is refused with its own reason instead of producing output that does
-             * not link. */
+            /* Build-time functions cannot return run-time coroutine frames or
+             * supply a native export or command-line entry point. */
             if (ctDecl) {
-                if (f->typeParams.len > 0 && !ctx->mirTransfers) {
-                    ctxErrorAt(ctx, f->line, f->nameSpan,
-                             "A `comptime` call is one value computed once; a generic function would"
-                             " give one value per instantiation, so write the type out or compute the"
-                             " table from a non-generic function.",
-                             "`comptime` on a generic function");
-                    return false;
-                }
                 if (f->ret && f->ret->name && strcmp(f->ret->name, "coroutine") == 0) {
                     ctxErrorAt(ctx, f->line, f->nameSpan,
                              "A coroutine's value is a frame handle driven by a task, and a frame is"
@@ -1451,7 +1382,7 @@ static StructDef *parseStruct(Parser *p, bool dropOwner) {
     skipJunk(p);
     while (!at(p, "}")) {
         Annotations tags = {0};
-        if (at(p, "@") && !parseAnnotations(p, AS_MEMBER, &tags)) return NULL;
+        if ((at(p, "@") || stageDeclaration(p, AS_MEMBER)) && !parseAnnotations(p, AS_MEMBER, &tags)) return NULL;
         bool priv = tags.has[A_PRIVATE], dropA = tags.has[A_DROP], ct = tags.has[A_COMPTIME];
         unsigned protocol = tags.protocol;
         if (ct && (tags.has[A_DISPLAY] || tags.field || dropA || protocol)) {
@@ -1483,7 +1414,7 @@ static StructDef *parseStruct(Parser *p, bool dropOwner) {
             m->checkedInvalidation = tags.checked;
             if (tags.has[A_DISPLAY]) sd->displayMethod = m;
             if (dropA) {
-                /* The legacy spelling still needs a unique owner. From this
+                /* An `@drop` method needs a unique owner. From this
                  * point on, use one signature, effect and cleanup protocol. */
                 if (!dropOwner) {
                     ctxErrorAt(p->ctx, m->line, m->nameSpan,
@@ -1538,6 +1469,7 @@ static StructDef *parseStruct(Parser *p, bool dropOwner) {
 
         FieldDef *fd = (FieldDef *)arenaAllocZero(p->arena, sizeof(FieldDef));
         fd->name = fname->text;
+        fd->nameSpan = fname->span;
         fd->type = ft;
         fd->line = fname->line;
         fd->isPrivate = priv;
@@ -1872,7 +1804,7 @@ static ImplDef *parseImpl(Parser *p) {
     if (!expect(p, "{", NULL)) return NULL;
     skipJunk(p);
     while (!at(p, "}")) {
-        if (p->ctx->mirTransfers && accept(p, "use")) {
+        if (accept(p, "use")) {
             do {
                 skipNl(p);
                 Token *op = at(p, "!") || at(p, "~") ? take(p) : expectFuncName(p);
@@ -1885,9 +1817,9 @@ static ImplDef *parseImpl(Parser *p) {
             skipJunk(p);
             continue;
         }
-        if (at(p, "fn") || at(p, "@")) {
+        if (at(p, "fn") || at(p, "@") || stageKeyword(p)) {
             Annotations tags = {0};
-            if (at(p, "@") && !parseAnnotations(p, AS_IMPL, &tags)) return NULL;
+            if (!parseAnnotations(p, AS_IMPL, &tags)) return NULL;
             bool priv = tags.has[A_PRIVATE], ct = tags.has[A_COMPTIME];
             if (tags.has[A_DISPLAY] && (priv || ct || hadFor)) {
                 ctxErrorAt(p->ctx, cur(p)->line, cur(p)->span, NULL,
@@ -1930,7 +1862,7 @@ static ImplDef *parseImpl(Parser *p) {
 }
 
 /**
- * @brief Parse a `type Name = | v1 | v2(T)` variant type declaration.
+ * @brief Parse a nominal type, type set, or transparent alias declaration.
  *
  * The `|` before the first variant may be omitted.
  *
@@ -1938,12 +1870,14 @@ static ImplDef *parseImpl(Parser *p) {
  * @return   The new TypeDef; `NULL` on error (the diagnostic has been reported).
  */
 static TypeDef *parseTypeDecl(Parser *p) {
-    Token *kw = take(p);                    /* type */
+    Token *kw = take(p);
+    bool alias = !strcmp(kw->text, "alias");
     Token *name = expectTypeName(p, "a type name");
     if (!name) return NULL;
 
     TypeDef *td = (TypeDef *)arenaAllocZero(p->arena, sizeof(TypeDef));
     td->name = name->text;
+    td->nameSpan = name->span;
     td->line = kw->line;
     vecInit(&td->typeParams, p->arena, sizeof(void *));
     vecInit(&td->variants, p->arena, sizeof(void *));
@@ -1962,6 +1896,13 @@ static TypeDef *parseTypeDecl(Parser *p) {
                          "type parameter `%s` must start with an uppercase letter", tp->text);
                 return NULL;
             }
+            if (alias) {
+                for (size_t j = 0; j < td->typeParams.len; ++j)
+                    if (!strcmp(*(const char **)vecAt(&td->typeParams, j), tp->text)) {
+                        ctxErrorAt(p->ctx, tp->line, tp->span, NULL, "duplicate alias parameter `%s`", tp->text);
+                        return NULL;
+                    }
+            }
             *(const char **)vecPush(&td->typeParams) = tp->text;
             if (!parseTypeBound(p, &td->bounds, td->typeParams.len - 1)) return NULL;
             if (accept(p, ",")) { skipNl(p); continue; }
@@ -1971,15 +1912,26 @@ static TypeDef *parseTypeDecl(Parser *p) {
         if (!expectTypeClose(p)) return NULL;
     }
 
-    td->sealed = p->ctx->mirTransfers && accept(p, ":");
+    if (alias) {
+        if (td->bounds) {
+            ctxErrorAt(p->ctx, kw->line, name->span, "Declare bounds on the underlying type.",
+                       "transparent aliases cannot add type constraints");
+            return NULL;
+        }
+        if (!expect(p, "=", NULL)) return NULL;
+        skipNl(p);
+        td->aliasTarget = parseType(p);
+        return td->aliasTarget ? td : NULL;
+    }
+    td->sealed = accept(p, ":");
     if (!td->sealed && !expect(p, "=", NULL)) return NULL;
     skipNl(p);
-    if (p->ctx->mirTransfers && !td->sealed && accept(p, "{")) {
+    if (!td->sealed && accept(p, "{")) {
         td->members = parseSetExpression(p, 1);
         if (!td->members || !expect(p, "}", NULL)) return NULL;
         return td;
     }
-    if (p->ctx->mirTransfers && atKind(p, TK_TYPE) &&
+    if (atKind(p, TK_TYPE) &&
         (isScalarTypeName(cur(p)->text) || at(p, "bool"))) {
         if (td->typeParams.len) {
             ctxError(p->ctx, name->line, name->col, NULL, "a derived scalar cannot have type parameters");
@@ -1987,7 +1939,7 @@ static TypeDef *parseTypeDecl(Parser *p) {
         }
         td->scalarName = take(p)->text;
         td->derivationDepth = 1;
-    } else if (p->ctx->mirTransfers && !at(p, "|")) {
+    } else if (!at(p, "|")) {
         td->representation = parseType(p);
         if (!td->representation) return NULL;
         if (at(p, "|")) {
@@ -2120,7 +2072,7 @@ static Token *expectFuncName(Parser *p) {
         tok->text = shift;              /* `<<` / `>>` are fixed strings */
         return tok;
     }
-    if (p->ctx->mirTransfers && (at(p, "&") || at(p, "|") || at(p, "^"))) return take(p);
+    if (at(p, "&") || at(p, "|") || at(p, "^")) return take(p);
     if (at(p, "==") || at(p, "!=") || at(p, "<") || at(p, "<=") ||
         at(p, ">")  || at(p, ">=") || at(p, "+") || at(p, "-") ||
         at(p, "*")  || at(p, "/")  || at(p, "%")) return take(p);
@@ -2159,19 +2111,30 @@ static Token *expectFuncName(Parser *p) {
  * environment as an ordinary type parameter. The C ABI never sees it. */
 static bool parseBuildFormal(Parser *p, FuncDef *f, size_t position) {
     Token *atSign = cur(p);
-    if (accept(p, "@") && !expect(p, "comptime", NULL)) return false;
-    if (!p->ctx->mirTransfers || p->noBody || f->owner) {
+    bool pack = accept(p, "...");
+    if (accept(p, "@")) {
+        if (!expect(p, "comptime", NULL)) return false;
+    } else if (stageKeyword(p) && pk(p, 1)->kind == TK_IDENT) take(p);
+    if (p->noBody || f->owner) {
         ctxError(p->ctx, atSign->line, atSign->col, NULL,
-                 "a build-time argument requires a native MIR function with a body");
+                 "a build-time argument requires a free function with a body");
         return false;
     }
     Token *name = expectIdent(p, "a build-time parameter name");
     if (!name || !expect(p, ":", NULL)) return false;
     Token *type = cur(p);
-    CtParam param = {.position = position, .formalIndex = f->typeParams.len};
+    if (pack && (!at(p, "type") || strcmp(pk(p, 1)->text, ")"))) {
+        ctxError(p->ctx, type->line, type->col, NULL, "a static pack must be a final ...Ts: type parameter");
+        return false;
+    }
+    CtParam param = {.position = position, .formalIndex = f->typeParams.len, .pack = pack};
     if (accept(p, "type")) param.kind = CT_TYPE;
     else if (accept(p, "i64")) param.kind = CT_I64;
     else if (accept(p, "bool")) param.kind = CT_BOOL;
+    else if (!f->typeProcedure && accept(p, "slice")) {
+        if (!expect(p, "<", NULL) || !expect(p, "u8", NULL) || !expect(p, ">", NULL)) return false;
+        param.kind = CT_BYTES;
+    }
     else if (startsUpper(name->text) && type->kind == TK_IDENT) {
         param.kind = CT_TYPE;
         if (!parseBoundExpression(p, &f->bounds, param.formalIndex)) return false;
@@ -2242,7 +2205,7 @@ static FuncDef *parseFunc(Parser *p, bool exported) {
     if (accept(p, "<")) {
         skipNl(p);
         for (;;) {
-            if (at(p, "@")) {
+            if (at(p, "@") || (stageKeyword(p) && pk(p, 1)->kind == TK_IDENT)) {
                 if (!parseBuildFormal(p, fd, SIZE_MAX)) return NULL;
                 if (accept(p, ",")) { skipNl(p); continue; }
                 break;
@@ -2270,6 +2233,9 @@ static FuncDef *parseFunc(Parser *p, bool exported) {
                 /* A `const` parameter is also a type parameter for every later stage: inference
                  * stores its binding in the same argument vector, and the instance name has to
                  * differ per length. `constParams` only marks *which* of those names are values. */
+                /* Staging must be visible to qualification and lexical
+                 * expansion, even when no ordinary statement uses N. */
+                fd->stagedBody = true;
                 *(const char **)vecPush(&fd->constParams) = cp->text;
                 *(const char **)vecPush(&fd->typeParams) = cp->text;
                 *(const char **)vecPush(&p->constParams) = cp->text;   /* visible to `[N]T` in this signature */
@@ -2296,18 +2262,16 @@ static FuncDef *parseFunc(Parser *p, bool exported) {
     /* A second parameter group separates the erased inputs from the
      * signature of the generated procedure. Look ahead only to the closing
      * parenthesis, as for type procedures. */
-    if (p->ctx->mirTransfers) {
-        int depth = 1;
-        for (size_t n = 0; pk(p, n)->kind != TK_EOF; n++) {
-            Token *tok = pk(p, n);
-            if (!strcmp(tok->text, "(")) depth++;
-            if (strcmp(tok->text, ")") || --depth) continue;
-            fd->codeProcedure = !strcmp(pk(p, n + 1)->text, "(");
-            fd->typeProcedure = p->buildDeclaration && !strcmp(pk(p, n + 1)->text, "->") &&
-                (!strcmp(pk(p, n + 2)->text, "type") ||
-                 (!strcmp(pk(p, n + 2)->text, "fields") && !strcmp(pk(p, n + 3)->text, "(")));
-            break;
-        }
+    int depth = 1;
+    for (size_t n = 0; pk(p, n)->kind != TK_EOF; n++) {
+        Token *tok = pk(p, n);
+        if (!strcmp(tok->text, "(")) depth++;
+        if (strcmp(tok->text, ")") || --depth) continue;
+        fd->codeProcedure = !strcmp(pk(p, n + 1)->text, "(");
+        fd->typeProcedure = p->buildDeclaration && !strcmp(pk(p, n + 1)->text, "->") &&
+            (!strcmp(pk(p, n + 2)->text, "type") ||
+             (!strcmp(pk(p, n + 2)->text, "fields") && !strcmp(pk(p, n + 3)->text, "(")));
+        break;
     }
     if (fd->codeProcedure) {
         if (fd->typeParams.len || p->noBody || p->buildDeclaration || at(p, ")") || !strcmp(fd->name, "main")) {
@@ -2328,7 +2292,10 @@ static FuncDef *parseFunc(Parser *p, bool exported) {
     size_t sourcePos = 0;
     while (!at(p, ")")) {
         size_t pos = sourcePos++;
-        if (fd->typeProcedure || at(p, "@")) {
+        size_t ahead = at(p, "...") ? 1 : 0;
+        bool staticType = pk(p, ahead)->kind == TK_IDENT && !strcmp(pk(p, ahead + 1)->text, ":") &&
+                          !strcmp(pk(p, ahead + 2)->text, "type");
+        if (staticType || fd->typeProcedure || at(p, "@") || (stageKeyword(p) && pk(p, 1)->kind == TK_IDENT)) {
             if (fd->codeProcedure) {
                 ctxError(p->ctx, cur(p)->line, cur(p)->col, NULL,
                          "place all build-time parameters in the first group");
@@ -2338,6 +2305,7 @@ static FuncDef *parseFunc(Parser *p, bool exported) {
             if (accept(p, ",")) { skipNl(p); continue; }
             break;
         }
+        bool variadic = accept(p, "...");
         bool receives = at(p, "take") && pk(p, 1) && pk(p, 1)->kind == TK_IDENT;
         if (receives) take(p);
         Token *pn = expectIdent(p, "a parameter name");
@@ -2351,6 +2319,44 @@ static FuncDef *parseFunc(Parser *p, bool exported) {
             ctxError(p->ctx, pn->line, pn->col, NULL,
                      "a take parameter requires a Native argument without a default");
             return NULL;
+        }
+        if (variadic) {
+            Type *shape = pt->kind == TY_REF ? pt->inner : pt;
+            size_t j = 0;
+            while (j < fd->typeParams.len && shape->name &&
+                   strcmp(*(const char **)vecAt(&fd->typeParams, j), shape->name)) ++j;
+            if (p->noBody || fd->owner || fd->codeProcedure || receives || !at(p, ")") ||
+                shape->kind != TY_UNRESOLVED || shape->targs.len || !shape->name ||
+                j == fd->typeParams.len || (pt->kind == TY_REF && (pt->nullable || pt->mut))) {
+                ctxError(p->ctx, pn->line, pn->col, NULL,
+                         "expected a final ...args: A or ...args: ref A with a fresh generic A");
+                return NULL;
+            }
+            for (size_t k = 0; k < fd->buildParams.len; ++k)
+                if (((CtParam *)vecAt(&fd->buildParams, k))->formalIndex == j) {
+                    ctxError(p->ctx, pn->line, pn->col, NULL, "a pack requires a fresh inferred shape");
+                    return NULL;
+                }
+            Vec single;
+            vecInit(&single, p->arena, sizeof(const char *));
+            *(const char **)vecPush(&single) = shape->name;
+            for (size_t k = 0; k < fd->constParams.len; ++k)
+                if (!strcmp(*(const char **)vecAt(&fd->constParams, k), shape->name)) {
+                    ctxError(p->ctx, pn->line, pn->col, NULL, "a value parameter cannot be a pack shape");
+                    return NULL;
+                }
+            for (size_t k = 0; k < fd->params.len; ++k) {
+                Param *fixed = *(Param **)vecAt(&fd->params, k);
+                if (lambdaTypeDepends(fixed->type, &single) || !strcmp(fixed->name, pn->text)) {
+                    ctxError(p->ctx, pn->line, pn->col, NULL, "a pack requires a fresh name and shape");
+                    return NULL;
+                }
+            }
+            fd->packName = pn->text;
+            fd->packShape = shape->name;
+            fd->packIndex = j;
+            fd->packBorrow = pt->kind == TY_REF;
+            fd->stagedBody = true;
         }
         pm->receives = receives;
         pm->name = pn->text;
@@ -2454,7 +2460,6 @@ static Type *parseType(Parser *p) {
 
 /** @brief An application takes concrete types and fixed scalar arguments. */
 static Type *parseTypeArgument(Parser *p, bool signedLiteral) {
-    if (!p->ctx->mirTransfers) return parseType(p);
     bool neg = signedLiteral && at(p, "-") && pk(p, 1)->kind == TK_INT;
     if (neg) take(p);
     if (!atKind(p, TK_INT) && !at(p, "true") && !at(p, "false")) return parseType(p);
@@ -2483,6 +2488,37 @@ static const char *parseDynName(Parser *p) {
 
 /** @brief Parse the shape or application of a type. */
 static Type *parseTypeInner(Parser *p, bool setAtom) {
+    if (at(p, "(")) {
+        size_t first = p->pos;
+        Token *open = take(p);
+        skipNl(p);
+        if (at(p, ")")) {
+            ctxErrorAt(p->ctx, open->line, open->span, "Write unit for the type of ().",
+                       "an empty tuple type is spelled unit");
+            return NULL;
+        }
+        Vec parts;
+        vecInit(&parts, p->arena, sizeof(Type *));
+        do {
+            Type *part = parseType(p);
+            if (!part) return NULL;
+            *(Type **)vecPush(&parts) = part;
+            skipNl(p);
+            if (!accept(p, ",")) {
+                if (parts.len > 1) break;
+                ctxErrorAt(p->ctx, open->line, open->span, "Write (T,) for a one-element tuple.",
+                           "a tuple type requires a comma");
+                return NULL;
+            }
+            skipNl(p);
+        } while (!at(p, ")"));
+        if (!expect(p, ")", NULL)) return NULL;
+        Type *ty = typeNamed(p->arena, arenaPrintf(p->arena, "__extc_tuple%zu", parts.len));
+        ty->tupleSyntax = true;
+        ty->nameSpan = consumed(p, first);
+        ty->targs = parts;
+        return ty;
+    }
     /* `dyn Trait` -- the type of a dynamically dispatched value. As with the expression form,
      * it is recognised by **shape** (`dyn` followed by an identifier), because `dyn` is not a
      * reserved word in the language. */
@@ -2534,6 +2570,7 @@ static Type *parseTypeInner(Parser *p, bool setAtom) {
         /* Everything else: build an `option<inner>` and let the checker
          * resolve that name. */
         Type *o = typeNamed(p->arena, "option");
+        o->optionalSyntax = true;
         (void)q;
         vecInit(&o->targs, p->arena, sizeof(void *));
         *(Type **)vecPush(&o->targs) = inner;
@@ -2554,8 +2591,7 @@ static Type *parseTypeInner(Parser *p, bool setAtom) {
      * the type table fills the number in once the call is seen. */
     if (at(p, "[")) {
         Token *br = take(p);
-        int64_t dims[8];
-        const char *symDims[8];
+        Type *dims[8];
         size_t ndim = 0;
         for (;;) {
             if (ndim >= 8) {
@@ -2563,133 +2599,9 @@ static Type *parseTypeInner(Parser *p, bool setAtom) {
                          "a fixed array may have at most 8 dimensions");
                 return NULL;
             }
-            if (atKind(p, TK_IDENT) && strcmp(pk(p, 1)->text, "::") == 0) {
-                /* `[board::N]`: a `const` of another module, written with its module. The parser
-                 * still cannot read the value; it records the key the loader will have
-                 * registered, and `ttResolve` turns it into the number. */
-                const char *parts[8];
-                size_t nparts = 0;
-                parts[nparts++] = take(p)->text;
-                while (at(p, "::")) {
-                    take(p);
-                    /* After `::` this is a value position (the `const`'s name), not a type
-                     * name, so the camelCase rule for type names does not apply. */
-                    Token *seg = expectIdent(p, "a name after `::` (e.g. `[board::N]`)");
-                    if (!seg) return NULL;
-                    if (nparts >= 8) {
-                        ctxError(p->ctx, seg->line, seg->col, NULL,
-                                 "a module path may have at most 8 segments");
-                        return NULL;
-                    }
-                    parts[nparts++] = seg->text;
-                }
-                Buf path;
-                bufInit(&path, p->arena);
-                for (size_t k = 0; k + 1 < nparts; k++) {
-                    if (k) bufPuts(&path, "::");
-                    bufPuts(&path, parts[k]);
-                }
-                dims[ndim] = -2;
-                symDims[ndim] = qualifiedLenKey(p, bufCstr(&path), parts[nparts - 1]);
-                if (!arrayLengthNameIsWhole(p)) return NULL;
-                ndim++;
-            } else if (atKind(p, TK_IDENT)) {
-                Token *cp = cur(p);
-                bool isConstParam = false;
-                for (size_t ci = 0; ci < p->constParams.len; ci++)
-                    if (strcmp(*(const char **)vecAt(&p->constParams, ci), cp->text) == 0) isConstParam = true;
-                const ConstInt *ci = isConstParam ? NULL : constFind(p, cp->text);
-                if (isConstParam) {
-                    /* A `const` parameter of the enclosing signature: the length arrives with the
-                     * call, so the node keeps the name (`typeArraySym`). */
-                    take(p);
-                    dims[ndim] = -1;
-                    symDims[ndim] = cp->text;
-                } else if (ci && ci->usable) {
-                    /* A module-level `const` with a known value: when the whole length is the
-                     * name, the parser uses the number directly; otherwise the expression is
-                     * folded over this file table of `const`s. */
-                    Token *next = pk(p, 1);
-                    if (next && (strcmp(next->text, ",") == 0 || strcmp(next->text, "]") == 0)) {
-                        take(p);
-                        if (ci->value <= 0) {
-                            ctxError(p->ctx, cp->line, cp->col, NULL,
-                                     "array length must be positive, got %lld", (long long)ci->value);
-                            return NULL;
-                        }
-                        dims[ndim] = ci->value;
-                        symDims[ndim] = NULL;
-                    } else {
-                        int64_t folded = 0;
-                        if (!parseArrayLength(p, &folded)) return NULL;
-                        dims[ndim] = folded;
-                        symDims[ndim] = NULL;
-                    }
-                } else if (ci && ci->pending) {
-                    take(p);
-                    if (!arrayLengthNameIsWhole(p)) return NULL;
-                    dims[ndim] = -2;
-                    symDims[ndim] = ci->pending;
-                } else if (ci) {
-                    /* The name is a module-level `const`, but not a number the parser can read:
-                     * the promise is half kept, so say which half. */
-                    ctxError(p->ctx, cp->line, cp->col,
-                             "A fixed array's length is a number known before the program runs."
-                             " A `const` can supply it only when its type is an integer type and"
-                             " its initializer is an integer constant (a literal, or arithmetic on"
-                             " other `const`s of this file).",
-                             "array length: `%s` is a `const`, but its value is not an integer"
-                             " constant",
-                             shown(cp));
-                    return NULL;
-                } else {
-                    /* Not a `const` of this file: an import may supply it. Nothing about
-                     * the name is decided here -- the type table knows what was imported
-                     * and what value each imported `const` has. */
-                    int marker = 0;
-                    const char *key = importedLenKey(p, cp->text, &marker);
-                    if (key) {
-                        take(p);
-                        dims[ndim] = marker;
-                        symDims[ndim] = key;
-                    } else {
-                        ctxError(p->ctx, cp->line, cp->col,
-                                 "A fixed array's length is a number known before the program runs: an"
-                                 " integer literal, a `const` parameter of this signature, or a"
-                                 " module-level `const` with an integer constant initializer written"
-                                 " above the type.",
-                                 "array length must be an integer constant or a `const`, found `%s`",
-                                 shown(cp));
-                        return NULL;
-                    }
-                }
-                if (!arrayLengthNameIsWhole(p)) return NULL;
-                ndim++;
-            } else if (atKind(p, TK_INT)) {
-                if (at(p, ",") || at(p, "]")) {
-                    Token *n = take(p);
-                    if (n->ival <= 0) {
-                        ctxError(p->ctx, br->line, br->col, NULL,
-                                 "array length must be positive, got %lld", (long long)n->ival);
-                        return NULL;
-                    }
-                    dims[ndim] = n->ival;
-                    symDims[ndim] = NULL;
-                    ndim++;
-                } else {
-                    int64_t folded = 0;
-                    if (!parseArrayLength(p, &folded)) return NULL;
-                    dims[ndim] = folded;
-                    symDims[ndim] = NULL;
-                    ndim++;
-                }
-            } else {
-                int64_t folded = 0;
-                if (!parseArrayLength(p, &folded)) return NULL;
-                dims[ndim] = folded;
-                symDims[ndim] = NULL;
-                ndim++;
-            }
+            Type *dim = parseDimension(p);
+            if (!dim) return NULL;
+            dims[ndim++] = dim;
             if (accept(p, ",")) continue;
             break;
         }
@@ -2698,10 +2610,8 @@ static Type *parseTypeInner(Parser *p, bool setAtom) {
         if (!elem) return NULL;
         for (size_t k = ndim; k > 0; k--) {
             size_t d = k - 1;
-            if (dims[d] == -2) elem = typeArrayImported(p->arena, symDims[d], elem);
-            else if (dims[d] == -3) elem = typeArrayImportedName(p->arena, symDims[d], elem);
-            else if (symDims[d]) elem = typeArraySym(p->arena, symDims[d], elem);
-            else elem = typeArray(p->arena, dims[d], elem);
+            dims[d]->inner = elem;
+            elem = dims[d];
         }
         return elem;
     }
@@ -2712,6 +2622,12 @@ static Type *parseTypeInner(Parser *p, bool setAtom) {
      * new symbol; the difference is that the parameters here are **types**, not `name: Type`.
      * Only the shape is parsed here -- parsing and interning the signature is `ttResolve`'s
      * job, as for every other type. */
+    if (at(p, "macro") && !strcmp(pk(p, 1)->text, "(")) {
+        Type *t = parseFnType(p, false);
+        if (t) t->macroSignature = true;
+        p->mod->hasMacros = true;
+        return t;
+    }
     if (at(p, "fn") && pk(p, 1) && pk(p, 1)->text && strcmp(pk(p, 1)->text, "(") == 0)
         return parseFnType(p, false);
 
@@ -2738,15 +2654,17 @@ static Type *parseTypeInner(Parser *p, bool setAtom) {
         }
         Type *ty = typeNamed(p->arena, nm);
         ty->nameSpan = consumed(p, nameStart);
-        if (p->ctx->mirTransfers && !p->castResult && accept(p, "(")) {
+        if (!p->castResult && accept(p, "(")) {
             ty->applicationLine = t->line;
             p->typeApplications++;
             vecInit(&ty->targs, p->arena, sizeof(Type *));
             skipNl(p);
             while (!at(p, ")")) {
+                ty->spreadTypes = accept(p, "...");
                 Type *arg = parseTypeArgument(p, true);
                 if (!arg) return NULL;
                 *(Type **)vecPush(&ty->targs) = arg;
+                if (ty->spreadTypes) break;
                 if (!accept(p, ",")) break;
                 skipNl(p);
             }
@@ -2767,7 +2685,7 @@ static Type *parseTypeInner(Parser *p, bool setAtom) {
             *(Type **)vecPush(&app->targs) = ty;
             return app;
         }
-        if (p->staging && p->ctx->mirTransfers && at(p, ".") &&
+        if (p->staging && at(p, ".") &&
             (!strcmp(pk(p, 1)->text, "element") || !strcmp(pk(p, 1)->text, "owner") ||
              !strcmp(pk(p, 1)->text, "representation") || !strcmp(pk(p, 1)->text, "type"))) {
             take(p);
@@ -2825,6 +2743,8 @@ static Type *parseFnType(Parser *p, bool conversion) {
     }
     if (!expect(p, ")", NULL)) return NULL;
 
+    if (!at(p, "->") && !strcmp(ft->text, "macro"))
+        return typeFn(p->arena, &params, typeNamed(p->arena, "void"));
     if (!at(p, "->")) {
         Token *bad = cur(p);
         ctxError(p->ctx, bad->line, bad->col,
@@ -3040,6 +2960,13 @@ static Stmt *parseBlockInner(Parser *p) {
             take(p);
         }
     }
+    if (p->ctx->editor) {
+        b->editorScope = (SourceSpan){open->span.end, cur(p)->span.begin};
+        for (size_t i=0; i<b->u.block.stmts.len; ++i) {
+            Stmt *s = *(Stmt **)vecAt(&b->u.block.stmts,i);
+            if (s->kind == ST_VAR) s->editorScope = b->editorScope;
+        }
+    }
     if (!expect(p, "}", NULL)) return NULL;
     return b;
 }
@@ -3073,7 +3000,10 @@ static Expr *parseSpawnBlock(Parser *p, Token *kw) {
                  "a `spawn` block cannot be written inside a condition");
         return NULL;
     }
+    PipeScope *outer = p->pipe;
+    p->pipe = NULL;
     Stmt *body = parseBlock(p);
+    p->pipe = outer;
     if (!body) return NULL;
 
     FuncDef *f = (FuncDef *)arenaAllocZero(p->arena, sizeof(FuncDef));
@@ -3181,17 +3111,35 @@ static Expr *statementValue(Parser *p, Stmt *s) {
     }
 }
 
+/** @brief Return the token count for a staged generator prefix, or zero. */
+static size_t stageFor(Parser *p, size_t k) {
+    const Token *start = pk(p, k);
+    size_t n = start->kind == TK_PUNCT && !strcmp(start->text, "@");
+    const Token *name = pk(p, k + n);
+    return name->kind == TK_IDENT && !strcmp(name->text, "comptime") &&
+           pk(p, k + n + 1)->kind == TK_KEYWORD &&
+           !strcmp(pk(p, k + n + 1)->text, "for") ? n + 2 : 0;
+}
+
+/** @brief Consume either spelling of a staged generator. */
+static bool takeStageFor(Parser *p) {
+    accept(p, "@");
+    return expect(p, "comptime", NULL) && expect(p, "for", NULL);
+}
+
 /** @brief Preserve bare field literals and empty contextual record literals. */
 static bool recordStart(Parser *p) {
     size_t k = 1;
     while (pk(p, k)->kind == TK_NEWLINE) k++;
     Token *first = pk(p, k);
-    if (first->kind == TK_PUNCT && !strcmp(first->text, "}")) return true;
-    if (p->staging && first->kind == TK_PUNCT && !strcmp(first->text, "@") &&
-        !strcmp(pk(p, k + 1)->text, "comptime") && !strcmp(pk(p, k + 2)->text, "for")) {
+    if (first->kind == TK_PUNCT && (!strcmp(first->text, "}") || !strcmp(first->text, ".."))) return true;
+    /* Keep {x} a value block. A single contextual shorthand needs its comma. */
+    if (first->kind == TK_IDENT && !strcmp(pk(p, k + 1)->text, ",")) return true;
+    size_t prefix = p->staging ? stageFor(p, k) : 0;
+    if (prefix) {
         /* A generated block starts its body with '{'. A generated field
          * starts its value with '=>'. Do not parse the header twice. */
-        for (k += 3; pk(p, k)->kind != TK_EOF; ++k) {
+        for (k += prefix; pk(p, k)->kind != TK_EOF; ++k) {
             const Token *part = pk(p, k);
             if (part->kind != TK_PUNCT) continue;
             if (!strcmp(part->text, "=>")) return true;
@@ -3277,9 +3225,37 @@ static bool parseIteration(Parser *p, CtControl *control) {
 /** @brief Only an expression list can expand one syntax item to many.
  * The body is copied once per descriptor before ordinary checking. */
 static Expr *parseListElement(Parser *p) {
-    if (!p->ctx->mirTransfers || !p->staging || !at(p, "@")) return parseExpr(p);
-    Token *start = take(p);
-    if (!expect(p, "comptime", NULL) || !expect(p, "for", NULL)) return NULL;
+    FuncDef *f = p->staging;
+    if (f && at(p, "...") && pk(p, 1)->kind == TK_IDENT) {
+        const char *name = pk(p, 1)->text;
+        bool values = f->packName && !strcmp(name, f->packName);
+        const char *shape = values ? f->packShape : NULL;
+        if (!shape && f->buildParams.len) {
+            CtParam *last = vecAt(&f->buildParams, f->buildParams.len - 1);
+            if (last->pack && !strcmp(name, *(const char **)vecAt(&f->typeParams, last->formalIndex)))
+                shape = name;
+        }
+        if (shape) {
+            Token *op = take(p);
+            take(p);
+            int line = op->line;
+            CtControl *loop = arenaAllocZero(p->arena, sizeof *loop);
+            loop->operation = CT_ITERATE;
+            loop->binding = arenaPrintf(p->arena, "$spread%u", op->span.begin);
+            loop->sequence = exprFieldNew(p->arena, exprIdent(p->arena, shape, line), "fields", line);
+            Expr *v = exprFieldNew(p->arena, exprIdent(p->arena, values ? name : loop->binding, line),
+                                   values ? loop->binding : "type", line);
+            v->projectedMember = values;
+            Expr *e = exprNew(p->arena, EX_SPLICE, line);
+            e->span = op->span;
+            e->u.splice.control = loop;
+            e->u.splice.value = v;
+            return e;
+        }
+    }
+    if (!f || !stageFor(p, 0)) return parseExpr(p);
+    Token *start = cur(p);
+    if (!takeStageFor(p)) return NULL;
     CtControl *control = arenaAllocZero(p->arena, sizeof *control);
     if (!parseIteration(p, control) || !expect(p, "=>", NULL)) return NULL;
     p->staging->stagedBody = true;
@@ -3317,9 +3293,9 @@ static Expr *parseListElement(Parser *p) {
  * @return               true on success; false after reporting a diagnostic.
  */
 static bool parseArmPattern(Parser *p, MatchArm *arm, bool allowWildcard, const char *what) {
-    if (p->ctx->mirTransfers && allowWildcard && p->staging && at(p, "@")) {
-        Token *start = take(p);
-        if (!expect(p, "comptime", NULL) || !expect(p, "for", NULL)) return false;
+    if (allowWildcard && p->staging && stageFor(p, 0)) {
+        Token *start = cur(p);
+        if (!takeStageFor(p)) return false;
         arm->generator = arenaAllocZero(p->arena, sizeof *arm->generator);
         if (!parseIteration(p, arm->generator)) return false;
         if (accept(p, ":")) {
@@ -3333,7 +3309,7 @@ static bool parseArmPattern(Parser *p, MatchArm *arm, bool allowWildcard, const 
         vecInit(&arm->binds, p->arena, sizeof(const char *));
         return true;
     }
-    if (p->ctx->mirTransfers && allowWildcard &&
+    if (allowWildcard &&
         (atKind(p, TK_STRING) || atKind(p, TK_INT) || atKind(p, TK_WIDE_INT) ||
          atKind(p, TK_FLOAT) || at(p, "-") || at(p, "true") || at(p, "false") ||
          (atKind(p, TK_IDENT) && (!strcmp(pk(p, 1)->text, "..") ||
@@ -3388,13 +3364,17 @@ static bool parseArmPattern(Parser *p, MatchArm *arm, bool allowWildcard, const 
          * it twice in the same arm does not collide. */
             if (strcmp(bn, "_") == 0) bn = sugarTempName(p);
             *(const char **)vecPush(&arm->binds) = bn;
+            if (p->ctx->editor) {
+                if (!arm->editorBinds.len) vecInit(&arm->editorBinds,p->arena,sizeof(SourceSpan));
+                *(SourceSpan *)vecPush(&arm->editorBinds)=b->span;
+            }
             skipNl(p);
             if (accept(p, ",")) { skipNl(p); continue; }
             break;
         }
         if (!expect(p, ")", NULL)) return false;
         skipNl(p);
-    } else if (p->ctx->mirTransfers && allowWildcard && name->kind == TK_IDENT) {
+    } else if (allowWildcard && name->kind == TK_IDENT) {
         /* The subject type decides between a constant and an enum label after imports. */
         arm->constant = exprIdent(p->arena, name->text, name->line);
         arm->constant->span = name->span;
@@ -3461,7 +3441,7 @@ static Stmt *parseMatch(Parser *p) {
         *(MatchArm **)vecPush(&s->u.match.arms) = arm;
 
         skipJunk(p);
-        if (p->ctx->mirTransfers && accept(p, ",")) skipJunk(p);
+        if (accept(p, ",")) skipJunk(p);
         /* `_` stands for "whatever the arms above did not match": any arm written after it
          * can never match, so it is rejected during parsing instead of being left for the
          * checker to notice later. */
@@ -3513,17 +3493,7 @@ static Expr *parseMatchExpr(Parser *p) {
         if (!expect(p, "=>", NULL)) return NULL;
         skipNl(p);
 
-        /* An arm of the value form produces **one expression**. A block would have to say which
-         * of its statements is the result, and that question does not exist in the statement
-         * form -- so it is refused here instead of leaving the reader to guess. */
-        if (at(p, "{") && !p->ctx->mirTransfers) {
-            ctxError(p->ctx, cur(p)->line, cur(p)->col,
-                     "This arm is one of the arms of a `match` used as a value, so it produces"
-                     " one expression -- write the value after `=>`, e.g. `occupied => 1`.",
-                     "an arm of a value `match` is an expression, not a block");
-            return NULL;
-        }
-        Expr *val = p->ctx->mirTransfers && exitStart(p) ? exitExpr(p) : parseExpr(p);
+        Expr *val = exitStart(p) ? exitExpr(p) : parseExpr(p);
         if (!val) return NULL;
         Stmt *se = stmtNew(p->arena, ST_EXPR, val->line);
         se->u.expr.expr = val;
@@ -3557,14 +3527,12 @@ static Expr *parseMatchExpr(Parser *p) {
 /** @brief Parse a compile-time selection. Nothing in an unselected block
  * needs a run-time type or a call target. The parser still checks its syntax. */
 static Stmt *parseStageControl(Parser *p) {
-    Token *atSign = take(p);
+    Token *atSign = cur(p);
+    accept(p, "@");
     take(p); /* comptime */
-    /* Both backends check concrete free-function instances. Legacy still
-     * shares generic method bodies, so it cannot select per receiver. */
-    bool genericIf = p->staging && !p->methodParams && p->staging->typeParams.len && at(p, "if");
-    if (!p->staging || (!p->ctx->mirTransfers && !genericIf)) {
+    if (!p->staging) {
         ctxError(p->ctx, atSign->line, atSign->col, NULL,
-                 "compile-time control requires a MIR function body or a generic free function for @comptime if");
+                 "compile-time control requires a function body");
         return NULL;
     }
     p->staging->stagedBody = true;
@@ -3587,15 +3555,24 @@ static Stmt *parseStageControl(Parser *p) {
     } else if (accept(p, "assert")) {
         control->operation = CT_ASSERT;
         bool grouped = accept(p, "(");
+        if (grouped) skipNl(p);
         Expr *test = parseExpr(p);
         if (!test) return NULL;
         if (accept(p, ",")) {
-            if (!atKind(p, TK_STRING)) {
-                ctxError(p->ctx, cur(p)->line, cur(p)->col, NULL, "expected a literal assertion message");
+            skipNl(p);
+            if (atKind(p, TK_FSTRING)) {
+                if (!fmtParts(p, take(p), &control->message, true)) return NULL;
+            } else if (atKind(p, TK_STRING)) {
+                Token *text = take(p);
+                vecInit(&control->message, p->arena, sizeof(Expr *));
+                *(Expr **)vecPush(&control->message) = exprStrNew(p->arena, text->text, text->line);
+            } else {
+                ctxErrorAt(p->ctx, cur(p)->line, cur(p)->span, NULL,
+                           "expected a literal or interpolated assertion message");
                 return NULL;
             }
-            control->message = take(p)->text;
         }
+        if (grouped) skipNl(p);
         if (grouped && !expect(p, ")", NULL)) return NULL;
         s = stmtNew(p->arena, ST_EXPR, atSign->line);
         s->u.expr.expr = test;
@@ -3669,10 +3646,35 @@ static Stmt *parseStmt(Parser *p) {
     return s;
 }
 
+/** @brief Only a return at the top of a coalescing fallback stops before |>.
+ * Parenthesized subexpressions and ordinary returns take the full chain. */
+static Stmt *parseReturn(Parser *p, bool fallback) {
+    Token *t = take(p);
+    Stmt *s = stmtNew(p->arena, ST_RETURN, t->line);
+    if (atKind(p, TK_NEWLINE) || atKind(p, TK_EOF) || at(p, "}") || at(p, ";") ||
+        at(p, ",") ||
+        (fallback && (at(p, ")") || at(p, "]") || at(p, "|>")))) {
+        s->u.ret.value = NULL;
+    } else if (p->staging && p->staging->typeProcedure) {
+        Type *option = parseTypeRecipe(p);
+        if (!option) return NULL;
+        s->u.ret.value = exprTypeArg(p->arena, "<type>", option, t->line);
+    } else {
+        s->u.ret.value = fallback ? parseCoalesce(p) : parseExpr(p);
+        if (!s->u.ret.value) return NULL;
+    }
+    return s;
+}
+
 /** @brief Dispatch staged control, declarations and statements, separating assignments from expressions. */
 static Stmt *parseStmtCore(Parser *p) {
     Token *t = cur(p);
     if (at(p, "@") && !strcmp(pk(p, 1)->text, "comptime")) return parseStageControl(p);
+    if (stageKeyword(p) && (pk(p, 1)->kind == TK_KEYWORD || pk(p, 1)->kind == TK_IDENT)) {
+        const char *op = pk(p, 1)->text;
+        if (!strcmp(op, "if") || !strcmp(op, "for") || !strcmp(op, "match") || !strcmp(op, "assert"))
+            return parseStageControl(p);
+    }
 
     /* `const` is a module-level declaration: the value has to be known before any code runs,
      * while a local is created when its statement runs. Saying so beats "unknown name `N`". */
@@ -3796,21 +3798,7 @@ static Stmt *parseStmtCore(Parser *p) {
         return s;
     }
 
-    if (at(p, "return")) {
-        take(p);
-        Stmt *s = stmtNew(p->arena, ST_RETURN, t->line);
-        if (atKind(p, TK_NEWLINE) || atKind(p, TK_EOF) || at(p, "}") || at(p, ";") || (p->ctx->mirTransfers && at(p, ","))) {
-            s->u.ret.value = NULL;
-        } else if (p->staging && p->staging->typeProcedure) {
-            Type *option = parseTypeRecipe(p);
-            if (!option) return NULL;
-            s->u.ret.value = exprTypeArg(p->arena, "<type>", option, t->line);
-        } else {
-            s->u.ret.value = parseExpr(p);
-            if (!s->u.ret.value) return NULL;
-        }
-        return s;
-    }
+    if (at(p, "return")) return parseReturn(p, false);
 
     if (at(p, "break"))    { take(p); return stmtNew(p->arena, ST_BREAK, t->line); }
     if (at(p, "continue")) { take(p); return stmtNew(p->arena, ST_CONTINUE, t->line); }
@@ -4172,21 +4160,15 @@ static GlobalDef *parseGlobalDecl(Parser *p, bool isConst) {
         g->mut  = (strcmp(kw->text, "var") == 0);
         g->isConst = isConst;
         g->line = kw->line;
-        /* Record the value for `[N]` -- only when both halves of the promise are visible: the
-         * type says integer, and the initializer is an integer literal (not `1 + 2`, which the
-         * checker would fold later, long after the type was parsed). Every `const` with an
-         * initializer is recorded, usable or not, so the length diagnostic can say which half
-         * is missing instead of "no such name". */
-        /* Record the value for `[N]` and for an imported length. The initializer is folded
-         * here, with the `const`s above it, because a fixed array type is built before the
-         * checker runs: `const N: i64 = 1 + 2` has to be a number by then.
+        /* Keep eagerly folded local words for simple array lengths.
+         * Other constants can depend on imported names or type metadata.
          * A trap in an integer initializer is reported here as well: a global initializer is
          * evaluated before the program runs, so `const N: i64 = 1 / 0` could never become a C
          * constant expression, and the C compiler would reject the generated file instead. */
         if (g->init && (isConst || !g->ann || constIsIntAnn(g->ann))) {
             CxFold f = parserFold(p, g->init);
             if (f.status == CXF_TRAP) {
-                ctxError(p->ctx, g->line, 0,
+                ctxErrorAt(p->ctx, g->init->line, g->init->span,
                          "A global initializer is computed before the program runs, so a value"
                          " that would trap at run time is reported here.",
                          "initializer would trap: %s", f.why);
@@ -4195,18 +4177,13 @@ static GlobalDef *parseGlobalDecl(Parser *p, bool isConst) {
             if (isConst) {
                 ConstInt ci = {.name = g->name};
                 CxFoldValue value;
-                if (cxDeclaredWord(g, f, &value)) {
+                if (cxDeclaredWord(g, g->ann, f, &value)) {
                     ci.usable = true;
                     ci.value = (long long)value.v;
                     ci.bits = value.bits;
                     ci.isSigned = value.isSigned;
                     g->foldKnown = true;
                     g->foldValue = ci.value;
-                } else if (f.status == CXF_NOT_CONST && constIsIntAnn(g->ann) &&
-                           p->mod && p->mod->uses.len) {
-                    /* A qualified or imported name has no meaning until
-                     * the loader has resolved the whole dependency chain. */
-                    ci.pending = cxLengthKey(p->arena, p->ctx, g);
                 }
                 *(ConstInt *)vecPush(&p->constInts) = ci;
             }
@@ -4216,6 +4193,100 @@ static GlobalDef *parseGlobalDecl(Parser *p, bool isConst) {
     }
     return first;
 }
+/** @brief Product arity and the signature of an inferred callback may depend on
+ * the concrete specialization. */
+static void deferGenericBody(Parser *p) {
+    if (p->staging && (p->staging->typeParams.len || (p->methodParams && p->methodParams->len)))
+        p->staging->stagedBody = true;
+}
+
+/** @brief Flatten a binding tree in source order. Each product is bound once and
+ * every projection goes through its direct parent. Keep discards explicit
+ * so ownership checking can distinguish them from named bindings. */
+static Stmt *parseTuplePattern(Parser *p, Vec *bindings, Stmt *parent, bool mut, size_t depth) {
+    Token *token = cur(p);
+    bool nested = at(p, "(");
+    Stmt *binding = stmtNew(p->arena, ST_VAR, token->line);
+    binding->span = token->span;
+    if (nested) {
+        if (depth >= PARSE_DEPTH_LIMIT) {
+            ctxErrorAt(p->ctx, token->line, token->span, NULL, "tuple pattern nesting too deep");
+            return NULL;
+        }
+        take(p);
+        binding->u.var.name = arenaPrintf(p->arena, "__extc_unpack%u", token->span.begin);
+    } else {
+        if (!expectIdent(p, "a tuple binding or _")) return NULL;
+        binding->unpackDiscard = !strcmp(token->text, "_");
+        binding->u.var.name = binding->unpackDiscard ?
+            arenaPrintf(p->arena, "__extc_discard%u", token->span.begin) : token->text;
+        binding->u.var.mut = mut && !binding->unpackDiscard;
+        if (!binding->unpackDiscard) {
+            for (size_t i = 0; i < bindings->len; i++) {
+                Stmt *earlier = *(Stmt **)vecAt(bindings, i);
+                if (!strcmp(earlier->u.var.name, token->text)) {
+                    ctxErrorAt(p->ctx, token->line, token->span, NULL,
+                               "duplicate name `%s` in tuple pattern", token->text);
+                    return NULL;
+                }
+            }
+        }
+    }
+    if (parent) {
+        binding->unpackSlot = ++parent->unpackArity;
+        Expr *field = exprNew(p->arena, EX_FIELD, token->line);
+        field->focus = field->span = token->span;
+        field->tupleProjection = true;
+        field->u.field.obj = exprIdent(p->arena, parent->u.var.name, token->line);
+        field->u.field.obj->span = parent->span;
+        field->u.field.name = arenaPrintf(p->arena, "_%zu", binding->unpackSlot);
+        binding->u.var.init = field;
+    }
+    *(Stmt **)vecPush(bindings) = binding;
+    if (!nested) return binding;
+    skipNl(p);
+    do {
+        if (!parseTuplePattern(p, bindings, binding, mut, depth + 1)) return NULL;
+        skipNl(p);
+        if (!accept(p, ",")) {
+            if (binding->unpackArity > 1) break;
+            ctxErrorAt(p->ctx, token->line, token->span, "Write (x,) for a one-element tuple.",
+                       "a tuple pattern requires a comma");
+            return NULL;
+        }
+        skipNl(p);
+    } while (!at(p, ")"));
+    if (!expect(p, ")", NULL)) return NULL;
+    return binding;
+}
+
+/** @brief Parse one local tuple declaration and queue its component bindings. */
+static Stmt *parseTupleDecl(Parser *p, Token *kw) {
+    deferGenericBody(p);
+    if (p->sawGlobal) {
+        p->sawGlobal = false;
+        ctxErrorAt(p->ctx, kw->line, kw->span, NULL, "a tuple pattern requires a local declaration");
+        return NULL;
+    }
+    Vec bindings;
+    vecInit(&bindings, p->arena, sizeof(Stmt *));
+    Stmt *input = parseTuplePattern(p, &bindings, NULL, !strcmp(kw->text, "var"), 0);
+    if (!input) return NULL;
+    if (accept(p, ":")) {
+        input->u.var.ann = parseType(p);
+        if (!input->u.var.ann) return NULL;
+    }
+    if (!expect(p, "=", "A tuple pattern needs an initializer.")) return NULL;
+    skipNl(p);
+    input->u.var.init = parseExpr(p);
+    if (!input->u.var.init) return NULL;
+    if (input->u.var.init->prefix == PREFIX_SWAP) input->u.var.init->prefix = PREFIX_SWAP_INIT;
+    /* The initializer may contain another block. Queue projections only
+     * after parsing it, so its statements cannot consume our bindings. */
+    for (size_t i = 1; i < bindings.len; i++) pendingPush(p, *(Stmt **)vecAt(&bindings, i));
+    return input;
+}
+
 /**
  * @brief Parse a local `let` / `var` declaration, possibly with several names.
  *
@@ -4233,6 +4304,7 @@ static GlobalDef *parseGlobalDecl(Parser *p, bool isConst) {
  */
 static Stmt *parseVarDecl(Parser *p) {
     Token *kw = take(p);
+    if (at(p, "(")) return parseTupleDecl(p, kw);
     Vec names, anns, inits;
     if (!declParseNames(p, &names, &anns)) return NULL;
 
@@ -4508,6 +4580,7 @@ static Stmt *forBlock(Parser *p, Stmt **stmts, size_t n, int line) {
 static Stmt *forRangeFrom(Parser *p, Token *vn, Expr *head, Expr *hi, Stmt *body, int line) {
     Stmt *decl = stmtNew(p->arena, ST_VAR, line);
     decl->u.var.name = vn->text;
+    if (p->ctx->editor) { decl->span = vn->span; decl->editorScope = body->editorScope; }
     decl->u.var.ann  = NULL;
     decl->u.var.init = head;
     decl->u.var.mut  = true;                 /* the loop itself writes it */
@@ -4607,6 +4680,8 @@ static bool forRepeatable(Expr *e) {
     }
 }
 
+static Stmt *forElements(Parser *p, Token *vn, Expr *head, Stmt *body, int line);
+
 /**
  * @brief Parse the four forms of `for`, desugaring them into `var` + `while` here.
  *
@@ -4697,6 +4772,12 @@ static Stmt *parseFor(Parser *p) {
 
     if (hi) return forRangeFrom(p, vn, head, hi, body, line);
 
+    return forElements(p, vn, head, body, line);
+}
+
+/** Build the shared iteration skeleton for for-in and element pipelines. */
+/** @brief Construct the ordinary iteration protocol for a loop or a lexical traversal. */
+static Stmt *forElements(Parser *p, Token *vn, Expr *head, Stmt *body, int line) {
     /* ---- form one: `for d in c { B }` ----
      *
      * The subject need not be a place: `for d in split(s)` and `for d in v.asSlice()` are both
@@ -4757,6 +4838,7 @@ static Stmt *parseFor(Parser *p) {
 
     Stmt *elemDecl = stmtNew(p->arena, ST_VAR, line);
     elemDecl->u.var.name = vn->text;
+    if (p->ctx->editor) { elemDecl->span = vn->span; elemDecl->editorScope = body->editorScope; }
     elemDecl->u.var.ann  = NULL;
     Expr *indexed = exprNew(p->arena, EX_INDEX, line);
     indexed->u.index.obj   = forIdent(p, "__extc_s", line);
@@ -4899,7 +4981,13 @@ static Expr *parseCoalesce(Parser *p) {
          * "evaluate once -> test for none -> jump" (see the early part of check_stmt.c). The names
          * carry `__`, so the user cannot write them. */
         Expr *r = NULL;
-        if (p->ctx->mirTransfers && exitStart(p)) {
+        if (at(p, "return")) {
+            Token *kw = cur(p);
+            Stmt *exit = parseReturn(p, true);
+            if (!exit) return NULL;
+            exit->span = kw->span;
+            r = statementValue(p, wrapInBlock(p, exit));
+        } else if (exitStart(p)) {
             r = exitExpr(p);
         } else if (at(p, "break") || at(p, "continue")) {
             const bool isBreak = at(p, "break");
@@ -4919,13 +5007,178 @@ static Expr *parseCoalesce(Parser *p) {
     return l;
 }
 
-/**
- * @brief Entry point for parsing a complete expression, used by every caller that wants one.
- *
- * @param p  Parser.
- * @return   The new expression; `NULL` on error (the diagnostic has been reported).
- */
-static Expr *parseExpr(Parser *p) { return parseCoalesce(p); }
+/** @brief Bind an explicit placeholder or implicit spread to the current input. */
+static Expr *pipeUse(Parser *p, const PipeScope *scope, Token *token, bool spread) {
+    Expr *e = exprIdent(p->arena, scope->name, token->line);
+    e->span = e->focus = token->span;
+    e->pipeUse = true;
+    e->pipeSpread = spread;
+    e->pipeSlot = (size_t)token->uval;
+    return e;
+}
+
+/** @brief Only direct call targets admit implicit arguments. Keep a single marker
+ * until the checker knows the type (and therefore arity) of the input. */
+static Expr *implicitStage(Parser *p, PipeScope *scope, Token *op, Expr *rhs) {
+    if (rhs->kind == EX_IDENT) {
+        Expr *call = exprCallNew(p->arena, rhs, rhs->line);
+        call->focus = call->span = rhs->span;
+        rhs = call;
+    }
+    Vec *args;
+    if (rhs->kind == EX_CALL && !rhs->isSpawn && rhs->u.call.callee->kind == EX_IDENT) {
+        args = &rhs->u.call.args;
+    } else if (rhs->kind == EX_GENCALL) {
+        args = &rhs->u.gencall.args;
+    } else if (rhs->kind == EX_ASSOC) {
+        rhs->u.assoc.isCall = true;
+        args = &rhs->u.assoc.args;
+    } else if (rhs->kind == EX_INT || rhs->kind == EX_WIDE_INT || rhs->kind == EX_FLOAT ||
+               rhs->kind == EX_BOOL || rhs->kind == EX_STR) {
+        return rhs;
+    } else {
+        ctxErrorAt(p->ctx, rhs->line, rhs->span, "Use $ explicitly, as in x |> f($) + 1.",
+                   "a compound pipeline stage requires a placeholder");
+        return NULL;
+    }
+    vecPush(args);
+    Expr **items = vecAt(args, 0);
+    memmove(items + 1, items, (args->len - 1) * sizeof *items);
+    items[0] = pipeUse(p, scope, op, true);
+    return rhs;
+}
+
+/** @brief A bare generic type argument ends at a delimiter. x < y and f<T>(x)
+ * stay expressions. type(...) is also accepted by the expression parser. */
+static bool flowTypeArgument(Parser *p) {
+    size_t k = 0;
+    if (pk(p,k)->kind != TK_IDENT) return false;
+    while (!strcmp(pk(p,k+1)->text, "::") && pk(p,k+2)->kind == TK_IDENT) k += 2;
+    if (strcmp(pk(p,++k)->text, "<")) return false;
+    int depth = 1;
+    while (depth) {
+        Token *t = pk(p,++k);
+        if (t->kind == TK_EOF || !strcmp(t->text, ")") || !strcmp(t->text, "{")) return false;
+        if (!strcmp(t->text, "<")) ++depth;
+        if (!strcmp(t->text, ">")) --depth;
+        if (!strcmp(t->text, ">>")) depth -= 2;
+        if (depth < 0) return false;
+    }
+    return !strcmp(pk(p,k+1)->text, ")") || !strcmp(pk(p,k+1)->text, ",");
+}
+
+/** @brief Keep the calls intact until the loader resolves their signatures. */
+static Expr *parseFlow(Parser *p, Expr *source, Token *op, size_t *stages) {
+    p->mod->hasMacros = true;
+    Expr *chain = exprCallNew(p->arena, source, op->line);
+    chain->flowChain = true;
+    chain->focus = op->span;
+    for (;;) {
+        take(p); /* dot */
+        Token *name = expectIdent(p, "element operation");
+        if (!name) return NULL;
+        Token *owner = NULL;
+        if (accept(p, "::")) {
+            owner = name;
+            name = expectIdent(p, "element operation");
+            if (!name) return NULL;
+        } else sugarNeedModule(p, "std::data::flow", name->line);
+        if (!expect(p, "(", NULL)) return NULL;
+        Expr *call = exprCallNew(p->arena, exprIdent(p->arena,name->text,name->line), name->line);
+        call->span = call->focus = name->span;
+        skipNl(p);
+        while (!at(p, ")")) {
+            PipeScope local = {.name="__extc_dot", .start=p->pos};
+            PipeScope *outer = p->pipe;
+            p->pipe = &local;
+            Expr *value;
+            if (flowTypeArgument(p)) {
+                Type *type = parseType(p);
+                value = type ? exprTypeArg(p->arena, "<type>", type, name->line) : NULL;
+            } else value = parseExpr(p);
+            p->pipe = outer;
+            if (!value) return NULL;
+            *(Expr **)vecPush(&call->u.call.args) = value;
+            skipNl(p);
+            if (!accept(p, ",")) break;
+            skipNl(p);
+        }
+        if (!expect(p, ")", NULL)) return NULL;
+        if (owner) {
+            Vec args = call->u.call.args;
+            call->kind = EX_ASSOC;
+            call->u.assoc.typeName = owner->text;
+            call->u.assoc.name = name->text;
+            call->u.assoc.isCall = true;
+            call->u.assoc.modPrefix = NULL;
+            vecInit(&call->u.assoc.targs, p->arena, sizeof(Type *));
+            call->u.assoc.args = args;
+        }
+        *(Expr **)vecPush(&chain->u.call.args) = call;
+        size_t k = 0;
+        while (pk(p,k)->kind == TK_NEWLINE) ++k;
+        if (strcmp(pk(p,k)->text, "|>")) break;
+        do { ++k; } while (pk(p,k)->kind == TK_NEWLINE);
+        if (strcmp(pk(p,k)->text, ".")) break;
+        if (++*stages >= PARSE_DEPTH_LIMIT) {
+            ctxErrorAt(p->ctx, name->line, name->span, NULL, "pipeline nesting too deep");
+            return NULL;
+        }
+        p->pos += k;
+    }
+    return chain;
+}
+
+/** @brief Parse a full expression, including left-associative pipelines below coalescing. Only consume
+ * newlines when they continue this expression. Binding the left subtree
+ * once preserves its effects even when the right side ignores the input. */
+static Expr *parseExpr(Parser *p) {
+    size_t start = p->pos;
+    Expr *lhs = parseCoalesce(p);
+    if (!lhs) return NULL;
+    for (size_t stages = 0; ; ++stages) {
+        size_t skip = 0;
+        while (pk(p, skip)->kind == TK_NEWLINE) ++skip;
+        Token *op = pk(p, skip);
+        if (op->kind != TK_PUNCT || strcmp(op->text, "|>")) return lhs;
+        if (stages >= PARSE_DEPTH_LIMIT) {
+            ctxErrorAt(p->ctx, op->line, op->span, NULL, "pipeline nesting too deep");
+            return NULL;
+        }
+        deferGenericBody(p);
+        p->pos += skip + 1;
+        skipNl(p);
+        PipeScope scope = {.name = arenaPrintf(p->arena, "__extc_pipe%u", op->span.begin), .start = p->pos};
+        PipeScope *outer = p->pipe;
+        p->pipe = &scope;
+        Expr *rhs;
+        if (at(p, ".")) {
+            scope.used = true;
+            p->pipe = outer;
+            rhs = parseFlow(p, pipeUse(p, &scope, op, false), op, &stages);
+            if (rhs) rhs->span = consumed(p, start);
+        } else {
+            rhs = parseCoalesce(p);
+        }
+        p->pipe = outer;
+        if (!rhs) return NULL;
+        if (!scope.used) rhs = implicitStage(p, &scope, op, rhs);
+        if (!rhs) return NULL;
+
+        Stmt *input = stmtNew(p->arena, ST_VAR, op->line);
+        input->span = op->span;
+        input->pipeInput = true;
+        input->u.var.name = scope.name;
+        input->u.var.init = lhs;
+        Expr *stage = exprNew(p->arena, EX_BLOCK, op->line);
+        stage->span = consumed(p, start);
+        stage->focus = op->span;
+        stage->pipeStage = true;
+        stage->u.block_.body = wrapInBlock(p, input);
+        stage->u.block_.tail = rhs;
+        lhs = stage;
+    }
+}
 
 /**
  * @brief Parse the `||` (logical or) level.
@@ -5043,7 +5296,7 @@ static Expr *parseBitAnd(Parser *p) {
 static Expr *parseEquality(Parser *p) {
     Expr *e = parseComparison(p);
     if (!e) return NULL;
-    while (at(p, "==") || at(p, "!=") || (p->ctx->mirTransfers && at(p, "in"))) {
+    while (at(p, "==") || at(p, "!=") || at(p, "in")) {
         Token *op = take(p);
         skipNl(p);
         Expr *r;
@@ -5148,7 +5401,7 @@ typedef struct {
     long long fill;    /* fill byte (ASCII); space by default */
     long long align;   /* `<` left, `>` right, `^` center; -1 when not written */
     long long prec;    /* number of fractional digits for floats; -1 when not written */
-    long long code;    /* type code: 0 `d`, 1 `f`, 2 `s`; -1 when not written */
+    long long code;    /* type code: 0 `d`, 1 `f`, 2 `s`, 3 `x`, 4 `X`; -1 when not written */
 } FmtSpec;
 
 /**
@@ -5168,10 +5421,8 @@ static int fmtAlignCode(char c) {
 /**
  * @brief Parse an f-string format specifier: `[[fill]align][0][width][.prec][type]`.
  *
- * The syntax mostly matches Python's format spec, keeping only what the three padding primitives
- * need: width counts **bytes**, precision is meaningful only for floats, and the type code `d` /
- * `f` / `s` serves only to agree with the value's static type (the real choice is made in the
- * checker).
+ * Width is in bytes. Only floats accept precision. The checker chooses
+ * the concrete integer padder for decimal and hexadecimal fields.
  *
  * @param p     Parser.
  * @param s     Specifier text (after the colon, before the `}`, not necessarily NUL-terminated).
@@ -5252,10 +5503,12 @@ static bool fmtParseSpec(Parser *p, const char *s, size_t n, int line, int col, 
         if (s[k] == 'd') out->code = 0;
         else if (s[k] == 'f') { out->code = 1; if (out->prec < 0) out->prec = 6; }
         else if (s[k] == 's') out->code = 2;
+        else if (s[k] == 'x') out->code = 3;
+        else if (s[k] == 'X') out->code = 4;
         else {
             ctxError(p->ctx, line, col + (int)k,
                      "a specifier is `[[fill]align][0][width][.prec][type]`, and the type is"
-                     " `d`, `f` or `s`",
+                     " `d`, `x`, `X`, `f` or `s`",
                      "unexpected `%c` in a format specifier", s[k]);
             return false;
         }
@@ -5439,23 +5692,10 @@ static Expr *fstrFrom(Parser *p, Expr *bytes, int line) {
     return f;
 }
 
-/**
- * @brief Expand a **value-position** f-string into `stl::string::from(text segment) + slot + ...`.
- *
- * It shares the same scan with `fmtSplice` (the real lexer/parser runs on each slot's fragment);
- * only the product differs: that one appends the parts to an existing `<<` chain (streamed output),
- * while this one collects the parts and folds them into a `+` chain, yielding a `string` value. The
- * first version **accepts no format specifier** (`padInt`/`padF`/`padText` all hang off the stream
- * object, and a string target has no corresponding primitive), so a slot with `:` is reported as an
- * error instead of being silently mis-parsed.
- *
- * @param p   Parser.
- * @param ft  The TK_FSTRING token that triggered this expansion.
- * @return    The new expression; `NULL` on error (the diagnostic has been reported).
- */
-static Expr *fmtValue(Parser *p, Token *ft) {
-    /* A value f-string starts at `stl::string::from`: the sugar registers the module itself. */
-    sugarNeedModule(p, "std::text::string", ft->line);
+/** @brief Parse text and interpolation slots without generating any string
+ * operations. Diagnostic slots use the same brace rules and source locations
+ * as ordinary f-strings, but have no runtime formatter or padding primitives. */
+static bool fmtParts(Parser *p, Token *ft, Vec *out, bool diagnostic) {
     const char *src = ft->text;
     const size_t n = ft->len;
     const int line = ft->line;
@@ -5472,7 +5712,7 @@ static Expr *fmtValue(Parser *p, Token *ft) {
         if (c == '}') {
             ctxError(p->ctx, line, col, "write `}}` for a literal brace",
                      "an f-string has a `}` with no matching `{`");
-            return NULL;
+            return false;
         }
         if (c != '{') { txt[tl++] = c; i += 1; col += 1; continue; }
         if (tl > 0) {
@@ -5484,35 +5724,40 @@ static Expr *fmtValue(Parser *p, Token *ft) {
         if (j == n) {
             ctxError(p->ctx, line, col, "close the slot with `}`",
                      "an f-string has a `{` with no matching `}`");
-            return NULL;
+            return false;
         }
         size_t innerLen = j - (i + 1);
         if (innerLen == 0) {
             ctxError(p->ctx, line, col + 1, NULL, "an f-string slot cannot be empty");
-            return NULL;
+            return false;
         }
         size_t q = separator - (i + 1);
+        if (diagnostic && q < innerLen) {
+            ctxError(p->ctx, line, col + (int)q + 1, NULL,
+                     "compile-time assertion messages do not support format specifiers");
+            return false;
+        }
         FmtSpec spec;
         spec.width = 0; spec.fill = 32; spec.align = -1; spec.prec = -1; spec.code = -1;
         if (q < innerLen &&
             !fmtParseSpec(p, src + i + 1 + q + 1, innerLen - q - 1, line,
                           col + (int)q + 1, &spec))
-            return NULL;
+            return false;
         Vec toks;
         vecInit(&toks, p->arena, sizeof(Token));
         lexRange(p->ctx, src + i + 1, q, line, col + 1, &toks);
-        if (p->ctx->hasError) return NULL;
+        if (p->ctx->hasError) return false;
         Parser sub = *p;
         sub.toks = &toks;
         sub.pos = 0;
         sub.inCond = false;
         Expr *e = parseExpr(&sub);
-        if (!e) return NULL;
+        if (!e) return false;
         skipNl(&sub);
         if (cur(&sub)->kind != TK_EOF) {
             ctxError(p->ctx, cur(&sub)->line, cur(&sub)->col, "one expression per slot",
                      "unexpected `%s` inside an f-string slot", cur(&sub)->text);
-            return NULL;
+            return false;
         }
         if (q < innerLen) {
             /* The specifier lands on a padding primitive in `std::text::string`: likewise registered by the sugar. */
@@ -5539,8 +5784,18 @@ static Expr *fmtValue(Parser *p, Token *ft) {
     if (parts.len == 0) {
         ctxError(p->ctx, line, ft->col + 2, NULL,
                  "an f-string with nothing in it has nothing to build");
-        return NULL;
+        return false;
     }
+    *out = parts;
+    return true;
+}
+
+/** @brief A value-position f-string builds a string from the parsed parts. */
+static Expr *fmtValue(Parser *p, Token *ft) {
+    sugarNeedModule(p, "std::text::string", ft->line);
+    Vec parts;
+    if (!fmtParts(p, ft, &parts, false)) return NULL;
+    int line = ft->line;
     /* Fold into a `+` chain: a text segment starts as `from(segment)`, a slot as `from("")` then `+ slot`. */
     Expr *acc = NULL;
     for (size_t k = 0; k < parts.len; k++) {
@@ -5634,6 +5889,11 @@ static Expr *parseFactor(Parser *p) {
     return e;
 }
 
+/** @brief Recognize a placeholder token without matching quoted text. */
+static bool placeholder(const Token *t) {
+    return t->kind == TK_PUNCT && t->text[0] == '$';
+}
+
 /**
  * @brief Whether a token can start an expression.
  *
@@ -5659,7 +5919,7 @@ static bool tokenStartsExpr(Token *t) {
                strcmp(t->text, "new") == 0;
     default: break;
     }
-    return strcmp(t->text, "(") == 0 || strcmp(t->text, "-") == 0 ||
+    return placeholder(t) || strcmp(t->text, "(") == 0 || strcmp(t->text, "-") == 0 ||
            strcmp(t->text, "!") == 0 || strcmp(t->text, "~") == 0 ||
            strcmp(t->text, "[") == 0 || strcmp(t->text, "null") == 0;
 }
@@ -5685,6 +5945,49 @@ static Expr *parseUnary(Parser *p) {
     return t;
 }
 
+/** @brief Give an explicit build expression a local return target. The
+ * ordinary lambda checker infers the result and rejects runtime captures.
+ * Only the immediate call is a boundary, never a closure value. */
+static Expr *parseBuildValue(Parser *p) {
+    Token *kw = take(p);
+    Stmt *body;
+    if (at(p, "{")) {
+        bool saved = p->inCond;
+        p->inCond = false;
+        body = parseBlock(p);
+        p->inCond = saved;
+        if (!body) return NULL;
+        Vec *items = &body->u.block.stmts;
+        if (items->len && !body->u.block.discard) {
+            Stmt *last = *(Stmt **)vecAt(items, items->len - 1);
+            Expr *tail = last->control ? NULL : statementValue(p, last);
+            if (tail) {
+                Stmt *ret = stmtNew(p->arena, ST_RETURN, last->line);
+                ret->u.ret.value = tail;
+                ret->span = last->span;
+                *(Stmt **)vecAt(items, items->len - 1) = ret;
+            }
+        }
+    } else {
+        Expr *value = parseUnary(p);
+        if (!value) return NULL;
+        Stmt *ret = stmtNew(p->arena, ST_RETURN, kw->line);
+        ret->u.ret.value = value;
+        ret->span = value->span;
+        body = wrapInBlock(p, ret);
+    }
+    Expr *literal = exprNew(p->arena, EX_LAMBDA, kw->line);
+    literal->span = kw->span;
+    literal->stageBody = true;
+    literal->u.lambda.body = body;
+    vecInit(&literal->u.lambda.params, p->arena, sizeof(Param *));
+    vecInit(&literal->u.lambda.inits, p->arena, sizeof(FieldInit *));
+    vecInit(&literal->u.lambda.captures, p->arena, sizeof(LamCap *));
+    Expr *call = exprCallNew(p->arena, literal, kw->line);
+    call->stageValue = true;
+    return call;
+}
+
 /**
  * @brief The real implementation of a prefix expression; `parseUnary` wraps it in the depth
  *        budget.
@@ -5693,6 +5996,22 @@ static Expr *parseUnary(Parser *p) {
  * @return   The operand expression; `NULL` on error (the diagnostic has been reported).
  */
 static Expr *parseUnaryInner(Parser *p) {
+    if (stageKeyword(p)) {
+        const Token *next = pk(p, 1);
+        /* Keep existing identifiers such as comptime(x) and obj.comptime.
+         * A space before '(' selects the grouped build expression. */
+        if (next->kind == TK_IDENT || next->kind == TK_TYPE || next->kind == TK_INT ||
+            next->kind == TK_FLOAT || next->kind == TK_STRING || next->kind == TK_WIDE_INT ||
+            (next->kind == TK_KEYWORD && (!strcmp(next->text, "true") || !strcmp(next->text, "false"))) ||
+            (next->kind == TK_PUNCT && (!strcmp(next->text, "{") ||
+             (!strcmp(next->text, "(") && next->span.begin > cur(p)->span.end)))) {
+            PipeScope *outer = p->pipe;
+            p->pipe = NULL;
+            Expr *value = parseBuildValue(p);
+            p->pipe = outer;
+            return value;
+        }
+    }
     /* `ext f(x)`: "start one concurrent task". Parsed as a **prefix** thing whose operand is an
      * ordinary expression (normally a call), so the node is an expression and `let h = ext f(x)`
      * reads naturally. Whether the operand really is a call, and whether there is a domain around
@@ -5733,7 +6052,7 @@ static Expr *parseUnaryInner(Parser *p) {
         e->u.ext_.call = inner;
         return e;
     }
-    if (at(p, "!") || at(p, "-") || at(p, "~") || (p->ctx->mirTransfers && at(p, "+"))) {
+    if (at(p, "!") || at(p, "-") || at(p, "~") || at(p, "+")) {
         Token *op = take(p);
         Expr *operand = parseUnary(p);
         if (!operand) return NULL;
@@ -5758,12 +6077,8 @@ static Expr *parseUnaryInner(Parser *p) {
     }
     /* Contextual prefixes preserve ordinary calls such as take(a). */
     if ((at(p, "move") || at(p, "take") || at(p, "swap") || at(p, "clone")) &&
-        pk(p, 1) && pk(p, 1)->kind == TK_IDENT) {
+        (pk(p, 1)->kind == TK_IDENT || placeholder(pk(p, 1)))) {
         Token *kw = take(p);
-        if (!p->ctx->mirTransfers) {
-            ctxError(p->ctx, kw->line, kw->col, NULL, "explicit transfer requires the MIR backend (use --backend=mir)");
-            return NULL;
-        }
         Expr *operand = parseUnary(p);
         if (!operand) return NULL;
         TransferPrefix prefix = !strcmp(kw->text, "move") ? PREFIX_MOVE :
@@ -5773,7 +6088,7 @@ static Expr *parseUnaryInner(Parser *p) {
     }
     /* In expression position `ref` takes a reference (`f(ref x)`); in type
      * position it is a reference type. */
-    if (at(p, "ref")) {
+    if (atKind(p, TK_KEYWORD) && at(p, "ref")) {
         Token *kw = take(p);
         Expr *operand = parseUnary(p);
         if (!operand) return NULL;
@@ -5782,6 +6097,17 @@ static Expr *parseUnaryInner(Parser *p) {
         return e;
     }
     return parsePostfix(p);
+}
+
+/** @brief Evaluate the leading product once, after resolving a direct callee. */
+static Expr *spreadCall(Parser *p, Stmt *input, Expr *call) {
+    if (!input || !call) return call;
+    Expr *stage = exprNew(p->arena, EX_BLOCK, input->line);
+    stage->focus = input->span;
+    stage->pipeStage = true;
+    stage->u.block_.body = wrapInBlock(p, input);
+    stage->u.block_.tail = call;
+    return stage;
 }
 
 /**
@@ -5810,8 +6136,8 @@ static Expr *parsePostfix(Parser *p) {
             Expr *sg = exprNew(p->arena, EX_SIGN, b->line);
             sg->u.sign.operand = e;
             /* Only a contiguous postfix pair vouches for one projection.
-             * Prefix negation and classic parsing still see individual tokens. */
-            if (p->ctx->mirTransfers && at(p, "!") && cur(p)->line == b->line && cur(p)->col == b->col + 1) {
+             * Prefix negation still sees individual tokens. */
+            if (at(p, "!") && cur(p)->line == b->line && cur(p)->col == b->col + 1) {
                 take(p);
                 sg->u.sign.vouched = true;
             }
@@ -5830,7 +6156,7 @@ static Expr *parsePostfix(Parser *p) {
         }
         if (at(p, ".")) {
             Token *dot = take(p);
-            if (p->ctx->mirTransfers && p->staging && accept(p, "(")) {
+            if (p->staging && accept(p, "(")) {
                 Token *cursor = expectIdent(p, "a reflected field");
                 if (!cursor || !expect(p, ")", NULL)) return NULL;
                 e = exprFieldNew(p->arena, e, cursor->text, dot->line);
@@ -5838,11 +6164,17 @@ static Expr *parsePostfix(Parser *p) {
                 p->staging->stagedBody = true;
                 continue;
             }
-            Token *name = p->ctx->mirTransfers && at(p, "type") ?
+            Token *name = at(p, "type") ?
                           take(p) : expectIdent(p, "a field or method name");
             if (!name) return NULL;
 
-            if (p->ctx->mirTransfers && p->staging && (e->kind == EX_IDENT || e->kind == EX_CALL)) {
+            /* Count queries on concrete declarations need the same
+             * selection pass as T.fields.len. Ordinary field accesses
+             * remain ordinary when the receiver is a local binding. */
+            if (!p->inDimension && p->staging && e->kind == EX_FIELD && !strcmp(name->text,"len") &&
+                (!strcmp(e->u.field.name,"variants") || !strcmp(e->u.field.name,"fields")))
+                p->staging->stagedBody = true;
+            if (p->staging && (e->kind == EX_IDENT || e->kind == EX_CALL)) {
                 Vec *params = p->methodParams ? p->methodParams : &p->staging->typeParams;
                 size_t n = e->kind == EX_CALL ? e->u.call.args.len : 1;
                 for (size_t j = 0; j < n; j++) {
@@ -5995,16 +6327,41 @@ static Expr *parsePostfix(Parser *p) {
             }
         } else if (at(p, "(")) {
             Vec args;
-            if (!parseArgs(p, &args)) return NULL;
+            Stmt *input = NULL;
+            if (!parseCallArgs(p, &args, e->kind == EX_IDENT ? &input : NULL)) return NULL;
             Expr *c = exprNew(p->arena, EX_CALL, e->line);
             c->focus = e->span;
             c->u.call.callee = e;
             c->u.call.args = args;
-            e = c;
+            e = spreadCall(p, input, c);
         } else {
             return e;
         }
     }
+}
+
+/** @brief A call to an ordinary function named macro remains a call without the braces. */
+static bool macroStart(Parser *p) {
+    if (!at(p, "macro")) return false;
+    if (!strcmp(pk(p, 1)->text, "{")) return true;
+    if (strcmp(pk(p, 1)->text, "(")) return false;
+    size_t depth = 1;
+    for (size_t i = 2; pk(p, i)->kind != TK_EOF; ++i) {
+        Token *t = pk(p, i);
+        if (t->kind != TK_PUNCT) continue;
+        if (!strcmp(t->text, "(")) depth++;
+        if (!strcmp(t->text, ")") && !--depth)
+            return !strcmp(pk(p, i+1)->text, "{") && !p->inCond;
+    }
+    return false;
+}
+
+/** @brief Recognize the same closure introducer in ordinary and trailing positions. */
+static bool lambdaStart(Parser *p) {
+    if (!atKind(p, TK_KEYWORD) || !at(p, "fn")) return false;
+    Token *next = pk(p, 1);
+    return next->kind == TK_PUNCT &&
+           (!strcmp(next->text, "(") || !strcmp(next->text, "{"));
 }
 
 /**
@@ -6019,41 +6376,105 @@ static Expr *parsePostfix(Parser *p) {
  * @return     `true` when the closing `)` was consumed; `false` on error (the diagnostic has been
  *             reported).
  */
-static bool parseArgs(Parser *p, Vec *out) {
+static bool parseCallArgs(Parser *p, Vec *out, Stmt **binding) {
     vecInit(out, p->arena, sizeof(void *));
     if (!expect(p, "(", NULL)) return false;
     skipNl(p);
     const bool savedCond = p->inCond;
     p->inCond = false;
+    bool named = false;
     while (!at(p, ")")) {
-        Expr *a = parseListElement(p);
+        Token *label = NULL;
+        if (atKind(p, TK_IDENT) && !strcmp(pk(p, 1)->text, ":")) {
+            label = take(p);
+            take(p);
+            named = true;
+            skipNl(p);
+        } else if (named) {
+            ctxErrorAt(p->ctx, cur(p)->line, cur(p)->span, NULL,
+                       "positional arguments must precede named arguments");
+            return false;
+        }
+        Token *spread = cur(p);
+        /* Explicit interpolation spread passes the literal pieces and typed
+         * slots as ordinary arguments. No string builder or callee lookup. */
+        if (!label && at(p, "...") && pk(p, 1)->kind == TK_FSTRING) {
+            take(p);
+            Vec pieces;
+            if (!fmtParts(p, take(p), &pieces, false)) return false;
+            for (size_t i = 0; i < pieces.len; i++)
+                *(Expr **)vecPush(out) = *(Expr **)vecAt(&pieces, i);
+            if (!accept(p, ",")) break;
+            skipNl(p);
+            continue;
+        }
+        bool forwarded = false;
+        if (binding && at(p, "...") && p->staging) {
+            FuncDef *f = p->staging;
+            const char *id = pk(p, 1)->text;
+            forwarded = f->packName && !strcmp(id, f->packName);
+            if (f->buildParams.len) {
+                CtParam *last = vecAt(&f->buildParams, f->buildParams.len - 1);
+                forwarded |= last->pack && !strcmp(id, *(const char **)vecAt(&f->typeParams, last->formalIndex));
+            }
+        }
+        bool tuple = binding && !label && !out->len && !forwarded && accept(p, "...");
+        Expr *a = label ? parseExpr(p) : parseListElement(p);
+        if (tuple && a) {
+            deferGenericBody(p);
+            PipeScope scope = {.name = arenaPrintf(p->arena, "__extc_pipe%u", spread->span.begin)};
+            Stmt *input = stmtNew(p->arena, ST_VAR, spread->line);
+            input->span = spread->span;
+            input->pipeInput = true;
+            input->u.var.name = scope.name;
+            input->u.var.init = a;
+            *binding = input;
+            a = pipeUse(p, &scope, spread, true);
+            a->explicitSpread = true;
+        }
         if (!a) return false;
+        if (label) a->argLabel = label->text;
         *(Expr **)vecPush(out) = a;
         if (accept(p, ",")) skipNl(p);
         else break;
     }
     skipNl(p);
+    if (!expect(p, ")", NULL)) return false;
+    /* Keep the existing closure introducer. Neither a condition's brace
+     * nor a logical OR can start an argument, and a new line ends the call. */
+    if ((lambdaStart(p) || macroStart(p)) &&
+        cur(p)->line == ((Token *)vecAt(p->toks, p->pos - 1))->line) {
+        size_t first = p->pos;
+        Expr *closure = parseLambda(p);
+        if (!closure) return false;
+        closure->span = consumed(p, first);
+        if (closure->kind != EX_LAMBDA) {
+            ctxErrorAt(p->ctx, closure->line, closure->span, NULL,
+                       "a trailing lambda requires a body in braces");
+            return false;
+        }
+        closure->trailingLambda = true;
+        *(Expr **)vecPush(out) = closure;
+    }
     p->inCond = savedCond;
-    return expect(p, ")", NULL);
+    return true;
 }
 
-/**
- * @brief Whether the `( ... )` after an expression-position `fn` is a **type list** rather than
- *        `name: Type`.
- *
- * An expression-position `fn` reuses the same keyword (syntax B): if the first parameter is not
- * followed by `:`, the list is a type list; an empty list returns `false` and is left to
- * `parseLambda` to decide after the return type.
- *
- * @param p  Parser, cursor on `fn`.
- * @return   `true` when the first parameter is not followed by `:`; `false` for an empty list or
- *           when a `:` follows.
- */
+/** @brief Compound and builtin types select a conversion immediately.
+ * A list of plain identifiers can also name inferred parameters. Let the
+ * body or conversion operand after that list disambiguate those names. */
 static bool fnParenIsTypeList(Parser *p) {
-    Token *first = pk(p, 2);                       /* pk(1) is the `(` */
-    if (!first || !first->text || strcmp(first->text, ")") == 0) return false;
-    Token *after = pk(p, 3);
-    return !(after && after->text && strcmp(after->text, ":") == 0);
+    size_t i = 2;
+    for (;;) {
+        while (pk(p, i)->kind == TK_NEWLINE) ++i;
+        if (!strcmp(pk(p, i)->text, ")")) return false;
+        if (pk(p, i)->kind != TK_IDENT) return true;
+        const char *after = pk(p, ++i)->text;
+        if (!strcmp(after, ":")) return false;
+        if (!strcmp(after, ")")) return false;
+        if (strcmp(after, ",")) return true;
+        ++i;
+    }
 }
 
 /**
@@ -6080,6 +6501,82 @@ static Expr *parseFnConv(Parser *p) {
     cv->u.conv.type    = t;
     cv->u.conv.operand = in;
     return cv;
+}
+
+/** @brief A closure is checked as its own call method. Names from the
+ * surrounding template have to be substituted before that signature is resolved. */
+static bool lambdaTypeDepends(Type *t, Vec *params) {
+    if (!t || !params || !params->len) return false;
+    if (t->kind == TY_UNRESOLVED && t->name)
+        for (size_t i = 0; i < params->len; i++)
+            if (!strcmp(t->name, *(const char **)vecAt(params, i))) return true;
+    if (lambdaTypeDepends(t->inner, params) || lambdaTypeDepends(t->ret, params)) return true;
+    Vec *items = t->kind == TY_FN ? &t->params : &t->targs;
+    for (size_t i = 0; i < items->len; i++)
+        if (lambdaTypeDepends(*(Type **)vecAt(items, i), params)) return true;
+    return false;
+}
+
+/** @brief Parse `fn { $2 - $1 }` as an ordinary inferred lambda. Its parameter order
+ * comes from numbering, independently of first use or product shape. */
+static Expr *parseExpressionLambda(Parser *p, Expr *e) {
+    Token *open = take(p);
+    skipNl(p);
+    Vec occurrences;
+    vecInit(&occurrences, p->arena, sizeof(Token *));
+    PipeScope scope = {.parameters = &occurrences};
+    PipeScope *outer = p->pipe;
+    bool saved = p->inCond;
+    p->pipe = &scope;
+    p->inCond = false;
+    Expr *value = parseExpr(p);
+    p->inCond = saved;
+    p->pipe = outer;
+    if (!value) return NULL;
+    skipNl(p);
+    Token *close = cur(p);
+    if (!expect(p, "}", "Use fn(x) { ... } for a multi-statement closure.")) return NULL;
+
+    /* A valid highest index cannot exceed the count of occurrences. Never
+     * allocate an array based on an unchecked placeholder number. */
+    const char *hint = "Use fn(x, y) { ... } to declare unused parameters explicitly.";
+    if (!occurrences.len) {
+        ctxErrorAt(p->ctx, open->line, open->span, hint, "an expression closure needs at least $1");
+        return NULL;
+    }
+    Param **params = arenaAllocZero(p->arena, occurrences.len * sizeof *params);
+    size_t arity = 0;
+    for (size_t i = 0; i < occurrences.len; i++) {
+        Token *t = *(Token **)vecAt(&occurrences, i);
+        size_t n = (size_t)t->uval;
+        if (n > occurrences.len) {
+            ctxErrorAt(p->ctx, t->line, t->span, hint,
+                       "closure parameters must be numbered consecutively from $1");
+            return NULL;
+        }
+        if (params[n-1]) continue;
+        Param *param = arenaAllocZero(p->arena, sizeof *param);
+        param->name = t->text;
+        param->nameSpan = t->span;
+        param->line = t->line;
+        params[n-1] = param;
+        if (n > arity) arity = n;
+    }
+    for (size_t i = 0; i < arity; i++) {
+        if (!params[i]) {
+            ctxErrorAt(p->ctx, open->line, open->span, hint,
+                       "closure parameters must be numbered consecutively from $1 (missing $%zu)", i + 1);
+            return NULL;
+        }
+        *(Param **)vecPush(&e->u.lambda.params) = params[i];
+    }
+    deferGenericBody(p);
+    Stmt *ret = stmtNew(p->arena, ST_RETURN, value->line);
+    ret->span = value->span;
+    ret->u.ret.value = value;
+    e->u.lambda.body = wrapInBlock(p, ret);
+    e->u.lambda.body->editorScope = (SourceSpan){open->span.end, close->span.begin};
+    return e;
 }
 
 /**
@@ -6109,14 +6606,32 @@ static Expr *parseLambda(Parser *p) {
     e->u.lambda.sdef = NULL;
     e->u.lambda.tname = NULL;
 
+    if (!strcmp(ft->text, "macro")) {
+        p->mod->hasMacros = true;
+        e->macroLiteral = true;
+        if (at(p, "{")) {
+            PipeScope *saved = p->pipe;
+            p->pipe = NULL;
+            e->u.lambda.body = parseBlock(p);
+            p->pipe = saved;
+            return e->u.lambda.body ? e : NULL;
+        }
+    }
+    if (at(p, "{")) return parseExpressionLambda(p, e);
     if (!expect(p, "(", NULL)) return NULL;
     skipNl(p);
     while (!at(p, ")")) {
         Token *pn = expectIdent(p, "a parameter name");
         if (!pn) return NULL;
-        if (!expect(p, ":", "parameters must be typed: `name: Type`")) return NULL;
-        Type *pt = parseType(p);
-        if (!pt) return NULL;
+        Type *pt = NULL;
+        if (accept(p, ":")) {
+            if (e->macroLiteral) {
+                ctxError(p->ctx,pn->line,pn->col,NULL,"macro parameters use the declared signature");
+                return NULL;
+            }
+            pt = parseType(p);
+            if (!pt) return NULL;
+        }
         Param *pm = (Param *)arenaAllocZero(p->arena, sizeof(Param));
         pm->name = pn->text;
         pm->nameSpan = pn->span;
@@ -6129,6 +6644,10 @@ static Expr *parseLambda(Parser *p) {
     }
     if (!expect(p, ")", NULL)) return NULL;
     skipNl(p);
+    if (e->macroLiteral && (at(p, "[") || at(p, "->"))) {
+        ctxErrorAt(p->ctx, ft->line, ft->span, NULL, "a macro literal uses lexical bindings and its parameter signature");
+        return NULL;
+    }
     if (at(p, "[")) {
         take(p);
         skipNl(p);
@@ -6139,17 +6658,15 @@ static Expr *parseLambda(Parser *p) {
                 take(p);
                 take(p);
                 mode = LAM_MUT_REF;
-            } else if (p->ctx->mirTransfers && accept(p, "mut")) {
+            } else if (accept(p, "mut")) {
                 mode = accept(p, "take") ? LAM_MUT_TAKE :
                        accept(p, "clone") ? LAM_MUT_CLONE : LAM_MUT_VALUE;
-            } else if (p->ctx->mirTransfers && accept(p, "ref")) mode = LAM_REF;
-            else if (p->ctx->mirTransfers && accept(p, "take")) mode = LAM_TAKE;
-            else if (p->ctx->mirTransfers && accept(p, "clone")) mode = LAM_CLONE;
+            } else if (accept(p, "ref")) mode = LAM_REF;
+            else if (accept(p, "take")) mode = LAM_TAKE;
+            else if (accept(p, "clone")) mode = LAM_CLONE;
             else {
                 ctxError(p->ctx, mt->line, mt->col, "An ordinary read captures a snapshot.",
-                         p->ctx->mirTransfers ?
-                            "expected `mut`, `ref`, `mut ref`, `take` or `clone` before a capture, found `%s`" :
-                            "a capture list entry is `mut ref name`, found `%s`", shown(mt));
+                         "expected `mut`, `ref`, `mut ref`, `take` or `clone` before a capture, found `%s`", shown(mt));
                 return NULL;
             }
             Token *cn = expectIdent(p, "a captured variable name");
@@ -6173,7 +6690,8 @@ static Expr *parseLambda(Parser *p) {
     }
     if (accept(p, "->")) {
         bool wasCasting = p->castResult;
-        p->castResult = !paramTypes.len && !e->u.lambda.captures.len;
+        p->castResult = !e->u.lambda.captures.len &&
+                        (!paramTypes.len || !*(Type **)vecAt(&paramTypes, 0));
         e->u.lambda.ret = parseType(p);
         p->castResult = wasCasting;
         if (!e->u.lambda.ret) return NULL;
@@ -6196,15 +6714,76 @@ static Expr *parseLambda(Parser *p) {
                      "a function-type conversion needs a return type");
             return NULL;
         }
+        for (size_t i = 0; i < paramTypes.len; i++) {
+            Type **slot = vecAt(&paramTypes, i);
+            if (*slot) continue;
+            Param *pm = *(Param **)vecAt(&e->u.lambda.params, i);
+            *slot = typeNamed(p->arena, pm->name);
+            (*slot)->nameSpan = pm->nameSpan;
+        }
         Expr *cv = exprNew(p->arena, EX_CONV, ft->line);
         cv->u.conv.type    = typeFn(p->arena, &paramTypes, e->u.lambda.ret);
         cv->u.conv.operand = in;
         return cv;
     }
+    if (p->staging && !p->staging->stagedBody &&
+        (p->staging->typeParams.len || (p->methodParams && p->methodParams->len))) {
+        Vec *params = &p->staging->typeParams;
+        Type *ret = e->u.lambda.ret;
+        bool depends = lambdaTypeDepends(ret, params) || lambdaTypeDepends(ret, p->methodParams);
+        for (size_t i = 0; !depends && i < paramTypes.len; ++i) {
+            Type *pt = *(Type **)vecAt(&paramTypes, i);
+            depends = !pt || lambdaTypeDepends(pt, params) || lambdaTypeDepends(pt, p->methodParams);
+        }
+        if (depends) p->staging->stagedBody = true;
+    }
     skipNl(p);
+    PipeScope *outer = p->pipe;
+    p->pipe = NULL;
     e->u.lambda.body = parseBlock(p);
+    p->pipe = outer;
     if (!e->u.lambda.body) return NULL;
     return e;
+}
+
+/** @brief Parentheses at a call site are handled by parseArgs. Here () is a unit
+ * value and a comma distinguishes a product from ordinary grouping. */
+static Expr *parseGroupOrTuple(Parser *p) {
+    Token *open = take(p);
+    skipNl(p);
+    Expr *part = NULL;
+    if (!at(p, ")")) {
+        part = at(p, "...") ? parseListElement(p) : parseExpr(p);
+        if (!part) return NULL;
+        skipNl(p);
+        if (!at(p, ",") && part->kind != EX_SPLICE) {
+            if (!expect(p, ")", NULL)) return NULL;
+            if (part->kind == EX_SIGN) part->u.sign.grouped = true;
+            return part;
+        }
+    }
+
+    Expr *tuple = exprNew(p->arena, EX_STRUCTLIT, open->line);
+    tuple->focus = open->span;
+    Vec *fields = &tuple->u.lit.inits;
+    vecInit(fields, p->arena, sizeof(FieldInit *));
+    while (part) {
+        FieldInit *fi = arenaAllocZero(p->arena, sizeof *fi);
+        fi->name = arenaPrintf(p->arena, "_%zu", fields->len + 1);
+        fi->nameSpan = part->span;
+        fi->value = part;
+        *(FieldInit **)vecPush(fields) = fi;
+        if (!accept(p, ",")) break;
+        skipNl(p);
+        if (at(p, ")")) break;
+        part = at(p, "...") ? parseListElement(p) : parseExpr(p);
+        if (!part) return NULL;
+        skipNl(p);
+    }
+    if (!expect(p, ")", NULL)) return NULL;
+    tuple->tupleLiteral = fields->len != 0;
+    tuple->u.lit.name = fields->len ? arenaPrintf(p->arena, "__extc_tuple%zu", fields->len) : "unit";
+    return tuple;
 }
 
 /**
@@ -6217,12 +6796,38 @@ static Expr *parseLambda(Parser *p) {
  */
 static Expr *parsePrimary(Parser *p) {
     Token *t = cur(p);
+    if (placeholder(t)) {
+        if (!p->pipe) {
+            ctxErrorAt(p->ctx, t->line, t->span, NULL,
+                       "placeholder %s is outside a pipeline stage", t->text);
+            return NULL;
+        }
+        take(p);
+        if (!t->uval && (atKind(p, TK_INT) || atKind(p, TK_WIDE_INT) || atKind(p, TK_FLOAT))) {
+            ctxErrorAt(p->ctx, t->line, t->span, "Write $1, $2, ...",
+                       "a placeholder number must immediately follow $");
+            return NULL;
+        }
+        if (p->pipe->parameters) {
+            if (!t->uval) {
+                ctxErrorAt(p->ctx, t->line, t->span, "Use $1 for the first parameter.",
+                           "a closure parameter requires a number");
+                return NULL;
+            }
+            *(Token **)vecPush(p->pipe->parameters) = t;
+            Expr *param = exprIdent(p->arena, t->text, t->line);
+            param->span = param->focus = t->span;
+            return param;
+        }
+        p->pipe->used = true;
+        return pipeUse(p, p->pipe, t, false);
+    }
 
     /* `match` in an **expression** position is the value form. A statement that begins with
      * `match` is claimed by `parseStmt` first, so reaching here always means "produce a
      * value". */
     if (at(p, "match")) return parseMatchExpr(p);
-    if (p->ctx->mirTransfers && at(p, "if")) {
+    if (at(p, "if")) {
         Stmt *choice = parseIf(p);
         if (!choice) return NULL;
         Expr *value = statementValue(p, choice);
@@ -6230,23 +6835,12 @@ static Expr *parsePrimary(Parser *p) {
         return value;
     }
 
-    /* `fn(x: i64) -> i64 { ... }`: a closure literal. `fn` reaches this point only in **expression**
-     * position and only when followed by `(` -- that is exactly what distinguishes it from a
-     * declaration; the top-level and struct-body loops handle their own `fn` branches. Reusing `fn`
-     * adds zero symbols to the language, which is the point of syntax B. */
-    /* `fn(i64) -> i64(p)`: a **conversion**, not a literal.
-     *
-     * The two shapes are told apart by the **parameter list**: a literal's parameters are
-     * `name: Type` and a type's are bare types, so the token after the first parameter decides
-     * (`,` / `)` / `->` means a type list, `:` means a literal). Nothing else in the language begins
-     * with `fn(` in expression position, so that is the whole test. The empty list (`fn() -> R(...)`)
-     * is decided later, in `parseLambda`, because only what follows the return type tells it apart
-     * from `fn() -> R { ... }`. */
-    if (at(p, "fn") && pk(p, 1) && pk(p, 1)->text && strcmp(pk(p, 1)->text, "(") == 0 &&
-        fnParenIsTypeList(p))
-        return parseFnConv(p);
-    if (at(p, "fn") && pk(p, 1) && pk(p, 1)->text && strcmp(pk(p, 1)->text, "(") == 0)
+    /* Only the parenthesized form can also be a function-type conversion. */
+    if (macroStart(p)) return parseLambda(p);
+    if (lambdaStart(p)) {
+        if (!strcmp(pk(p, 1)->text, "(") && fnParenIsTypeList(p)) return parseFnConv(p);
         return parseLambda(p);
+    }
 
     /* `dyn Trait(expr)` -- the construction for dynamic dispatch.
      *
@@ -6341,20 +6935,14 @@ static Expr *parsePrimary(Parser *p) {
         return e;
     }
     if (at(p, "(")) {
-        take(p);
-        skipNl(p);
         const bool saved = p->inCond;
         p->inCond = false;          /* inside parentheses a `{` is a literal again */
-        Expr *e = parseExpr(p);
+        Expr *e = parseGroupOrTuple(p);
         p->inCond = saved;
-        if (!e) return NULL;
-        skipNl(p);
-        if (!expect(p, ")", NULL)) return NULL;
-        if (e->kind == EX_SIGN) e->u.sign.grouped = true;
         return e;
     }
     if (at(p, "{")) {
-        if (!p->ctx->mirTransfers || recordStart(p)) return parseStructLit(p, NULL, (SourceSpan){0});
+        if (recordStart(p)) return parseStructLit(p, NULL, (SourceSpan){0});
         bool condition = p->inCond;
         p->inCond = false;
         Stmt *body = parseBlock(p);
@@ -6395,31 +6983,21 @@ static Expr *parsePrimary(Parser *p) {
 
     /* A type with brackets, qualifiers or generic arguments can be passed
      * explicitly, without guessing where a value expression would end. */
-    if (p->ctx->mirTransfers && accept(p, "type")) {
+    if (accept(p, "type")) {
         if (!expect(p, "(", NULL)) return NULL;
         Type *arg = parseType(p);
         if (!arg || !expect(p, ")", NULL)) return NULL;
         return exprTypeArg(p->arena, "<type>", arg, t->line);
     }
 
-    /* The ten scalar type names lex as TK_TYPE -- neither TK_IDENT nor TK_KEYWORD -- so this branch
-     * must be tested before the identifier branch below. */
-    if (t->kind == TK_TYPE && (isScalarTypeName(t->text) ||
-        (p->ctx->mirTransfers && at(p, "bool")))) {
+    if (t->kind == TK_TYPE && (isScalarTypeName(t->text) || at(p, "bool"))) {
         take(p);
         if (!at(p, "(")) {
-            if (p->ctx->mirTransfers) {
-                /* Leave the distinction to the selected declaration. A type
-                 * argument will be erased before ordinary expression checking. */
-                Expr *e = exprNew(p->arena, EX_IDENT, t->line);
-                e->u.ident.name = t->text;
-                return e;
-            }
-            ctxError(p->ctx, t->line, t->col,
-                     "a type name only appears in expression position as an explicit"
-                     " conversion, e.g. `i32(x)`",
-                     "`%s` is a type, not a value -- did you mean `%s(x)`?", t->text, t->text);
-            return NULL;
+            /* Leave the distinction to the selected declaration. A type
+             * argument will be erased before ordinary expression checking. */
+            Expr *e = exprNew(p->arena, EX_IDENT, t->line);
+            e->u.ident.name = t->text;
+            return e;
         }
         take(p);                                   /* ( */
         skipNl(p);
@@ -6548,7 +7126,8 @@ static Expr *parsePrimary(Parser *p) {
             const size_t assocPos = p->pos;      /* cursor is on the first `::` */
             if (looksLikeAssoc(p)) {
                 const char *modPrefix = NULL;
-                Expr *ae = parseAssoc(p, t->text, t->line, assocPos, &modPrefix);
+                Stmt *input = NULL;
+                Expr *ae = parseAssoc(p, t->text, t->line, assocPos, &modPrefix, &input);
                 /* `modPrefix` is a field of the **assoc** union member. `parseAssoc` returns an
                  * `EX_ASSOC` for a qualified type/value, but an `EX_CALL` when the path ends in a
                  * call (`sysio::write(...)`) -- and writing `u.assoc.modPrefix` on *that* node used
@@ -6557,7 +7136,7 @@ static Expr *parsePrimary(Parser *p) {
                  * enough to turn it into "every `a::b(...)` call has a bogus trailing block".
                  * Guard on the kind: only the node that owns the field gets written. */
                 if (ae && ae->kind == EX_ASSOC) ae->u.assoc.modPrefix = modPrefix;
-                return ae;
+                return spreadCall(p, input, ae);
             }
         }
 
@@ -6618,15 +7197,19 @@ static int looksLikeAssoc(Parser *p) {
                     i++;
                     break;
                 }
-            } else if (p->ctx->mirTransfers && !strcmp(t->text, "(")) {
+            } else if (!strcmp(t->text, "(")) {
                 /* A procedure application or a function type inside a
                  * generic argument, e.g. width<vec(u8,3)>(). */
-                if (!i || (pk(p, i-1)->kind != TK_IDENT && strcmp(pk(p, i-1)->text, "fn"))) return 0;
+                if (!i) return 0;
+                const Token *prev = pk(p, i - 1);
+                if (prev->kind != TK_IDENT && prev->kind != TK_KEYWORD &&
+                    strcmp(prev->text, "->") && strcmp(prev->text, "]") &&
+                    !(prev->len == 1 && strchr("<,(?", prev->text[0]))) return 0;
                 parens++;
-            } else if (p->ctx->mirTransfers && !strcmp(t->text, ")")) {
+            } else if (!strcmp(t->text, ")")) {
                 if (!parens) return 0;
                 parens--;
-            } else if (p->ctx->mirTransfers && (!strcmp(t->text, "?") || !strcmp(t->text, "->"))) {
+            } else if (!strcmp(t->text, "?") || !strcmp(t->text, "->")) {
             } else if (t->kind == TK_IDENT || t->kind == TK_TYPE ||
                        t->kind == TK_INT) {
                 /* a type name, a builtin type, or an array length */
@@ -6652,6 +7235,20 @@ static int looksLikeAssoc(Parser *p) {
         segs++;
     }
     if (segs > 0) return segs;
+    /* In a pipeline only the target itself can omit its argument list.
+     * Keep the normal comparison grammar for an operand inside a call. */
+    if (i && p->pipe && !p->pipe->parameters && p->pipe->start < p->pos) {
+        size_t first = p->pos - 1;
+        while (first >= p->pipe->start + 2 &&
+               !strcmp(((Token *)vecAt(p->toks, first - 1))->text, "::")) first -= 2;
+        while (first > p->pipe->start &&
+               !strcmp(((Token *)vecAt(p->toks, first - 1))->text, "(")) --first;
+        Token *end = pk(p, i);
+        if (first == p->pipe->start &&
+            (end->kind == TK_NEWLINE || end->kind == TK_EOF ||
+             (end->kind == TK_PUNCT && (!strcmp(end->text, "|>") ||
+              (end->len == 1 && strchr(")]},;", end->text[0])))))) return 1;
+    }
     return (strcmp(pk(p, i)->text, "(") == 0 && i > 0) ? 1 : 0;
 }
 
@@ -6693,13 +7290,14 @@ static int countFollowingSegs(Parser *p) {
  * @param p             Parser.
  * @param name          Leading name, already consumed by the caller.
  * @param line          Line of that name, attached to the node.
- * @param startPos      Cursor position when the scan started (currently unused).
+ * @param startPos      Position immediately after the leading name.
+ * @param binding       Receives the initial tuple evaluation, if present.
  * @param modPrefixOut  Receives the module prefix; pass `NULL` when the caller does not need it.
  * @return              An EX_ASSOC node, or an EX_GENCALL node for `name<T>(...)`; `NULL` on error
  *                      (the diagnostic has been reported).
  */
 static Expr *parseAssoc(Parser *p, const char *name, int line, size_t startPos,
-                        const char **modPrefixOut) {
+                        const char **modPrefixOut, Stmt **binding) {
     Vec targs;
     vecInit(&targs, p->arena, sizeof(void *));
     if (accept(p, "<")) {
@@ -6718,8 +7316,10 @@ static Expr *parseAssoc(Parser *p, const char *name, int line, size_t startPos,
      * `alloc<i32>(n)`. */
     if (!at(p, "::")) {
         Vec gargs;
-        if (!parseArgs(p, &gargs)) return NULL;
+        if (p->pipe && !at(p, "(")) vecInit(&gargs, p->arena, sizeof(Expr *));
+        else if (!parseCallArgs(p, &gargs, binding)) return NULL;
         Expr *g = exprNew(p->arena, EX_GENCALL, line);
+        g->focus = ((Token *)vecAt(p->toks, startPos - 1))->span;
         g->u.gencall.name  = name;
         g->u.gencall.targs = targs;
         g->u.gencall.args  = gargs;
@@ -6768,7 +7368,7 @@ static Expr *parseAssoc(Parser *p, const char *name, int line, size_t startPos,
         /* Type arguments after the final segment belong to the imported
          * function. A following :: instead specializes an imported owner. */
         const char *nested = NULL;
-        Expr *tail = parseAssoc(p, sym->text, line, p->pos, &nested);
+        Expr *tail = parseAssoc(p, sym->text, line, p->pos, &nested, binding);
         if (!tail) return NULL;
         if (tail->kind == EX_ASSOC) {
             *modPrefixOut = arenaPrintf(p->arena, "%s::%s", prefix ? prefix : name,
@@ -6794,7 +7394,7 @@ static Expr *parseAssoc(Parser *p, const char *name, int line, size_t startPos,
     /* The argument list may be omitted: `maybe<i64>::nothing` is how a variant
      * without a payload is written.  One with a payload needs its parentheses:
      * `option<i64>::some(3)`. */
-    if (at(p, "(") && !parseArgs(p, &args)) return NULL;
+    if (at(p, "(") && !parseCallArgs(p, &args, binding)) return NULL;
 
     Expr *e = exprNew(p->arena, EX_ASSOC, line);
     e->u.assoc.typeName = name;
@@ -6823,22 +7423,44 @@ static Expr *parseStructLit(Parser *p, const char *name, SourceSpan focus) {
 
     skipNl(p);
     while (!at(p, "}")) {
-        bool splice = p->ctx->mirTransfers && p->staging && at(p, "@");
-        Token *fn = splice ? cur(p) : expectIdent(p, "a field name");
-        if (!fn || (!splice && !expect(p, ":", NULL))) return NULL;
-        skipNl(p);
-        Expr *v = splice ? parseListElement(p) : parseExpr(p);
+        bool splice = p->staging && stageFor(p, 0);
+        bool update = at(p, "..");
+        Token *fn = update ? take(p) : splice ? cur(p) : expectIdent(p, "a field name");
+        if (!fn) return NULL;
+        Expr *v;
+        if (splice) v = parseListElement(p);
+        else if (update || accept(p, ":")) {
+            skipNl(p);
+            v = parseExpr(p);
+        } else {
+            if (!at(p, ",") && !at(p, "}") && cur(p)->kind != TK_NEWLINE) {
+                ctxError(p->ctx, cur(p)->line, cur(p)->col, NULL,
+                         "expected `:` or a separator after field `%s`", fn->text);
+                return NULL;
+            }
+            v = exprIdent(p->arena, fn->text, fn->line);
+            v->span = fn->span;
+        }
         if (!v) return NULL;
 
         FieldInit *fi = (FieldInit *)arenaAllocZero(p->arena, sizeof(FieldInit));
         fi->name = fn->text;
+        fi->nameSpan = fn->span;
         fi->value = v;
+        fi->update = update;
+        e->generatedFields = splice && !e->u.lit.inits.len;
         *(FieldInit **)vecPush(&e->u.lit.inits) = fi;
 
         skipNl(p);
         accept(p, ",");
         skipNl(p);
+        if (update && !at(p, "}")) {
+            ctxError(p->ctx, cur(p)->line, cur(p)->col, NULL, "`..base` must be the last record initializer");
+            return NULL;
+        }
     }
     if (!expect(p, "}", NULL)) return NULL;
     return e;
 }
+
+#include "macro.inc"

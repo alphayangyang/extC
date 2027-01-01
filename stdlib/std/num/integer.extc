@@ -1,0 +1,31 @@
+/** @brief 最大公因数。约定 gcd(0, 0) = 0。 */
+fn gcd(a: u64, b: u64) -> u64 {
+    var x = a
+    var y = b
+    while y != 0 {
+        let r = x % y
+        x = y
+        y = r
+    }
+    return x
+}
+
+/** @brief 满足 r² <= n 的最大整数 r。逐位试商，无浮点近似或平方溢出。 */
+fn isqrt(n: u64) -> u64 {
+    var remainder = n
+    var root: u64 = 0
+    // 试添 2^k 到已确定的高位 p。此时 root = 2*p*2^k，
+    // 平方的增量正是 root + 4^k。每轮把 k 减一。
+    var bit = u64(1) << 62
+    while bit > remainder { bit = bit >> 2 }
+    while bit != 0 {
+        let trial = root + bit
+        root = root >> 1
+        if remainder >= trial {
+            remainder -= trial
+            root += bit
+        }
+        bit = bit >> 2
+    }
+    return root
+}

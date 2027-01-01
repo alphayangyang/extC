@@ -1,0 +1,495 @@
+// Resolve the declared C target. No target program or adapter is executed.
+// Argument lists are always passed to exec as separate strings.
+use bindUtil as b
+use bindRun
+use pkgProbe as probe
+use bindCatalog
+use pkgtypes as t
+use config
+use host
+use process
+use create
+use std::text::string
+use std::text::ops
+
+const EMPTY="{\"version\": 1, \"packages\": {}}\n"
+const PROBE="#include <stdint.h>\n#include <stdbool.h>\n#include <stddef.h>\n#include <limits.h>\n"
+const PRELUDE="#ifdef __has_include\n#if __has_include(<stdint.h>)\n#include <stdint.h>\n#endif\n#if __has_include(<stdlib.h>)\n#include <stdlib.h>\n#endif\n#if __has_include(<string.h>)\n#include <string.h>\n#endif\n#if __has_include(<stddef.h>)\n#include <stddef.h>\n#endif\n#endif\n"
+
+fn words(data:slice<u8>)->?slice<slice<u8>> {
+    var args=b::words()
+    var current=string::withCap(96)
+    var quote:u8=0
+    var i:i64=0
+    var active=false
+    while i<data.len() {
+        let c=data[i]
+        i+=1
+        if quote==0 && (c==32 || c==9 || c==13 || c==10) {
+            if active {args.push(current.snapshot()) current.clear() active=false}
+            continue
+        }
+        active=true
+        if c==92 && quote!=39 {
+            if i>=data.len() {process::error("dangling escape in native flags") return none}
+            if quote==34 && data[i]!=34 && data[i]!=92 {current.push(92)}
+            current.push(data[i])
+            i+=1
+        } else if c==34 || c==39 {
+            if quote==c {quote=0}
+            else if quote==0 {quote=c}
+            else {current.push(c)}
+        } else if c==0 {process::error("invalid native flag") return none}
+        else {current.push(c)}
+    }
+    if quote!=0 {process::error("unclosed quote in native flags") return none}
+    if active {args.push(current.snapshot())}
+    return some(args.values())
+}
+fn pkg(root:slice<u8>,name:slice<u8>,option:slice<u8>)->?slice<u8> {
+    if !create::valid(name) {process::error(f"invalid package name {name}") return none}
+    let configured=host::env("PKG_CONFIG")
+    let tool=if configured=="" {"pkg-config"} else {configured}
+    let args=[tool,option,name]
+    return bindRun::run(root,args[..],"")
+}
+fn version(root:slice<u8>,name:slice<u8>)->?slice<u8> {
+    if let some(v)=pkg(root,name,"--modversion") {
+        if t::plain(v) && !v.contains("\n") {return some(v)}
+    }
+    process::error(f"cannot resolve native package {name}. Check its development files and PKG_CONFIG_PATH. A runtime library alone is insufficient.")
+    return none
+}
+fn pkgFlags(root:slice<u8>,name:slice<u8>,option:slice<u8>)->?slice<slice<u8>> {
+    return parseFlags(name,option,pkg(root,name,option)?)
+}
+fn parseFlags(name:slice<u8>,option:slice<u8>,raw:slice<u8>)->?slice<slice<u8>> {
+    let args=words(raw)?
+    var result=b::words()
+    var i:i64=0
+    while i<args.len() {
+        var flag=args[i]
+        i+=1
+        if option=="--cflags" && (flag=="-I" || flag=="-isystem") {
+            if i==args.len() || args[i]=="" || args[i].startsWith("-") {
+                process::error(f"{name} needs a directory after {flag}") return none
+            }
+            flag=host::join(flag,args[i])
+            i+=1
+        }
+        result.push(flag)
+        if flag=="-pthread" {continue}
+        if option=="--libs" {
+            if (flag.startsWith("-l") || flag.startsWith("-L")) && flag.len()>2 {continue}
+            if flag.startsWith("/") && process::kind(process::real(flag))==1 {continue}
+        } else if (flag.startsWith("-I") || flag.startsWith("-D") || flag.startsWith("-U") || flag.startsWith("-isystem")) && flag.len()>2 {
+            continue
+        }
+        process::error(f"unsupported {name} {option} argument {flag}, supply an explicit native adapter") return none
+    }
+    return some(result.values())
+}
+fn sdkFlags(root:slice<u8>,flags:slice<slice<u8>>,sdk:slice<i64>,explicit:slice<slice<u8>>)->slice<slice<u8>> {
+    if sdk.len()==0 {return flags}
+    for arg in explicit {if arg.startsWith("-I") || arg.startsWith("-isystem") {return flags}}
+    var result=b::words()
+    for i in 0..flags.len() {
+        let arg=flags[i]
+        if arg.startsWith("-isystem") {return flags}
+        if !arg.startsWith("-I") {result.push(arg) continue}
+        var selected=false
+        for index in sdk {if i==index {selected=true break}}
+        let path=arg[2..]
+        if !selected || !path.startsWith("/") || t::below(root,process::resolve(path)) {return flags}
+        result.push(host::join("-isystem",path))
+    }
+    return result.values()
+}
+fn headers(root:slice<u8>,compiler:slice<slice<u8>>,source:slice<u8>)->?slice<slice<u8>> {
+    return headerPaths(bindRun::run(root,headerCommand(compiler),source)?)
+}
+fn headerCommand(compiler:slice<slice<u8>>)->slice<slice<u8>> {
+    let flags=["-M","-MT","forge","-x","c","-"]
+    return b::both(compiler,flags[..])
+}
+fn headerPaths(raw:slice<u8>)->?slice<slice<u8>> {
+    if !raw.startsWith("forge:") {process::error("cannot read C compiler dependency output") return none}
+    let data=b::replace(b::replace(raw[6..],"\\\n",""),"$$","$")
+    return words(data)
+}
+fn includeLine(header:slice<u8>)->?slice<u8> {
+    if !b::validHeader(header) {process::error(f"invalid header name {header}") return none}
+    return some(f"#include <{header}>\n".snapshot())
+}
+fn path(root:slice<u8>,value:slice<u8>,kind:i32)->?slice<u8> {
+    let full=host::absolute(root,value)
+    let real=process::real(full)
+    if !t::plain(value) || process::kind(real)!=kind {
+        let what=if kind==1 {"file"} else {"directory"}
+        process::error(f"missing native {what} {full}") return none
+    }
+    return some(real)
+}
+fn library(root:slice<u8>,compiler:slice<slice<u8>>,dirs:slice<slice<u8>>,flag:slice<u8>)->?slice<u8> {
+    if !flag.startsWith("-") {return path(root,flag,1)}
+    var names=b::words()
+    if flag.startsWith("-l:") {names.push(flag[3..])}
+    else {
+        let name=flag[2..]
+        for suffix in [".so",".dylib",".a"] {names.push(f"lib{name}{suffix}".snapshot())}
+    }
+    for dir in dirs {
+        for name in names.values() {
+            let found=process::real(host::absolute(dir,name))
+            if process::kind(found)==1 {return some(found)}
+        }
+    }
+    for name in names.values() {
+        let args=[host::join("-print-file-name=",name)]
+        let item=bindRun::run(root,b::both(compiler,args[..]),"")?
+        if item!="" && item!=name {
+            let found=process::real(host::absolute(root,item))
+            if process::kind(found)==1 {return some(found)}
+        }
+    }
+    process::error(f"cannot locate {flag} for the selected C target") return none
+}
+
+// Ordered process contracts are root-only authority. Do not read declarations
+// from extpkg.toml, even for a local package already trusted as source.
+struct pins {
+    paths:slice<slice<u8>>
+    hashes:slice<slice<u8>>
+    description:slice<u8>
+}
+fn declared(root:slice<u8>,manifest:config::node)->?pins {
+    var paths=b::words()
+    var hashes=b::words()
+    var records=b::words()
+    for spec in manifest.get("native") {
+        let names=t::names(spec,"contracts")?
+        for item in names {
+            let full=host::absolute(root,item)
+            let file=process::real(full)
+            let hash=host::digest(file,1)
+            if hash=="" || process::kind(file)!=1 {process::error(f"missing native process contract {full}") return none}
+            if t::has(paths.values(),file) {process::error("duplicate native process contract in [native]") return none}
+            paths.push(file)
+            hashes.push(hash)
+            let key=config::quote(item)
+            records.push(f"{{\n      \"path\": {key},\n      \"sha256\": \"{hash}\"\n    }}".snapshot())
+        }
+    }
+    return some(pins{paths:paths.values(),hashes:hashes.values(),description:pretty(records.values(),false)})
+}
+fn select(registered:pins,extra:slice<slice<u8>>,locked:bool)->?pins {
+    if extra.len()==0 {return some(registered)}
+    var paths=b::words()
+    var hashes=b::words()
+    var seen=b::words()
+    paths.extend(registered.paths)
+    hashes.extend(registered.hashes)
+    for input in extra {
+        let file=process::real(input)
+        let hash=host::digest(file,1)
+        if process::kind(file)!=1 || hash=="" {process::error(f"missing native process contract {input}") return none}
+        if t::has(seen.values(),file) {process::error(f"duplicate --native-contract {file}") return none}
+        seen.push(file)
+        var found=false
+        for i in 0..registered.paths.len() {
+            if registered.paths[i]==file {
+                if registered.hashes[i]!=hash {process::error(f"native process contract changed during resolution: {file}") return none}
+                found=true
+            }
+        }
+        if found {continue}
+        if locked {process::error(f"--locked needs a registered native process contract: {file}") return none}
+        paths.push(file)
+        hashes.push(hash)
+    }
+    return some(pins{paths:paths.values(),hashes:hashes.values(),description:""})
+}
+fn pretty(items:slice<slice<u8>>,objects:bool)->slice<u8> {
+    if items.len()==0 {return if objects {"{}"} else {"[]"}}
+    let body=b::join(items,",\n    ")
+    let open=if objects {"{"} else {"["}
+    let close=if objects {"}"} else {"]"}
+    return f"{open}\n    {body}\n  {close}".snapshot()
+}
+fn quoted(items:slice<slice<u8>>)->slice<u8> {
+    var lines=b::words()
+    for item in items {lines.push(config::quote(item))}
+    return pretty(lines.values(),false)
+}
+fn describe(root:slice<u8>,paths:slice<slice<u8>>)->?slice<u8> {
+    var lines=b::words()
+    var rels=b::words()
+    for item in paths {rels.push(t::rel(root,item))}
+    for rel in b::sorted(rels.values()) {
+        let item=host::absolute(root,rel)
+        let hash=host::digest(item,1)
+        if hash=="" {process::error(f"cannot read native input {item}") return none}
+        let key=config::quote(rel)
+        lines.push(f"{key}: \"{hash}\"".snapshot())
+    }
+    return some(pretty(lines.values(),true))
+}
+fn check(root:slice<u8>,lock:slice<u8>)->bool {
+    let file=host::absolute(root,"extc.native.lock")
+    if process::kind(file)==0 && lock=="" {return true}
+    if process::kind(file)!=1 {return t::fail(f"missing {file}, run extc lock")}
+    let expected=if lock=="" {EMPTY} else {lock}
+    let saved=host::load(file,0) ?? ""
+    if saved==expected {return true}
+    process::error(f"target libraries, headers or configuration differ from {file}, review then run extc lock")
+    let old=config::json(saved) ?? return t::fail("cannot parse the previous native lock")
+    let current=config::json(expected) ?? return false
+    for field in ["compiler","target","target_flags","packages","headers","libraries","contracts","cflags","ldflags","version"] {
+        let before=old.get(field)
+        let after=current.get(field)
+        if t::same(before,after) {continue}
+        if before.kind==1 && after.kind==1 {
+            let all=b::both(t::keys(before),t::keys(after))
+            for k in b::sorted(all) {
+                if !t::same(before.get(k),after.get(k)) {
+                    let state=if !before.has(k) {"added"} else if !after.has(k) {"removed"} else {"changed"}
+                    return t::fail(f"{field}: {state} '{k}'")
+                }
+            }
+        }
+        return t::fail(f"{field} changed")
+    }
+    return t::fail("native lock format differs")
+}
+
+fn provided(manifest:config::node,name:slice<u8>)->bool {
+    for dep in manifest.get("dependencies") {
+        if (dep.has("only") || dep.has("contract")) && t::value(dep,"provider",dep.key)==name {return true}
+    }
+    return false
+}
+// Resolve independent pkg-config packages phase by phase so a package's
+// flags are always queried after its version. Merge only in manifest order.
+struct package {version:slice<u8> compile:slice<slice<u8>> link:slice<slice<u8>>}
+fn configQueries(root:slice<u8>,native:config::node,jobs:i64)->?slice<package> {
+    let configured=host::env("PKG_CONFIG")
+    let tool=if configured=="" {"pkg-config"} else {configured}
+    var names=b::words()
+    var expected=b::words()
+    for spec in native {
+        if spec.kind!=3 && !spec.has("pkg-config") {continue}
+        let name=if spec.kind==3 {spec.key} else {spec.str("pkg-config")}
+        if !create::valid(name) || !create::valid(spec.key) {process::error(f"invalid package name {name}") return none}
+        names.push(name)
+        expected.push(if spec.kind==3 {spec.value} else {t::value(spec,"version","*")})
+    }
+    var result:mut slice<package> = new package[names.n]
+    if names.n==0 {return some(result[..])}
+    for opt in ["--modversion","--cflags","--libs"] {
+        var tasks=b::list<probe::task>()
+        for name in names.values() {
+            var args=b::words()
+            args.push(tool) args.push(opt) args.push(name)
+            tasks.push(probe::task{args:args.values(),input:""})
+        }
+        let values=probe::run(root,tasks.values(),jobs) ?? {
+            if opt=="--modversion" {
+                let list=b::join(names.values(),", ")
+                process::error(f"cannot resolve native package {list}. Check development files and PKG_CONFIG_PATH.")
+            }
+            return none
+        }
+        for i in 0..names.n {
+            let name=names.data[i]
+            let value=values[i]
+            if opt=="--modversion" {
+                let want=expected.data[i]
+                if !t::plain(value) || value.contains("\n") {process::error(f"invalid pkg-config version for {name}") return none}
+                if want!="*" && want!=value {process::error(f"{name} version {value} does not match requested {want}") return none}
+                result[i].version=value
+            } else if opt=="--cflags" {result[i].compile=parseFlags(name,opt,value)?}
+            else {result[i].link=parseFlags(name,opt,value)?}
+        }
+    }
+    return some(result[..])
+}
+struct target {headers:slice<slice<u8>> machine:slice<u8> tool:slice<u8>}
+fn targetInfo(root:slice<u8>,compiler:slice<slice<u8>>,effective:slice<slice<u8>>,source:slice<u8>,
+              imports:slice<slice<u8>>,adapters:slice<slice<u8>>,jobs:i64)->?target {
+    let c11=["-std=c11"]
+    let cCompiler=headerCommand(b::both(effective,c11[..]))
+    var tasks=b::list<probe::task>()
+    if source!="" {tasks.push(probe::task{args:headerCommand(effective),input:source})}
+    for unit in imports {tasks.push(probe::task{args:cCompiler,input:unit})}
+    let firstAdapter=tasks.n
+    for unit in adapters {tasks.push(probe::task{args:cCompiler,input:unit})}
+    let endAdapter=tasks.n
+    var custom=false
+    for flag in compiler[1..] {
+        if flag.startsWith("-I") || flag.startsWith("-isystem") || flag.startsWith("-iquote") || flag.startsWith("-idirafter") {custom=true}
+    }
+    if !custom && adapters.len()>0 {
+        tasks.push(probe::task{args:headerCommand(b::both(compiler,c11[..])),input:PRELUDE})
+    }
+    let count=tasks.n
+    let machine=["-dumpmachine"]
+    let info=[compiler[0],"--version"]
+    tasks.push(probe::task{args:b::both(compiler,machine[..]),input:""})
+    tasks.push(probe::task{args:info[..],input:""})
+    let answers=probe::run(root,tasks.values(),jobs)?
+    let targetName=answers[count]
+    let details=answers[count+1]
+    let tool=details.before("\n") ?? details
+    if !t::plain(targetName) || !t::plain(tool) {process::error("target compiler returned an empty identity") return none}
+    var seen=b::table<slice<u8>>()
+    var inputs=b::words()
+    var sdkFiles=b::words()
+    var prelude=b::table<bool>()
+    for i in 0..count {
+        let files=headerPaths(answers[i])?
+        for item in files {
+            var resolved=seen.get(item) ?? ""
+            if resolved=="" {resolved=path(root,item,1)? seen.put(item,resolved)}
+            if i<firstAdapter {inputs.push(resolved)}
+            else if i<endAdapter {sdkFiles.push(resolved)}
+            else {prelude.put(resolved,true)}
+        }
+    }
+    for item in sdkFiles.values() {if !prelude.has(item) {inputs.push(item)}}
+    return some(target{headers:b::sorted(inputs.values()),machine:targetName,tool:tool})
+}
+fn resolve(root:slice<u8>,manifest:config::node,cc:slice<u8>,flags:slice<slice<u8>>,jobs:i64,adapters:slice<slice<u8>>)->?t::native {
+    let native=manifest.get("native")
+    let pin=declared(root,manifest)?
+    let empty=flags[..0]
+    var result:t::native={sources:empty,cflags:empty,ldflags:empty,headers:empty,libraries:empty,contracts:pin.paths,hashes:pin.hashes,lock:""}
+    if native.kind==0 || native.count()==0 {return some(result)}
+    var sources=b::words()
+    var declaredHeaders=b::words()
+    var cflags=b::words()
+    var rawC=b::words()
+    var ldflags=b::words()
+    var rawL=b::words()
+    var packages=b::words()
+    var sdk=b::list<i64>()
+    let answers=configQueries(root,native,jobs)?
+    var index:i64=0
+    var bindings=false
+    for spec in native {
+        let name=spec.key
+        if !create::valid(name) || !(spec.kind==1 || spec.kind==3) {process::error(f"invalid native package {name}") return none}
+        var valid=spec.kind==3
+        for key in t::keys(spec) {
+            if key=="version" || key=="binding" {continue}
+            if key=="contracts" {if spec.names(key).len()>0 {valid=true} continue}
+            if key!="include" && key!="sources" && key!="libraries" && key!="headers" && key!="pkg-config" {
+                process::error(f"unknown keys under [native.{name}]: {key}") return none
+            }
+            valid=true
+        }
+        if !valid {process::error(f"[native.{name}] must specify pkg-config, headers, include, sources, libraries or contracts") return none}
+        let direct=provided(manifest,name) && t::sdk(spec)
+        let dirs=t::names(spec,"include")?
+        for item in dirs {
+            let resolved=path(root,item,2)?
+            cflags.push(host::join("-I",resolved))
+            rawC.push(host::join("-I",if direct {t::rel(root,resolved)} else {resolved}))
+        }
+        let files=t::names(spec,"sources")?
+        for item in files {
+            let resolved=path(root,item,1)?
+            if !resolved.endsWith(".c") {process::error(f"native C source must have extension .c: {resolved}") return none}
+            if t::has(sources.values(),resolved) {process::error("duplicate native C source") return none}
+            sources.push(resolved)
+        }
+        declaredHeaders.extend(t::names(spec,"headers")?)
+        let libs=t::names(spec,"libraries")?
+        for item in libs {
+            let resolved=path(root,item,1)?
+            ldflags.push(resolved)
+            rawL.push(if direct {t::rel(root,resolved)} else {resolved})
+        }
+        if spec.kind==3 || spec.has("pkg-config") {
+            let pkgName=if spec.kind==3 {name} else {spec.str("pkg-config")}
+            let installed=answers[index].version
+            let compileArgs=answers[index].compile
+            let links=answers[index].link
+            index+=1
+            for i in 0..compileArgs.len() {sdk.push(cflags.n+i)}
+            cflags.extend(compileArgs)
+            rawC.extend(compileArgs)
+            ldflags.extend(links)
+            rawL.extend(links)
+            var row=string::withCap(128)
+            row.append(config::quote(name))
+            row.append(": {\n")
+            if spec.has("binding") {
+                if spec.str("binding")!=name {process::error(f"[native.{name}] binding must match its package name") return none}
+                bindings=true
+                row.append("      \"binding\": ") row.append(config::quote(name)) row.append(",\n")
+            }
+            row.append("      \"pkg-config\": ") row.append(config::quote(pkgName)) row.append(",\n")
+            row.append("      \"version\": ") row.append(config::quote(installed)) row.append("\n    }")
+            packages.push(row.snapshot())
+        } else if spec.has("version") || spec.has("binding") {
+            process::error(f"[native.{name}] version or binding requires a pkg-config package") return none
+        }
+    }
+    result.sources=sources.values()
+    result.cflags=cflags.values()
+    if packages.n==0 && declaredHeaders.n==0 && ldflags.n==0 {
+        if pin.paths.len()>0 {result.lock=f"{{\n  \"contracts\": {pin.description},\n  \"packages\": {{}},\n  \"version\": 1\n}}\n".snapshot()}
+        return some(result)
+    }
+    if bindings {declaredHeaders.extend(bindCatalog::extraHeaders(root,manifest)?)}
+    result.cflags=sdkFlags(root,cflags.values(),sdk.values(),flags)
+    result.ldflags=ldflags.values()
+    let command=[cc]
+    let compiler=b::both(command[..],flags)
+    let effective=b::both(compiler,result.cflags)
+    var imports=b::words()
+    var needsPrelude=false
+    for dep in manifest.get("dependencies") {
+        if !dep.has("only") {continue}
+        if dep.has("provider") {
+            t::unique(ref imports,host::join(PROBE,includeLine(dep.str("header"))?))
+        } else {
+            needsPrelude=true
+            for item in native.get(dep.key).names("headers") {
+                t::unique(ref imports,host::join(PROBE,includeLine(item)?))
+            }
+        }
+    }
+    var body=string::withCap(128)
+    if needsPrelude {body.append(PROBE)}
+    for item in declaredHeaders.values() {body.append(includeLine(item)?)}
+    let resolved=targetInfo(root,compiler,effective,body.view(),imports.values(),adapters,jobs)?
+    result.headers=resolved.headers
+    let target=resolved.machine
+    let tool=resolved.tool
+    var dirs=b::words()
+    var requested=b::words()
+    var libs=b::words()
+    for flag in result.ldflags {
+        if flag.startsWith("-L") {dirs.push(process::resolve(host::absolute(root,flag[2..])))}
+        if flag.startsWith("-l") || !flag.startsWith("-") {t::unique(ref requested,flag)}
+    }
+    for flag in requested.values() {
+        t::unique(ref libs,library(root,compiler,dirs.values(),flag)?)
+    }
+    result.libraries=libs.values()
+    // Match v1's sorted-key, two-space JSON byte for byte, including final LF.
+    var lock=string::withCap(2048)
+    lock.append("{\n  \"cflags\": ") lock.append(quoted(rawC.values()))
+    lock.append(",\n  \"compiler\": ") lock.append(config::quote(tool))
+    if pin.paths.len()>0 {lock.append(",\n  \"contracts\": ") lock.append(pin.description)}
+    lock.append(",\n  \"headers\": ") lock.append(describe(root,result.headers)?)
+    lock.append(",\n  \"ldflags\": ") lock.append(quoted(rawL.values()))
+    lock.append(",\n  \"libraries\": ") lock.append(describe(root,result.libraries)?)
+    lock.append(",\n  \"packages\": ") lock.append(pretty(b::sorted(packages.values()),true))
+    lock.append(",\n  \"target\": ") lock.append(config::quote(target))
+    lock.append(",\n  \"target_flags\": ") lock.append(quoted(flags))
+    lock.append(",\n  \"version\": 1\n}\n")
+    result.lock=lock.snapshot()
+    return some(result)
+}

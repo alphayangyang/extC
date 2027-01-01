@@ -1,0 +1,216 @@
+use abigen
+use bindArgs
+use bindCatalog as cat
+use bindJson as j
+use bindSurface as surface
+use bindUtil as b
+use config
+use host
+use pkgresolve
+use pkgtypes as t
+use process
+use std::text::ops
+use std::text::string
+
+struct description {
+    name:slice<u8>
+    module:slice<u8>
+    header:slice<u8>
+    requires:slice<slice<u8>>
+    schema:slice<u8>
+    bridges:slice<cat::bridge>
+    installed:bool
+    version:slice<u8>
+    provider:slice<u8>
+}
+struct preview {
+    rows:b::rows<description>
+    files:b::rows<t::file>
+}
+
+fn describe(c:ref cat::catalog,name:slice<u8>,selected:slice<slice<u8>>)->?description {
+    let profile=c.profiles.get(name)
+    let module=c.module(name)?
+    let header=c.header(name)?
+    var schema:slice<u8>="null"
+    if !profile.has("source") {
+        let data=config::read(c.file(host::join(name,".toml"))?)?
+        schema=j::canonical(data.get("schema"))
+    }
+    var links=b::list<cat::bridge>()
+    for edge in c.bridges {
+        if edge.consumer==name && b::has(selected,edge.provider) {links.push(edge)}
+    }
+    return some(description{name:name,module:module,header:header,requires:profile.names("requires"),
+        schema:schema,bridges:links.values(),version:"",provider:""})
+}
+
+fn catalog(q:ref bindArgs::request,out:mut ref preview)->bool {
+    let c=cat::load(q.root,q.arg("--catalog")) ?? return false
+    var selected=t::keys(c.profiles)
+    let api=q.mode=="--api"
+    if api {
+        if q.names.len()==0 {return b::fail("use extc bind --api NAME [NAME ...]")}
+        var requested=b::words()
+        for name in q.names {
+            if !c.profiles.has(name) {return b::fail(f"no catalog binding for {name}, try 'extc bind {name} --header FILE.h'")}
+            t::unique(ref requested,name)
+        }
+        selected=cat::expand(ref c,requested.values(),config::empty(),"") ?? return false
+    } else if q.names.len()>0 {return b::fail("--list takes no package names. Use --api NAME to inspect a binding")}
+    var rows=b::list<description>()
+    var files=b::list<t::file>()
+    for name in selected {rows.push(describe(ref c,name,selected) ?? return false)}
+    if api {
+        let names=b::sorted(selected)
+        var versions=b::words()
+        for _ in names {versions.push("preview")}
+        let packages=cat::render(ref c,names,versions.values()) ?? return false
+        for pkg in packages {files.extend(pkg.files)}
+    }
+    out.rows=rows
+    out.files=files
+    return true
+}
+
+fn standalone(q:ref bindArgs::request,out:mut ref preview)->bool {
+    if q.has("--catalog") || q.names.len()>1 {return b::fail("preview one standalone contract with --api [NAME] --contract FILE.toml")}
+    let path=host::absolute(q.root,q.arg("--contract"))
+    let data=host::load(path,0) ?? return b::fail(f"cannot read contract {path}")
+    let doc=config::parse(data) ?? return b::fail(f"invalid contract {path}")
+    let name=if q.pkg=="" {t::value(doc,"module",b::stem(path))} else {q.pkg}
+    if !b::validPackage(name) {return b::fail(f"invalid package name '{name}'")}
+    let files=abigen::render(data,name,"preview") ?? return b::fail(f"invalid resource contract {path}")
+    var rows=b::list<description>()
+    var sources=b::list<t::file>()
+    rows.push(description{name:name,module:files.module,header:doc.str("header"),requires:new slice<u8>[0],
+        schema:j::canonical(doc.get("schema")),bridges:new cat::bridge[0],version:"",provider:""})
+    sources.push(t::file{name:host::join(files.module,".extc"),data:files.source})
+    out.rows=rows
+    out.files=sources
+    return true
+}
+
+fn installed(q:ref bindArgs::request,out:mut ref preview)->bool {
+    let project=pkgresolve::query(q.root) ?? return false
+    let groups=cat::groups(project.root,project.manifest) ?? return false
+    var selected=b::table<description>()
+    for g in groups {
+        for name in g.selected {
+            let info=describe(ref g.cat,name,g.selected) ?? return false
+            selected.put(name,info)
+        }
+    }
+    var rows=b::list<description>()
+    var files=b::list<t::file>()
+    for dep in project.deps {
+        if dep.kind!="system" {continue}
+        let name=dep.name
+        var row:description={name:name,module:"",header:"",requires:new slice<u8>[0],schema:"null",
+            bridges:new cat::bridge[0],version:"",provider:""}
+        if let some(info)=selected.get(name) {row=info}
+        else {
+            let data=config::read(host::absolute(dep.dir,"extpkg.toml")) ?? return b::fail(f"cannot read {name}/extpkg.toml")
+            let meta=data.get("forge")
+            if !meta.has("header") {continue}
+            row.header=meta.str("header")
+            row.module=t::value(meta,"module",name)
+            if meta.has("resource") {
+                let spec=config::read(host::absolute(dep.dir,"contract.toml")) ?? return b::fail(f"cannot read {name}/contract.toml")
+                row.module=t::value(spec,"module",name)
+                row.schema=j::canonical(meta.get("resource"))
+            }
+            row.provider=dep.spec.str("provider")
+        }
+        if !b::publicName(row.module) {return b::fail(f"invalid extC module name {row.module}")}
+        row.version=dep.version
+        row.installed=true
+        var found=false
+        for file in process::unpack(process::list(dep.dir)) {
+            if !file.endsWith(".extc") {continue}
+            if file==host::join(row.module,".extc") {found=true}
+            let data=host::load(host::absolute(dep.dir,file),0) ?? return b::fail(f"cannot read {name}/{file}")
+            files.push(t::file{name:file,data:data})
+        }
+        if !found {return b::fail(f"{name} does not provide the installed module {row.module}")}
+        rows.push(row)
+    }
+    out.rows=rows
+    out.files=files
+    return true
+}
+
+fn json(row:ref description,api:bool,members:slice<surface::member>)->slice<u8> {
+    var fields=b::table<slice<u8>>()
+    fields.put("name",config::quote(row.name))
+    fields.put("module",config::quote(row.module))
+    fields.put("header",config::quote(row.header))
+    fields.put("requires",j::array(row.requires))
+    fields.put("contract",row.schema)
+    if row.installed {
+        fields.put("installed","true")
+        fields.put("version",config::quote(row.version))
+        if row.provider!="" {fields.put("provider",config::quote(row.provider))}
+    }
+    var links=b::words()
+    for edge in row.bridges {
+        let name=config::quote(edge.provider)
+        let exports=j::array(edge.exports)
+        links.push(f"{{\"with\":{name},\"exports\":{exports}}}".snapshot())
+    }
+    let bridges=b::join(links.values(),",")
+    fields.put("bridges",f"[{bridges}]".snapshot())
+    if api {
+        var signatures=b::words()
+        for item in members {signatures.push(item.json())}
+        let text=b::join(signatures.values(),",")
+        fields.put("api",f"[{text}]".snapshot())
+    }
+    return j::object(ref fields)
+}
+
+fn show(row:ref description,api:bool,members:slice<surface::member>) {
+    let name=b::pad(row.name,16)
+    let label=b::pad(host::join("use ",row.module),21)
+    var line=f"{name} {label} <{row.header}>"
+    if row.requires.len()>0 {line.append("  requires ") line.append(b::join(row.requires,", "))}
+    if row.installed {line.append(f"  installed {row.version}")}
+    println(line.view())
+    if !api {
+        for edge in row.bridges {println("                 with ",edge.provider,": ",b::join(edge.exports,", "))}
+    }
+    for item in members {
+        var text=item.signature
+        if item.kind=="type" && text.len()>90 {text=b::replace(text," | ","\n    | ")}
+        let indent=if item.kind=="field" || item.kind=="method" {"    "} else {"  "}
+        println(indent,text)
+    }
+}
+
+fn run(q:ref bindArgs::request)->i32 {
+    var result:preview={rows:b::list<description>(),files:b::list<t::file>()}
+    let api=q.mode=="--api"
+    if api && q.has("--project") && q.names.len()==0 && !q.has("--contract") && !q.has("--catalog") {
+        if !installed(q,ref result) {return 2}
+    } else if q.has("--contract") {
+        if !standalone(q,ref result) {return 2}
+    } else if !catalog(q,ref result) {return 2}
+    let rows=result.rows.values()
+    var modules:mut slice<surface::module> = new surface::module[rows.len()]
+    for i in 0..rows.len() {modules[i]=surface::moduleOf(rows[i].module)}
+    if api && rows.len()>0 {
+        let work=b::stage() ?? return 2
+        let ok=surface::project(work,q.compiler,modules,result.files.values())
+        b::discard(work)
+        if !ok {return 2}
+    }
+    if q.has("--json") {
+        var data=b::words()
+        for i in 0..rows.len() {let row=rows[i] data.push(json(ref row,api,modules[i].api.values()))}
+        println("{\"schema\":1,\"bindings\":[",b::join(data.values(),","),"]}")
+    } else {
+        if api && rows.len()==0 {println("No native bindings installed. Use extc bind --list to browse available packages.")}
+        for i in 0..rows.len() {let row=rows[i] show(ref row,api,modules[i].api.values())}
+    }
+    return 0
+}

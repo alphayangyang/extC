@@ -1,0 +1,116 @@
+// Captured dependency records use alternating NUL-separated paths and checks.
+// Directory metadata is only consulted for discovery, never in place of file
+// content. Compiler negative probes follow symlinks and fail on I/O errors.
+use config
+use host
+use jobutil as u
+use options
+use process
+use std::text::ops
+use std::text::string
+
+fn changed(record:slice<u8>)->slice<u8> {
+    if record.len()==0 || record[record.len()-1]!=0 {return "missing dependency record"}
+    let fields=process::unpack(record)
+    if fields.len()%2!=0 {return "invalid dependency record"}
+    var i:i64=0
+    while i<fields.len() {
+        let path=fields[i]
+        let expected=fields[i+1]
+        if expected=="absent" {
+            if !host::absent(path) {return path}
+        } else if expected=="present" {
+            if !host::exists(path,1) {return path}
+        } else if expected.startsWith("dir:") {
+            if u::stamp(path)!=expected[4..] {return path}
+        } else if !u::hex(expected) || host::digest(path,1)!=expected {return path}
+        i+=2
+    }
+    return ""
+}
+fn contains(record:slice<u8>,path:slice<u8>,digest:slice<u8>)->bool {
+    let fields=process::unpack(record)
+    var i:i64=0
+    while i+1<fields.len() {
+        if fields[i]==path && (digest=="" || digest==fields[i+1]) {return true}
+        i+=2
+    }
+    return false
+}
+fn valid(root:slice<u8>,record:config::node)->bool {
+    let raw=u::get(root,record.str("deps")) ?? return false
+    return changed(raw)==""
+}
+fn pin(buf:mut ref string,path:slice<u8>)->bool {
+    let digest=host::digest(path,1)
+    if digest=="" {return false}
+    options::push(buf,path)
+    options::push(buf,digest)
+    return true
+}
+
+fn snapshot(paths:slice<slice<u8>>,dirs:slice<slice<u8>>,ignore:slice<u8>)->slice<u8> {
+    var result=string::withCap(1024)
+    var parents=new slice<u8>[paths.len()+dirs.len()]
+    var count:i64=0
+    for i in 0..paths.len()+dirs.len() {
+        var p:slice<u8>=""
+        if i<paths.len() {
+            let file=paths[i]
+            if u::has(paths[..i],file) {continue}
+            if !pin(ref result,file) {return ""}
+            p=u::dir(file)
+        } else {p=dirs[i-paths.len()]}
+        if p==ignore || u::has(parents[..count],p) {continue}
+        parents[count]=p
+        count+=1
+        var expected:slice<u8>="absent"
+        if !host::absent(p) {
+            let stamp=u::stamp(p)
+            if stamp=="" {return ""}
+            expected=host::join("dir:",stamp)
+        }
+        options::push(ref result,p)
+        options::push(ref result,expected)
+    }
+    return result.snapshot()
+}
+
+// GCC/Clang make-style prerequisites. A malformed file disables reuse.
+fn prerequisites(root:slice<u8>,data:slice<u8>,generated:slice<u8>,source:slice<u8>)->?slice<u8> {
+    let text=data.after(":") ?? return none
+    var paths=string::withCap(1024)
+    var word=string::withCap(128)
+    var seen=false
+    var i:i64=0
+    while i<=text.len() {
+        let c=if i==text.len() {u8(32)} else {text[i]}
+        i+=1
+        if c==92 {
+            if i>=text.len() {return none}
+            if text[i]!=10 {word.push(text[i])}
+            i+=1
+        } else if c==36 {
+            if i>=text.len() || text[i]!=36 {return none}
+            word.push(c)
+            i+=1
+        } else if c==32 || c==9 || c==13 || c==10 {
+            if word.len()!=0 {
+                let p=host::absolute(root,word.view())
+                if p!=generated && p!=source {options::push(ref paths,p)}
+                word.clear()
+                seen=true
+            }
+        } else if c==0 {return none}
+        else {word.push(c)}
+    }
+    if !seen {return none}
+    return some(paths.snapshot())
+}
+
+fn headers(j:ref u::job,slot:slice<u8>,path:slice<u8>)->slice<u8> {
+    let raw=host::load(f"{j.work}/headers-{slot}.d",0) ?? return ""
+    let paths=prerequisites(j.root,raw,path,j.source) ?? return ""
+    let dirs=["/usr/local/include","/usr/include"]
+    return snapshot(process::unpack(paths),dirs[..],j.work)
+}

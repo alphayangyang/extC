@@ -2,6 +2,7 @@
  * Listener sockets and accepted clients are always nonblocking. */
 #ifdef _WIN32
 #define EXTC_SEND_FLAGS 0
+static inline bool extc_sock_interrupted(void) { return WSAGetLastError() == WSAEINTR; }
 #define EXTC_SHUT_WRITE SD_SEND
 static inline bool extc_would_block(void) { return WSAGetLastError() == WSAEWOULDBLOCK; }
 static inline ExtcSocket extc_tcp_open(void) {
@@ -13,6 +14,7 @@ static int extc_native_nonblock(ExtcSocket fd) {
 }
 #else
 #define EXTC_SEND_FLAGS MSG_NOSIGNAL
+static inline bool extc_sock_interrupted(void) { return errno == EINTR; }
 #define EXTC_SHUT_WRITE SHUT_WR
 static inline bool extc_would_block(void) { return errno == EAGAIN || errno == EWOULDBLOCK; }
 static inline ExtcSocket extc_tcp_open(void) { return socket(AF_INET, SOCK_STREAM, 0); }
@@ -35,12 +37,14 @@ int64_t extc_sock_write(int64_t fd, uint8_t *buf, int64_t n) {
 }
 int64_t extc_sock_read_why(int64_t fd, uint8_t *buf, int64_t n) {
     if (n < 0) return -1001;
-    int64_t rc = extc_sock_read(fd, buf, n);
+    int64_t rc;
+    do { rc = extc_sock_read(fd, buf, n); } while (rc < 0 && extc_sock_interrupted());
     return rc >= 0 ? rc : extc_would_block() ? -1000 : -1001;
 }
 int64_t extc_sock_write_why(int64_t fd, uint8_t *buf, int64_t n) {
     if (n < 0) return -1001;
-    int64_t rc = extc_sock_write(fd, buf, n);
+    int64_t rc;
+    do { rc = extc_sock_write(fd, buf, n); } while (rc < 0 && extc_sock_interrupted());
     return rc >= 0 ? rc : extc_would_block() ? -1000 : -1001;
 }
 int64_t extc_sock_write_from(int64_t fd, uint8_t *buf, int64_t from, int64_t n) {

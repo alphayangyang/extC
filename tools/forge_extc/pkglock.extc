@@ -1,0 +1,237 @@
+// A single command either publishes its edited manifest, generated packages,
+// and both locks together, or leaves the checkout alone.
+use pkgtypes as t
+use pkgstore as s
+use pkgNative as n
+use pkgBind
+use pkgArchive
+use bindUtil as b
+use config
+use host
+use process
+use std::text::string
+
+struct settings {
+    cmd:slice<u8>
+    tool:t::compiler
+    locked:bool
+    offline:bool
+    update:slice<slice<u8>>
+    edit:slice<u8>
+    archive:slice<u8>
+}
+struct state {
+    rows:slice<s::entry>
+    native:t::native
+}
+fn query(p:t::project)->bool {
+    let rows=s::read(p.root,p.deps.len()>0) ?? return false
+    if !s::check(p,rows) || !pkgBind::validate(p,true,false) {return false}
+    var missing=b::words()
+    for d in p.deps {
+        let e=s::find(rows,d.name) ?? return false
+        if !s::checkTree(d.dir,d,e,d.kind=="archive") || !s::source(p,d,d.dir,ref missing) {return false}
+    }
+    return s::ready(missing.values())
+}
+fn resolve(p:t::project,tool:t::compiler)->?t::native {
+    let adapters=pkgBind::inputs(p)?
+    return n::resolve(p.root,p.manifest,tool.cc,tool.flags,tool.jobs,adapters)
+}
+fn stage(tx:mut ref s::transaction,d:t::dep,files:slice<t::file>,e:s::entry)->bool {
+    let dir=host::absolute(tx.stage,host::join("new-",d.name))
+    for file in files {
+        if !pkgArchive::valid(file.name) || d.kind=="system" && file.name.contains("/") {
+            return t::fail(f"invalid package file {file.name}")
+        }
+        let path=host::absolute(dir,file.name)
+        if process::kind(path)!=0 || !s::writeProject(path,file.data) {return t::fail(f"cannot stage {path}")}
+    }
+    if d.kind=="archive" && !host::publish(host::absolute(dir,s::STAMP),s::stamp(e)) {return t::fail("cannot stage archive origin")}
+    if !s::checkTree(dir,d,e,d.kind=="archive") {return false}
+    return tx.add(dir,d.dir)
+}
+fn generated(tx:mut ref s::transaction,d:t::dep,old:?s::entry,bundle:pkgBind::bundle,update:bool)->?s::entry {
+    let tree=s::identity(bundle.files)
+    let row=s::record(d,"-",".",tree)
+    if process::kind(d.dir)!=0 {
+        // Never consider untracked files part of a projection. A module rename
+        // may remove a previous .extc file only if this origin's lock attests it.
+        var managed=b::words()
+        managed.extend(tree.files)
+        for f in bundle.prior {t::unique(ref managed,f.name)}
+        if let some(prev)=old {
+            if prev.source==d.source {
+                for file in prev.contents.files {if file.endsWith(".extc") {t::unique(ref managed,file)}}
+            }
+        }
+        for file in process::unpack(process::list(d.dir)) {
+            if file=="." || file==".." {continue}
+            if process::kind(host::absolute(d.dir,file))!=1 || !t::has(managed.values(),file) {
+                process::error(f"refusing to replace unmanaged files in {d.dir}") return none
+            }
+        }
+        let current=s::inspect(d.dir,false)?
+        var expanding=false
+        if let some(prev)=old {
+            if !s::checkHash(d.name,prev.contents.hash,current.hash) {return none}
+            if !s::same(current,prev.contents) {process::error(f"refusing to replace modified files in {d.dir}") return none}
+            if prev.source==d.source {
+                expanding=bundle.prior.len()>0 && s::same(current,s::identity(bundle.prior))
+            } else {update=false}
+        } else {update=false}
+        if s::same(current,tree) {return some(row)}
+        if !update && !expanding {
+            let why=if d.spec.has("only") {"ABI differs from its generated binding"} else {"generated files differ"}
+            process::error(f"{d.name} {why}, review then run extc lock --update {d.name}") return none
+        }
+    } else if !update {
+        if let some(_)=old {process::error(f"missing {d.dir}, restore with extc vendor --locked --offline") return none}
+    }
+    if !stage(tx,d,bundle.files,row) {return none}
+    return some(row)
+}
+fn archived(p:t::project,d:t::dep,opts:settings,prior:?s::entry,tx:mut ref s::transaction,missing:mut ref b::rows<slice<u8>>)->?s::entry {
+    let supplied=opts.archive==d.name
+    if supplied && process::kind(d.dir)!=0 {process::error(f"refusing to replace existing package at {d.dir}") return none}
+    var want=d.checksum
+    if let some(e)=prior {want=e.checksum}
+    let archive=pkgArchive::obtain(p.root,d,want,opts.offline,t::has(opts.update,d.name),supplied)?
+    let contents=s::identity(archive.files)
+    let row=s::record(d,archive.hash,archive.top,contents)
+    if supplied && (opts.locked || !stage(tx,d,archive.files,row)) {return none}
+    if !s::sourceMeta(p,d,pkgArchive::metadata(archive)?,missing) {return none}
+    return some(row)
+}
+fn refresh(p:t::project,opts:settings,tx:mut ref s::transaction)->bool {
+    let old=s::read(p.root,opts.locked) ?? return false
+    if opts.locked && !s::check(p,old) {return false}
+    for name in opts.update {
+        if let none=p.dependency(name) {return false}
+    }
+    if !pkgBind::validate(p,opts.locked,false) {return false}
+    let native=resolve(p,opts.tool) ?? return false
+    if opts.locked && !n::check(p.root,native.lock) {return false}
+    // A locked fetch validates the existing projection. Never require the
+    // declaration importer (or rewrite a generated package) just to fill cache.
+    var bundles:slice<pkgBind::bundle> = new pkgBind::bundle[0]
+    if !opts.locked {
+        bundles=pkgBind::generate(p,native,opts.tool,old,opts.edit!="",opts.update,false) ?? return false
+    }
+    var rows=b::list<s::entry>()
+    var missing=b::words()
+    for d in p.deps {
+        let previous=s::find(old,d.name)
+        let update=t::has(opts.update,d.name)
+        if let some(bundle)=pkgBind::find(bundles,d.name) {
+            let row=generated(tx,d,previous,bundle,update) ?? return false
+            rows.push(row)
+            continue
+        }
+        var prior:?s::entry=none
+        if let some(e)=previous {
+            if !update && s::matches(p.root,d,e) {
+                if !s::checkHash(d.name,d.checksum,e.checksum) {return false}
+                prior=some(e)
+            }
+        }
+        var row:s::entry
+        if d.kind=="archive" {
+            row=archived(p,d,opts,prior,tx,ref missing) ?? return false
+        } else {
+            let contents=s::inspect(d.dir,false) ?? return false
+            let sum=if d.kind=="system" {"-"} else {contents.hash}
+            if !s::checkHash(d.name,d.checksum,sum) || !s::source(p,d,d.dir,ref missing) {return false}
+            row=s::record(d,sum,".",contents)
+        }
+        if let some(prev)=prior {
+            if !s::checkHash(d.name,prev.checksum,row.checksum) ||
+                !s::checkHash(d.name,prev.contents.hash,row.contents.hash) {return false}
+            if opts.locked && (prev.top!=row.top || prev.source!=row.source || !s::same(prev.contents,row.contents)) {
+                return t::fail(f"{d.name} changed under --locked")
+            }
+        }
+        rows.push(row)
+    }
+    if !s::ready(missing.values()) {return false}
+    if opts.locked {return true}
+    if opts.edit!="" && !tx.write("packages.toml",opts.edit) {return false}
+    if !tx.write("extc.lock",s::lockText(rows.values())) {return false}
+    if native.lock!="" || process::kind(host::absolute(p.root,"extc.native.lock"))!=0 {
+        if !tx.write("extc.native.lock",if native.lock=="" {n::EMPTY} else {native.lock}) {return false}
+    }
+    return tx.commit()
+}
+fn update(p:t::project,opts:settings)->bool {
+    if opts.locked {
+        var view=s::transaction{root:p.root,stage:"",changes:b::list<s::change>()}
+        return refresh(p,opts,ref view)
+    }
+    var tx=s::begin(p.root) ?? return false
+    let ok=refresh(p,opts,ref tx)
+    tx.cleanup()
+    return ok
+}
+
+// For a locked restore, reproduce and compare the entire set of missing
+// bindings and archives before replacing even one destination.
+fn restore(p:t::project,tool:t::compiler,res:state,pending:slice<t::dep>,vendor:bool,tx:mut ref s::transaction,missing:mut ref b::rows<slice<u8>>)->bool {
+    var bundles:slice<pkgBind::bundle> = new pkgBind::bundle[0]
+    for d in pending {
+        if d.kind=="system" {
+            bundles=pkgBind::generate(p,res.native,tool,res.rows,false,tool.flags[..0],true) ?? return false
+            break
+        }
+    }
+    for d in pending {
+        let e=s::find(res.rows,d.name) ?? return false
+        if d.kind=="system" {
+            if let some(bundle)=pkgBind::find(bundles,d.name) {
+                if !s::same(s::identity(bundle.files),e.contents) {return t::fail(f"cannot reproduce locked binding {d.name}")}
+                if !stage(tx,d,bundle.files,e) {return false}
+            } else {return t::fail(f"missing system package {d.name} has no binding recipe in packages.toml")}
+        } else {
+            let local=vendor && d.checksum!="" && d.source.startsWith("archive:")
+            let archive=pkgArchive::obtain(p.root,d,e.checksum,true,false,local) ?? return false
+            if archive.top!=e.top || !s::same(s::identity(archive.files),e.contents) {
+                return t::fail(f"{d.name} archive differs from extc.lock")
+            }
+            if !stage(tx,d,archive.files,e) {return false}
+            if !s::source(p,d,tx.changes.data[tx.changes.n-1].src,missing) {return false}
+        }
+    }
+    return s::ready(missing.values()) && tx.commit()
+}
+fn verify(p:t::project,tool:t::compiler,required:bool,cmd:slice<u8>)->?state {
+    let vendor=cmd=="vendor"
+    let rows=s::read(p.root,required)?
+    if !s::check(p,rows) || !pkgBind::validate(p,true,vendor) {return none}
+    let native=resolve(p,tool)?
+    if !n::check(p.root,native.lock) {return none}
+    let res=state{rows:rows,native:native}
+    var pending=b::list<t::dep>()
+    var missing=b::words()
+    for d in p.deps {
+        let row=s::find(rows,d.name)?
+        if process::kind(d.dir)==0 && (d.kind=="archive" || d.kind=="system" && vendor) {pending.push(d) continue}
+        if d.kind=="archive" && vendor {
+            let actual=s::inspect(d.dir,true)?
+            let stamp=host::load(host::absolute(d.dir,s::STAMP),0) ?? ""
+            if !s::same(actual,row.contents) || stamp!=s::stamp(row) {
+                if !s::oldCopy(d.dir,actual) {process::error(f"refusing to replace locally modified vendor tree {d.dir}") return none}
+                pending.push(d)
+                continue
+            }
+        }
+        if !s::checkTree(d.dir,d,row,d.kind=="archive") || !s::source(p,d,d.dir,ref missing) {return none}
+    }
+    if pending.n==0 {
+        if !s::ready(missing.values()) {return none}
+    } else {
+        var tx=s::begin(p.root)?
+        let ok=restore(p,tool,res,pending.values(),vendor,ref tx,ref missing)
+        tx.cleanup()
+        if !ok {return none}
+    }
+    return some(res)
+}

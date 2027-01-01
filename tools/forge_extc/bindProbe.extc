@@ -1,0 +1,223 @@
+// A reviewed plan always carries the expected trace for each path. Execution
+// requires both an exact SDK/content identity and an explicit --probe.
+use bindJson as j
+use bindOwners as o
+use bindRun as run
+use bindUtil as b
+use config
+use host
+use jobutil
+use std::text::ops
+use std::text::string
+
+struct path {key:slice<u8>,trace:slice<u8>,body:slice<slice<u8>>}
+struct witnesses {
+    native:slice<u8>
+    watch:slice<u8>
+    linker:slice<u8>
+    blocked:bool
+    inlineWatch:bool
+    paths:slice<path>
+
+    fn program(self:ref witnesses,module:slice<u8>)->slice<u8> {
+        var out=f"use {module}\n"
+        if self.inlineWatch {out.append("@private extern!(\"resource\") fn extcProbeSelect(path: i32) -> void effects Addr=0 Cont=0\n@private extern!(\"resource\") fn extcProbeFinish() -> void effects Addr=0 Cont=0\n")}
+        for step in self.paths {
+            out.append(f"fn check_{step.key}() -> i32 {{\n")
+            for line in step.body {out.append(f"    {line}\n")}
+            out.append("    return 0\n}\n")
+        }
+        out.append("fn main(args:slice<slice<u8>>) -> i32 {\n    if args.len != 2 { return 90 }\n    match args[1] {\n")
+        for step in self.paths {out.append(f"        \"{step.key}\" => {{ return check_{step.key}() }}\n")}
+        out.append("        _ => { return 91 }\n    }\n}\n")
+        return out.snapshot()
+    }
+    fn identity(self:ref witnesses,module:slice<u8>)->slice<u8> {
+        var traces=b::table<slice<u8>>()
+        for step in self.paths {traces.put(step.key,config::quote(step.trace))}
+        let values=[config::quote(self.native),config::quote(self.watch),config::quote(self.linker),
+                    j::object(ref traces),config::quote(self.program(module)),if self.blocked {"true"} else {"false"}]
+        let text=b::join(values[..],",")
+        return host::digest(j::ascii(f"[{text}]"),0)
+    }
+    fn events(self:ref witnesses)->i64 {
+        var n:i64=0
+        for step in self.paths {n+=step.trace.count("\n")}
+        return n
+    }
+    fn sequences(self:ref witnesses)->slice<u8> {
+        var items=b::table<slice<u8>>()
+        for step in self.paths {
+            var lines=b::words()
+            for line in step.trace.pieces("\n") {if line!="" {lines.push(line)}}
+            items.put(step.key,j::array(lines.values()))
+        }
+        return j::object(ref items)
+    }
+    fn sources(self:ref witnesses,module:slice<u8>)->slice<u8> {
+        var fields=b::table<slice<u8>>()
+        fields.put("native",config::quote(self.native))
+        fields.put("observer",config::quote(self.watch))
+        fields.put("replay",config::quote(self.program(module)))
+        return j::object(ref fields)
+    }
+}
+
+fn wrap(dst:mut ref string,symbol:slice<u8>,result:slice<u8>,params:slice<u8>) {
+    dst.append(f"\n{result} __real_{symbol}({params});\n{result} __wrap_{symbol}({params}) {{\n")
+}
+fn watch(dst:mut ref string,owner:o::owner) {
+    let ty=host::join(owner.ctype," *")
+    let ctor=owner.acquire
+    let drop=owner.drop
+    let arg=owner.samples[0]!=""
+    let actual=if arg {"n"} else {""}
+    let params=if arg {"int n"} else {"void"}
+    wrap(dst,ctor,ty,params)
+    dst.append(f"    {ty}p = __real_{ctor}({actual});\n    if (!p || live) exit(92);\n    live = p;\n")
+    if arg {dst.append(f"    fprintf(stderr, \"{ctor} %d\\n\", n);\n")}
+    else {dst.append(f"    fputs(\"{ctor}\\n\", stderr);\n")}
+    dst.append("    return p;\n}")
+    let check="    if (!live || p != live) exit(93);\n"
+    wrap(dst,drop,"void",host::join(ty,"p"))
+    dst.append(check)
+    dst.append(f"    live = NULL;\n    __real_{drop}(p);\n    fputs(\"{drop}\\n\", stderr);\n}}")
+    for m in owner.methods {
+        let result=match m.result {"i32"=>"int","size"=>"size_t",_=>"void"}
+        let number=m.samples[0]!=""
+        let sym=m.symbol
+        let args=if number {"p, size_t n"} else {"p"}
+        wrap(dst,sym,result,host::join(ty,args))
+        dst.append(check)
+        if number {dst.append(f"    fprintf(stderr, \"{sym} %zu\\n\", n);\n")}
+        else {dst.append(f"    fputs(\"{sym}\\n\", stderr);\n")}
+        let prefix=if result=="void" {""} else {"return "}
+        let suffix=if number {", n"} else {""}
+        dst.append(f"    {prefix}__real_{sym}(p{suffix});\n}}")
+    }
+}
+
+fn emit(dst:mut ref string,module:slice<u8>,paths:mut ref b::rows<path>,owner:o::owner,arg:slice<u8>,operation:?o::method,n:slice<u8>)->bool {
+    if paths.n>=128 {return b::fail("too many witnesses, select fewer operations with --only")}
+    let key=if paths.n<10 {f"path0{paths.n}".snapshot()} else {f"path{paths.n}".snapshot()}
+    let init=f"{owner.acquire}({arg})".snapshot()
+    dst.append(f"    if (!strcmp(argv[1], \"{key}\")) {{\n        {owner.ctype} *p = {init};\n        if (!p) return 1;\n")
+    var body=b::words()
+    body.push(f"var handle = {module}::{init} ?? return 1".snapshot())
+    var trace=string::from(owner.acquire)
+    if arg!="" {trace.append(f" {arg}")}
+    trace.push(10)
+    if let some(m)=operation {
+        let extra=if n=="" {""} else {host::join(", ",n)}
+        let call=f"{m.symbol}(p{extra})"
+        let client=f"handle.{m.symbol}({n})"
+        if m.result=="void" {
+            dst.append(f"        {call};\n")
+            body.push(client.snapshot())
+        } else {
+            let format=if m.result=="size" {"%zu"} else {"%d"}
+            dst.append(f"        printf(\"{format}\\n\", {call});\n")
+            body.push(f"println({client})".snapshot())
+        }
+        trace.append(m.symbol)
+        if n!="" {trace.append(f" {n}")}
+        trace.push(10)
+    }
+    dst.append(f"        {owner.drop}(p);\n        return 0;\n    }}\n")
+    trace.append(f"{owner.drop}\n")
+    paths.push(path{key:key,trace:trace.snapshot(),body:body.values()})
+    return true
+}
+
+fn direct(header:slice<u8>,module:slice<u8>,owners:slice<o::owner>)->?witnesses {
+    let common=f"#include <{header}>\n\n#include <stdio.h>\n#include <stdlib.h>\n".snapshot()
+    var observer=string::from(common)
+    observer.append("static void *live;")
+    var source=string::from(common)
+    source.append("#include <string.h>\nint main(int argc, char **argv) {\n    if (argc != 2) return 90;\n")
+    var paths=b::list<path>()
+    var ld=string::from("-Wl")
+    for owner in owners {
+        watch(ref observer,owner)
+        ld.append(f",--wrap={owner.acquire},--wrap={owner.drop}")
+        for m in owner.methods {ld.append(f",--wrap={m.symbol}")}
+        for arg in owner.samples {
+            if !emit(ref source,module,ref paths,owner,arg,none,"") {return none}
+            for m in owner.methods {
+                for n in m.samples {
+                    if !emit(ref source,module,ref paths,owner,arg,some(m),n) {return none}
+                }
+            }
+        }
+    }
+    source.append("    return 91;\n}\n")
+    return some(witnesses{native:source.snapshot(),watch:observer.snapshot(),linker:ld.snapshot(),paths:paths.values()})
+}
+
+fn execute(work:slice<u8>,name:slice<u8>,key:slice<u8>)->?run::output {
+    let argv=[host::absolute(work,name),key]
+    let p=run::capture(work,argv[..],"",5)?
+    if p.code!=0 {b::fail(f"probe failed in {name} {key} (exit {p.code})") return none}
+    return some(p)
+}
+
+fn verify(work:slice<u8>,compiler:slice<u8>,cc:slice<u8>,flags:slice<slice<u8>>,libs:slice<slice<u8>>,
+          adapter:slice<u8>,module:slice<u8>,plan:ref witnesses)->bool {
+    if !jobutil::platform().startsWith("Linux/") {return b::fail("--probe currently requires native Linux and linker --wrap support")}
+    if plan.paths.len()==0 {return b::fail("no sample to replay; review again with --sample and any required --key arguments")}
+    let entry=if module=="client" {"test.extc"} else {"client.extc"}
+    if plan.blocked && !host::publish(host::absolute(work,"blocked"),"") {return b::fail("cannot stage probe")}
+    var observedAdapter=adapter
+    if plan.inlineWatch {
+        let point="/* forge:observer */"
+        if adapter.count(point)!=1 || plan.native.count(point)!=1 {return b::fail("missing observer boundary")}
+        observedAdapter=b::replace(adapter,point,plan.watch)
+        if !host::publish(host::absolute(work,"observed.c"),b::replace(plan.native,point,plan.watch)) {
+            return b::fail("cannot stage instrumented native oracle")
+        }
+    }
+    if !host::publish(host::absolute(work,"native.c"),plan.native) ||
+       !host::publish(host::absolute(work,"watch.c"),plan.watch) ||
+       !host::publish(host::absolute(work,entry),plan.program(module)) ||
+       !host::publish(host::absolute(work,"adapter.c"),observedAdapter) {return b::fail("cannot stage generated witnesses")}
+    for binary in ["plain","observed"] {
+        var cmd=b::words()
+        for s in [cc,"-std=c11","-O0"] {cmd.push(s)}
+        cmd.extend(flags)
+        cmd.push(if binary=="observed" && plan.inlineWatch {"observed.c"} else {"native.c"})
+        if binary=="observed" && !plan.inlineWatch {cmd.push("watch.c") cmd.push(plan.linker)}
+        cmd.extend(libs)
+        cmd.push("-o")
+        cmd.push(binary)
+        let _=run::run(work,cmd.values(),"") ?? return false
+    }
+    var expected=b::words()
+    for step in plan.paths {
+        let plain=execute(work,"plain",step.key) ?? return false
+        let observed=execute(work,"observed",step.key) ?? return false
+        if plain.err!="" || observed.out!=plain.out || observed.err!=step.trace {
+            return b::fail(f"native output or planned events disagree at {step.key}")
+        }
+        expected.push(plain.out)
+    }
+    for opt in ["-O0","-O3"] {
+        var cmd=b::words()
+        let target=host::join("--target-cc=",cc)
+        for s in [compiler,"--build",target,opt,"-I",work] {cmd.push(s)}
+        cmd.push("--ccflag=adapter.c")
+        if !plan.inlineWatch {
+            cmd.push("--ccflag=watch.c")
+            cmd.push(host::join("--ccflag=",plan.linker))
+        }
+        for s in flags {cmd.push(host::join("--ccflag=",s))}
+        for s in libs {cmd.push(host::join("--ccflag=",s))}
+        for s in [entry,"-o","replay"] {cmd.push(s)}
+        let _=run::run(work,cmd.values(),"") ?? return false
+        for i in 0..plan.paths.len() {
+            let step=plan.paths[i]
+            let observed=execute(work,"replay",step.key) ?? return false
+            if observed.out!=expected.data[i] || observed.err!=step.trace {return b::fail(f"extC replay disagrees at {step.key} {opt}")}
+        }
+    }
+    return true
+}

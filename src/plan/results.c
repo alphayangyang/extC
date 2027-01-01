@@ -1,37 +1,11 @@
-/* The results side: implementation of the dense-id storage declared in results.h.
- *
- * Two arrays, one hash. The id is an index:
- *
- *     g_nodes[id]   - the node this id belongs to (NULL once the hash says so)
- *     g_results[id] - that node's result slot
- *
- * and one open-addressing hash maps a pointer to its id, because id assignment happens
- * at first use rather than during parsing (nothing in the parser has to change for the
- * results side to exist). Growth doubles; ids are stable, so a caller may keep one.
- *
- * The key is an id, never a node pointer: an id is a value that can be stored, compared
- * and checked, while a pointer key silently matches a recycled address -- the hazard LLVM
- * documents for cached analyses ("If a function is deleted in a module pass, its address
- * is still used as the key for cached analyses").
- *
- * Life of the storage: one process, one compilation. Nothing is freed, and
- * `resultsCount()` reports the range that was handed out.
- */
+/* A pointer hash assigns each node a stable dense id on first use.
+ * The id indexes a blocked array of result slots for this compilation. */
 #include "results.h"
 #include "dbg.h"
 #include <stdlib.h>
 #include <stdio.h>
-#include "results.h"
 
-/* id -> node, and id -> result slot, as **tables of pointers to fixed blocks**.
- *
- * Growing a block table with `realloc` would be a latent bug with teeth: `realloc` can
- * move the array, so every `NodeResults *` handed out before the growth dangles -- and
- * the accessors do exactly the thing that walks into it ("read the old value, then write
- * the new one": `r->an.arenaSites = v`, where `v` was read out of `r`).
- *
- * Fixed blocks keep a handed-out pointer valid for the life of the process, which is what
- * the rest of this file assumes. */
+/* Stable blocks keep every NodeResults pointer valid as the table grows. */
 #define ID_BLOCK 1024
 
 /**
@@ -49,25 +23,6 @@ bool resultsBit(const NodeResults *r, uint64_t bit) {
     return bit < 64 ? (r->loMask >> bit) & 1u : (r->hiMask >> (bit - 64)) & 1u;
 }
 
-/* Set while a level-solve replay is running: the solve stops as soon as a round writes no
- * result, which is the fixed point it is after. Counting only while the flag is set keeps the
- * hot path free (one predictable branch). */
-static int       g_countMut;
-static long long g_mutCount;
-
-void resultsCountMutations(bool on) { g_countMut = on ? 1 : 0; }
-long long resultsMutationCount(void) { return g_mutCount; }
-
-/**
- * @brief Note that a solve just wrote a plan result, for the replay's convergence test.
- *
- * Only counts while `resultsCountMutations(true)` is in effect, so the hot path pays one
- * predictable branch. A round that notes nothing means the replay reached its fixed point.
- */
-void resultsNoteMutation(void) {
-    if (g_countMut) g_mutCount++;
-}
-
 /**
  * @brief Set bit `bit` of the mask.
  *
@@ -80,7 +35,6 @@ void resultsSetBit(NodeResults *r, uint64_t bit) {
     else          r->hiMask |= 1ull << (bit - 64);
 }
 
-static const void ***g_nodes;     /* block table: g_nodes[id / ID_BLOCK][id % ID_BLOCK] */
 static NodeResults **g_results;
 static size_t        g_len;       /* ids handed out so far */
 static size_t        g_cap;       /* ids the blocks can hold */
@@ -114,7 +68,6 @@ static size_t hashPtr(const void *p) {
     return h;
 }
 
-#define NODE_AT(id) (g_nodes[(id) / ID_BLOCK][(id) % ID_BLOCK])
 #define SLOT_AT(id) (g_results[(id) / ID_BLOCK][(id) % ID_BLOCK])
 
 /**
@@ -125,14 +78,11 @@ static size_t hashPtr(const void *p) {
  */
 static void growIds(void) {
     size_t nblocks = (g_cap ? g_cap / ID_BLOCK : 0) + 1;
-    const void ***nb = realloc((void *)g_nodes, nblocks * sizeof *nb);
     NodeResults **rb = realloc((void *)g_results, nblocks * sizeof *rb);
-    if (!nb || !rb) abort();
-    g_nodes = nb;
+    if (!rb) abort();
     g_results = rb;
-    g_nodes[nblocks - 1] = calloc(ID_BLOCK, sizeof *g_nodes[0]);
     g_results[nblocks - 1] = calloc(ID_BLOCK, sizeof *g_results[0]);
-    if (!g_nodes[nblocks - 1] || !g_results[nblocks - 1]) abort();
+    if (!g_results[nblocks - 1]) abort();
     g_cap = nblocks * ID_BLOCK;
 }
 
@@ -186,7 +136,6 @@ NodeId nodeIdOf(const void *node, bool create) {
     }
     if (g_len + 1 >= g_cap) growIds();
     NodeId id = (NodeId)(g_len + 1);        /* 0 stays "no id" */
-    NODE_AT(id) = node;
     g_len++;
     h_keys[j] = node;
     h_vals[j] = id;
@@ -211,28 +160,10 @@ static size_t        g_ownerMismatch;   /* accesses from a body other than the o
 void resultsEnterOwner(const FuncDef *owner) { g_owner = owner; }
 
 /**
- * @brief Leave the current function body and go back to module-level work.
- */
-void resultsLeaveOwner(void) { g_owner = NULL; }
-
-/**
  * @brief Get the current owner.
  * @return  The function body being checked; `NULL` for module-level work.
  */
 const FuncDef *resultsCurrentOwner(void) { return g_owner; }
-
-/**
- * @brief How many accesses came from outside the function body that created the slot.
- *
- * Every one is counted (one branch) so the compiler can use it as a compile-time signal. The
- * first crossing marks the slot `shared` and counts it; afterwards nothing is reported any more: a
- * node inside a generic body is reached by every instance of that body, which is by design -- the
- * tree is shared, so the answers live beside the tree. The check still catches the dangerous
- * variety: a slot only one body would reach, touched by a second one.
- *
- * @return  The cumulative number of first-crossing accesses.
- */
-size_t resultsOwnerMismatches(void) { return g_ownerMismatch; }
 
 /**
  * @brief Whether an owner mismatch is worth reporting.
@@ -250,16 +181,6 @@ static bool ownerReportOn(void) {
         on = (v && *v && *v != '0');
     }
     return on != 0;
-}
-
-/**
- * @brief Get a result slot by id.
- * @param id  The node id.
- * @return    The result slot; `NULL` when `id` is 0 or beyond the range handed out so far.
- */
-NodeResults *resultsById(NodeId id) {
-    if (id == 0 || id > g_len) return NULL;
-    return &SLOT_AT(id);
 }
 
 #define RC_CACHE 65536
@@ -372,12 +293,3 @@ NodeResults *resultsAs(const void *node, bool create, ResultKind kind, int line)
         kindName(kind), kindName(r->kind), r->line);
     return r;
 }
-
-/**
- * @brief How many ids have been handed out (the length of the dense range).
- *
- * Diagnostics and owner-partitioned work read it; nothing in the compiler depends on this number.
- *
- * @return  The number of ids handed out.
- */
-size_t resultsCount(void) { return g_len; }

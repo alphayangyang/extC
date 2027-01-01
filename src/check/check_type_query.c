@@ -35,6 +35,20 @@ static FuncDef *lookupProcedure(Applications *s, Ctx *ctx, Type *use) {
         if (strcmp(f->name, use->name)) continue;
         if ((f->isPrivate && s->seed.tt->curModName != f->modName) ||
             (s->seed.tt->curModName && !f->modName)) break;
+        size_t n = f->buildParams.len;
+        if (n && ((CtParam *)vecAt(&f->buildParams, n - 1))->pack && use->targs.len >= n - 1) {
+            Vec parts;
+            vecInit(&parts, s->seed.arena, sizeof(Type *));
+            for (size_t k = n - 1; k < use->targs.len; ++k)
+                *(Type **)vecPush(&parts) = *(Type **)vecAt(&use->targs, k);
+            Type *shape = parts.len ? ttTuple(s->seed.tt, &parts) : ttFromName(s->seed.tt, "unit");
+            if (!shape || ttIsError(shape)) {
+                ctxError(ctx, use->applicationLine, 1, NULL, "a type pack requires value types");
+                return NULL;
+            }
+            use->targs.len = n - 1;
+            *(Type **)vecPush(&use->targs) = shape;
+        }
         if (f->typeParams.len != use->targs.len) {
             ctxError(ctx, use->applicationLine, 1, NULL, "type procedure %s expects %zu arguments",
                      FN(f), f->typeParams.len);
@@ -188,6 +202,22 @@ static Type *applyProcedure(void *opaque, Ctx *ctx, Type *use) {
     if (!ctx) ctx = s->seed.ctx;
     if (ctx->hasError) return tt->tError;
     if (use->projection) return ckSignatureProjection(&s->seed, use);
+    Type *request = arenaAlloc(s->seed.arena, sizeof *request);
+    *request = *use;
+    vecInit(&request->targs, s->seed.arena, sizeof(Type *));
+    for (size_t i = 0; i < use->targs.len; ++i)
+        *(Type **)vecPush(&request->targs) = *(Type **)vecAt(&use->targs, i);
+    use = request;
+    if (use->spreadTypes && use->targs.len) {
+        Type *tail = *(Type **)vecAt(&use->targs, --use->targs.len);
+        if (!ttIsTuple(tail) && tail != ttFromName(tt, "unit")) {
+            ctxError(ctx, use->applicationLine, 1, NULL, "type expansion requires a tuple shape");
+            return tt->tError;
+        }
+        for (size_t j = 0; j < tail->targs.len; j++)
+            *(Type **)vecPush(&use->targs) = *(Type **)vecAt(&tail->targs, j);
+        use->spreadTypes = false;
+    }
     FuncDef *f = lookupProcedure(s, ctx, use);
     if (!f) return tt->tError;
     if (f->fieldOwner) {

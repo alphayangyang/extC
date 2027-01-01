@@ -100,7 +100,7 @@ static void bindSlot(Ranges *r, const char *name, MirTypeId type) {
 }
 
 /** @brief Retrieve one operand of a verified instruction by position. */
-static MirInst *arg(MirInst *i, size_t k) { return *(MirInst **)vecAt(&i->inputs, k); }
+static MirInst *arg(MirInst *i, size_t k) { return i->inputs.data[k]; }
 
 /** @brief Identify an exact signed length read of a by-value descriptor. */
 static bool readsLength(Ranges *r, MirInst *i) {
@@ -285,9 +285,35 @@ static Interval sliceLength(Ranges *r, MirInst *i, Interval unknown, MirCheckPro
     return (Interval){hi.lo - lo.hi, hi.hi - lo.lo};
 }
 
+/** @brief The successful construction of v[..k] also proves v[k..].
+ *
+ * Only reuse the bounds, never the descriptor's freshness. Both reads
+ * must still refer to the same unexposed slots in this block. Requiring
+ * a literal zero and a signed cut avoids mixed-width unsigned comparisons.
+ */
+static bool followsCut(Ranges *r, MirInst *prefix, MirInst *suffix) {
+    if (!prefix || prefix->inputs.len != 3 || !r->checked) return false;
+    MirInst *base = arg(suffix, 0), *cut = arg(suffix, 1);
+    int v = snapshot(r, base), k = snapshot(r, cut);
+    if (v < 0 || k < 0 || snapshot(r, arg(prefix, 0)) != v ||
+        snapshot(r, arg(prefix, 2)) != k || !mirIsView(mirType(r->m, base->typeId))) return false;
+    int64_t zero;
+    const MirType *t = mirType(r->m, cut->typeId);
+    const MirType *start = mirType(r->m, arg(prefix, 1)->typeId);
+    if (!mirIntegerOperand(t) || t->name[0] != 'i' ||
+        !mirIntegerOperand(start) || start->name[0] != 'i' ||
+        !mirFixedInteger(r->m, arg(prefix, 1), &zero) || zero != 0) return false;
+    if (suffix->inputs.len == 2) return true;
+    MirInst *end = arg(suffix, 2);
+    if (readsLength(r, end) && snapshot(r, end) == v) return true;
+    Interval n = r->value[base->id], hi = r->value[end->id];
+    return n.lo == n.hi && hi.lo == hi.hi && hi.lo == n.lo && mirIntegerOperand(mirType(r->m, end->typeId));
+}
+
 /** @brief Simulate a block in instruction order and optionally record proven guards. */
 static void transfer(Ranges *r, MirBlock *b, Fact *state, MirCheckProof *safe) {
     memset(r->written, 0, r->count * sizeof *r->written);
+    MirInst *lastView = NULL;
     for (size_t j = 0; j < b->code.len; ++j) {
         MirInst *i = *(MirInst **)vecAt(&b->code, j);
         if (safe && i->place.kind == MP_INDEX && checkedIndex(r, &i->place, state))
@@ -304,6 +330,8 @@ static void transfer(Ranges *r, MirBlock *b, Fact *state, MirCheckProof *safe) {
         }
         if (i->opcode == MIR_VIEW) {
             t = sliceLength(r, i, t, safe);
+            if (safe && followsCut(r, lastView, i)) safe[i->uid] |= MIR_PROVEN_BOUNDS;
+            lastView = i;
         } else if (i->opcode == MIR_ALLOC && mirIsView(type)) {
             Interval count = r->value[arg(i, 0)->id];
             /* Checked allocation always tests the count before publishing
@@ -494,13 +522,15 @@ static void solve(Ranges *r, MirBody *fn, Fact *in, MirCheckProof *safe) {
 
 /** @brief Prove integer guards on a verified revision, independently of calls
  * and alias analysis. Only unaddressed integers and view descriptors carry facts. */
-void mirProveRanges(MirModule *m, MirCheckProof *safe, Arena *temp) {
+void mirProveRanges(MirAnalyses *a, MirCheckProof *safe, Arena *temp) {
+    MirModule *m = a->moduleIR;
     Ranges r = {.m = m, .slot = arenaAllocZero(temp, m->instructionCount + 1)};
     Vec scratch, values;
     vecInit(&scratch, temp, sizeof(Fact));
     vecInit(&values, temp, sizeof(Interval));
     for (size_t f = 0; f < m->bodies.len; ++f) {
         MirBody *fn = vecAt(&m->bodies, f);
+        if (a->reuse && mirReplayRanges(a, fn, safe)) continue;
         if (fn->blocks.len > MAX_BLOCKS || fn->decl->resumes || fn->decl->yieldType) continue;
         r.count = 0;
         r.trackLengths = false;

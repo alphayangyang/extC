@@ -1,0 +1,192 @@
+// Run validated DAG actions in separate processes. A binding check can run
+// alongside its library. Consumers wait for both and share one check.
+use bindUtil as b
+use config
+use host
+use jobadapter as adapter
+use jobdeps
+use jobmanifest as m
+use jobutil as u
+use process
+use std::io
+use std::text::ops
+use std::text::string
+
+struct result {
+    sha:slice<u8>
+    extra:slice<u8>
+}
+fn perform(r:ref u::request,g:ref m::graph,id:i64,bindings:slice<m::binding>,elf:slice<u8>)->i32 {
+    let count=g.nodes.len()
+    let n=g.nodes[id%count]
+    let file=f"{g.work}/result-{id}"
+    var packet:slice<u8>=""
+    if id>=count {
+        let item=adapter::interface(r,g,ref n) ?? return u::fail(f"{n.name}: cannot generate binding")
+        packet=f"{item.module}\0{item.adapter}\0{item.token}\0".snapshot()
+    } else {
+        var j=u::start(r)
+        var out=u::emptyArtifact()
+        let code=adapter::build(ref j,g,ref n,bindings,elf,ref out)
+        if code!=0 {
+            u::fail(f"target {n.name} ({n.lang.name}) failed")
+            return code
+        }
+        let state=if j.built {"built"} else {"hit"}
+        let graph=if r.graph && n.lang.name=="extc" {f",\"graph\":[{j.graph}]".snapshot()} else {""}
+        packet=f"{out.token}\0,\"sha256\":\"{out.token}\",\"steps\":[{j.events}],\"state\":\"{state}\"{graph}\0".snapshot()
+    }
+    if !host::publish(file.view(),packet) {return u::fail("cannot publish mixed worker result")}
+    return 0
+}
+fn available(g:ref m::graph,id:i64,done:slice<bool>)->bool {
+    if id>=g.nodes.len() {return true}
+    for e in g.nodes[id].edges {
+        let dep=g.index(e.name)
+        if !done[dep] || e.kind=="bind" && !done[dep+g.nodes.len()] {return false}
+    }
+    return true
+}
+fn schedule(r:ref u::request,g:ref m::graph,bindings:mut slice<m::binding>,reports:mut slice<result>)->i32 {
+    let count=g.nodes.len()
+    let program=host::load(host::location(7),0) ?? return u::fail("cannot read native ELF identity")
+    if program.len()<20 {return u::fail("cannot read native ELF identity")}
+    let elf=program[..20]
+    var pending=new bool[2*count]
+    var done=new bool[2*count]
+    var workers=new i32[2*count]
+    var remaining:i64=0
+    for i in g.order {
+        pending[i]=true
+        remaining+=1
+        for name in g.nodes[i].bind {
+            let id=g.index(name)+count
+            if !pending[id] {pending[id]=true remaining+=1}
+        }
+    }
+    var active:i64=0
+    var status:i32=0
+    while remaining>0 {
+        if status==0 {
+            for k in 0..2*count {
+                // Enqueue header checks independently of the producer jobs.
+                let id=if k%2==0 {k/2+count} else {k/2}
+                if !pending[id] || !available(g,id,done) {continue}
+                let pid=u::fork("")
+                if pid==0 {u::finish(perform(r,g,id,bindings,elf)) return 2}
+                if pid<0 {status=u::fail("cannot start mixed worker") break}
+                workers[id]=pid
+                pending[id]=false
+                active+=1
+                if active>=r.jobs {break}
+            }
+        }
+        if active==0 {
+            if status!=0 {return status}
+            return u::fail("no ready mixed target")
+        }
+        var code:i32=0
+        let pid=u::wait(-1,ref code)
+        if pid<0 {return u::fail("cannot wait for mixed worker")}
+        for id in 0..2*count {
+            if workers[id]!=pid {continue}
+            workers[id]=0
+            active-=1
+            remaining-=1
+            if status!=0 {break}
+            if code!=0 {status=code break}
+            let fields=process::unpack(host::load(f"{g.work}/result-{id}",0) ?? "")
+            if id>=count && fields.len()==3 {
+                bindings[id-count]={module:fields[0],adapter:fields[1],token:fields[2]}
+            } else if id<count && fields.len()==2 {
+                reports[id]={sha:fields[0],extra:fields[1]}
+            } else {status=u::fail("missing mixed worker result") break}
+            done[id]=true
+            break
+        }
+    }
+    return status
+}
+
+fn publish(g:ref m::graph,reports:slice<result>)->i32 {
+    let stale=jobdeps::changed(g.files)
+    if stale!="" {return u::fail(f"input changed during mixed build: {stale}")}
+    for i in g.order {
+        let name=g.nodes[i].name
+        let dir=host::absolute(g.out,name)
+        if process::resolve(dir)!=dir {return u::fail(f"{name}: refusing symbolic link output")}
+        if host::digest(g.artifact(name),1)!=reports[i].sha {return u::fail(f"{name}: artifact changed before publication")}
+    }
+    // Deliver each program's entire transitive library closure independently.
+    for i in g.order {
+        let n=g.nodes[i]
+        let dir=host::absolute(g.out,n.name)
+        var delivery=b::words()
+        delivery.extend(n.runtime)
+        delivery.push(n.name)
+        for name in delivery.values() {
+            let slot=g.index(name)
+            let artifact=g.artifact(name)
+            let content=host::load(artifact,0) ?? return u::fail("missing mixed artifact")
+            let path=host::absolute(dir,u::file(artifact))
+            if host::digest(content,0)!=reports[slot].sha || !u::install(path,content,g.nodes[slot].executable()) {
+                return u::fail(f"cannot publish {path}")
+            }
+        }
+    }
+    return 0
+}
+
+fn execute(r:ref u::request,g:ref m::graph,bindings:mut slice<m::binding>,reports:mut slice<result>)->i32 {
+    if !u::platform().startsWith("Linux/") {return process::error("mixed-language builds currently require native Linux")}
+    if g.base=="" || u::inside(g.out,g.base) || u::inside(g.base,g.out) {
+        return process::error("mixed outputs and EXTC_FORGE_DIR must be disjoint")
+    }
+    for i in g.order {
+        if g.nodes[i].lang.name!="extc" {continue}
+        if r.compiler=="" {return process::error("extC target needs FORGE_EXTC")}
+        if process::exec("",process::command(r.compiler,"--forge-protocol=1\0"),"","",0)!=0 {
+            return process::error("compiler does not support Forge protocol 1")
+        }
+        break
+    }
+    let lock=process::lock(f"{g.out}/.forge-lock/lock")
+    if lock<0 {return u::fail("cannot lock mixed output directory")}
+    let work=process::lock(f"{g.work}/lock")
+    var status:i32=1
+    if work<0 {u::fail("cannot lock mixed work directory")}
+    else {
+        status=schedule(r,g,bindings,reports)
+        if status==0 {status=publish(g,reports)}
+        process::unlock(work)
+    }
+    process::unlock(lock)
+    return status
+}
+
+fn run(r:ref u::request)->i32 {
+    let g=m::parse(r) ?? return 2
+    let n=if r.plan {i64(0)} else {g.nodes.len()}
+    var bindings=new m::binding[n]
+    var reports=new result[n]
+    if !r.plan {
+        let status=execute(r,ref g,bindings,reports)
+        if status!=0 {return status}
+        if r.cmd=="run" {
+            let target=g.nodes[g.selected]
+            let argv=process::command(g.output(ref target),r.program)
+            return process::status(process::exec(g.root,argv,"","",0))
+        }
+    }
+    if r.json {
+        var targets=string::withCap(512)
+        for i in g.order {
+            let item=g.nodes[i]
+            let extra=if r.plan {""} else {reports[i].extra}
+            u::add(ref targets,m::describe(ref g,ref item,bindings,extra))
+        }
+        let path=config::quote(g.path)
+        println(f"{{\"schema\":1,\"manifest\":{path},\"plan\":{r.plan},\"targets\":[{targets}]}}")
+    }
+    return 0
+}

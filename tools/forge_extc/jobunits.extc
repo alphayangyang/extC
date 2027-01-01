@@ -1,0 +1,409 @@
+// Optional Linux --units backend. Read only the emitter's byte counts, never
+// infer code boundaries or symbol ownership from C/IR text.
+use config
+use host
+use jobcc as cc
+use jobdeps as deps
+use jobllvm as llvm
+use jobutil as u
+use options
+use process
+use std::io
+use std::text::ops
+use std::text::string
+
+struct chunk {
+    data:slice<u8>
+    first:i64
+    end:i64
+}
+struct layout {
+    code:slice<u8>
+    table:slice<u8>
+    prefix:slice<u8>
+    chunks:slice<chunk>
+}
+
+fn trailer(data:slice<u8>)->slice<u8> {
+    if !data.endsWith("\n") {return ""}
+    let cut=data[..data.len()-1].rfind("\n") ?? -1
+    return data[cut+1..]
+}
+fn split(raw:slice<u8>,count:i64,l:mut ref layout)->slice<u8> {
+    l.code=raw
+    let tail=trailer(raw)
+    var size=count
+    if tail.startsWith("/* extc-tables-v1 ") && tail.endsWith(" */\n") {
+        let value=tail[18..tail.len()-4]
+        let bytes=options::number(value)
+        if bytes>=0 && value.len()<=18 {
+            let at=raw.len()-tail.len()-bytes
+            if at<=0 || !raw[at..].startsWith("#ifndef __EXTC_UNIT_TYPES\n") ||
+               !raw[..at].endsWith("#define __EXTC_UNIT_TYPES 1\n") {return "inconsistent table length in generated C"}
+            l.code=raw[..at]
+            l.table=raw[at..]
+            size-=1
+        }
+    }
+    let code=l.code.stripSuffix("\n#define __EXTC_UNIT_TYPES 1\n") ?? l.code
+    let row=trailer(code)
+    if size<2 || !row.startsWith("/* extc-bodies-v1 ") {return ""}
+    if !row.endsWith(" */\n") {return "missing body table terminator"}
+    let text=row[18..row.len()-4]
+    var lengths=new i64[text.len()+1]
+    var n:i64=0
+    var total:i64=0
+    for word in text.pieces(" ") {
+        if word=="" {continue}
+        let v=options::number(word)
+        if word.len()>18 || v<0 {return "invalid body length in generated C"}
+        if v>code.len()-total {return "inconsistent body lengths in generated C"}
+        total+=v
+        lengths[n]=v
+        n+=1
+    }
+    if n<2 {return "invalid body length in generated C"}
+    if total!=code.len()-row.len() {return "inconsistent body lengths in generated C"}
+    for i in 0..n-1 {if lengths[i]==0 {return "inconsistent body lengths in generated C"}}
+    if n-2<size-1 {return ""}
+    l.prefix=host::join("#define __EXTC_UNIT_BODIES 1\n",code[..lengths[0]])
+    var start=lengths[0]
+    var chunks=new chunk[size]
+    for i in 1..size {
+        let first=(i-1)*(n-2)/(size-1)
+        let end=i*(n-2)/(size-1)
+        var stop=start
+        for k in first..end {stop+=lengths[k+1]}
+        chunks[i]={data:code[start..stop],first:first,end:end}
+        start=stop
+    }
+    chunks[0]={data:code[start..total],first:0,end:0}
+    l.chunks=chunks
+    return ""
+}
+
+fn codegen(flags:slice<u8>)->slice<u8> {
+    var result=string::withCap(128)
+    for a in process::unpack(flags) {
+        if a.startsWith("-O") || a.startsWith("-m") || a.startsWith("-g") || a=="-ffunction-sections" ||
+           a=="-fdata-sections" || a=="-fPIC" {options::push(ref result,a)}
+    }
+    return result.snapshot()
+}
+
+struct operation {
+    key:slice<u8>
+    flags:slice<u8>
+    generate:slice<u8>
+    lib:slice<u8>
+    shared:slice<u8>
+    prefix:slice<u8>
+    chunks:slice<chunk>
+    table:slice<u8>
+    code:slice<u8>
+    count:i64
+    fragments:bool
+}
+
+struct result {
+    token:slice<u8>
+    deps:slice<u8>
+    shared:slice<u8>
+    issue:slice<u8>
+    hit:bool
+}
+fn empty()->result {return {token:"",deps:"",shared:"",issue:""}}
+
+fn reuse(j:ref u::job,key:slice<u8>,r:mut ref result,requiresDeps:bool,owner:bool)->bool {
+    if j.opts.fresh {return false}
+    let record=u::load(j.base,key)
+    if requiresDeps {
+        if !deps::valid(j.base,record) {return false}
+        r.deps=record.str("deps")
+    }
+    if owner {
+        let ptr=record.str("shared")
+        if let none=u::get(j.base,ptr) {return false}
+        r.shared=ptr
+    }
+    let token=record.str("token")
+    if let some(data)=u::get(j.base,token) {
+        if data.len()==0 {return false}
+        r.token=token
+        r.hit=true
+        return true
+    }
+    return false
+}
+
+fn runPart(j:ref u::job,op:ref operation,i:i64,r:mut ref result)->i32 {
+    let table=i==op.count
+    let fragment=op.fragments && !table
+    let owner=fragment && i==0
+    let slot=if table {"tables"} else {if fragment {f"fragment-{i}".snapshot()} else {f"unit-{i}".snapshot()}}
+    let root=f"{j.work}/{slot}"
+    let obj=host::join(root.view(),".o")
+    let ir=f"{j.work}/ir-{i}"
+    var key:slice<u8>=""
+    if table {
+        key=host::digest(f"{op.key}\0table\0{host::digest(op.table,0)}",0)
+    } else if fragment {
+        let dataKey=host::digest(op.chunks[i].data,0)
+        let prefixKey=host::digest(op.prefix,0)
+        let fingerprint=host::digest(op.shared,0)
+        key=host::digest(f"{op.key}\0{slot}\0{dataKey}\0{prefixKey}\0{fingerprint}",0)
+    } else {
+        let digest=host::digest(ir.view(),1)
+        if digest=="" {return u::fail("missing split bitcode")}
+        key=host::digest(f"{op.key}\0{slot}\0{digest}",0)
+    }
+    if reuse(j,key,r,table || fragment,owner) {return 0}
+    var bc=ir.snapshot()
+    if table || fragment {
+        let src=host::join(root.view(),".c")
+        let bytes=if table {op.table} else {host::join(op.prefix,op.chunks[i].data)}
+        if !host::publish(src,bytes) {return u::fail("cannot stage generated partition")}
+        let dep=f"{j.work}/headers-{slot}.d"
+        if !process::clear(dep.view()) {return u::fail("cannot stage partition depfile")}
+        var argv=string::from(process::command(j.opts.cc,op.flags))
+        if owner {options::push(ref argv,"-femit-all-decls")}
+        var dest=obj
+        if fragment {
+            argv.append("-Xclang\0-disable-llvm-passes\0-emit-llvm\0")
+            dest=host::join(root.view(),".bc")
+        }
+        argv.append(f"-MD\0-MF\0{dep}\0-MT\0unit\0-c\0{src}\0-o\0{dest}\0")
+        if !process::clear(dest) {return u::fail("cannot stage partition output")}
+        let status=u::command(j,argv.view(),"")
+        if status!=0 {return status}
+        if fragment {
+            bc=host::join(root.view(),".checked.bc")
+            var shared=string::withCap(1024)
+            let piece=op.chunks[i]
+            let issue=llvm::rewrite(op.lib,dest,bc,owner,piece.first,piece.end,op.shared,ref shared)
+            if issue!="" {r.issue=issue return 0}
+            if owner {
+                r.shared=u::put(j.base,shared.view())
+                if r.shared=="" {return u::fail("cannot save LLVM interface")}
+            }
+        }
+        let dependencies=deps::headers(j,slot,src)
+        if dependencies!="" {r.deps=u::put(j.base,dependencies)}
+    }
+    if !table {
+        if !process::clear(obj) {return u::fail("cannot prepare LLVM object")}
+        let cmd=f"{j.opts.cc}\0{op.generate}-x\0ir\0-c\0{bc}\0-o\0{obj}\0"
+        let status=u::command(j,cmd.view(),"")
+        if status!=0 {return status}
+    }
+    let data=host::load(obj,0) ?? return u::fail("missing partition object")
+    r.token=u::put(j.base,data)
+    if r.token=="" {return u::fail("cannot save partition object")}
+    if r.deps!="" || !fragment && !table {
+        let doc=f"{{\"token\":\"{r.token}\",\"deps\":\"{r.deps}\",\"shared\":\"{r.shared}\"}}"
+        if !u::save(j.base,key,doc.view()) {return u::fail("cannot save partition action")}
+    }
+    return 0
+}
+
+fn whole(j:ref u::job,op:ref operation)->i32 {
+    var path=j.source
+    if op.table!="" {
+        path=host::join(j.work,"/code.c")
+        if !host::publish(path,op.code) {return u::fail("cannot stage generated code")}
+    }
+    var pp:cc::preprocessed={path:"",flags:""}
+    let code=cc::preprocess(j,path,op.flags,"0",ref pp)
+    if code!=0 {return code}
+    let module=host::join(j.work,"/module.bc")
+    if !process::clear(module) {return u::fail("cannot prepare module")}
+    let argv=f"{j.opts.cc}\0{pp.flags}-Xclang\0-disable-llvm-passes\0-emit-llvm\0-c\0{pp.path}\0-o\0{module}\0"
+    let status=u::command(j,argv.view(),"")
+    if status!=0 {return status}
+    for i in 0..op.count {
+        if !process::clear(f"{j.work}/ir-{i}") {return u::fail("cannot prepare split bitcode")}
+    }
+    return u::command(j,f"llvm-split\0-j\0{op.count}\0-o\0{j.work}/ir-\0{module}\0","")
+}
+
+fn worker(j:ref u::job,op:ref operation,i:i64)->i32 {
+    var r=empty()
+    let status=runPart(j,op,i,ref r)
+    if status!=0 {return status}
+    let packet=f"{r.token}\0{r.deps}\0{r.issue}\0{r.hit}\0"
+    if !host::publish(f"{j.work}/result-{i}",packet.view()) {return u::fail("cannot return partition result")}
+    return 0
+}
+
+fn pieces(j:ref u::job,op:ref operation,start:i64,out:mut slice<result>)->i32 {
+    var workers=new i32[out.len()]
+    var next=start
+    var failed:i32=0
+    for i in start..out.len() {
+        if j.opts.jobs<2 || out.len()-start==1 {
+            var r=empty()
+            let code=runPart(j,op,i,ref r)
+            if code!=0 {return code}
+            out[i]=r
+            continue
+        }
+        while failed==0 && next<out.len() && next<i+j.opts.jobs {
+            let pid=u::fork(f"{j.work}/part-{next}.err")
+            if pid==0 {u::finish(worker(j,op,next)) return 2}
+            if pid<0 {failed=u::fail("cannot start partition worker") break}
+            workers[next]=pid
+            next+=1
+        }
+        if i==next {break}
+        var code:i32=0
+        if u::wait(workers[i],ref code)<0 {code=2}
+        if failed!=0 {continue}
+        io::stderr.print(host::load(f"{j.work}/part-{i}.err",0) ?? "")
+        if code!=0 {failed=code continue}
+        let packet=process::unpack(host::load(f"{j.work}/result-{i}",0) ?? "")
+        if packet.len()!=4 {failed=u::fail("missing partition worker result") continue}
+        out[i]={token:packet[0],deps:packet[1],issue:packet[2],hit:packet[3]=="true",shared:""}
+    }
+    return failed
+}
+
+fn report(j:mut ref u::job,op:ref operation,parts:slice<result>,fallback:slice<u8>,cached:bool) {
+    let count=j.opts.units
+    var hits=string::withCap(128)
+    var reused:i64=0
+    for i in 0..count {
+        if cached || parts[i].hit {
+            u::add(ref hits,f"{i}")
+            reused+=1
+        }
+    }
+    let state=if reused==count {"hit"} else {"built"}
+    let backend=if op.fragments {"fragments"} else {"llvm-split"}
+    let reason=if fallback=="" {"null"} else {config::quote(fallback)}
+    let table=if op.table=="" {"null"} else {f"{op.count}".snapshot()}
+    let facts=f"\"total\":{count},\"reused\":{reused},\"hits\":[{hits}],\"backend\":\"{backend}\",\"fallback\":{reason},\"table_bytes\":{op.table.len()},\"table_unit\":{table}"
+    u::note(j,"units",state,f"reused {reused}/{count} partitions",facts.view())
+}
+
+fn unionDeps(j:ref u::job,op:ref operation,parts:slice<result>)->slice<u8> {
+    var all=string::withCap(8192)
+    if !op.fragments {
+        let path=if op.table!="" {host::join(j.work,"/code.c")} else {j.source}
+        let observed=deps::headers(j,"0",path)
+        if observed=="" {return ""}
+        all.append(observed)
+    }
+    for i in 0..parts.len() {
+        if !op.fragments && i<op.count {continue}
+        let current=u::get(j.base,parts[i].deps) ?? return ""
+        all.append(current)
+    }
+    if deps::changed(all.view())!="" {return ""}
+    return u::put(j.base,all.view())
+}
+
+fn combine(j:ref u::job,op:ref operation,parts:slice<result>,out:mut ref u::artifact)->i32 {
+    let path=host::join(j.work,"/combined.o")
+    var tokens=string::withCap(64*parts.len())
+    for r in parts {tokens.append(r.token)}
+    let id=host::digest(f"{op.key}\0link\0{tokens}",0)
+    if !j.opts.fresh {
+        let token=u::load(j.base,id).str("token")
+        if let some(data)=u::get(j.base,token) {
+            *out={path:path,token:token,data:data}
+            return 0
+        }
+    }
+    var paths=string::withCap(128)
+    for i in 0..parts.len() {
+        let blob=u::get(j.base,parts[i].token) ?? return u::fail("missing or damaged unit")
+        let obj=f"{j.work}/unit-{i}.o"
+        if !u::install(obj.view(),blob,false) {return u::fail("cannot stage unit")}
+        options::push(ref paths,obj.view())
+    }
+    let partial=host::join(j.work,"/partial.o")
+    if !process::clear(partial) || !process::clear(path) {return u::fail("cannot prepare combined object")}
+    let code=u::command(j,f"{j.opts.cc}\0-nostdlib\0-r\0{paths}-o\0{partial}\0","")
+    if code!=0 {return code}
+    let status=u::command(j,f"objcopy\0--localize-hidden\0{partial}\0{path}\0","")
+    if status!=0 {return status}
+    let data=host::load(path,0) ?? return u::fail("missing combined object")
+    let token=u::put(j.base,data)
+    if token=="" || !u::save(j.base,id,f"{{\"token\":\"{token}\"}}") {return u::fail("cannot save combined object")}
+    *out={path:path,token:token,data:data}
+    return 0
+}
+
+fn partition(j:mut ref u::job,flags:slice<u8>,out:mut ref u::artifact)->i32 {
+    if !j.system.startsWith("Linux/") || !u::file(j.opts.cc).contains("clang") {
+        return u::fail("--units requires Linux, Clang, matching llvm-split and objcopy")
+    }
+    let splitTool=u::tool(j.root,"llvm-split")
+    let copyTool=u::tool(j.root,"objcopy")
+    if splitTool=="" || copyTool=="" {return 1}
+    let count=j.opts.units
+    let raw=host::load(j.source,0) ?? return u::fail("missing generated C")
+    if host::digest(raw,0)!=j.generated {return u::fail("generated C changed during compilation")}
+    let simple=cc::simple(j,flags)
+    var layoutInfo:layout={code:raw,table:"",prefix:"",chunks:new chunk[0]}
+    var lib:llvm::library={path:"",token:""}
+    var fallback:slice<u8>="custom preprocessor"
+    if simple {
+        let issue=split(raw,count,ref layoutInfo)
+        if issue!="" {return u::fail(issue)}
+        if let some(found)=llvm::locate(j) {
+            lib=found
+            fallback=if layoutInfo.chunks.len()==0 {"whole-module layout"} else {""}
+        } else {fallback="compatible libLLVM unavailable"}
+    }
+    let key=host::digest(f"partition-3\0{j.context}\0{j.source}\0{count}\0{splitTool}\0{copyTool}\0{lib.token}\0{flags}",0)
+    let group=host::digest(f"{key}\0combined\0{j.generated}",0)
+    let size=if layoutInfo.table!="" {count-1} else {count}
+    var op:operation={key:key,flags:flags,generate:codegen(flags),lib:lib.path,shared:"",prefix:layoutInfo.prefix,
+        chunks:layoutInfo.chunks,table:layoutInfo.table,code:layoutInfo.code,count:size,fragments:fallback==""}
+    var parts=new result[count]
+    if simple && !j.opts.fresh {
+        let old=u::load(j.base,group)
+        if deps::valid(j.base,old) {
+            let token=old.str("token")
+            if let some(data)=u::get(j.base,token) {
+                *out={path:host::join(j.work,"/combined.o"),token:token,data:data}
+                let reason=old.str("fallback")
+                op.fragments=reason==""
+                report(j,ref op,parts,reason,true)
+                return 0
+            }
+        }
+    }
+    if op.fragments {
+        var core=empty()
+        let code=runPart(j,ref op,0,ref core)
+        if code!=0 {return code}
+        parts[0]=core
+        fallback=core.issue
+        if fallback=="" {
+            op.shared=u::get(j.base,core.shared) ?? return u::fail("missing LLVM interface")
+            let status=pieces(j,ref op,1,parts)
+            if status!=0 {return status}
+            for piece in parts {if piece.issue!="" {fallback=piece.issue break}}
+        }
+        op.fragments=fallback==""
+    }
+    if !op.fragments {
+        let status=whole(j,ref op)
+        if status!=0 {return status}
+        let code=pieces(j,ref op,0,parts)
+        if code!=0 {return code}
+    }
+    let code=combine(j,ref op,parts,out)
+    if code!=0 {return code}
+    if simple {
+        let unionKey=unionDeps(j,ref op,parts)
+        if unionKey!="" {
+            let reason=config::quote(fallback)
+            u::save(j.base,group,f"{{\"token\":\"{out.token}\",\"deps\":\"{unionKey}\",\"fallback\":{reason}}}")
+        }
+    }
+    report(j,ref op,parts,fallback,false)
+    return 0
+}

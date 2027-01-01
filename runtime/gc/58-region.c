@@ -2,7 +2,7 @@
 static void extc_rc_thrUpd(ExtcRcRegion *r);   /* threshold recompute: defined in the shouldSweep section */
 __attribute__((unused)) static ExtcRcRegion *extc_rc_regionNew(int32_t rid) {
     EXTC_RC_TICK(6);   /* per-component timing (`EXTC_RC_TIME=1`) */
-    ExtcRcRegion *r = (ExtcRcRegion *)calloc(1, sizeof(ExtcRcRegion));
+    ExtcRcRegion *r = (ExtcRcRegion *)extc_rt_calloc(1, sizeof(ExtcRcRegion));
     if (!r) extc_rc_oops("region allocation failed");
     r->rid = rid;
     /* The region class: read once here, from the table the emitter wrote before the runtime
@@ -143,9 +143,6 @@ __attribute__((unused)) static void extc_rc_regionFree(ExtcRcRegion *r) {
     while (s) {
         ExtcRcSlab *n = s->next;
         _slabs++;
-#if !EXTC_RC_FREE_DEFER
-        _frees += 9 + (s->big ? 1 : 0);   /* the 9 metadata frees below, +1 for a huge block's payload */
-#endif
         /* Bulk undo of the cross-region edges held by objects still alive in the region: the bits do not stick, so the next sweep
          * of another region will not keep these targets as seeds. Slots already dead in the count (occ=0) are skipped.
          *
@@ -160,12 +157,10 @@ __attribute__((unused)) static void extc_rc_regionFree(ExtcRcRegion *r) {
             }
         }
         extc_rc_ownDel(s);   /* take it out of the registry first: this memory is about to stop being a slab */
-#if !EXTC_RC_FREE_DEFER
-        free(s->occ); free(s->mark); free(s->rsbit); free(s->hold); free(s->rscnt); free(s->wmark);
-        free(s->tid); free(s->ttab); free(s->thash);
-        if (s->big) extc_rc_bigPayloadRelease(s->data, s->ss);   /* a huge block's payload is a separate allocation, returned along with the region drop */
-        extc_rc_slabStorageFree(s);
-#endif
+        /* Nine metadata arrays and the header. A huge payload is freed
+         * synchronously only when the target has no page-drop queue. */
+        _frees += 10 + (s->big && !EXTC_RC_BIG_DROP_OK);
+        extc_rc_releaseSlabStorage(s);
         s = n;
     }
 #endif   /* EXTC_RC_FREE_DEFER: the per-slab work is on the closing queue */
@@ -174,16 +169,16 @@ __attribute__((unused)) static void extc_rc_regionFree(ExtcRcRegion *r) {
         while (r->clsBkt[b]) {
             ExtcRcClass *c = r->clsBkt[b];
             r->clsBkt[b] = c->next;
-            free(c);
+            extc_rt_free(c);
             _frees++;
         }
     }
-    free(r->mstk);
+    extc_rt_free(r->mstk);
 #if !EXTC_RC_NOCOUNT
-    free(r->cstk);
+    extc_rt_free(r->cstk);
     _frees++;
 #endif
-    free(r);
+    extc_rt_free(r);
     _frees += 2;   /* mstk + region */
 #endif   /* !EXTC_RC_FREE_DEFER */
     extc_rc_rfSyncFrees = _frees;   /* synchronous free() calls of this drop: a queued slab is not in it */

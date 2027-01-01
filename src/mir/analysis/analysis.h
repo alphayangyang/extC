@@ -61,14 +61,20 @@ typedef struct {
     const char *name;
     size_t uid, originScope; /* SIZE_MAX for parameters */
     bool unique, proxy;
-    MirOp producer; /* MIR_LOAD for a parameter */
+    MirCode producer; /* MIR_LOAD for a parameter */
     size_t ownerSlot; /* one-based callee parameter for an independent call proxy */
 } MirSite;
 
 typedef struct {
+    size_t site, field;
+    MirSet targets;
+} MirExitEdge;
+
+typedef struct {
     size_t blockId;
     MirSet result, live;
-    const MirSet *edges; /* [site * width + field] */
+    const MirExitEdge *edges; /* live nonempty rows in (site, field) order */
+    size_t edgeCount;
 } MirExit;
 
 typedef struct {
@@ -132,7 +138,6 @@ typedef struct {
 } MirProvenance;
 
 typedef struct {
-    size_t placement; /* Plan, SIZE_MAX for symbolic or missing */
     size_t useScope;  /* common ancestor of observed uses, SIZE_MAX if none */
     bool viaResult;
     MirSet viaParams; /* parameter roots that can retain this site */
@@ -149,7 +154,7 @@ typedef struct {
     const MirRegionExit *exits; /* same order as facts->exits */
 } MirRegions;
 
-/* Constraints use caller-local site ids, never AST levels. Formal roots
+/* Constraints use caller-local site ids. Formal roots
  * are a set because unrelated arguments need not share a lexical ancestor. */
 typedef enum {
     MIR_DOMAIN_UNKNOWN, MIR_DOMAIN_LOCAL, MIR_DOMAIN_CALLER,
@@ -161,11 +166,6 @@ typedef struct {
     size_t index; /* scope or formal index */
 } MirDomain;
 
-typedef enum {
-    MIR_PLAN_UNCHECKED, MIR_PLAN_MATCH, MIR_PLAN_WIDER, MIR_PLAN_SHORT,
-    MIR_PLAN_MISSING, MIR_PLAN_SYMBOLIC, MIR_PLAN_PARTIAL
-} MirPlanComparison;
-
 typedef struct {
     MirDomain candidate;
     size_t lexical, binding; /* required ancestor and direct local-store bound */
@@ -174,7 +174,6 @@ typedef struct {
     MirCallSiteId callId; /* when storedFresh */
     const char *homeReason; /* evidence or rejection for a wider call */
     unsigned gaps; /* missing evidence for this site's lifetime only */
-    MirPlanComparison comparison;
     size_t selected; /* actual allocation target, SIZE_MAX if missing */
 } MirRequirement;
 
@@ -218,14 +217,13 @@ typedef struct {
 } MirCapabilityCheck;
 
 typedef enum {
-    PATH_EDGE, PATH_REVIEW, PATH_TRUNCATED, PATH_UNKNOWN,
-    PATH_EXIT, PATH_RETURN, PATH_LOCAL, PATH_LIMIT
+    PATH_EDGE, PATH_TRUNCATED, PATH_UNKNOWN, PATH_EXIT, PATH_RETURN, PATH_LIMIT
 } MirEventKind;
 
 typedef struct {
     MirEventKind kind;
     size_t blockId;
-    int line, level;
+    int line;
     const char *detail;
 } MirEvent;
 
@@ -244,6 +242,7 @@ typedef struct {
     const uint8_t *tests; /* indexed by block, null without owners */
     const MirInst *failure;
     const MirInst *moved; /* possible source of an inactive read */
+    const MirInst *borrow; /* address use not proven to end before a move */
     const MirInst *reservation; /* declaration or allocation requiring initialization */
     size_t reserved; /* local slots and fresh single objects with required writes */
 } MirActivity;
@@ -309,9 +308,14 @@ typedef struct {
     MirMapEncoding encoding;
 } MirHeapMap;
 
-/* A unit-wide decision. A gap preserves the original Arena placement and
- * makes no claim about peak memory. EVENT and SWEEP share slab storage. */
-typedef enum { MIR_GC_NONE, MIR_GC_IDLE, MIR_GC_ARENA, MIR_GC_SWEEP, MIR_GC_EVENT } MirGcTier;
+/* PENDING is internal to selection. It must be discharged by verified
+ * per-site routes or diagnosed before emission. EVENT and SWEEP share slabs. */
+typedef enum { MIR_GC_NONE, MIR_GC_IDLE, MIR_GC_PENDING, MIR_GC_SWEEP, MIR_GC_EVENT,
+               MIR_GC_JOINT, MIR_GC_OWNED } MirGcTier;
+typedef enum {
+    MIR_ROUTE_NONE, MIR_ROUTE_SCOPE, MIR_ROUTE_REUSE, MIR_ROUTE_WEAK,
+    MIR_ROUTE_CLEANUP, MIR_ROUTE_SYNC, MIR_ROUTE_TRACE, MIR_ROUTE_ANCHORED, MIR_ROUTE_COUNT
+} MirGcRoute;
 typedef enum { MIR_GC_SKIP, MIR_GC_NEW, MIR_GC_SAVE, MIR_GC_BARRIER, MIR_GC_ARRAY, MIR_GC_COPY } MirGcOp;
 /* Positions in root sets follow parameter then declaration order within a
  * body. A missing point means retain the original, conservative protocol.
@@ -345,8 +349,25 @@ typedef struct {
     size_t writes;
 } MirGcGlobal;
 
+/* A nursery has one policy, including calls on mutually exclusive paths.
+ * A shared group records the first reason and its source for --dump-mir-host. */
+typedef struct {
+    const char *reason;
+    size_t uid, argument;
+} MirJointGroup;
+
 typedef struct {
     MirGcTier tier;
+    const struct GcPlan *plan; /* verified against production boundaries, scoped to this revision */
+    const char *planError, *closedGap;
+    const bool *jointTypes; /* concrete layouts with possible references */
+    const MirSet *jointPins; /* bindings needing roots beyond ordinary liveness */
+    const MirJointGroup *const *jointGroups; /* [body][scope], for concrete nurseries */
+    bool jointShared, jointPrivate, jointResults; /* instantiate only the protocols in use */
+    const bool *jointPoll; /* call can reach a tracing allocation */
+    const bool *jointSlots; /* ordinary reference-bearing elements in external typed views */
+    const MirGcRoute *routes; /* by instruction uid for the general protocol */
+    size_t routeCounts[MIR_ROUTE_COUNT];
     const char *reason;
     MirTypeId node;
     size_t sites, calls, barriers, pools, repeats, copies;
@@ -363,6 +384,7 @@ typedef struct {
     MirHeapMap *heapMaps;
     MirTraceLayout *layouts; /* by type id, scoped to this unit */
     MirGcGlobal *globals; /* static root exclusions, indexed by global id */
+    const bool *scalarSums; /* enum payloads with no managed edges or resource obligations */
     unsigned char *staticKinds; /* memoized inline shapes used by static slots */
     const MirInst **owners; /* containing slot for a store or borrowed slice */
     MirGcOp *ops; /* by uid when a collector is selected */
@@ -373,6 +395,10 @@ typedef struct {
     const char *eventGap;
     size_t eventBound; /* conservative bound on holders in the event tier */
 } MirReclamation;
+
+/** @brief Roots of the general collector at a verified program point. */
+MirSet mirJointRoots(const MirReclamation *gc, MirBodyId body, size_t uid);
+
 
 /* Access can end while the allocation remains live. Sets are local sites. */
 /* External storage is always stamped. A raw projection, however, carries
@@ -449,6 +475,7 @@ typedef struct {
 typedef struct {
     unsigned mayTrap; /* union of reachable reasons, including direct callees */
     bool neverReturns;
+    bool scalarOutput, floatOutput;
     unsigned outputMask; /* reachable MirOutput bits in this body, excluding callees */
     const MirBlockControl *blocks;
     const MirCheckProof *proven; /* per uid: only the indicated checks, never the whole instruction */
@@ -466,6 +493,11 @@ typedef struct {
 /* Borrowed results expire on mirChanged. Origins must follow the same ids. */
 typedef struct MirAnalyses MirAnalyses;
 
+/** @brief Enable procedure-local results for one verified, production Forge revision. */
+void mirReuseBegin(MirAnalyses *a, const char *prior, size_t len);
+/** @brief Freeze the results requested by this product and report actual reuse counts. */
+Buf *mirReuseFinish(MirAnalyses *a, Buf *stats);
+
 /* Availability at the type level never proves the legality of a particular use. */
 typedef enum {
     MIR_PROTOCOL_UNRESOLVED, MIR_PROTOCOL_UNAVAILABLE, MIR_PROTOCOL_TRIVIAL,
@@ -475,7 +507,7 @@ typedef enum {
 typedef struct {
     MirValueObligations obligations;
     MirProtocolSource empty, take, swap, clone, copy, release;
-    MirOp emptyOp; /* MIR_UNKNOWN unless a typed empty value can be emitted */
+    MirCode emptyOp; /* MIR_GAP unless a typed empty value can be emitted */
     bool localSwapOnly; /* both operands must be direct, same-scope local bindings */
 } MirValueCapabilities;
 
@@ -566,7 +598,7 @@ const MirTransfers *mirTransfers(MirAnalyses *a, MirBodyId id);
 const char *mirUseName(MirUseKind kind);
 typedef struct {
     size_t cost, sites, loopSites;
-    bool recursive, hasLoop, preferInline, keepSeparate;
+    bool recursive, hasLoop, preferInline, keepSeparate, multipleLoopTargets;
 } MirInlineAdvice;
 /** @brief Closed-unit reclaim decision and root obligations for this revision. */
 const MirReclamation *mirReclamation(MirAnalyses *a);
@@ -579,15 +611,27 @@ MirAnalyses *mirAnalyses(MirModule *unit, MirOrigins *origins);
 const MirCallRegions *mirCallRegions(MirAnalyses *a, MirCallSiteId id);
 /** @brief Query a declaration's physical ABI slots, including any reason that blocks emission. */
 const MirAbiLayout *mirAbiLayout(MirAnalyses *a, MirDeclId id);
+
+/** @brief Verify that C callers can supply all operands of an exported body. */
+const char *mirExportError(MirAnalyses *a, const MirBody *fn);
 /** @brief Query static effects independently of formal and allocation sites. */
 const MirGlobalEffects *mirGlobalEffects(MirAnalyses *a, MirBodyId id);
+/** @brief One reachable return with an outstanding continuation. The caller
+ * chooses the successor on re-entry. There is no dependency on an executor
+ * or task. Only reachable points are materialized. */
+typedef struct {
+    const MirBlock *from, *resume, *close;
+    MirSet onResume, onClose, live;
+} MirContinuation;
+
 /** @brief Frame membership uses binding ordinals, with parameters first.
  * Both normal resumption and closing can keep a binding live. */
 typedef struct {
     size_t count;
     const MirField *bindings;
     MirSet saved, addressed;
-    const MirSet *across;
+    size_t pointCount;
+    const MirContinuation *points;
 } MirSuspension;
 typedef struct {
     size_t uid;
@@ -614,7 +658,15 @@ typedef struct {
 } MirProcessEdge;
 
 typedef struct {
+    MirSet on[2]; /* formal leaf slots completed on this bool or two-variant outcome */
+} MirCompletionOutcomes;
+
+typedef struct {
     const char *blocked;
+    const char *conflict; /* source explanation without MIR coordinates */
+    const MirInst *failure, *loanOrigin; /* source instructions, only for rejected bodies */
+    const MirCompletionOutcomes *outcomes;
+    MirSet completed; /* formal leaf slots (parameter + leaf * arity) completed on every normal return */
     const MirProcessEdge *edges;
     size_t edgeCount;
     const MirLaunch *launches;
@@ -626,6 +678,25 @@ const MirExecution *mirExecution(MirAnalyses *a, MirBodyId id);
 
 /** @brief Ordinary procedures have no suspension table. */
 const MirSuspension *mirSuspension(MirAnalyses *a, MirBodyId id);
+/** @brief Can every close continuation run without any expired argument owner? */
+bool mirLocalClose(MirModule *m, MirBody *fn, const MirStorage *storage);
+
+/* A sparse view of the verified MIR. Keep the graph, instruction ids and
+ * places unchanged for the ownership, check, GC and replay queries. */
+typedef struct {
+    enum {
+        MIR_SSA_KEEP, MIR_SSA_ERASE_STORE, MIR_SSA_FORWARD, MIR_SSA_COPY,
+        MIR_SSA_ARGUMENT, MIR_SSA_PARAMETER
+    } action;
+    MirInst *value; /* dominating value (FORWARD/COPY) or receiving LOAD (ARGUMENT) */
+} MirScalarStep;
+
+/** @brief Plan a synchronous body. Rows use block-local instruction numbers.
+ * A NULL table or row means keep all operations. */
+MirScalarStep **mirScalarSSA(Arena *arena, MirModule *m, MirBody *fn);
+
+/** @brief Only consumers with explicit support may bypass a forwarding load. */
+bool mirScalarConsumer(const MirInst *i);
 
 /** @brief Query normal exits, reachable trap reasons and per-instruction check proofs. */
 const MirControl *mirControl(MirAnalyses *a, MirBodyId id);
@@ -643,6 +714,8 @@ typedef struct {
 } MirDiagnostic;
 /** @brief Return the first blocking MIR diagnostic, with a null message on success. */
 MirDiagnostic mirValidateProgram(MirAnalyses *a);
+/** @brief Validate an already verified check-only module, without constructing emission facts. */
+MirDiagnostic mirValidateCheck(MirAnalyses *a);
 /** @brief Validate special function protocols and distinguish concrete failures from missing proofs. */
 const char *mirCheckProtocols(MirAnalyses *a, Vec *warnings, const char **incomplete,
                               MirBodyId *failedBody);

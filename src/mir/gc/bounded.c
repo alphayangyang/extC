@@ -30,7 +30,7 @@ static MirBlock *block(MirBody *fn, size_t j) { return *(MirBlock **)vecAt(&fn->
 /** @brief Access a verified instruction. */
 static MirInst *at(MirBlock *b, size_t k) { return *(MirInst **)vecAt(&b->code, k); }
 /** @brief Access an operand of a verified instruction. */
-static MirInst *arg(const MirInst *i, size_t k) { return ((MirInst *const *)i->inputs.data)[k]; }
+static MirInst *arg(const MirInst *i, size_t k) { return i->inputs.data[k]; }
 
 /** @brief Bound an invariant initialized in the preheader. A negative
  * value only skips the loop because the signed counter starts at zero or above. */
@@ -59,7 +59,7 @@ static int64_t invariantEnd(const LocalLoop *l, const MirInst *end) {
 static int64_t loopEnd(LocalLoop *l, const MirIncoming *in) {
     MirBlock *b = l->body;
     MirInst *exit = at(b, b->code.len - 1);
-    if (b->term != MIR_JUMP || exit->opcode != MIR_ARENA_EXIT || exit->data.arenaId != b->scope ||
+    if (b->term != MIR_JUMP || !mirScopeExit(exit) || exit->data.arenaId != b->scope ||
         b->yes->scope != l->home || b->yes->code.len || b->yes->term != MIR_JUMP ||
         in[b->id].count != 1 || in[b->yes->id].count != 1) return 0;
     MirBlock *test = b->yes->yes;
@@ -67,7 +67,7 @@ static int64_t loopEnd(LocalLoop *l, const MirIncoming *in) {
         test->value != at(test, 2) || in[test->id].count != 2) return 0;
     MirBlock *enter = test->yes;
     if (enter->term != MIR_JUMP || enter->yes != b || enter->code.len != 1 ||
-        at(enter, 0)->opcode != MIR_ARENA_ENTER || at(enter, 0)->data.arenaId != b->scope ||
+        !mirScopeEnter(at(enter, 0)) || at(enter, 0)->data.arenaId != b->scope ||
         in[enter->id].count != 1) return 0;
     MirIncoming p = in[test->id];
     l->pre = p.first == b->yes ? p.second : p.first;
@@ -75,7 +75,7 @@ static int64_t loopEnd(LocalLoop *l, const MirIncoming *in) {
     MirBlock *outer = in[l->pre->id].first;
     if (!outer->code.len || outer->term != MIR_JUMP) return 0;
     MirInst *start = at(outer, outer->code.len - 1);
-    if (start->opcode != MIR_ARENA_ENTER || start->data.arenaId != l->home) return 0;
+    if (!mirScopeEnter(start) || start->data.arenaId != l->home) return 0;
     l->counter = at(test, 0);
     if (l->counter->opcode != MIR_LOAD || l->counter->place.kind != MP_LOCAL ||
         test->value->opcode != MIR_BINARY || strcmp(test->value->name, "<") ||
@@ -121,7 +121,7 @@ static uint16_t issueBound(LocalLoop *l, const MirIncoming *in, size_t limit) {
 /** @brief Restrict local issues to small records without ownership or activation protocols. */
 static bool simpleRecord(MirModule *m, MirTypeId id) {
     const MirRecord *r = mirRecord(m, id);
-    if (!r || !r->count || r->count > LOCAL_FIELDS || r->role != MIR_ROLE_DATA || r->ownsStorage ||
+    if (!r || !r->count || r->count > LOCAL_FIELDS || r->role != PROVIDER_DATA || r->ownsStorage ||
         r->activation || r->closureEnv || r->nominalWrapper || mirValueObligations(m, id).effective) return false;
     for (size_t j = 0; j < r->count; ++j) {
         const MirType *t = mirType(m, r->fields[j].type);

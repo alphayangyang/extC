@@ -1,0 +1,187 @@
+// Growable, arena-backed collections retain the selected views for the invocation.
+use std::data::seq
+use std::text::ops
+use std::text::string
+use host
+use create
+use process
+
+struct rows<T> {
+    data:mut slice<T>
+    n:i64
+
+    fn push(self:mut ref rows<T>,v:T) {
+        if self.n==self.data.len() {
+            var a:mut slice<T> = new T[self.n*2+4]
+            for i in 0..self.n {a[i]=self.data[i]}
+            self.data=a
+        }
+        self.data[self.n]=v
+        self.n+=1
+    }
+    fn extend(self:mut ref rows<T>,src:slice<T>) {for x in src {self.push(x)}}
+    fn values(self:ref rows<T>)->slice<T> {return self.data[..self.n]}
+}
+
+fn list<T>()->rows<T> {return {data:new T[0]}}
+fn words()->rows<slice<u8>> {return {data:new slice<u8>[0]}}
+fn join(items:slice<slice<u8>>,sep:slice<u8>)->slice<u8> {return string::joinBytes(items,sep)}
+fn both(a:slice<slice<u8>>,b:slice<slice<u8>>)->slice<slice<u8>> {
+    var items:mut slice<slice<u8>> = new slice<u8>[a.len()+b.len()]
+    for i in 0..a.len() {items[i]=a[i]}
+    for i in 0..b.len() {items[i+a.len()]=b[i]}
+    return items
+}
+fn has(items:slice<slice<u8>>,key:slice<u8>)->bool {
+    for s in items {if s==key {return true}}
+    return false
+}
+fn less(a:slice<u8>,b:slice<u8>)->bool {
+    for i in 0..a.len() {
+        if i==b.len() {return false}
+        if a[i]!=b[i] {return a[i]<b[i]}
+    }
+    return a.len()<b.len()
+}
+fn sorted(items:slice<slice<u8>>)->slice<slice<u8>> {
+    var values:mut slice<slice<u8>> = new slice<u8>[items.len()]
+    for i in 0..items.len() {values[i]=items[i]}
+    seq::sortBy(values,fn(a:slice<u8>,b:slice<u8>)->bool{return less(a,b)})
+    var count:i64=0
+    for i in 0..values.len() {
+        if count==0 || values[count-1]!=values[i] {values[count]=values[i] count+=1}
+    }
+    return values[..count]
+}
+fn digit(c:u8)->bool {return c>=48 && c<=57}
+fn alpha(c:u8)->bool {return c>=65 && c<=90 || c>=97 && c<=122}
+fn part(c:u8)->bool {return alpha(c) || digit(c) || c==95}
+fn ident(s:slice<u8>)->bool {
+    if s=="" || digit(s[0]) {return false}
+    for c in s {if !part(c) {return false}}
+    return true
+}
+fn publicName(s:slice<u8>)->bool {
+    if !ident(s) || s=="_" || s.startsWith("__") {return false}
+    return match s {
+        "fn"|"let"|"var"|"if"|"else"|"while"|"for"|"return"|"match"|"break"|"continue"|"struct"=>false,
+        "type"|"true"|"false"|"ref"|"mut"|"use"|"extern"|"inline_c"=>false,
+        "i8"|"i16"|"i32"|"i64"|"u8"|"u16"|"u32"|"u64"|"f32"|"f64"|"bool"|"void"=>false,
+        _=>true
+    }
+}
+fn validPackage(s:slice<u8>)->bool {
+    if s=="" || !part(s[0]) {return false}
+    for c in s {if !part(c) && c!=43 && c!=45 && c!=46 {return false}}
+    return true
+}
+fn validHeader(s:slice<u8>)->bool {
+    for c in s {if !part(c) && c!=43 && c!=45 && c!=46 && c!=47 {return false}}
+    return s!=""
+}
+fn cut(s:slice<u8>,max:i64)->slice<u8> {
+    if s.len()<=max {return s}
+    return s[..max]
+}
+fn pad(s:slice<u8>,width:i64)->slice<u8> {
+    var out=string::from(s)
+    while out.len()<width {out.push(32)}
+    return out.snapshot()
+}
+fn replace(s:slice<u8>,from:slice<u8>,to:slice<u8>)->slice<u8> {
+    if !s.contains(from) {return s}
+    var out=string::from(s)
+    out.replace(from,to)
+    return out.snapshot()
+}
+// Query C templates mark private names with @. Header paths, types and
+// identifiers exclude @, and all sample bytes are emitted as octal escapes.
+// Choose a prefix absent from the template, including all referenced SDK names.
+fn queryC(template:mut ref string)->slice<u8> {
+    var i:i64=0
+    while true {
+        let prefix=f"forgeQ{i}_"
+        if !template.view().contains(prefix.view()) {
+            template.replace("@",prefix.view())
+            return template.snapshot()
+        }
+        i+=1
+    }
+}
+fn base(s:slice<u8>)->slice<u8> {return s.afterLast("/") ?? s}
+fn parent(s:slice<u8>)->slice<u8> {
+    let k=s.rfind("/") ?? return "."
+    return if k==0 {"/"} else {s[..k]}
+}
+fn stem(s:slice<u8>)->slice<u8> {
+    let filename=base(s)
+    let k=filename.rfind(".") ?? return filename
+    return filename[..k]
+}
+fn inside(root:slice<u8>,p:slice<u8>)->bool {
+    return p==root || root=="/" && p.startsWith("/") || p.startsWith(root) && p.len()>root.len() && p[root.len()]==47
+}
+fn projectPath(root:slice<u8>,p:slice<u8>)->bool {
+    return inside(root,p) && !inside(host::absolute(root,"vendor"),p)
+}
+fn fail(s:slice<u8>)->bool {process::error(s) return false}
+
+fn stage()->?slice<u8> {
+    let pattern="/tmp/extc-bind-XXXXXX"
+    var buf:mut slice<u8> = new u8[pattern.len()]
+    for i in 0..pattern.len() {buf[i]=pattern[i]}
+    if create::fqStage(buf.data,buf.len())==0 {fail("cannot create temporary directory") return none}
+    return some(buf[..])
+}
+fn discard(path:slice<u8>) {
+    if process::kind(path)==2 {
+        for name in process::unpack(process::list(path)) {
+            if name!="." && name!=".." {discard(host::absolute(path,name))}
+        }
+    }
+    if path!="" {create::fqDiscard(path.data,path.len())}
+}
+
+// Open-addressed symbol table with stable insertion order for Clang output.
+fn hash(key:slice<u8>)->i64 {
+    var x:u64=2166136261
+    for c in key {x=(x^u64(c))*16777619}
+    return i64(x&2147483647)
+}
+struct index<T> {
+    slots:mut slice<i64>
+    keys:rows<slice<u8>>
+    values:rows<T>
+
+    fn slot(self:ref index<T>,s:slice<u8>)->i64 {
+        let mask=self.slots.len()-1
+        var i=hash(s)&mask
+        while self.slots[i]!=0 && self.keys.data[self.slots[i]-1]!=s {i=(i+1)&mask}
+        return i
+    }
+    fn find(self:ref index<T>,s:slice<u8>)->i64 {return self.slots[self.slot(s)]-1}
+    fn has(self:ref index<T>,s:slice<u8>)->bool {return self.find(s)>=0}
+    fn get(self:ref index<T>,s:slice<u8>)->?T {
+        let i=self.find(s)
+        if i<0 {return none}
+        return some(self.values.data[i])
+    }
+    fn put(self:mut ref index<T>,s:slice<u8>,v:T) {
+        if self.keys.n*2>=self.slots.len() {
+            self.slots=new i64[self.slots.len()*2]
+            for j in 0..self.keys.n {
+                let slot=self.slot(self.keys.data[j])
+                self.slots[slot]=j+1
+            }
+        }
+        let pos=self.slot(s)
+        let id=self.slots[pos]
+        if id>0 {self.values.data[id-1]=v return}
+        self.keys.push(s)
+        self.values.push(v)
+        self.slots[pos]=self.keys.n
+    }
+}
+fn table<T>()->index<T> {
+    return {slots:new i64[16],keys:words(),values:list<T>()}
+}

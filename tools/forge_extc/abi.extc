@@ -1,0 +1,155 @@
+use abigen
+use profiles
+use scalars
+use cpp
+use rust
+use host
+use create
+use contract
+use process
+use std::io
+use std::text::string
+
+struct request {
+    name:slice<u8>
+    source:slice<u8>
+    out:slice<u8>
+    lang:slice<u8>
+    check:bool
+}
+
+fn lower(name:slice<u8>,data:slice<u8>)->?scalars::output {
+    return abigen::portable(name,data)
+}
+
+fn importToml(q:ref request,stage:slice<u8>)->bool {
+    if q.source=="" {
+        if let some(ok)=profiles::copy(q.name,stage) {return ok}
+    } else {
+        if let some(data)=host::load(q.source,0) {
+            if let some(resultFiles)=lower(q.name,data) {
+                return host::projectFile(host::join(stage,"/interface.abi"),resultFiles.wire) &&
+                    host::projectFile(host::join(stage,"/contract.toml"),data) &&
+                    host::projectFile(host::join(stage,"/adapter.c"),resultFiles.adapter) &&
+                    host::projectFile(host::join(stage,"/extpkg.toml"),resultFiles.meta) &&
+                    host::projectFile(host::join(stage,host::join("/",host::join(q.name,".extc"))),resultFiles.source)
+            }
+        }
+    }
+    io::stderr.println("forge abi: invalid or unsupported resource contract or stale built-in profile")
+    return false
+}
+
+fn files(q:ref request)->slice<slice<u8>> {
+    let list=["/interface.abi","/adapter.c","/contract.toml","/extpkg.toml",host::join(host::join("/",q.name),".extc")]
+    var count=list.len()
+    if q.lang=="all" || q.lang=="cpp" {count+=1}
+    if q.lang=="all" || q.lang=="rust" {count+=1}
+    var resultFiles:mut slice<slice<u8>> = new slice<u8>[count]
+    if q.lang=="all" || q.lang=="cpp" {resultFiles[list.len()]=host::join(host::join("/",q.name),".hpp")}
+    if q.lang=="all" || q.lang=="rust" {resultFiles[count-1]=host::join(host::join("/",q.name),".rs")}
+    for i in 0..list.len() {resultFiles[i]=list[i]}
+    return resultFiles
+}
+
+fn discard(stage:slice<u8>,list:slice<slice<u8>>) {
+    for file in list {
+        let item=host::join(stage,file)
+        create::fqDiscard(item.data,item.len())
+    }
+    create::fqDiscard(stage.data,stage.len())
+}
+
+fn verify(stage:slice<u8>,dest:slice<u8>,list:slice<slice<u8>>)->bool {
+    for file in list {
+        let a=host::digest(host::join(stage,file),1)
+        if a.len()!=64 || a!=host::digest(host::join(dest,file),1) {
+            io::stderr.println(f"forge abi: stale or missing {dest}{file}")
+            return false
+        }
+    }
+    return true
+}
+
+fn generate(q:ref request)->i32 {
+    if !contract::publicName(q.name) {return process::error("expected a portable module name")}
+    if q.out=="" {return process::error("expected -o DIR")}
+    let dest=host::absolute(host::location(0),q.out)
+    if !q.check && host::exists(dest,0) {return process::error("output exists, choose a new directory or --check")}
+    if q.check && process::kind(dest)!=2 {return process::error("cannot verify a missing directory")}
+    var cut=dest.len()
+    while cut>0 && dest[cut-1]!=47 {cut-=1}
+    let prefix=host::join(dest[..cut],".forge-abi-XXXXXX")
+    var stage:mut slice<u8> = new u8[prefix.len()]
+    for i in 0..prefix.len() {stage[i]=prefix[i]}
+    if create::fqStage(stage.data,stage.len())==0 {return process::error("cannot stage ABI files")}
+    let list=files(q)
+    var ok=importToml(q,stage)
+    if ok {
+        if let some(p)=contract::load(stage) {
+            ok=p.package==q.name
+            let base=host::join(host::join(stage,"/"),q.name)
+            if ok && (q.lang=="all" || q.lang=="cpp") {
+                let path=host::join(base,".hpp")
+                let data=cpp::emit(ref p)
+                ok=host::projectFile(path,data.view())
+            }
+            if ok && (q.lang=="all" || q.lang=="rust") {
+                let path=host::join(base,".rs")
+                let data=rust::emit(ref p)
+                ok=host::projectFile(path,data.view())
+            }
+        }
+        else {ok=false}
+        if !ok {io::stderr.println("forge abi: invalid or unsupported portable resource graph")}
+    }
+    if ok && q.check {ok=verify(stage,dest,list)}
+    if ok && !q.check {
+        if create::fqInstall(stage.data,stage.len(),dest.data,dest.len())!=0 {return 0}
+        ok=false
+        io::stderr.println("forge abi: cannot publish output directory")
+    }
+    discard(stage,list)
+    if ok {return 0}
+    return 2
+}
+
+fn run(args:slice<slice<u8>>)->i32 {
+    if args.len()==0 || args[0]=="--help" {
+        println("forge abi MODULE [--contract FILE] -o DIR [--lang all|extc|cpp|rust] [--check]")
+        println("forge abi inspect DIR")
+        println("forge abi emit DIR --lang cpp|rust")
+        return 0
+    }
+    if args[0]=="emit" {
+        if args.len()!=4 || args[2]!="--lang" || (args[3]!="cpp" && args[3]!="rust") {return process::error("expected emit DIR --lang cpp|rust")}
+        let p=contract::load(args[1]) ?? return process::error("invalid ABI or stale adapter")
+        if args[3]=="cpp" {let data=cpp::emit(ref p) io::stdout.print(data.view())}
+        else {let data=rust::emit(ref p) io::stdout.print(data.view())}
+        return 0
+    }
+    if args[0]=="inspect" {
+        if args.len()!=2 {return process::error("expected inspect DIR")}
+        let p=contract::load(args[1]) ?? return process::error("invalid ABI or stale adapter")
+        let data=host::load(host::join(args[1],"/interface.abi"),0) ?? return 2
+        if p.rules.len()==0 {return 2}
+        io::stdout.print(data)
+        return 0
+    }
+    var q:request={name:args[0],source:"",out:"",lang:""}
+    var i:i64=1
+    while i<args.len() {
+        let arg=args[i]
+        i+=1
+        if arg=="--check" && !q.check {q.check=true continue}
+        if i>=args.len() || args[i]=="" {return process::error("expected an option value")}
+        if arg=="--contract" && q.source=="" {q.source=args[i]}
+        else if arg=="--lang" && q.lang=="" {q.lang=args[i]}
+        else if arg=="-o" && q.out=="" {q.out=args[i]}
+        else {return process::error("unknown or repeated ABI option")}
+        i+=1
+    }
+    if q.lang=="" {q.lang="all"}
+    if q.lang!="all" && q.lang!="extc" && q.lang!="rust" && q.lang!="cpp" {return process::error("unsupported ABI language")}
+    return generate(ref q)
+}

@@ -1,0 +1,95 @@
+use std::io
+use std::text::string
+use std::text::input
+use std::num::real
+
+comptime fn shape(...Ts: type) -> type {
+    comptime if Ts.fields.len == 1 { return Ts.element }
+    return Ts
+}
+
+trait Decode {
+    fn decode(r: mut ref io::reader) -> result<Self, io::ioError>
+}
+
+@private
+fn token(r: mut ref io::reader) -> result<string, io::ioError> {
+    var word: string
+    if word.readTokenFrom(r)? == 0 { return failure(io::ioError.atEof) }
+    return success(take word)
+}
+
+@private
+@inline
+fn item(T: type)(r: mut ref io::reader) -> result<T, io::ioError> {
+    comptime if T in Decode {
+        return T::decode(r)
+    } else if T == i64 {
+        return r.readInteger()
+    } else if T == i32 {
+        let n = r.readInteger()?
+        if n < -2147483648 || n > 2147483647 { return failure(io::ioError.outOfRange(n)) }
+        return success(i32(n))
+    } else if T == type(string::string) {
+        return token(r)
+    } else if T == f64 || T == f32 {
+        let text = token(r)?
+        comptime if T == f64 {
+            let n = real::parse64(text.view()) ?? return failure(io::ioError.notANumber)
+            return success(n)
+        } else {
+            let n = real::parse32(text.view()) ?? return failure(io::ioError.notANumber)
+            return success(n)
+        }
+    } else if T.kind == "array" {
+        comptime if T.element.kind == "int" || T.element.kind == "float" {
+            var values: T
+            for i in 0..T.len { values[i] = item(T.element)(r)? }
+            return success(values)
+        } else {
+            return success([comptime for i in 0..T.len => item(T.element)(r)?])
+        }
+    } else if T.kind == "struct" || T.kind == "tuple" {
+        comptime assert(T.fields.complete, "private fields require scan::Decode")
+        comptime assert(!T.caps.declaresRelease, "resources require scan::Decode")
+        comptime assert(T.fields.len > 0, "empty records cannot consume a token")
+        return success(T{comptime for f in T.fields => item(f.type)(r)?})
+    } else {
+        comptime assert(false, "expected i32 or i64, float, string, array, visible record or scan::Decode")
+    }
+}
+
+@inline
+fn fromReader(r: mut ref io::reader, ...Ts: type) -> result<shape(...Ts), io::ioError> {
+    comptime assert(Ts.fields.len > 0, "scan::read requires at least one type")
+    comptime if Ts.fields.len == 1 { return item(Ts.element)(r) }
+    // Keep the success path in scalar fields. A pack with ownership,
+    // nontrivial defaults or borrowed storage still needs construction
+    // with partial cleanup if a later decoder fails.
+    else if Ts.caps.plainCopy {
+        var values: Ts
+        comptime for f in Ts.fields {
+            match item(f.type)(r) {
+                failure(e) => { return failure(e) }
+                success(v) => { values.(f) = v }
+            }
+        }
+        return success(values)
+    } else { return success(Ts{comptime for f in Ts.fields => item(f.type)(r)?}) }
+}
+
+fn scalar(T: type) -> result<T, io::ioError> {
+    var r = io::inSync()
+    let value = item(T)(ref r)
+    r.save()
+    return value
+}
+
+fn read(...Ts: type) -> result<shape(...Ts), io::ioError> {
+    var r = io::inSync()
+    let value = fromReader(ref r, ...Ts)
+    r.save()
+    return value
+}
+
+fn readLine() -> result<?string, io::ioError> { return input::readLine() }

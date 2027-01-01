@@ -21,8 +21,8 @@ MirIncoming *mirPredecessors(Arena *arena, MirBody *fn) {
 static MirCheckProof constantArithmetic(MirModule *m, MirInst *i) {
     if (i->opcode != MIR_BINARY) return 0;
     int64_t n;
-    if (!mirFixedInteger(m, *(MirInst **)vecAt(&i->inputs, 1), &n)) return 0;
-    const MirInst *lhs = *(MirInst **)i->inputs.data;
+    if (!mirFixedInteger(m, i->inputs.data[1], &n)) return 0;
+    const MirInst *lhs = i->inputs.data[0];
     const MirType *left = mirType(m, lhs->typeId);
     int width = mirIntegerWidth(left);
     if (!width) return 0;
@@ -49,14 +49,14 @@ static bool inBounds(MirModule *m, const MirPlace *p) {
 static int64_t naturalBound(MirModule *m, MirInst *i) {
     if (i->opcode == MIR_CAST && i->inputs.len == 1 && mirIntegerWidth(mirType(m, i->typeId)) == 64 &&
         mirType(m, i->typeId)->name[0] == 'u')
-        i = *(MirInst **)i->inputs.data;
+        i = i->inputs.data[0];
     int64_t n;
     return mirFixedInteger(m, i, &n) && n >= 0 ? n : -1;
 }
 
 /** @brief Only these instructions preserve the identity of a loaded local and
  * the validity of a checked descriptor. All other instructions end a proof. */
-static bool readOnly(MirOp op) {
+static bool readOnly(MirCode op) {
     switch (op) {
     case MIR_LOAD: case MIR_ADDR: case MIR_INT: case MIR_FLOAT: case MIR_BOOL:
     case MIR_STRING: case MIR_BINARY: case MIR_UNARY: case MIR_CAST:
@@ -72,18 +72,18 @@ static bool readOnly(MirOp op) {
 static void proveRange(MirModule *m, MirBlock *prev, MirBlock *to, MirBlock **from, MirCheckProof *safe) {
     MirInst *test = prev->value;
     if (strcmp(test->name, "<")) return;
-    MirInst *subject = *(MirInst **)test->inputs.data;
+    MirInst *subject = test->inputs.data[0];
     const MirType *word = mirType(m, subject->typeId);
     if (subject->opcode != MIR_LOAD || subject->place.kind != MP_LOCAL ||
         !mirIntegerOperand(word) || strcmp(word->name, "u64")) return;
-    int64_t limit = naturalBound(m, *(MirInst **)vecAt(&test->inputs, 1));
+    int64_t limit = naturalBound(m, test->inputs.data[1]);
     if (limit <= 0) return;
     for (size_t k = subject->id + 1; k < prev->code.len; ++k) {
         MirInst *i = *(MirInst **)vecAt(&prev->code, k);
         if (!readOnly(i->opcode) && !(k > test->id && i->opcode == MIR_STORE && i->declaration &&
             i->place.kind == MP_LOCAL && strcmp(i->place.key, subject->place.key))) return;
     }
-    if (to->code.len == 1 && (*(MirInst **)to->code.data)->opcode == MIR_ARENA_ENTER &&
+    if (to->code.len == 1 && mirScopeEnter(*(MirInst **)to->code.data) &&
         to->term == MIR_JUMP && from[to->yes->id] == to && to->yes->id != 0)
         to = to->yes;
     for (size_t k = 0; k < to->code.len; ++k) {
@@ -93,8 +93,8 @@ static void proveRange(MirModule *m, MirBlock *prev, MirBlock *to, MirBlock **fr
             if (t && t->kind == MT_REF) t = mirType(m, t->element);
             MirInst *v = i->place.subscript;
             if (v->opcode == MIR_BINARY && !strcmp(v->name, "-") && v->typeId == subject->typeId &&
-                naturalBound(m, *(MirInst **)v->inputs.data) == limit - 1)
-                v = *(MirInst **)vecAt(&v->inputs, 1);
+                naturalBound(m, v->inputs.data[0]) == limit - 1)
+                v = v->inputs.data[1];
             if (t && t->kind == MT_ARRAY && t->length >= limit && v->opcode == MIR_LOAD &&
                 v->place.kind == MP_LOCAL && v->typeId == subject->typeId &&
                 !strcmp(v->place.key, subject->place.key))
@@ -127,7 +127,7 @@ static void proveGuards(MirModule *m, MirBody *fn, MirCheckProof *safe, Arena *m
             continue;
         }
         if (test->opcode != MIR_IS_VARIANT) continue;
-        MirInst *subject = *(MirInst **)test->inputs.data, *copy = *(MirInst **)to->code.data;
+        MirInst *subject = test->inputs.data[0], *copy = *(MirInst **)to->code.data;
         if (copy->opcode != MIR_LOAD || copy->place.kind != MP_LOCAL ||
             copy->typeId != subject->typeId) continue;
         /* A branch may spill the tested value itself into a fresh carry.
@@ -146,7 +146,7 @@ static void proveGuards(MirModule *m, MirBody *fn, MirCheckProof *safe, Arena *m
         if (!stable) continue;
         for (size_t k = 1; k < to->code.len; k++) {
             MirInst *i = *(MirInst **)vecAt(&to->code, k);
-            if (i->opcode == MIR_PAYLOAD && *(MirInst **)i->inputs.data == copy && !strcmp(i->name, test->name))
+            if (i->opcode == MIR_PAYLOAD && i->inputs.data[0] == copy && !strcmp(i->name, test->name))
                 safe[i->uid] |= MIR_PROVEN_PAYLOAD;
         }
     }
@@ -198,7 +198,7 @@ static void proveReads(MirModule *m, MirBlock *b, const MirValidity *access, Mir
 static bool countCast(MirModule *m, MirInst *i) {
     const MirType *dst = mirType(m, i->typeId);
     if (!dst || dst->kind != MT_BUILTIN || !dst->name || strcmp(dst->name, "u64")) return false;
-    MirInst *v = *(MirInst **)i->inputs.data;
+    MirInst *v = i->inputs.data[0];
     if (v->opcode == MIR_INT) return v->data.integer >= 0;
     if (v->opcode != MIR_LOAD || v->place.kind != MP_FIELD || strcmp(v->place.key, "len")) return false;
     const MirType *t = mirType(m, v->place.base->typeId);
@@ -206,12 +206,12 @@ static bool countCast(MirModule *m, MirInst *i) {
 }
 
 /** @brief Classify the checks associated with a reached operation. */
-static unsigned reasons(MirModule *m, const MirValidity *access, MirInst *i, MirCheckProof proven) {
+unsigned mirLocalTrapReasons(MirModule *m, const MirValidity *access, MirInst *i, MirCheckProof proven) {
     unsigned bits = access && access->guard[i->uid] ? MIR_TRAP_ACCESS : 0;
     if ((i->place.kind == MP_INDEX || i->opcode == MIR_VIEW) && !(proven & MIR_PROVEN_BOUNDS)) bits |= MIR_TRAP_BOUNDS;
     if (i->opcode == MIR_ALLOC) bits |= MIR_TRAP_ALLOCATION;
     if (i->opcode == MIR_PAYLOAD && !(proven & MIR_PROVEN_PAYLOAD)) bits |= MIR_TRAP_CONTRACT;
-    if (i->opcode == MIR_UNKNOWN) bits |= MIR_TRAP_UNKNOWN;
+    if (i->opcode == MIR_GAP) bits |= MIR_TRAP_UNKNOWN;
     const MirType *result = mirType(m, i->typeId);
     bool real = result && result->kind == MT_BUILTIN && result->name && result->name[0] == 'f';
     if (i->opcode == MIR_CAST && i->data.checkedCast && !(proven & MIR_PROVEN_CAST) && !countCast(m, i))
@@ -222,9 +222,11 @@ static unsigned reasons(MirModule *m, const MirValidity *access, MirInst *i, Mir
         if ((!strcmp(i->name, "<<") || !strcmp(i->name, ">>")) &&
             !(proven & MIR_PROVEN_SHIFT)) bits |= MIR_TRAP_ARITHMETIC;
     }
-    if (i->opcode == MIR_AWAIT || (i->opcode == MIR_SYNC && i->data.sync != MIR_SNAPSHOT_RELEASE))
-        bits |= MIR_TRAP_CONTRACT;
-    if (i->opcode == MIR_SYNC && i->data.sync == MIR_PUBLISH) bits |= MIR_TRAP_ALLOCATION;
+    if (mirProviderCall(i)) {
+        const ProviderMethod *spec = providerMethod(i->data.provider);
+        if (!spec->noTrap) bits |= MIR_TRAP_CONTRACT;
+        if (spec->allocates) bits |= MIR_TRAP_ALLOCATION;
+    }
     if (i->opcode == MIR_CALL && i->calleeValue) bits |= MIR_TRAP_CONTRACT;
     if (i->opcode == MIR_CALL && mirCallSite(m, i)->partition) bits |= MIR_TRAP_ALLOCATION | MIR_TRAP_BOUNDS;
     if (i->opcode == MIR_CALL && (mirCallSite(m, i)->deferScope || mirCallSite(m, i)->group)) bits |= MIR_TRAP_ALLOCATION;
@@ -262,7 +264,8 @@ static void enqueue(Dependencies *g, size_t id) {
 }
 
 /** @brief Traverse normal continuations until the first call without a return witness. */
-static bool visitReturns(MirModule *m, MirBody *fn, MirControl *all, MirBlockControl *seen, MirBlock **queue) {
+static bool visitReturns(MirModule *m, MirBody *fn, MirControl *all, MirBlockControl *seen,
+                         MirBlock **queue, size_t *witness) {
     MirControl *out = &all[fn->id];
     bool before = out->neverReturns;
     /* An unstarted activation can always close, even when the first
@@ -286,11 +289,12 @@ static bool visitReturns(MirModule *m, MirBody *fn, MirControl *all, MirBlockCon
             }
         }
         if (block->stop) continue;
-        if (bb->term == MIR_RETURN || bb->term == MIR_SUSPEND || bb->term == MIR_DIVERGE) {
+        if (bb->term == MIR_RETURN || bb->term == MIR_DIVERGE) {
             /* Reaching the end of a diverging call means its target has
              * no proof. Do not silently trust an unverified declaration. */
             out->neverReturns = false;
             out->normalLine = bb->line;
+            if (witness) witness[fn->id] = bb->id + 1;
         }
         MirBlock *next[] = {bb->yes, bb->no};
         for (size_t n = 0; n < 2; n++) {
@@ -306,17 +310,21 @@ static bool visitReturns(MirModule *m, MirBody *fn, MirControl *all, MirBlockCon
 }
 
 /** @brief Find all normal return witnesses, including through recursive components. */
-MirControl *mirInferReturns(MirModule *m) {
+MirControl *mirInferReturns(MirAnalyses *a) {
+    MirModule *m = a->moduleIR;
     Arena scratch;
     arenaInit(&scratch, 4096);
     size_t count = m->bodies.len, width = 1;
     MirControl *all = arenaAllocZero(m->arena, count * sizeof *all);
     MirBlockControl **seen = arenaAlloc(&scratch, count * sizeof *seen);
+    size_t *witness = a->reuse ? arenaAllocZero(&scratch, count * sizeof *witness) : NULL;
+    bool *solved = a->reuse ? arenaAllocZero(&scratch, count * sizeof *solved) : NULL;
     Dependencies g = dependencies(&scratch, count);
     for (size_t j = 0; j < count; ++j) {
         MirBody *fn = vecAt(&m->bodies, j);
         all[j].neverReturns = true;
         seen[j] = arenaAlloc(m->arena, fn->blocks.len * sizeof *seen[j]);
+        if (solved) solved[j] = mirReplayReturns(a, fn, &all[j], seen[j]);
         if (fn->blocks.len > width) width = fn->blocks.len;
     }
     for (size_t j = 0; j < m->calls.len; ++j) {
@@ -330,10 +338,12 @@ MirControl *mirInferReturns(MirModule *m) {
     while (g.count) {
         size_t id = g.work[--g.count];
         g.queued[id] = false;
-        if (!visitReturns(m, vecAt(&m->bodies, id), all, seen[id], queue)) continue;
+        if (solved && solved[id]) continue;
+        if (!visitReturns(m, vecAt(&m->bodies, id), all, seen[id], queue, witness)) continue;
         for (size_t k = 0; k < g.callers[id].len; ++k)
             enqueue(&g, *(size_t *)vecAt(&g.callers[id], k));
     }
+    if (a->reuse) mirRecordReturns(a, all, witness);
     arenaReset(&scratch);
     return all;
 }
@@ -348,14 +358,21 @@ static void collectTraps(MirModule *m, MirBody *fn, MirControl *out, const MirVa
         MirBlock *bb = *(MirBlock **)vecAt(&fn->blocks, j);
         for (size_t k = 0; k < bb->code.len; ++k) {
             MirInst *i = *(MirInst **)vecAt(&bb->code, k);
-            unsigned traps = reasons(m, access, i, out->proven[i->uid]);
+            unsigned traps = mirLocalTrapReasons(m, access, i, out->proven[i->uid]);
             if (!checked)
                 traps &= ~(MIR_TRAP_ACCESS | MIR_TRAP_BOUNDS | MIR_TRAP_ARITHMETIC | MIR_TRAP_CONTRACT);
             out->mayTrap |= traps;
-            if (i->opcode != MIR_CALL) continue;
+            if (i->opcode != MIR_CALL || mirProviderCall(i)) continue;
             MirOutput output = mirCallSite(m, i)->output;
             if (output) {
                 out->outputMask |= 1u << output;
+                if (i->inputs.len) {
+                    const MirType *t = mirType(m, i->inputs.data[i->inputs.len - 1]->typeId);
+                    if (t && t->kind == MT_BUILTIN) {
+                        out->scalarOutput = true;
+                        out->floatOutput |= t->name[0] == 'f';
+                    }
+                }
                 continue;
             }
             Primitive op = mirMemoryOp(m, i);
@@ -382,12 +399,15 @@ void mirInferControl(MirAnalyses *a) {
     Arena scratch;
     arenaInit(&scratch, 4096);
     MirCheckProof *safe = arenaAllocZero(m->arena, (m->instructionCount + 1) * sizeof *safe);
-    mirProveRanges(m, safe, &scratch);
+    mirProveRanges(a, safe, &scratch);
     Dependencies g = dependencies(&scratch, m->bodies.len);
     for (size_t j = 0; j < m->bodies.len; ++j) {
         MirBody *fn = vecAt(&m->bodies, j);
         all[j].proven = safe;
-        proveGuards(m, fn, safe, &scratch);
+        if (!a->reuse || !mirRangesReused(a, j)) {
+            proveGuards(m, fn, safe, &scratch);
+            if (a->reuse) mirRecordRanges(a, fn, safe);
+        }
         const MirValidity *access = mirValidity(a, j);
         for (size_t k = 0; k < fn->blocks.len; ++k)
             proveReads(m, *(MirBlock **)vecAt(&fn->blocks, k), access, safe);

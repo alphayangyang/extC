@@ -1,19 +1,3 @@
-#ifdef _WIN32
-#include <malloc.h>
-#endif
-
-/* Large slots have a separate calloc header. Only regular slabs use
- * the Windows aligned heap, including when release is deferred. */
-static inline void extc_rc_slabStorageFree(ExtcRcSlab *s) {
-#ifdef _WIN32
-    if (!s->big) {
-        _aligned_free(s);
-        return;
-    }
-#endif
-    free(s);
-}
-
 __attribute__((unused)) static ExtcRcSlab *extc_rc_slabNew(ExtcRcRegion *r, size_t slotSize) {
     EXTC_RC_TICK(4);   /* per-component timing (`EXTC_RC_TIME=1`) */
     extc_rc_fqDrainAuto();   /* free queued slabs before carving a new one: the queue is dead RSS, so pay it before asking the OS for memory */
@@ -28,7 +12,7 @@ __attribute__((unused)) static ExtcRcSlab *extc_rc_slabNew(ExtcRcRegion *r, size
     ExtcRcSlab *s;
     size_t nslots;
     if (big) {
-        s = (ExtcRcSlab *)calloc(1, sizeof(ExtcRcSlab));
+        s = (ExtcRcSlab *)extc_rt_calloc(1, sizeof(ExtcRcSlab));
         if (!s) extc_rc_oops("oversized slot header allocation failed");
         if (extc_rc_bdHead) {   /* [rt:hugefree] this block is one request this big, so drop one request's worth of dead payload:
                                  * the drop rate then keeps up with the allocation rate, which is what the growth-by-copy shape needs. A fixed
@@ -43,11 +27,7 @@ __attribute__((unused)) static ExtcRcSlab *extc_rc_slabNew(ExtcRcRegion *r, size
         if (!s->data) extc_rc_oops("oversized slot allocation failed");
         nslots = 1;
     } else {
-#ifdef _WIN32
-        s = (ExtcRcSlab *)_aligned_malloc(EXTC_RC_SLAB_SIZE, EXTC_RC_SLAB_SIZE);
-#else
-        s = (ExtcRcSlab *)aligned_alloc(EXTC_RC_SLAB_SIZE, EXTC_RC_SLAB_SIZE);
-#endif
+        s = (ExtcRcSlab *)extc_rt_aligned_alloc(EXTC_RC_SLAB_SIZE, EXTC_RC_SLAB_SIZE);
         if (!s) extc_rc_oops("slab allocation failed");
         memset(s, 0, EXTC_RC_SLAB_HDR);
         s->data = (char *)s + EXTC_RC_SLAB_HDR;
@@ -73,7 +53,7 @@ __attribute__((unused)) static ExtcRcSlab *extc_rc_slabNew(ExtcRcRegion *r, size
      * slots, so the whole block's bitmap is about 128 words (1 KiB) whatever the stride is: the metadata does not grow with the object. */
     if (slotSize >= (size_t)EXTC_RC_WMARK_MIN_BYTES) {
         s->wmW = (uint32_t)(slotSize / 4096u + ((slotSize % 4096u) ? 1u : 0u));
-        s->wmark = (uint64_t *)calloc((size_t)nslots * (size_t)s->wmW, sizeof(uint64_t));
+        s->wmark = (uint64_t *)extc_rt_calloc((size_t)nslots * (size_t)s->wmW, sizeof(uint64_t));
         if (!s->wmark) extc_rc_oops("slot bitmap allocation failed");
     }
 #endif
@@ -81,17 +61,17 @@ __attribute__((unused)) static ExtcRcSlab *extc_rc_slabNew(ExtcRcRegion *r, size
  * The two 16-bit per-slot arrays are the opposite: **only occupied slots are read** (every accessor checks occ first), so malloc them and
  * clear per slot at allocation time -- calloc clears the whole span eagerly, and when it lands on the heap (only a large mapping goes through mmap lazily)
  * those hundreds of KB in small shapes become RSS at once. */
-    s->occ   = (uint64_t *)calloc(s->nwords, sizeof(uint64_t));
-    s->mark  = (uint64_t *)calloc(s->nwords, sizeof(uint64_t));
-    s->rsbit = (uint64_t *)calloc(s->nwords, sizeof(uint64_t));
+    s->occ   = (uint64_t *)extc_rt_calloc(s->nwords, sizeof(uint64_t));
+    s->mark  = (uint64_t *)extc_rt_calloc(s->nwords, sizeof(uint64_t));
+    s->rsbit = (uint64_t *)extc_rt_calloc(s->nwords, sizeof(uint64_t));
 /* Allocate per-slot holder counts only in the counted tier. */
 #if !EXTC_RC_NOCOUNT
-    s->hold  = (uint16_t *)malloc(nslots * sizeof(uint16_t));
+    s->hold  = (uint16_t *)extc_rt_malloc(nslots * sizeof(uint16_t));
 #endif
-    s->tid   = (uint16_t *)malloc(nslots * sizeof(uint16_t));
+    s->tid   = (uint16_t *)extc_rt_malloc(nslots * sizeof(uint16_t));
     s->ttabCap = 8;
     s->ttabN = 2;
-    s->ttab  = (const ExtcRcType **)calloc(s->ttabCap, sizeof(ExtcRcType *));
+    s->ttab  = (const ExtcRcType **)extc_rt_calloc(s->ttabCap, sizeof(ExtcRcType *));
     if (s->ttab) s->ttab[1] = EXTC_RC_CONSERVATIVE;   /* number 1 is fixed: the fallback descriptor */
 #if EXTC_RC_NOCOUNT
     if (!s->occ || !s->mark || !s->rsbit || !s->tid || !s->ttab)
@@ -131,7 +111,7 @@ __attribute__((unused)) static ExtcRcClass *extc_rc_classNeed(ExtcRcRegion *r, s
     ExtcRcClass *c = r->clsBkt[b];
     while (c && c->ss != ss) c = c->next;
     if (!c) {
-        c = (ExtcRcClass *)calloc(1, sizeof(ExtcRcClass));
+        c = (ExtcRcClass *)extc_rt_calloc(1, sizeof(ExtcRcClass));
         if (!c) extc_rc_oops("size-class entry allocation failed");
         c->ss = ss;
         c->next = r->clsBkt[b];

@@ -58,8 +58,8 @@ static void renewInline(Buf *out, MirModule *m, const bool *layout, MirTypeId id
         }
         if (layout[r->fields[k].type])
             renewInline(out, m, layout, r->fields[k].type,
-                        arenaPrintf(m->arena, "(%s).m%zu", loc, k),
-                        arenaPrintf(m->arena, "%s.m%zu", next, k), checked, path, line);
+                        arenaPrintf(m->arena, "(%s).%s", loc, MC_MEMBER(r, k)),
+                        arenaPrintf(m->arena, "%s.%s", next, MC_MEMBER(r, k)), checked, path, line);
     }
 }
 
@@ -147,8 +147,8 @@ static bool byteZeroRecord(MirModule *m, MirTypeId id) {
 /** @brief Lower one instruction and its storage and cleanup obligations. */
 bool mcInstruction(Buf *out, MirModule *m, const char **types, Vec *locals, MirInst *i,
                         MirOrigins *o, const char *path, const MirStorage *storage, OperandPlan *plan,
-                        const MirValidity *access, const bool *weakTypes, const char *cache, unsigned activity,
-                        const MirReclamation *gc, MirGcOp gcOp, const char *roots) {
+                        const MirValidity *access, const bool *weakTypes, unsigned activity,
+                        const MirReclamation *gc, MirGcOp gcOp, const char *roots, size_t literal) {
     const bool checked = plan[i->id].checked;
     if (mirFloatBits(i)) {
         /* Fixed-size memcpy preserves signed zero and NaN payloads without
@@ -164,7 +164,7 @@ bool mcInstruction(Buf *out, MirModule *m, const char **types, Vec *locals, MirI
         return true;
     }
     if (i->opcode == MIR_RESERVE) {
-        size_t slot = mcLocalId(locals, i->place.key);
+        size_t slot = mcSlot(locals, i);
         if (slot == SIZE_MAX) return false;
         /* Zeroable siblings of required fields still default to zero, on
          * every entry, including a loop reusing the same physical slot. */
@@ -185,25 +185,29 @@ bool mcInstruction(Buf *out, MirModule *m, const char **types, Vec *locals, MirI
         return true;
     }
     const bool *tracked = access->tracked;
-    if (i->opcode == MIR_ARENA_ENTER || i->opcode == MIR_ARENA_EXIT || i->opcode == MIR_QUIESCE) {
+    if (mirScopeDrain(i)) {
         size_t scope = i->data.arenaId;
-        if (storage->scopes[scope] == MIR_STORAGE_LOCAL) {
-            if (i->opcode == MIR_ARENA_ENTER) bufPrintf(out, "    a%zu = (Arena){%s};\n", scope, cache);
-            else if (i->opcode == MIR_QUIESCE) bufPrintf(out, "    arena_quiesce(&a%zu);\n", scope);
-            else bufPrintf(out, "    arena_drop(&a%zu);\n", scope);
-        }
+        if (storage->scopes[scope] == MIR_STORAGE_LOCAL)
+            bufPrintf(out, "    arena_quiesce(&a%zu);\n", scope);
         return true;
     }
     if (i->opcode == MIR_VIEW)
         return mcViewValue(out, m, types, i, o, path, checked, tracked[mirType(m, i->typeId)->element], locals, gc,
                          plan[i->id].proven);
-    if (i->opcode == MIR_FORMAT) return mcFormatValue(out, m, i, checked, path, mirLine(o, i->uid));
     if (i->opcode == MIR_STRING) {
-        bufPrintf(out, "    Bytes v%zu = {.data = (uint8_t *)", i->uid);
+        /* Clang promotes a constant initializer to __const.fN.vUID. A
+         * module-wide UID changes when any earlier function gains a value.
+         * Name that constant by its ordinal in this function before LLVM
+         * distributes it and its declarations across compilation units.
+         * Use an assignment: an initializer would get another UID-named copy. */
+        if (literal) bufPrintf(out, "    static const Bytes text%zu = {.data = (uint8_t *)", literal);
+        else bufPrintf(out, "    Bytes v%zu = {.data = (uint8_t *)", i->uid);
         mcByteLiteral(out, i->data.string);
         bufPuts(out, ", .len = sizeof(");
         mcByteLiteral(out, i->data.string);
-        bufPrintf(out, ") - 1}; (void)v%zu;\n", i->uid);
+        bufPuts(out, ") - 1};");
+        if (literal) bufPrintf(out, " Bytes v%zu; v%zu = text%zu;", i->uid, i->uid, literal);
+        bufPrintf(out, " (void)v%zu;\n", i->uid);
         return true;
     }
     const MirCallSite *call = mirCallSite(m, i);
@@ -217,12 +221,16 @@ bool mcInstruction(Buf *out, MirModule *m, const char **types, Vec *locals, MirI
         bufPrintf(out, "    { struct Saved%zu *s = extc_record(sizeof *s, false, ", target);
         mirCString(out, path);
         bufPrintf(out, ", %d);\n", mirLine(o, i->uid));
-        bufPrintf(out, "      s->value = *v%zu; s->header = (struct Pending){q%zu, run%zu}; q%zu = &s->header; }\n",
-                  mcInput(i, 0)->uid, call->deferScope, target, call->deferScope);
+        bufPrintf(out, "      s->value = *v%zu; s->header = (struct Pending){q%zu, run%zu%s}; q%zu = &s->header;",
+                  mcInput(i, 0)->uid, call->deferScope, target, gc->jointTypes ? ", {0}" : "", call->deferScope);
+        MirTypeId saved = mirType(m, mcInput(i, 0)->typeId)->element;
+        if (gc->jointTypes && gc->jointTypes[saved])
+            bufPrintf(out, " j_watch(&s->header.roots, &s->value, 1, sizeof s->value, %zu, false);", saved);
+        bufPuts(out, " }\n");
         retireReceiver(out, m, access, i, call, checked, path, mirLine(o, i->uid));
         return true;
     }
-    if (call && call->output) return mcOutputCall(out, i, call->output);
+    if (call && call->output) return mcOutputCall(out, m, i, call->output, checked, path, mirLine(o, i->uid));
     Primitive op = mirMemoryOp(m, i);
     if (op) return mcMemoryOperation(out, m, types, i, op, gc, access, checked, path, mirLine(o, i->uid));
     const char *arena = call && call == gc->spareCall ? "&spare" :
@@ -268,9 +276,12 @@ bool mcInstruction(Buf *out, MirModule *m, const char **types, Vec *locals, MirI
                       type, i->uid, arena, gc->heapMaps[id].pool - 1, roots, site, i->uid, types[id], i->uid);
             return true;
         }
-        const char *allocate = !i->data.reuse ? "arena_new(" :
-            arenaPrintf(m->arena, "arena_reuse(%sreuse%zu, ", storage->targets[i->uid] ? "&" : "", i->uid);
         const MirType *target = mirType(m, i->typeId);
+        bool joint = gc->jointTypes && gc->routes[i->uid] == MIR_ROUTE_TRACE;
+        const char *allocate = joint ?
+            arenaPrintf(m->arena, "j_new(%zu, sizeof(%s), ", gc->jointTypes[target->element] ? target->element : 0,
+                        target->kind == MT_BYTES ? "uint8_t" : types[target->element]) : !i->data.reuse ? "arena_new(" :
+            arenaPrintf(m->arena, "arena_reuse(%sreuse%zu, ", storage->targets[i->uid] ? "&" : "", i->uid);
         if (i->data.upgrade) {
             if (!arena) return false;
             bufPrintf(out, "    %s v%zu = weak_upgrade(%s, %zu, (uint64_t)v%zu, (uint64_t)v%zu, (uint64_t)v%zu, %s); (void)v%zu;\n",
@@ -341,7 +352,7 @@ bool mcInstruction(Buf *out, MirModule *m, const char **types, Vec *locals, MirI
                 bufPrintf(out, "    %s v%zu = &cell%zu->value;\n", type, i->uid, i->uid);
                 return true;
             }
-            if (!i->data.reuse && !i->data.payload && byteZeroRecord(m, ref->element)) {
+            if (!joint && !i->data.reuse && !i->data.payload && byteZeroRecord(m, ref->element)) {
                 bufPrintf(out, "    %s v%zu = arena_new(%s, sizeof(%s), %s); (void)v%zu;\n",
                           type, i->uid, arena, item, site, i->uid);
                 return true;
@@ -379,7 +390,8 @@ bool mcInstruction(Buf *out, MirModule *m, const char **types, Vec *locals, MirI
         } else bufPrintf(out, "    %s v%zu = {.data = %s%s, (size_t)n%zu * sizeof(%s), %s), .len = (int64_t)n%zu};\n",
                   type, i->uid, allocate, arena, i->uid, item, site, i->uid);
         if (tracked[view->element] && access->epoch[i->uid]) {
-            bufPrintf(out, "    v%zu.epoch = arena_new(%s, sizeof(uint64_t), %s); *v%zu.epoch = 0;\n",
+            if (joint) bufPrintf(out, "    v%zu.epoch = j_epoch(v%zu.data);\n", i->uid, i->uid);
+            else bufPrintf(out, "    v%zu.epoch = arena_new(%s, sizeof(uint64_t), %s); *v%zu.epoch = 0;\n",
                       i->uid, arena, site, i->uid);
         }
         if (slots) {
@@ -419,6 +431,15 @@ bool mcInstruction(Buf *out, MirModule *m, const char **types, Vec *locals, MirI
         }
         loc = mcLvalue(out, m, locals, i, o, path, plan);
         if (!loc) return false;
+        /* A block-local record literal stores its fields in the fresh SSA
+         * temporary itself. Joint tracing rescans live stack roots before
+         * sweep. Publishing the value through a pointer, array or global
+         * still needs its own barrier. */
+        if (gc->jointTypes && i->opcode == MIR_STORE && i->place.kind != MP_LOCAL &&
+            i->value->opcode != MIR_NULL && gc->jointTypes[i->typeId] &&
+            !(i->place.kind == MP_FIELD && i->place.base->opcode == MIR_AGGREGATE &&
+              mirType(m, i->place.base->typeId)->kind == MT_RECORD))
+            bufPrintf(out, "    j_write(%zu, &v%zu);\n", i->typeId, i->value->uid);
         if (checked && i->place.kind == MP_INDEX && i->opcode != MIR_STORE &&
             !plan[i->id].fieldWrite) {
             const MirType *base = mirType(m, i->place.base->typeId);
@@ -433,6 +454,10 @@ bool mcInstruction(Buf *out, MirModule *m, const char **types, Vec *locals, MirI
         }
         if (i->place.kind == MP_INDEX) {
             const MirType *base = mirType(m, i->place.base->typeId);
+            if (i->opcode == MIR_STORE && mirIsView(base) && gc->jointSlots && gc->jointSlots[base->element]) {
+                size_t x = i->place.base->uid;
+                bufPrintf(out, "    j_slots_set(v%zu.slots, &%s, 1);\n", x, loc);
+            }
             if (checked && mirIsView(base) && mirManagedElement(m, base->element) && access->external) {
                 bufPrintf(out, "    if (v%zu.slots && !slot_live(v%zu.slots, &%s)",
                           i->place.base->uid, i->place.base->uid, loc);
@@ -461,7 +486,7 @@ bool mcInstruction(Buf *out, MirModule *m, const char **types, Vec *locals, MirI
         if (i->opcode == MIR_STORE) {
             MirTypeId dst = i->typeId;
             const Local *binding = i->place.kind == MP_LOCAL ?
-                vecAt(locals, mcLocalId(locals, i->place.key)) : NULL;
+                vecAt(locals, mcSlot(locals, i)) : NULL;
             if (binding) dst = binding->typeId;
             if (!mirAssignable(m, dst, i->value)) return false;
             bool counted = gc->tier == MIR_GC_EVENT && gc->layouts[dst].width;
@@ -509,13 +534,15 @@ bool mcInstruction(Buf *out, MirModule *m, const char **types, Vec *locals, MirI
             } else if (!(binding && binding->initial == i && i->value->opcode == MIR_AGGREGATE &&
                          !i->value->inputs.len)) {
                 /* The retained block already zeroed every field on acquisition. */
-                bufPrintf(out, "    %s = v%zu;", loc, i->value->uid);
+                if (plan[i->value->id].zeroLocal)
+                    bufPrintf(out, "    memset(&(%s), 0, sizeof(%s));", loc, loc);
+                else bufPrintf(out, "    %s = v%zu;", loc, i->value->uid);
             }
             if (mirSnapshotStore(m, i))
                 mcSnapshotBytes(out, m, i->place.globalId, loc, tracked, path, mirLine(o, i->uid));
             if (counted) bufPrintf(out, " if (old%zu) extc_rc_dec(old%zu);", i->uid, i->uid);
             if (i->place.kind == MP_LOCAL) {
-                size_t slot = mcLocalId(locals, i->place.key);
+                size_t slot = mcSlot(locals, i);
                 bufPrintf(out, " (void)%s;", loc);
                 if (((Local *)vecAt(locals, slot))->guarded) bufPrintf(out, " live%zu = true;", slot);
             }
@@ -530,6 +557,7 @@ bool mcInstruction(Buf *out, MirModule *m, const char **types, Vec *locals, MirI
         mcEmitTrap(out, path, mirLine(o, i->uid), "inactive enum payload");
     }
     if (checked && !mcArithmeticChecks(out, m, i, o, path, plan[i->id].proven)) return false;
+    if (plan[i->id].zeroLocal) return true; /* Initialized by the following declaration. */
     bool returns = strcmp(type, "void") != 0;
     if (plan[i->id].borrow) {
         bufPrintf(out, "    const %s *v%zu = &(%s); (void)v%zu;\n", type, i->uid, loc, i->uid);

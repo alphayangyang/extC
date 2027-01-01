@@ -1,0 +1,216 @@
+// Shared project view. Queries inspect the checkout only. Builds may install
+// an already verified local cache entry, never download or refresh an SDK.
+use pkgtypes as t
+use pkgstore
+use pkglock
+use pkgNative
+use bindUtil as b
+use config
+use host
+use process
+use std::text::string
+use std::text::ops
+
+struct target {
+    root:slice<u8>
+    entry:slice<u8>
+    out:slice<u8>
+    name:slice<u8>
+    identity:slice<u8>
+    nativeIdentity:slice<u8>
+    flags:slice<slice<u8>>
+    inputs:slice<slice<u8>>
+    sources:slice<slice<u8>>
+    headers:slice<slice<u8>>
+    libraries:slice<slice<u8>>
+    contracts:slice<slice<u8>>
+    hashes:slice<slice<u8>>
+}
+fn query(project:slice<u8>)->?t::project {
+    let root=process::real(project)
+    if root=="" {process::error(f"cannot find {project}") return none}
+    let manifest=t::load(host::absolute(root,"packages.toml"))?
+    let members=t::members(root,manifest)?
+    if members.len()!=1 {process::error("choose a workspace member to query") return none}
+    if !pkglock::query(members[0]) {return none}
+    return some(members[0])
+}
+fn directories(p:t::project)->slice<slice<u8>> {
+    var dirs=b::words()
+    let src=host::absolute(p.root,"src")
+    if process::kind(host::absolute(p.root,"packages.toml"))==1 && process::kind(src)==2 {dirs.push(src)}
+    for d in p.deps {dirs.push(d.dir)}
+    return dirs.values()
+}
+fn contracts(p:t::project)->?pkgNative::pins {
+    let pins=pkgNative::declared(p.root,p.manifest)?
+    if pins.paths.len()>0 {
+        let path=host::absolute(p.root,"extc.native.lock")
+        let saved=config::json(host::load(path,0) ?? "") ?? config::empty()
+        let expected=config::json(pins.description)?
+        if saved.get("version").kind!=4 || saved.get("version").value!="1" || !t::same(saved.get("contracts"),expected) {
+            process::error(f"native process contracts differ from {path}, review then run extc lock") return none
+        }
+    }
+    return some(pins)
+}
+fn glob(dir:slice<u8>)->slice<slice<u8>> {
+    var paths=b::words()
+    for item in process::unpack(process::list(dir)) {
+        if !item.endsWith(".extc") || item==".extc" {continue}
+        let file=process::real(host::absolute(dir,item))
+        if process::kind(file)==1 {paths.push(file)}
+    }
+    return paths.values()
+}
+fn entry(p:t::project)->?slice<u8> {
+    let build=p.manifest.get("build")
+    if build.has("entry") {
+        let item=build.str("entry")
+        let path=process::real(host::absolute(p.root,item))
+        if !t::plain(item) || process::kind(path)!=1 {
+            let file=host::absolute(p.root,"packages.toml")
+            let data=host::load(file,0) ?? ""
+            let where=t::entryLine(data,file,-1)
+            process::error(f"{where}: invalid [build] entry '{item}'") return none
+        }
+        return some(path)
+    }
+    for name in ["src/main.extc","main.extc"] {
+        let path=process::real(host::absolute(p.root,name))
+        if process::kind(path)==1 {return some(path)}
+    }
+    let paths=glob(p.root)
+    if paths.len()==1 {return some(paths[0])}
+    process::error(f"no unambiguous entry in {p.root}, set [build] entry in packages.toml") return none
+}
+fn entries(p:t::project,cmd:slice<u8>,source:slice<u8>)->?slice<slice<u8>> {
+    var files=b::words()
+    if source!="" {files.push(source)}
+    else if cmd=="test" || cmd=="bench" {
+        let group=p.manifest.get(cmd)
+        if group.kind!=0 && group.kind!=1 {process::error(f"expected a [{cmd}] table") return none}
+        if group.has("entries") {
+            let items=t::names(group,"entries")?
+            for item in items {files.push(t::local(p.root,item)?)}
+        } else {
+            let dir=if cmd=="test" {"tests"} else {"bench"}
+            files.extend(glob(host::absolute(p.root,dir)))
+        }
+        if files.n==0 || !t::distinct(files.values()) {process::error(f"expected distinct {cmd} entries in {p.root}") return none}
+    } else {files.push(entry(p)?)}
+    return some(files.values())
+}
+fn sourceFiles(p:t::project,native:t::native)->?slice<slice<u8>> {
+    var sources=b::words()
+    for d in p.deps {
+        let meta=host::absolute(d.dir,"extpkg.toml")
+        if process::kind(meta)==0 {continue}
+        let table=t::load(meta)?
+        let cfg=table.get("sources")
+        if cfg.kind!=0 && cfg.kind!=1 {process::error(f"expected a [sources] table in {meta}") return none}
+        let fields=t::names(cfg,"c")?
+        for item in fields {
+            let path=t::local(d.dir,item)?
+            if !path.endsWith(".c") || process::kind(path)!=1 {process::error(f"expected a package C source at {path}") return none}
+            sources.push(path)
+        }
+    }
+    sources.extend(native.sources)
+    if !t::distinct(sources.values()) {process::error("duplicate project and package C inputs") return none}
+    return some(sources.values())
+}
+fn targets(p:t::project,cmd:slice<u8>,source:slice<u8>,locked:bool,tool:t::compiler,extra:slice<slice<u8>>,jobs:mut ref b::rows<target>)->bool {
+    let files=entries(p,cmd,source) ?? return false
+    let path=host::absolute(p.root,"packages.toml")
+    let lock=host::absolute(p.root,"extc.lock")
+    let present=process::kind(path)==1
+    let needs=p.deps.len()>0 || p.manifest.get("native").count()>0
+    let fresh=!locked && process::kind(lock)==0 && needs
+    if fresh {
+        let opts=pkglock::settings{cmd:"lock",tool:tool,locked:false,offline:true,update:extra[..0],edit:"",archive:""}
+        if !pkglock::update(p,opts) {return false}
+    }
+    let state=pkglock::verify(p,tool,locked && present || needs,"build") ?? return false
+    let n=state.native
+    let registered=pkgNative::pins{paths:n.contracts,hashes:n.hashes,description:""}
+    let pins=pkgNative::select(registered,extra,locked) ?? return false
+    let sources=sourceFiles(p,n) ?? return false
+    var inputs=b::words()
+    if present {inputs.push(path)}
+    if process::kind(lock)==1 {inputs.push(lock)}
+    inputs.extend(pins.paths)
+    for d in p.deps {inputs.push(d.dir)}
+    var flags=b::words()
+    for dir in directories(p) {flags.push("-I") flags.push(dir)}
+    for contract in pins.paths {flags.push(host::join("--native-contract=",contract))}
+    for items in [sources,n.cflags,n.ldflags] {
+        for arg in items {flags.push("--ccflag") flags.push(arg)}
+    }
+    let test=cmd=="test" || cmd=="bench"
+    let build=p.manifest.get("build")
+    let named=source=="" && !test && build.has("entry")
+    let nativeKey=if n.lock=="" {""} else {host::digest(n.lock,0)}
+    let key=host::digest(pkgstore::lockText(state.rows),0)
+    for file in files {
+        if (!named && !file.endsWith(".extc")) || process::kind(file)!=1 {
+            return t::fail(f"expected an extC source file, got {file}")
+        }
+        var name:slice<u8>=""
+        var requested:slice<u8>=""
+        if test {
+            if !t::below(p.root,file) {return t::fail(f"{cmd} source must be in {p.root}")}
+            name=t::stem(t::rel(p.root,file))
+            requested=f"build/{cmd}/{name}".snapshot()
+        } else {
+            name=t::value(p.manifest.get("project"),"name",t::stem(t::base(file)))
+            if !t::plain(name) || name.contains("/") || name.contains("\\") {return t::fail("invalid [project] name")}
+            requested=t::value(build,"out",host::join("build/",name))
+        }
+        let dest=t::local(p.root,requested) ?? return false
+        for suffix in [".toml",".lock",".extc",".c",".h",".link",".extabi"] {
+            if dest.endsWith(suffix) {return t::fail(f"refusing to overwrite {dest}")}
+        }
+        if process::kind(dest)==2 || dest==file || t::has(inputs.values(),dest) || t::has(n.headers,dest) ||
+            t::has(n.libraries,dest) || t::has(sources,dest) {return t::fail(f"output path collides with an input: {dest}")}
+        for prior in jobs.values() {if prior.out==dest {return t::fail("duplicate workspace output path")}}
+        let identity=host::digest(f"{p.root}\0{file}\0{key}",0)
+        jobs.push(target{root:p.root,entry:file,out:dest,name:name,identity:identity,nativeIdentity:nativeKey,
+            flags:flags.values(),inputs:inputs.values(),sources:sources,headers:n.headers,libraries:n.libraries,
+            contracts:pins.paths,hashes:pins.hashes})
+    }
+    return true
+}
+fn resolve(project:slice<u8>,cmd:slice<u8>,locked:bool,offline:bool,cc:slice<u8>,ccflags:slice<slice<u8>>,contracts:slice<slice<u8>>,jobs:i64)->?slice<target> {
+    // This resolver is always offline. Only the explicit fetch command authorizes network access.
+    let _=offline
+    var root=process::real(project)
+    var source:slice<u8>=""
+    if root=="" {process::error(f"cannot find {project}") return none}
+    if process::kind(root)==1 {
+        source=root
+        root=t::parent(source)
+        var dir=root
+        while true {
+            if process::kind(host::absolute(dir,"packages.toml"))!=0 {root=dir break}
+            if dir=="/" {break}
+            dir=t::parent(dir)
+        }
+    }
+    let path=host::absolute(root,"packages.toml")
+    var manifest=config::empty()
+    if process::kind(path)!=0 {manifest=t::load(path)?}
+    var result=b::list<target>()
+    let tool=t::compiler{cc:cc,flags:ccflags,jobs:jobs}
+    if source!="" {
+        let p=t::describe(root,manifest)?
+        if !targets(p,cmd,source,locked,tool,contracts,ref result) {return none}
+    } else {
+        let members=t::members(root,manifest)?
+        if cmd=="run" && members.len()>1 {process::error("choose a workspace member to run") return none}
+        for p in members {
+            if !targets(p,cmd,"",locked,tool,contracts,ref result) {return none}
+        }
+    }
+    return some(result.values())
+}

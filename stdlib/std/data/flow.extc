@@ -1,0 +1,70 @@
+// Static traversal and continuation. Neither alias has a runtime representation.
+alias source<T> = macro(macro(T))
+alias downstream<T,R> = macro(source<T>) -> R
+
+fn filter<T,R>(run:source<T>, test:macro(T)->bool, rest:downstream<T,R>) -> R {
+    return rest(macro(send) {
+        run(macro(x) {
+            if test(x) { send(x) }
+        })
+    })
+}
+
+fn map<T,U,R>(run:source<T>, project:macro(T)->U, rest:downstream<U,R>) -> R {
+    return rest(macro(send) {
+        run(macro(x) {
+            let y = project(x)
+            send(y)
+        })
+    })
+}
+
+fn enumerate<T,R>(run:source<T>, rest:downstream<(i64,T),R>) -> R {
+    var i:i64 = 0
+    return rest(macro(send) {
+        run(macro(x) {
+            // Advance before a downstream continue.
+            let pos = i
+            i += 1
+            let pair = (pos, x)
+            send(pair)
+        })
+    })
+}
+
+fn fold<T,A>(run:source<T>, seed:macro()->A, update:macro(A,T)->A) -> A {
+    var acc = seed()
+    run(macro(x) { acc = update(acc, x) })
+    return acc
+}
+
+/** @brief 先求一次种子。每个到达的元素先更新累计值，再交给下游。 */
+fn scan<T,A,R>(run:source<T>, seed:macro()->A, update:macro(A,T)->A, rest:downstream<A,R>) -> R {
+    var acc = seed()
+    return rest(macro(send) {
+        run(macro(x) {
+            acc = update(acc, x)
+            send(acc)
+        })
+    })
+}
+
+fn collect<T>(run:source<T>, comptime C:type) -> C {
+    var dst:C
+    run(macro(x) { dst.push(x) })
+    return take dst
+}
+
+fn each<T>(run:source<T>, action:macro(T)) {
+    run(macro(x) { action(x) })
+}
+
+/** @brief 用调用者提供的集合保序去重，put 在首次插入时返回 true。 */
+fn distinct<T,S,R>(run:source<T>, init:macro()->S, rest:downstream<T,R>) -> R {
+    var seen = init()
+    return rest(macro(send) {
+        run(macro(x) {
+            if seen.put(x) { send(x) }
+        })
+    })
+}

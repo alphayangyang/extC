@@ -126,13 +126,13 @@ static Alias *aliasOf(Proof *p, const char *key) {
 static bool fullArray(MirModule *m, MirInst *view, int64_t *extent) {
     if (view->opcode != MIR_VIEW || view->data.singleton ||
         (view->inputs.len != 2 && view->inputs.len != 3)) return false;
-    MirInst *source = *(MirInst **)vecAt(&view->inputs, 0);
+    MirInst *source = view->inputs.data[0];
     const MirType *t = mirType(m, source->typeId);
     if (t && t->kind == MT_REF) t = mirType(m, t->element);
     int64_t lo, hi;
     if (!t || t->kind != MT_ARRAY || t->length <= 0 ||
-        !mirFixedInteger(m, *(MirInst **)vecAt(&view->inputs, 1), &lo) || lo != 0) return false;
-    if (view->inputs.len == 3 && (!mirFixedInteger(m, *(MirInst **)vecAt(&view->inputs, 2), &hi) ||
+        !mirFixedInteger(m, view->inputs.data[1], &lo) || lo != 0) return false;
+    if (view->inputs.len == 3 && (!mirFixedInteger(m, view->inputs.data[2], &hi) ||
                                  hi != t->length)) return false;
     *extent = t->length;
     return true;
@@ -150,7 +150,7 @@ static bool fixedIndex(MirModule *m, MirInst *i, int64_t *value) {
     if (i->opcode == MIR_LOAD && i->place.kind == MP_FIELD && !strcmp(i->place.key, "len"))
         return fullArray(m, i->place.base, value);
     if (i->opcode == MIR_CAST && i->inputs.len == 1) {
-        MirInst *from = *(MirInst **)vecAt(&i->inputs, 0);
+        MirInst *from = i->inputs.data[0];
         return mirFixedInteger(m, from, value) && fitsIndex(mirType(m, i->typeId), *value);
     }
     return mirFixedInteger(m, i, value) && *value >= 0;
@@ -169,7 +169,7 @@ static bool lengthOnly(Proof *p, MirBlock *b, MirInst *view) {
             used = true;
         }
         for (size_t j = 0; j < i->inputs.len; ++j)
-            if (*(MirInst **)vecAt(&i->inputs, j) == view) return false;
+            if (i->inputs.data[j] == view) return false;
     }
     return used;
 }
@@ -236,7 +236,7 @@ static bool projectionOnly(Proof *p, MirBlock *b, MirInst *value) {
         if (i->value == value || i->calleeValue == value || i->place.subscript == value) return false;
         if (i->place.base == value) projected = true;
         for (size_t j = 0; j < i->inputs.len; ++j) {
-            if (*(MirInst **)vecAt(&i->inputs, j) != value) continue;
+            if (i->inputs.data[j] != value) continue;
             if (j == 0 && lengthOnly(p, b, i)) projected = true;
             else if (!p->local && value->opcode == MIR_ADDR && i->opcode == MIR_CALL)
                 projected = true; /* the call separately checks every observed argument */
@@ -261,7 +261,7 @@ static Action exposure(Proof *p, MirInst *value) {
 static bool required(Proof *p, MirTypeId id) {
     MirModule *m = p->a->moduleIR;
     return mirNeedsInit(m, id) && (!(mirValueObligations(m, id).effective & MIR_VALUE_EMPTY) ||
-                                   mirDefaultOperation(m, id) == MIR_UNKNOWN);
+                                   mirDefaultOperation(m, id) == MIR_GAP);
 }
 
 /** @brief A variable index can still select a member that always has a default. */
@@ -307,7 +307,7 @@ static bool formalStoresOnly(Proof *p, MirBody *fn, const MirFacts *f) {
         MirBlock *b = *(MirBlock **)vecAt(&fn->blocks, j);
         for (size_t k = 0; k < b->code.len; ++k) {
             MirInst *i = *(MirInst **)vecAt(&b->code, k);
-            if (i->opcode == MIR_CALL || i->opcode == MIR_SYNC) return false;
+            if (i->opcode == MIR_CALL) return false;
             if (i->opcode != MIR_STORE || i->place.kind == MP_LOCAL) continue;
             if (!i->place.base) return false;
             const MirProvenance *v = mirProvenance(p->a, i->place.base->uid);
@@ -343,11 +343,11 @@ static bool initializeCall(Proof *p, MirBlock *b, MirInst *call) {
         break;
     }
     for (MirSet s = f->effects.writes; s; s = s->rest)
-        if (s->id >= call->inputs.len || !privateTarget(p, *(MirInst **)vecAt(&call->inputs, s->id)))
+        if (s->id >= call->inputs.len || !privateTarget(p, call->inputs.data[s->id]))
             return false;
     record(p, b, call, &p->root, LINK);
     for (size_t j = 0; j < call->inputs.len; ++j) {
-        MirInst *argument = *(MirInst **)vecAt(&call->inputs, j);
+        MirInst *argument = call->inputs.data[j];
         Access actual = resolve(p, argument, false);
         if (!actual.direct) continue;
         for (size_t k = 1; k < f->width; ++k) {
@@ -365,7 +365,7 @@ static void observe(Proof *p, MirBlock *b, MirInst *i) {
         record(p, b, i, &p->root, CREATE);
         return;
     }
-    if (p->local && i->opcode == MIR_ARENA_EXIT && i->data.arenaId == p->start->scope) {
+    if (p->local && mirScopeExit(i) && i->data.arenaId == p->start->scope) {
         record(p, b, i, &p->root, WRITE); /* No later read belongs to this activation. */
         return;
     }
@@ -399,7 +399,7 @@ static void observe(Proof *p, MirBlock *b, MirInst *i) {
     if (use) record(p, b, i, &p->root, use);
     bool mayInitialize = i->opcode == MIR_CALL;
     for (size_t j = 0; j < i->inputs.len; ++j) {
-        MirInst *arg = *(MirInst **)vecAt(&i->inputs, j);
+        MirInst *arg = i->inputs.data[j];
         Action action = exposure(p, arg);
         if (!action) continue;
         if (mayInitialize && initializeCall(p, b, i)) return;
@@ -432,8 +432,8 @@ static bool iteration(Proof *p, const MirIncoming *incoming, MirBlock *test, Ite
         p->control[test->id].stop || incoming[test->id].count != 2) return false;
     MirInst *condition = test->value;
     if (condition->opcode != MIR_BINARY || strcmp(condition->name, "<")) return false;
-    MirInst *i = *(MirInst **)vecAt(&condition->inputs, 0);
-    MirInst *hi = *(MirInst **)vecAt(&condition->inputs, 1);
+    MirInst *i = condition->inputs.data[0];
+    MirInst *hi = condition->inputs.data[1];
     const MirType *integer = mirType(p->a->moduleIR, i->typeId);
     if (i->opcode != MIR_LOAD || i->place.kind != MP_LOCAL || !mirIntegerOperand(integer) ||
         integer->nominal || i->typeId != hi->typeId) return false;
@@ -476,8 +476,8 @@ static bool iteration(Proof *p, const MirIncoming *incoming, MirBlock *test, Ite
             }
             if (b == test || !counter || op->declaration || loop->increment || value->opcode != MIR_BINARY ||
                 strcmp(value->name, "+") || value->typeId != i->typeId) return false;
-            MirInst *left = *(MirInst **)vecAt(&value->inputs, 0);
-            MirInst *right = *(MirInst **)vecAt(&value->inputs, 1);
+            MirInst *left = value->inputs.data[0];
+            MirInst *right = value->inputs.data[1];
             if (!counterRead(left, loop->index) || right->opcode != MIR_INT || right->data.integer != 1)
                 return false;
             loop->step = b;

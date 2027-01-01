@@ -29,7 +29,8 @@ static bool singlePoll(MirModule *m, MirAnalyses *a, const MirReclamation *gc, c
                 if (!i->declaration && i->place.kind == MP_LOCAL && i->value->opcode == MIR_NULL)
                     return false;
                 break;
-            case MIR_ARENA_ENTER: case MIR_ARENA_EXIT: case MIR_LOAD: case MIR_ADDR:
+            case MIR_SCOPE_EVENT: if (mirScopeDrain(i)) return false; break;
+            case MIR_LOAD: case MIR_ADDR:
             case MIR_NULL: case MIR_INT: case MIR_FLOAT: case MIR_BOOL:
             case MIR_UNARY: case MIR_BINARY: case MIR_CAST:
                 break;
@@ -40,9 +41,30 @@ static bool singlePoll(MirModule *m, MirAnalyses *a, const MirReclamation *gc, c
     return found;
 }
 
+/** @brief Substitute only same-block SSA value numbers. Do not edit verified
+ * MIR or use the producer as a replacement for its consuming instruction. */
+static MirInst *forwardOperands(MirInst *i, const MirScalarStep *row, MirInst *copy,
+                                MirInst **inputs) {
+    if (!row || !mirScalarConsumer(i)) return i;
+    bool changed = false;
+    for (size_t n = 0; n < i->inputs.len; n++) {
+        MirInst *v = mcInput(i, n);
+        if (row[v->id].action == MIR_SSA_FORWARD) {
+            v = row[v->id].value;
+            changed = true;
+        }
+        inputs[n] = v;
+    }
+    if (!changed) return i;
+    *copy = *i;
+    copy->inputs.data = inputs;
+    return copy;
+}
+
 /** @brief Emit the blocks and local state of one MIR function. */
-const char *mcBody(Buf *out, MirModule *m, const char **types, MirBody *fn, MirOrigins *o,
-                        const MirStorage *storage, MirAnalyses *a, const bool *queues, bool slots, const bool *weakTypes, bool threads, const char *path) {
+static const char *emitBody(Arena *temp, Buf *out, MirModule *m, const char **types, MirBody *fn, MirOrigins *o,
+                        const MirStorage *storage, MirAnalyses *a, const bool *queues, bool slots, const bool *weakTypes, bool threads, const char *path, bool partitioned) {
+    size_t literals = 0;
     const MirAbiLayout *layout = mirAbiLayout(a, fn->decl->id);
     const MirReclamation *gc = mirReclamation(a);
     Vec locals;
@@ -62,6 +84,11 @@ const char *mcBody(Buf *out, MirModule *m, const char **types, MirBody *fn, MirO
         mcEmitTrap(out, path, entry->line, "recursion too deep");
     }
     const MirSuspension *frame = mirSuspension(a, fn->id);
+    /* Specialized branch emission constructs expressions from the original
+     * places. Leave that plan, resumable state and grouped tasks intact. */
+    const bool useBranches = checked && !frame && !threads && !slots && gc->tier == MIR_GC_SWEEP;
+    MirScalarStep **ssa = !frame && !fn->groups.len && !useBranches ?
+                          mirScalarSSA(temp, m, fn) : NULL;
     if (frame) mcFrameAliases(out, frame, storage, queues, true);
     else mcGroupLocals(out, fn, false);
     if (queues && !frame)
@@ -91,7 +118,7 @@ const char *mcBody(Buf *out, MirModule *m, const char **types, MirBody *fn, MirO
     }
     if (cache && !borrowed) bufPuts(out, "    Chunk *spare = NULL; (void)spare;\n");
     const char *initialCache = borrowed ? ".cache = borrowed" : cache ? ".cache = &spare" : "0";
-    const bool restore = cache && checked && !threads && !slots && !gc->ops;
+    const bool restore = !gc->jointTypes && cache && checked && !threads && !slots && !gc->ops;
     const bool restoreRecord = restore && gc->tier == MIR_GC_IDLE && gc->sites == 1 &&
                                gc->pools && !gc->views && !gc->arrays;
     for (size_t j = 0; j < fn->params.len; j++) {
@@ -101,8 +128,9 @@ const char *mcBody(Buf *out, MirModule *m, const char **types, MirBody *fn, MirO
         bufPrintf(out, "    (void)x%zu;\n", j);
     }
     size_t width = 1;
-    bool scratch = false;
     const MirControl *control = mirControl(a, fn->id);
+    if (control->scalarOutput)
+        bufPrintf(out, "    char fmt[%d]; (void)fmt;\n", control->floatOutput ? 64 : 21);
     const MirActivity *activity = mirActivity(a, fn->id);
     bool mayRetain = gc->tier == MIR_GC_SWEEP && gc->retainRoots && gc->retainRoots[fn->id] && !mcGcModel();
     bool retained = false;
@@ -123,10 +151,6 @@ const char *mcBody(Buf *out, MirModule *m, const char **types, MirBody *fn, MirO
         if (width < b->code.len) width = b->code.len;
         for (size_t k = 0; k < b->code.len; k++) {
             MirInst *i = *(MirInst **)vecAt(&b->code, k);
-            if (i->opcode == MIR_FORMAT && !scratch) {
-                bufPuts(out, "    char fmt[64]; (void)fmt;\n");
-                scratch = true;
-            }
             if (gc->privateSlots && gc->privateSlots[i->uid] == 1)
                 bufPrintf(out, "    void *single%zu = NULL; (void)single%zu;\n", i->uid, i->uid);
             if (storage->targets[i->uid] != SIZE_MAX) {
@@ -140,11 +164,21 @@ const char *mcBody(Buf *out, MirModule *m, const char **types, MirBody *fn, MirO
             }
             if (!i->declaration) continue;
             const char *type = types[i->typeId];
-            size_t slot = mcLocalId(&locals, i->place.key);
+            size_t slot = mcSlot(&locals, i);
             if (slot != SIZE_MAX && i->opcode == MIR_STORE && i->data.join &&
                 ((Local *)vecAt(&locals, slot))->typeId == i->typeId) continue;
             if (!type || !strcmp(type, "void") || slot != SIZE_MAX)
                 return arenaPrintf(m->arena, "%s: unsupported binding %s", fn->decl->name, i->place.key);
+            if (ssa && ssa[j] && (ssa[j][k].action == MIR_SSA_ERASE_STORE ||
+                                    ssa[j][k].action == MIR_SSA_ARGUMENT)) {
+                if (ssa[j][k].action == MIR_SSA_ARGUMENT) {
+                    size_t uid = ssa[j][k].value->uid;
+                    bufPrintf(out, "    %s v%zu%s; (void)&v%zu;\n", type, uid, gc->ops ? " = {0}" : "", uid);
+                }
+                /* Keep all other slot ids stable, including root-table indices. */
+                *(Local *)vecPush(&locals) = (Local){.name = i->place.key, .typeId = i->typeId, .scope = b->scope};
+                continue;
+            }
             bool saved = frame && mirHas(frame->saved, locals.len);
             bool keep = mayRetain && gc->layouts[i->typeId].width > MIR_GC_EAGER_WIDTH &&
                         mcRetainWideLocal(gc, storage, fn, locals.len);
@@ -152,7 +186,7 @@ const char *mcBody(Buf *out, MirModule *m, const char **types, MirBody *fn, MirO
                 retained = true;
                 bufPrintf(&members, " %s field%zu;", type, locals.len);
             } else if (!saved) bufPrintf(out, "    %s x%zu%s;\n", type, locals.len,
-                                  gc->ops ? " = {0}" : "");
+                                  gc->ops || (gc->jointTypes && gc->jointTypes[i->typeId]) ? " = {0}" : "");
             /* Preserve stable slot numbers after an inferred no-return call.
              * A dead declaration has no store that would mark its slot used. */
             const MirBlockControl *edge = &control->blocks[j];
@@ -199,7 +233,7 @@ const char *mcBody(Buf *out, MirModule *m, const char **types, MirBody *fn, MirO
             }
             bufPrintf(out, "    ++x0->generation%zu;\n", k);
         } else if (access->tracked[mirType(m, field)->element]) {
-            const char *owner = arenaPrintf(m->arena, "x0->m%zu", access->receiverField);
+            const char *owner = arenaPrintf(m->arena, "x0->%s", MC_MEMBER(mirRecord(m, self->element), access->receiverField));
             if (fn->decl->validateAccess) {
                 if (checked) {
                     bufPrintf(out, "    if (!%s.epoch || *%s.epoch != %s.stamp || %s.stamp == UINT64_MAX",
@@ -214,16 +248,30 @@ const char *mcBody(Buf *out, MirModule *m, const char **types, MirBody *fn, MirO
         }
     }
     OperandPlan *plan = arenaAlloc(m->arena, width * sizeof *plan);
-    BranchPlan *branches = checked && !frame && !threads && !slots && gc->tier == MIR_GC_SWEEP ?
+    BranchPlan *branches = useBranches ?
         mcPlanBranches(m, a, fn, &locals, plan, storage, gc, access, control, weakTypes) : NULL;
-    if (frame) mcFrameResume(out, fn, control);
-    else bufPuts(out, "    goto b0;\n");
+    const McEdges edges = {
+        .m = m, .fn = fn, .origins = o, .storage = storage, .gc = gc, .access = access,
+        .locals = &locals, .queues = queues, .path = path, .cache = initialCache,
+        .slots = slots, .restore = restore, .stackLocals = !frame && !retained
+    };
+    /* Resume switches and specialized branch plans have their own label references. */
+    const size_t *requests = m->runnerSlots && !fn->id ? o->runnerSites : NULL;
+    const size_t *next = frame || branches || requests ? NULL : mcForwardEdges(&edges, control);
+    if (frame) mcFrameResume(out, fn, frame);
+    else bufPrintf(out, "    goto b%zu;\n", next ? next[0] : (size_t)0);
     for (size_t j = 0; j < fn->blocks.len; j++) {
         MirBlock *b = *(MirBlock **)vecAt(&fn->blocks, j);
-        if (!control->blocks[j].reached) continue;
+        if (!control->blocks[j].reached || (next && next[j] != j)) continue;
+        MirScopeEdge edge = mirScopeEdge(b);
         const MirInst *stop = control->blocks[j].stop;
         bufPrintf(out, "b%zu: {\n", j);
-        const char *term = stop ? NULL : mcScalarTerm(m, b, &locals, storage, spare);
+        if (requests && requests[j]) bufPrintf(out, "    extc_ct_site = %zu;\n", requests[j]);
+        const MirScalarStep *row = ssa ? ssa[j] : NULL;
+        bool parameter = row && row[0].action == MIR_SSA_PARAMETER;
+        bool cleanup = !stop && mcEdgeEffects(&edges, b, edge);
+        const char *term = stop || gc->jointTypes || cleanup ? NULL :
+            mcScalarTerm(m, b, edge.codeLen, &locals, storage, spare, parameter);
         /* whenActive emits a private terminal test. Only mixed incoming
          * states need a runtime branch or a per-local activity bit. */
         unsigned live = activity->tests ? activity->tests[j] : 0;
@@ -234,20 +282,27 @@ const char *mcBody(Buf *out, MirModule *m, const char **types, MirBody *fn, MirO
         const char *clear = restoreRecord && !term && !stop ?
             mcPlanRecordRestore(m, b, storage, plan, access, weakTypes, queues) : NULL;
         BranchAllocation *branch = branches ? branches[j].allocation : NULL;
-        for (size_t k = 0; !term && k < b->code.len; k++) {
+        McJointMap rootsInBlock = {0};
+        for (size_t k = 0; !term && k < edge.codeLen; k++) {
             MirInst *i = *(MirInst **)vecAt(&b->code, k);
             if (fixed && i == b->value) continue;
+            if (row && row[k].action != MIR_SSA_KEEP) {
+                if (row[k].action == MIR_SSA_COPY)
+                    bufPrintf(out, "    %s v%zu = v%zu; (void)v%zu;\n", types[i->typeId],
+                              i->uid, row[k].value->uid, i->uid);
+                else if (row[k].action == MIR_SSA_ARGUMENT) {
+                    const MirScalarStep *src = &row[i->value->id];
+                    size_t uid = src->action == MIR_SSA_FORWARD ? src->value->uid : i->value->uid;
+                    bufPrintf(out, "    v%zu = v%zu;\n", row[k].value->uid, uid);
+                }
+                continue;
+            }
             if (branch && k >= 2 && mcBranchValue(out, types, branch, i)) continue;
             plan[k].checked = checked;
             plan[k].proven = control->proven[i->uid];
-            if (queues && i->opcode == MIR_ARENA_EXIT && queues[i->data.arenaId]) {
-                size_t s = i->data.arenaId;
-                if (slots && storage->scopes[s] == MIR_STORAGE_LOCAL)
-                    bufPrintf(out, "    retire_live(&a%zu);\n", s);
-                bufPrintf(out, "    while (q%zu) { struct Pending *p = q%zu; q%zu = p->next; p->run(p); extc_disown(p); }\n", s, s, s);
-            }
+            bool joint = gc->jointTypes && mcJointPush(out, m, gc, fn, b, i, &locals, plan, &rootsInBlock);
             if (checked && (access->guard[i->uid] || ((access->external || access->inlineStorage) &&
-                (i->place.base || i->opcode == MIR_CALL || i->opcode == MIR_SYNC || i->opcode == MIR_VIEW ||
+                (i->place.base || i->opcode == MIR_CALL || i->opcode == MIR_VIEW ||
                  mirReadsBytes(m, i))))) {
                 int line = mirLine(o, i->uid);
                 if (!(plan[k].proven & MIR_PROVEN_BASE_VALID))
@@ -263,20 +318,26 @@ const char *mcBody(Buf *out, MirModule *m, const char **types, MirBody *fn, MirO
             }
             if (i->opcode == MIR_CALL && mirCallSite(m, i)->partition) {
                 mcParallelOperation(out, m, i, a, checked, path, mirLine(o, i->uid));
+                if (joint) bufPrintf(out, "    j_stack = jf%zu.prev;\n", i->uid);
                 continue;
             }
-            if (fn->groups.len && mcGroupOperation(out, m, types, fn, i, storage, path, mirLine(o, i->uid))) continue;
-            if (i->opcode == MIR_SYNC ||
-                (i->opcode == MIR_ALLOC && (mirHandleElement(m, i->data.payload, MIR_ROLE_CHANNEL) ||
-                                            mirHandleElement(m, i->data.payload, MIR_ROLE_SHARED)))) {
-                if (mcSyncOperation(out, m, types, i, storage, checked, path, mirLine(o, i->uid))) continue;
+            if ((fn->groups.len || mirCompletesAccess(i)) &&
+                mcGroupOperation(out, m, types, fn, i, storage, gc, path, mirLine(o, i->uid))) {
+                if (joint) bufPrintf(out, "    j_stack = jf%zu.prev;\n", i->uid);
+                continue;
+            }
+            if (mirIndependentCall(i) ||
+                (i->opcode == MIR_ALLOC && mirCapabilityElement(m, i->data.payload, PF_STATE))) {
+                if (mcProviderOperation(out, m, types, i, storage, checked, path, mirLine(o, i->uid))) {
+                    if (joint) bufPrintf(out, "    j_stack = jf%zu.prev;\n", i->uid);
+                    continue;
+                }
                 return arenaPrintf(m->arena, "%s:%d: unsupported synchronization layout", path, mirLine(o, i->uid));
             }
             MirGcOp op = gc->ops ? gc->ops[i->uid] : MIR_GC_SKIP;
             /* The lexical home owns this entire isolated graph. Retain the
              * conservative GC plan for the model runtime and verification. */
-            if (gc->tier == MIR_GC_SWEEP && (op == MIR_GC_NEW || op == MIR_GC_BARRIER) &&
-                gc->points && gc->points[i->uid].localBound && !mcGcModel()) {
+            if (mcLexicalGraph(gc, op, i->uid)) {
                 if (op == MIR_GC_NEW) {
                     MirTypeId id = mirType(m, i->typeId)->element;
                     if (gc->layouts[id].width) bufPrintf(out, "    (void)&gc_type%zu;\n", id);
@@ -304,23 +365,19 @@ const char *mcBody(Buf *out, MirModule *m, const char **types, MirBody *fn, MirO
                         bufPrintf(out, "    gc_boundary(homes%zu, %zu);\n", i->uid, homes.count);
                 }
             }
-            if (restore && i->opcode == MIR_ARENA_EXIT &&
-                (!queues || !queues[i->data.arenaId]) && storage->scopes[i->data.arenaId] == MIR_STORAGE_LOCAL) {
-                if (clear) bufPuts(out, clear);
-                else mcRestoreArray(out, m, b, i, storage, plan, gc->countedExit);
-            }
             Buf *target = branch && k < 2 ? &branch->allocation : out;
-            if (!mcInstruction(target, m, types, &locals, i, o, path, storage, plan, access, weakTypes, initialCache,
-                             live, gc, op, roots))
+            MirInst copy, *inputs[2];
+            MirInst *opInst = forwardOperands(i, row, &copy, inputs);
+            if (!mcInstruction(target, m, types, &locals, opInst, o, path, storage, plan, access, weakTypes,
+                             live, gc, op, roots, partitioned && i->opcode == MIR_STRING ? ++literals : 0))
                 return arenaPrintf(m->arena, "%s:%d: unsupported MIR instruction in %s (bb%zu %%%zu)",
                                    path, mirLine(o, i->uid), fn->decl->name, j, k);
+            if (joint) bufPrintf(out, "    j_stack = jf%zu.prev;\n", i->uid);
+            if (gc->jointTypes && i->opcode == MIR_ALLOC) mcJointWatch(out, m, gc, storage, i);
             if (conditional)
                 bufPrintf(out, "    if (published%zu) gc_pop(homes%zu, saved%zu, 1);\n", i->uid, i->uid, i->uid);
             else if (op == MIR_GC_SAVE)
                 bufPrintf(out, "    gc_pop(homes%zu, saved%zu, %zu);\n", i->uid, i->uid, homes.count);
-            if (gc->ops && i->opcode == MIR_ARENA_EXIT && i->data.arenaId != fn->root)
-                mcClearExitedRoots(out, gc, &locals, fn, i->data.arenaId,
-                                 storage->scopes[i->data.arenaId] == MIR_STORAGE_LOCAL);
             if (checked && fn->decl->checkedHandle && i->opcode == MIR_PAYLOAD) {
                 bufPrintf(out, "    if (!v%zu->activation", i->uid);
                 mcEmitTrap(out, path, mirLine(o, i->uid), "expired coroutine handle");
@@ -331,34 +388,49 @@ const char *mcBody(Buf *out, MirModule *m, const char **types, MirBody *fn, MirO
             bufPuts(out, "}\n");
             continue;
         }
+        if (cleanup) mcEmitEdge(out, &edges, b, edge, plan, clear);
         /* Keep both labels referenced under -Wunused-label. A literal
          * condition needs neither a local load nor a runtime test. */
         if (fixed) term = live == MIR_LIVE ? "true" : "false";
-        if (!term && b->value) term = arenaPrintf(m->arena, "v%zu", b->value->uid);
-        if (cache && !borrowed && b->term == MIR_RETURN) bufPuts(out, "    if (spare) extc_disown(spare);\n");
+        if (!term && b->value) {
+            const MirInst *value = b->value;
+            if (row && row[value->id].action == MIR_SSA_FORWARD) value = row[value->id].value;
+            term = arenaPrintf(m->arena, "v%zu", value->uid);
+        }
+        if (cache && !borrowed && mirFinalReturn(b)) bufPuts(out, "    if (spare) extc_disown(spare);\n");
         if (b->term == MIR_TRAP) {
             size_t uid = b->value->uid;
             if (checked && (access->external || access->inlineStorage || access->guard[uid])) mcGuardOperand(out, m, access, b->value, path, b->line);
-            if (!prefixed) {
+            if (m->freestanding) {
+                bufPuts(out, "    extc_host_trap(");
+                mirCString(out, path);
+                bufPrintf(out, ", %d, v%zu.data, (size_t)v%zu.len);\n", b->line, uid, uid);
+            } else if (!prefixed) {
                 bufPuts(out, "    trap_begin(");
                 mirCString(out, path);
                 bufPrintf(out, ", %d);\n", b->line);
             }
-            bufPrintf(out, "    if (v%zu.len) fwrite(v%zu.data, 1, (size_t)v%zu.len, stderr);\n"
+            if (m->runnerSlots)
+                bufPrintf(out, "    if (v%zu.len) memcpy(extc_ct_reason, v%zu.data, (size_t)v%zu.len < 511 ? (size_t)v%zu.len : 511);\n",
+                          uid, uid, uid, uid);
+            if (!m->freestanding) bufPrintf(out, "    if (v%zu.len) fwrite(v%zu.data, 1, (size_t)v%zu.len, stderr);\n"
                            "    trap_end();\n", uid, uid, uid);
-        } else if (b->term == MIR_SUSPEND) {
-            bufPrintf(out, "    state->pc = %zu; state->busy = false; return true;\n", b->id+1);
-        } else if (frame && b->term == MIR_RETURN) bufPuts(out, "    goto finished;\n");
-        else if (branch) mcBranchExit(out, branch, b, term);
+        } else if (frame && b->term == MIR_RETURN) {
+            size_t state = mirReturnState(b);
+            if (!state) bufPuts(out, "    goto finished;\n");
+            else bufPrintf(out, "    state->pc = %zu; state->busy = false; return true;\n", state);
+        } else if (branch) mcBranchExit(out, branch, b, term);
         else if (b->term == MIR_BRANCH) {
             if (branches && !queues && branches[j].bypass) {
                 /* Evaluate the original selector exactly once, including any fused call. */
                 bufPrintf(out, "    bool selected = %s;\n%s", term, branches[j].bypass);
                 term = "selected";
             }
-            bufPrintf(out, "    if (%s) goto b%zu; else goto b%zu;\n", term, b->yes->id, b->no->id);
+            bufPrintf(out, "    if (%s) goto b%zu; else goto b%zu;\n", term,
+                      next ? next[b->yes->id] : b->yes->id, next ? next[b->no->id] : b->no->id);
         }
-        else if (b->term == MIR_JUMP) bufPrintf(out, "    goto b%zu;\n", b->yes->id);
+        else if (b->term == MIR_JUMP)
+            bufPrintf(out, "    goto b%zu;\n", next ? next[b->yes->id] : b->yes->id);
         else if (arrayBody && term) {
             bufPrintf(out, "    *dst = %s;\n", term);
             if (retained) bufPuts(out, "    gc_keeper_return(&wide->refs, sizeof *wide);\n");
@@ -371,15 +443,28 @@ const char *mcBody(Buf *out, MirModule *m, const char **types, MirBody *fn, MirO
         else return arenaPrintf(m->arena, "%s: missing return value", fn->decl->name);
         bufPuts(out, "}\n");
     }
+    if (mcReadable) mcReadable->functions[fn->id].locals = locals;
     if (retained)
         for (size_t j = fn->params.len; j < locals.len; ++j)
             if (((Local *)vecAt(&locals, j))->retained)
                 bufPrintf(out, "#undef x%zu\n", j);
     if (frame) {
-        bufPuts(out, "finished:\n    if (state->link.back) unlink_live(&state->link);\n"
-                     "    x0->activation = NULL; --extc_active_frames; extc_disown(state); return false;\n");
+        bufPuts(out, "finished:\n    if (state->link.back) unlink_live(&state->link);\n");
+        if (gc->jointTypes) bufPuts(out, "    j_leave(&state->roots);\n");
+        bufPuts(out, "    x0->activation = NULL; --extc_active_frames; extc_disown(state); return false;\n");
         mcFrameAliases(out, frame, storage, queues, false);
     }
     bufPuts(out, "}\n");
     return NULL;
+}
+
+/** @brief Release the per-body optimization plan even when emission rejects a layout. */
+const char *mcBody(Buf *out, MirModule *m, const char **types, MirBody *fn, MirOrigins *o,
+                        const MirStorage *storage, MirAnalyses *a, const bool *queues, bool slots, const bool *weakTypes, bool threads, const char *path, bool partitioned) {
+    Arena temp;
+    arenaInit(&temp, 4096);
+    const char *error = emitBody(&temp, out, m, types, fn, o, storage, a, queues, slots,
+                                 weakTypes, threads, path, partitioned);
+    arenaReset(&temp);
+    return error;
 }

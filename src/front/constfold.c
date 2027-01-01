@@ -601,15 +601,16 @@ CxFold cxFoldExpr(const CxFoldEnv *env, Expr *e) {
 }
 
 /** @brief Check literal fit or lossless widening before publishing a typed word for an array bound. */
-bool cxDeclaredWord(const GlobalDef *g, CxFold f, CxFoldValue *out) {
+bool cxDeclaredWord(const GlobalDef *g, const Type *ann, CxFold f, CxFoldValue *out) {
     if (!g || !g->isConst || g->mut || !g->init || f.status != CXF_OK) return false;
-    if (!g->ann) {
+    if (!ann) {
         *out = f.value;
         return true;
     }
     int bits;
     bool sign;
-    if (g->ann->kind != TY_UNRESOLVED || !cxIntTypeName(g->ann->name, &bits, &sign)) return false;
+    if ((ann->kind != TY_UNRESOLVED && ann->kind != TY_BUILTIN) ||
+        !cxIntTypeName(ann->name, &bits, &sign)) return false;
     Expr *init = g->init;
     if (init->kind == EX_INT) {
         if (!cxLiteralFitsInt(init->u.ival, bits, sign)) return false;
@@ -622,11 +623,60 @@ bool cxDeclaredWord(const GlobalDef *g, CxFold f, CxFoldValue *out) {
     return true;
 }
 
-/** @brief Identify a deferred array length by the declaration site across module renaming. */
-const char *cxLengthKey(Arena *a, const Ctx *ctx, const GlobalDef *g) {
-    /* Identifier spellings are rewritten during import. The source file
-     * and token offset stay unchanged and cannot match a use-path key. */
-    return arenaPrintf(a, "#%s:%zu", ctx->path, (size_t)g->nameSpan.begin);
+/** @brief Follow normal comparison conversions, including a literal that fits
+ * the opposite operand. Compare the full word without converting via float. */
+static bool cxIntegerTest(const CxFoldEnv *env, Expr *e, bool *out) {
+    Expr *x = e->u.bin.left, *y = e->u.bin.right;
+    CxFold l = cxFoldExpr(env, x), r = cxFoldExpr(env, y);
+    if (l.status != CXF_OK || r.status != CXF_OK) return false;
+    CxFoldValue a = l.value, b = r.value;
+    if (!cxCanWidenTo(&a, b.bits, b.isSigned) && !cxCanWidenTo(&b, a.bits, a.isSigned) &&
+        !(x->kind == EX_INT && cxLiteralFitsInt(x->u.ival, b.bits, b.isSigned)) &&
+        !(y->kind == EX_INT && cxLiteralFitsInt(y->u.ival, a.bits, a.isSigned))) return false;
+    bool negA = a.isSigned && (int64_t)a.v < 0;
+    bool negB = b.isSigned && (int64_t)b.v < 0;
+    bool lt = negA != negB ? negA : a.v < b.v;
+    bool eq = negA == negB && a.v == b.v;
+    const char *op = e->u.bin.op;
+    if (!strcmp(op, "==")) *out = eq;
+    else if (!strcmp(op, "!=")) *out = !eq;
+    else if (!strcmp(op, "<")) *out = lt;
+    else if (!strcmp(op, "<=")) *out = lt || eq;
+    else if (!strcmp(op, ">")) *out = !lt && !eq;
+    else if (!strcmp(op, ">=")) *out = !lt;
+    else return false;
+    return true;
+}
+
+/** @brief Both operands of a static argument must themselves be constants.
+ * Erasing a boolean expression must never erase an unchecked run-time call. */
+bool cxFoldBoolean(const CxFoldEnv *env, CxFlagLookup name, Expr *e, bool *out) {
+    if (!e) return false;
+    if (e->kind == EX_BOOL) {
+        *out = e->u.bval;
+        return true;
+    }
+    if (e->kind == EX_IDENT && !e->typeArg) return name(env->ctx, e, out);
+    if (e->kind == EX_UN && !strcmp(e->u.un.op, "!")) {
+        if (!cxFoldBoolean(env, name, e->u.un.operand, out)) return false;
+        *out = !*out;
+        return true;
+    }
+    if (e->kind != EX_BIN) return false;
+    const char *op = e->u.bin.op;
+    bool both = !strcmp(op, "&&"), either = !strcmp(op, "||");
+    bool equal = !strcmp(op, "==") || !strcmp(op, "!=");
+    bool x, y;
+    if ((both || either || equal) && cxFoldBoolean(env, name, e->u.bin.left, &x)) {
+        if (!cxFoldBoolean(env, name, e->u.bin.right, &y)) return false;
+        if (both) *out = x && y;
+        else if (either) *out = x || y;
+        else *out = (x == y) == !strcmp(op, "==");
+        return true;
+    }
+    if (!equal && strcmp(op, "<") && strcmp(op, ">") && strcmp(op, "<=") && strcmp(op, ">="))
+        return false;
+    return cxIntegerTest(env, e, out);
 }
 
 /** @brief Integer subtrees use the same evaluator as fixed array lengths. */

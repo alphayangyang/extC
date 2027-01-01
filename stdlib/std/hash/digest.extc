@@ -2,7 +2,7 @@
  *
  * 为什么还要 SHA-1：**它没死，只是不该再用它做签名**。UUID v5（RFC 4122 §4.3）就是
  * SHA-1(namespace ∥ name)，而 QQBot 的数据库主键正是 uuid5 ⇒ 要跟 Python 的 `uuid.uuid5`
- * **逐字节相同**，就必须有它（`tests/hash/` 里有对拍判据）。
+ * **逐字节相同**，就必须有它（`hash case` 里有对拍判据）。
  *
  * 形状与 `sha256.extc` 逐条相同（零分配、流式不中转、`@unchecked` 的核心），
  * 唯一区别是 80 轮分四组（f 与 K 每组不同）—— 分组写在代码结构里，不在热循环里判分支。
@@ -13,7 +13,7 @@ fn pRotl(x: u32, n: u32) -> u32 {
     return (x << n) | (x >> (u32(32) - n))
 }
 
-/* 一次算完。`out.len < 20` 返回 false。 */
+/* 一次算完。`out.len() < 20` 返回 false。 */
 @private
 fn sha1Sum(data: slice<u8>, out: mut slice<u8>) -> bool {
     var c: sha1State
@@ -25,9 +25,9 @@ fn sha1Sum(data: slice<u8>, out: mut slice<u8>) -> bool {
 /* 摘要 → 小写十六进制（与 `sha256::sha1Hex` 同一形状）。 */
 @private
 fn sha1Hex(digest: slice<u8>, out: mut slice<u8>) -> i64 {
-    if out.len < digest.len * 2 { return -1 }
+    if out.len() < digest.len() * 2 { return -1 }
     var i: i64 = 0
-    while i < digest.len {
+    while i < digest.len() {
         let b: u8 = digest[i]
         let hi: u8 = (b >> 4) & u8(0x0f)
         let lo: u8 = b & u8(0x0f)
@@ -35,7 +35,7 @@ fn sha1Hex(digest: slice<u8>, out: mut slice<u8>) -> i64 {
         if lo < u8(10) { out[i * 2 + 1] = u8(48) + lo } else { out[i * 2 + 1] = u8(87) + lo }
         i = i + 1
     }
-    return digest.len * 2
+    return digest.len() * 2
 }
 
 @noCopy
@@ -125,18 +125,18 @@ struct sha1State {
     }
 
     fn update(self: mut ref sha1State, data: slice<u8>) -> void {
-        self.total = self.total + u64(data.len)
+        self.total = self.total + u64(data.len())
         var off: i64 = 0
         var held: bool = false
         if self.used > 0 {
             let want: i64 = 64 - self.used
-            if data.len < want {
+            if data.len() < want {
                 var i: i64 = 0
-                while i < data.len {
+                while i < data.len() {
                     self.buf[self.used + i] = data[i]
                     i = i + 1
                 }
-                self.used = self.used + data.len
+                self.used = self.used + data.len()
                 held = true
             } else {
                 var i: i64 = 0
@@ -156,12 +156,12 @@ struct sha1State {
             }
         }
         if !held {
-            while data.len - off >= 64 {
+            while data.len() - off >= 64 {
                 self.pBlockAt(data, off)
                 off = off + 64
             }
             var j: i64 = 0
-            while off + j < data.len {
+            while off + j < data.len() {
                 self.buf[j] = data[off + j]
                 j = j + 1
             }
@@ -169,9 +169,9 @@ struct sha1State {
         }
     }
 
-    /* 收尾。`out.len < 20` 返回 false。 */
+    /* 收尾。`out.len() < 20` 返回 false。 */
     fn final(self: mut ref sha1State, out: mut slice<u8>) -> bool {
-        if out.len < 20 { return false }
+        if out.len() < 20 { return false }
         let bits: u64 = self.total * u64(8)
         var i: i64 = self.used
         self.buf[i] = u8(0x80)
@@ -229,7 +229,7 @@ struct sha1State {
  *   2. **流式且不中转**：`update` 对满块**直接从输入视图上压缩**（`pBlockAt(d, off)`），
  *      不先拷进 64 字节缓冲。1 MiB 的输入与 1 字节的输入走同一条路。
  *   3. **`@unchecked` 的核心**：`pBlockAt` 的下标全由构造保证在界内（`i < 64`；
- *      `off + 64 <= d.len` 由调用方在进函数前判过），所以热循环里没有边界检查。
+ *      `off + 64 <= d.len()` 由调用方在进函数前判过），所以热循环里没有边界检查。
  *      这不是偷懒：`std/sys/mem.extc` 记过一次实测教训 —— 逐字节的边界检查占了
  *      **25.5 条指令/字节里的 30%**。代价是这一处**签字**：`grep -c '@unchecked'` 数得清，
  *      写错就是 UB。
@@ -266,7 +266,7 @@ fn pRotr(x: u32, n: u32) -> u32 {
     return (x >> n) | (x << (u32(32) - n))
 }
 
-/* 一次算完（`sha256State` 在栈上，零分配）。`out.len < 32` 返回 false。 */
+/* 一次算完（`sha256State` 在栈上，零分配）。`out.len() < 32` 返回 false。 */
 @private
 fn sha256Sum(data: slice<u8>, out: mut slice<u8>) -> bool {
     var c: sha256State
@@ -275,13 +275,13 @@ fn sha256Sum(data: slice<u8>, out: mut slice<u8>) -> bool {
     return c.final(out)
 }
 
-/* 摘要 → 小写十六进制；返回写入的字符数（`out.len < 2*digest.len` 返回 -1）。
+/* 摘要 → 小写十六进制；返回写入的字符数（`out.len() < 2*digest.len()` 返回 -1）。
  * 不查表：十六进制是算术（`v < 10 ⇒ '0'+v`，否则 `'a'+v-10`），而表要一次受检索引。 */
 @private
 fn sha256Hex(digest: slice<u8>, out: mut slice<u8>) -> i64 {
-    if out.len < digest.len * 2 { return -1 }
+    if out.len() < digest.len() * 2 { return -1 }
     var i: i64 = 0
-    while i < digest.len {
+    while i < digest.len() {
         let b: u8 = digest[i]
         let hi: u8 = (b >> 4) & u8(0x0f)
         let lo: u8 = b & u8(0x0f)
@@ -289,7 +289,7 @@ fn sha256Hex(digest: slice<u8>, out: mut slice<u8>) -> i64 {
         if lo < u8(10) { out[i * 2 + 1] = u8(48) + lo } else { out[i * 2 + 1] = u8(87) + lo }
         i = i + 1
     }
-    return digest.len * 2
+    return digest.len() * 2
 }
 
 @noCopy
@@ -387,18 +387,18 @@ struct sha256State {
 
     /* 喂一段数据（任意长度；可喂任意多次）。 */
     fn update(self: mut ref sha256State, data: slice<u8>) -> void {
-        self.total = self.total + u64(data.len)
+        self.total = self.total + u64(data.len())
         var off: i64 = 0
         var held: bool = false          /* 这次 update 全进了缓冲（没有满块可压） */
         if self.used > 0 {
             let want: i64 = 64 - self.used
-            if data.len < want {
+            if data.len() < want {
                 var i: i64 = 0
-                while i < data.len {
+                while i < data.len() {
                     self.buf[self.used + i] = data[i]
                     i = i + 1
                 }
-                self.used = self.used + data.len
+                self.used = self.used + data.len()
                 held = true
             } else {
                 var i: i64 = 0
@@ -419,12 +419,12 @@ struct sha256State {
         }
         if !held {
             /* 满块直接从**输入视图**上压缩：不中转、不拷贝。 */
-            while data.len - off >= 64 {
+            while data.len() - off >= 64 {
                 self.pBlockAt(data, off)
                 off = off + 64
             }
             var j: i64 = 0
-            while off + j < data.len {
+            while off + j < data.len() {
                 self.buf[j] = data[off + j]
                 j = j + 1
             }
@@ -432,9 +432,9 @@ struct sha256State {
         }
     }
 
-    /* 收尾（填充 + 64 位大端长度）。`out.len < 32` 返回 false（不 trap）。 */
+    /* 收尾（填充 + 64 位大端长度）。`out.len() < 32` 返回 false（不 trap）。 */
     fn final(self: mut ref sha256State, out: mut slice<u8>) -> bool {
-        if out.len < 32 { return false }
+        if out.len() < 32 { return false }
         let bits: u64 = self.total * u64(8)
         var i: i64 = self.used
         self.buf[i] = u8(0x80)
@@ -494,17 +494,17 @@ struct sha256State {
  * 与 Python `hmac.new(...).digest()[:16]` 对拍。
  */
 
-/* HMAC-SHA256。`out.len < 32` 返回 false。 */
+/* HMAC-SHA256。`out.len() < 32` 返回 false。 */
 @private
 fn hmacSha256(key: slice<u8>, msg: slice<u8>, out: mut slice<u8>) -> bool {
-    if out.len < 32 { return false }
+    if out.len() < 32 { return false }
     var kblk: [64]u8
     var i: i64 = 0
     while i < 64 {
         kblk[i] = u8(0)
         i = i + 1
     }
-    if key.len > 64 {
+    if key.len() > 64 {
         var kh: [32]u8
         if !sha256Sum(key, kh[..]) { return false }
         i = 0
@@ -514,7 +514,7 @@ fn hmacSha256(key: slice<u8>, msg: slice<u8>, out: mut slice<u8>) -> bool {
         }
     } else {
         i = 0
-        while i < key.len {
+        while i < key.len() {
             kblk[i] = key[i]
             i = i + 1
         }
@@ -543,17 +543,17 @@ fn hmacSha256(key: slice<u8>, msg: slice<u8>, out: mut slice<u8>) -> bool {
     return outer.final(out)
 }
 
-/* HMAC-SHA1。`out.len < 20` 返回 false。 */
+/* HMAC-SHA1。`out.len() < 20` 返回 false。 */
 @private
 fn hmacSha1(key: slice<u8>, msg: slice<u8>, out: mut slice<u8>) -> bool {
-    if out.len < 20 { return false }
+    if out.len() < 20 { return false }
     var kblk: [64]u8
     var i: i64 = 0
     while i < 64 {
         kblk[i] = u8(0)
         i = i + 1
     }
-    if key.len > 64 {
+    if key.len() > 64 {
         var kh: [20]u8
         if !sha1Sum(key, kh[..]) { return false }
         i = 0
@@ -563,7 +563,7 @@ fn hmacSha1(key: slice<u8>, msg: slice<u8>, out: mut slice<u8>) -> bool {
         }
     } else {
         i = 0
-        while i < key.len {
+        while i < key.len() {
             kblk[i] = key[i]
             i = i + 1
         }
@@ -621,7 +621,7 @@ var hmac: hmacOps = hmacOps { }
  *
  * 为什么在 stdlib 里：QQBot 的数据库主键就是 uuid5（Python `uuid.uuid5`）。这类值一旦
  * 与旧实现不一致，表现是"历史数据全部对不上"——所以这里配的是**与 Python 逐字节对拍**的判据
- * （`tests/hash/uuid.extc`，跑在 `check.sh` 里），而不是"看起来像 UUID"就行。
+ * （`uuid case`），而不是"看起来像 UUID"就行。
  *
  * 零分配：内部只有 sha1 的 `state`（84 字节）与一个 20 字节摘要。namespace 用局部字面量构造 ——
  * 全局常量数组装不下带类型的字面量（语言现状），15 个字节的局部拷贝比让用户自己拼要好。
@@ -629,9 +629,9 @@ var hmac: hmacOps = hmacOps { }
 
 
 /* `SHA-1(ns ∥ name)` 取前 16 字节，钉上 version=5 与 RFC 4122 变体。
- * `out.len < 16` 返回 false。 */
+ * `out.len() < 16` 返回 false。 */
 fn v5(ns: slice<u8>, name: slice<u8>, out: mut slice<u8>) -> bool {
-    if out.len < 16 { return false }
+    if out.len() < 16 { return false }
     var c: sha1State
     c.init()
     c.update(ns)
@@ -674,9 +674,9 @@ fn v5x500(name: slice<u8>, out: mut slice<u8>) -> bool {
 }
 
 /* 16 字节 → 36 字符的规范小写形式（`8-4-4-4-12`）；返回写入的字符数，
- * `out.len < 36` 返回 -1。 */
+ * `out.len() < 36` 返回 -1。 */
 fn format(id: slice<u8>, out: mut slice<u8>) -> i64 {
-    if out.len < 36 { return -1 }
+    if out.len() < 36 { return -1 }
     let dashes: [4]i64 = [8, 13, 18, 23]          /* 输出里的短横位置 */
     var i: i64 = 0
     var o: i64 = 0

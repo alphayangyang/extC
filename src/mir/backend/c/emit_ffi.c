@@ -1,7 +1,7 @@
 #include "emit_internal.h"
 #include "console_import.h"
 
-/* C boundary declarations. No AST, Plan or source-level lookup is available. */
+/* C boundary declarations. All types and names come from MIR. */
 
 /** @brief Inline C receives one pair for each view and retains its parameter names. */
 static bool inlineSignature(Buf *out, MirModule *m, const char **types, const MirDecl *d) {
@@ -39,6 +39,14 @@ void mcCSourceLine(Buf *out, const char *file, int line) {
 static bool providerImport(Buf *out, const MirBoundary *c, size_t id) {
     const char *name = c->symbol;
     if (!c->library) return false;
+    /* Search is embedded in each translation unit. Bind the two source
+     * declarations to one local function, never to a linker-visible alias. */
+    if (!strcmp(c->library, "extc-mem") &&
+        (!strcmp(name, "extc_preludeFind") || !strcmp(name, "extc_memFind") || !strcmp(name, "extc_memEq"))) {
+        bufPrintf(out, "#define extc_import_%zu %s\n", id,
+                  !strcmp(name, "extc_memEq") ? "extc_memEq" : "extc_memFind");
+        return true;
+    }
     if (!strcmp(c->library, "libc") &&
         (!strcmp(name, "tcgetattr") || !strcmp(name, "tcsetattr") || !strcmp(name, "cfmakeraw"))) {
         const char *operation = !strcmp(name, "tcgetattr") ? "get" :
@@ -165,7 +173,7 @@ const char *mcCExports(Buf *out, MirModule *m, const char **types, MirAnalyses *
         const MirDecl *d = fn->decl;
         const MirBoundary *c = d->boundary;
         if (!c || !c->exported) continue;
-        if (!strcmp(c->symbol, "extc_program_main") || !strcmp(c->symbol, "extc_target_platform"))
+        if ((m->freestanding && !strcmp(c->symbol, "extc_start")) || !strcmp(c->symbol, "extc_program_main") || !strcmp(c->symbol, "extc_target_platform"))
             return "reserved program entry symbol";
         if (state) {
             const MirGlobalEffects *effects = mirGlobalEffects(a, j);
@@ -175,10 +183,9 @@ const char *mcCExports(Buf *out, MirModule *m, const char **types, MirAnalyses *
                     return "an exported function cannot require a program instance";
             }
         }
+        const char *error = mirExportError(a, fn);
+        if (error) return error;
         const MirAbiLayout *layout = mirAbiLayout(a, d->id);
-        if (layout->firstParam || mirStorage(a, j)->scopes[0] != MIR_STORAGE_OMIT)
-            return arenaPrintf(m->arena, "%s:%d: error: `@export` on `%s`, which takes a hidden arena parameter"
-                               " that C callers cannot supply", c->sourceFile, c->line, c->symbol);
         bool returns = strcmp(types[d->returnType], "void") != 0;
         bufPuts(out, "#ifdef _WIN32\n__declspec(dllexport)\n#endif\n");
         bufPrintf(out, "%s %s(", types[d->returnType], c->symbol);

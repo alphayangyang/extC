@@ -132,11 +132,62 @@ typedef struct {
 } ParentResolution;
 
 typedef struct {
-    Arena *arena;
+    TypeTable *tt;
     Module *module;
     Ctx *ctx;
     ParentResolution *items;
+    bool hasAliases;
 } Derivation;
+
+/** @brief Scalar classification runs before declarations can be interned.
+ * Follow only an alias at the head of a representation. The ordinary type
+ * resolver subsequently checks every target and the full argument list. */
+static Type *representationHead(const Derivation *pass, TypeDef *decl) {
+    Type *base = decl->representation;
+    const char *scope = decl->modName;
+    Module *m = pass->module;
+    for (unsigned depth = 0; depth < 64; ++depth) {
+        if (base->kind != TY_UNRESOLVED || base->applicationLine || base->mut) break;
+        const char *name = base->name;
+        const char *saved = pass->tt->curModName;
+        pass->tt->curModName = scope;
+        const char *imported = ttTypeAlias(pass->tt, name, NULL);
+        pass->tt->curModName = saved;
+        if (imported) {
+            for (size_t j = 0; j < m->structs.len; ++j) {
+                StructDef *sd = *(StructDef **)vecAt(&m->structs, j);
+                if (sameScope(sd->modName, scope) && !strcmp(name, sd->name)) return base;
+            }
+        }
+        TypeDef *alias = NULL;
+        for (size_t j = 0; j < m->types.len; ++j) {
+            TypeDef *candidate = *(TypeDef **)vecAt(&m->types, j);
+            if (scope && !candidate->modName) continue;
+            if (!strcmp(name, candidate->name)) {
+                alias = candidate;
+                break;
+            }
+            if (imported && !strcmp(imported, candidate->name)) alias = candidate;
+        }
+        if (!alias || alias->typeParams.len != base->targs.len) break;
+        if (!alias->aliasTarget) {
+            if (base != decl->representation && !base->targs.len && strcmp(name, alias->name))
+                return typeNamed(pass->tt->arena, alias->name);
+            break;
+        }
+        Type *target = alias->aliasTarget;
+        bool parameter = false;
+        for (size_t j = 0; target->kind == TY_UNRESOLVED && j < alias->typeParams.len; ++j) {
+            if (strcmp(target->name, *(const char **)vecAt(&alias->typeParams, j))) continue;
+            target = *(Type **)vecAt(&base->targs, j);
+            parameter = true;
+            break;
+        }
+        if (!parameter) scope = alias->modName;
+        base = target;
+    }
+    return base;
+}
 
 /** @brief Resolve the parent chain and diagnose recursive or excessively deep derivations. */
 static bool classify(const Derivation *pass, size_t index, unsigned depth) {
@@ -152,8 +203,13 @@ static bool classify(const Derivation *pass, size_t index, unsigned depth) {
         return false;
     }
     p->state = VISITING;
-    Type *base = td->representation;
+    Type *base = pass->hasAliases ? representationHead(pass, td) : td->representation;
     if (base->kind == TY_UNRESOLVED && !base->targs.len && !base->applicationLine && !td->typeParams.len) {
+        if (ttIsBuiltinName(base->name)) {
+            p->result = astScalarChild(pass->tt->arena, td, NULL, base);
+            p->state = RESOLVED;
+            return true;
+        }
         for (size_t k = 0; k < m->types.len; ++k) {
             TypeDef *parent = *(TypeDef **)vecAt(&m->types, k);
             if (strcmp(parent->name, base->name)) continue;
@@ -164,7 +220,7 @@ static bool classify(const Derivation *pass, size_t index, unsigned depth) {
                 ctxError(source, td->line, 0, NULL, "derived type chain exceeds 256 levels at '%s'", td->name);
                 return false;
             }
-            p->result = astScalarChild(pass->arena, td, parent);
+            p->result = astScalarChild(pass->tt->arena, td, parent, base);
             p->state = RESOLVED;
             return true;
         }
@@ -183,8 +239,11 @@ bool ttPrepareDerived(TypeTable *tt, Ctx *ctx, Module *m) {
     while (start < m->types.len && !(*(TypeDef **)vecAt(&m->types, start))->representation) ++start;
     if (start == m->types.len) return true;
     ParentResolution *all = arenaAllocZero(tt->arena, m->types.len * sizeof *all);
-    for (size_t j = 0; j < m->types.len; ++j) all[j].result = *(TypeDef **)vecAt(&m->types, j);
-    Derivation pass = {tt->arena, m, ctx, all};
+    Derivation pass = {tt, m, ctx, all, false};
+    for (size_t j = 0; j < m->types.len; ++j) {
+        all[j].result = *(TypeDef **)vecAt(&m->types, j);
+        pass.hasAliases |= all[j].result->aliasTarget != NULL;
+    }
     for (size_t j = start; j < m->types.len; ++j)
         if (!classify(&pass, j, 0)) return false;
     /* A non-scalar representation is a transparent, single-field product.

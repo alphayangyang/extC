@@ -42,17 +42,6 @@ void osEmitDimensions(Buf *out);
 void osEnvEmitRuntime(Buf *out);
 
 /**
- * @brief Append the readiness-wait shim (<tt>extc_os_waitReadable</tt>).
- *
- * One <tt>struct pollfd</tt>, one syscall: 1 means "a read will not block", 0 means timeout or
- * error. Hang-up and error count as readable so a caller reaches the EOF/errno read instead of
- * waiting forever.
- *
- * @param out  Buffer for the preamble; the text is appended, not prepended.
- */
-void osWaitEmitRuntime(Buf *out);
-
-/**
  * @brief Append the SIGPIPE policy shim (<tt>extc_os_sigpipe</tt>).
  *
  * @param out  Buffer for the preamble; the text is appended, not prepended.

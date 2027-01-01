@@ -1,6 +1,9 @@
 /* Physical allocations can outlive the stack frame that created them on a
  * trap. Link the allocation itself, never a stack Arena or a user hook.
  * Workers share the list because a result can change owners at join. */
+#ifndef EXTC_RT_STORAGE
+#include "storage.c"
+#endif
 #include <stddef.h>
 #include <stdatomic.h>
 typedef union ExtcBlock ExtcBlock;
@@ -29,9 +32,9 @@ typedef struct {
 } ExtcStorage;
 #ifdef EXTC_STORAGE_EVENTS
 static ExtcStorage extc_library_storage = {.guard = ATOMIC_FLAG_INIT};
-static _Thread_local ExtcStorage *extc_storage = &extc_library_storage;
+static EXTC_RT_LOCAL ExtcStorage *extc_storage = &extc_library_storage;
 #else
-static _Thread_local ExtcStorage *extc_storage;
+static EXTC_RT_LOCAL ExtcStorage *extc_storage;
 #endif
 
 static inline void extc_lock_storage(void) {
@@ -48,7 +51,7 @@ static inline void extc_unlock_storage(void) {
 static inline void *extc_owned(size_t count, size_t size, bool zero) {
     if (count && size > (SIZE_MAX - sizeof(ExtcBlock)) / count) return NULL;
     size_t bytes = sizeof(ExtcBlock) + count * size;
-    ExtcBlock *b = zero ? calloc(1, bytes) : malloc(bytes);
+    ExtcBlock *b = zero ? extc_rt_calloc(1, bytes) : extc_rt_malloc(bytes);
     if (!b) return NULL;
     b->h.dispose = NULL;
     b->h.back = NULL;
@@ -79,7 +82,7 @@ static inline void extc_disown(void *p) {
         }
         extc_unlock_storage();
     }
-    free(b);
+    extc_rt_free(b);
 }
 
 /* All nurseries are joined. Only runtime-native finalizers are safe here. */
@@ -94,6 +97,6 @@ static inline void extc_discard(ExtcStorage *storage) {
         ExtcBlock *b = storage->head;
         storage->head = b->h.next;
         if (b->h.dispose) b->h.dispose(b + 1);
-        free(b);
+        extc_rt_free(b);
     }
 }

@@ -1,0 +1,191 @@
+// Lower one checked method in lockstep. C parameters keep positional
+// names even when the public extC API uses reviewed labels.
+use host
+use resourceSpec
+use scalars
+use signature
+use std::text::ops as text
+use std::text::string
+
+struct labels {
+    h:slice<u8>
+    p:slice<u8>
+    value:slice<u8>
+    problem:slice<u8>
+    acquired:slice<u8>
+}
+
+struct arguments {
+    names:labels
+    types:string
+    publicArgs:string
+    params:string
+    actual:string
+    decl:string
+    useArgs:string
+    checks:string
+    locals:string
+    setup:string
+    strings:string
+    guard:string
+    publicIndex:i64
+    count:i64
+    texts:i64
+    retained:i64
+}
+
+fn local(op:ref resourceSpec::operation,name:slice<u8>)->slice<u8> {
+    var label=name
+    while true {
+        var conflict=false
+        for param in op.params {
+            if label==param {conflict=true break}
+        }
+        if !conflict {break}
+        // Restart because both 'value' and 'value_' may be parameters.
+        label=host::join(label,"_")
+    }
+    return label
+}
+
+fn namesFor(op:ref resourceSpec::operation)->labels {
+    return labels{h:local(op,"h"),p:local(op,"p"),value:local(op,"value"),
+                  problem:local(op,"problem"),acquired:local(op,"acquired")}
+}
+
+fn parameter(a:mut ref arguments,c:slice<u8>,ext:slice<u8>,name:slice<u8>,value:slice<u8>) {
+    signature::add(ref a.params,f"{c} {name}")
+    signature::add(ref a.decl,f"{name}: {ext}")
+    signature::add(ref a.useArgs,value)
+    a.count+=1
+}
+
+fn publicArg(a:mut ref arguments,op:ref resourceSpec::operation,name:slice<u8>,ty:slice<u8>)->slice<u8> {
+    let label=if op.params.len()==0 {name} else {op.params[a.publicIndex]}
+    signature::add(ref a.publicArgs,f"{label}: {ty}")
+    a.publicIndex+=1
+    return label
+}
+
+fn cstr(a:mut ref arguments,name:slice<u8>) {
+    let text=if a.texts==0 {"text"} else {"text1"}
+    let scratch=if a.texts==0 {"scratch"} else {"scratch1"}
+    a.texts+=1
+    signature::add(ref a.types,"const char *")
+    signature::add(ref a.actual,text)
+    a.locals.append(f"    char {scratch}[256], *{text} = NULL;\n")
+    a.strings.append(f"    if ((uint64_t){name}n == SIZE_MAX || ({name}n && memchr({name}, 0, (size_t){name}n))) {{ fault = 2; goto done; }}\n")
+    a.strings.append(f"    {text} = (size_t){name}n < sizeof {scratch} ? {scratch} : malloc((size_t){name}n + 1);\n")
+    a.strings.append(f"    if (!{text}) {{ fault = 3; goto done; }}\n")
+    a.strings.append(f"    if ({name}n) memcpy({text}, {name}, (size_t){name}n);\n")
+    a.strings.append(f"    {text}[{name}n] = 0;\n")
+}
+
+fn buffer(a:mut ref arguments,op:ref resourceSpec::operation,name:slice<u8>,tag:slice<u8>,wire:mut ref string)->bool {
+    let read=tag=="read-u32"
+    let label=publicArg(a,op,name,if read {"mut slice<u8>"} else {"slice<u8>"})
+    let ptr=if read {"uint8_t *"} else {"const uint8_t *"}
+    let ty=if read {"?mut ref u8"} else {"?ref u8"}
+    parameter(a,ptr,ty,name,f"{label}.data")
+    parameter(a,"int64_t","i64",f"{name}n",f"{label}.len")
+    a.setup.append(f"    if ({name}n < 0 || (uint64_t){name}n > SIZE_MAX || ({name}n && !{name})) {{ fault = 2; goto done; }}\n")
+    if tag=="borrow-cstr" {
+        cstr(a,name)
+        wire.append(" cstr")
+    } else if tag=="borrow-bytes" {
+        signature::add(ref a.types,"const uint8_t *, size_t")
+        signature::add(ref a.actual,f"{name} ? {name} : (const uint8_t *)\"\", (size_t){name}n")
+        wire.append(" bytes")
+    } else if tag=="borrow-text-int" {
+        signature::add(ref a.types,"const char *, int")
+        signature::add(ref a.actual,f"{name} ? (const char *){name} : \"\", (int){name}n")
+        a.setup.append(f"    if ({name}n > INT32_MAX || ({name}n && memchr({name}, 0, (size_t){name}n))) {{ fault = 2; goto done; }}\n")
+        wire.append(" text")
+    } else if let some(flag)=tag.stripPrefix("copy-blob:") {
+        signature::add(ref a.types,"const void *, int, void (*)(void *)")
+        signature::add(ref a.actual,f"{name} ? (const void *){name} : (const void *)\"\", (int){name}n, {flag}")
+        a.checks.append(f"_Static_assert(_Generic(({flag}), void (*)(void *): 1, default: 0), \"ABI mismatch: {flag}\");\n")
+        a.setup.append(f"    if ({name}n > INT32_MAX) {{ fault = 2; goto done; }}\n")
+        wire.append(" copy-blob")
+    } else if read || tag=="write-u32" {
+        signature::add(ref a.types,if read {"void *, unsigned int"} else {"const void *, unsigned int"})
+        signature::add(ref a.actual,f"{name} ? {name} : &empty, (unsigned int){name}n")
+        a.locals.append("    uint8_t empty = 0;\n")
+        a.setup.append(f"    if ({name}n > INT32_MAX) {{ fault = 2; goto done; }}\n")
+        wire.append(if read {" out"} else {" bytes"})
+    } else {return false}
+    return true
+}
+
+fn lower(a:mut ref arguments,op:ref resourceSpec::operation,owner:ref resourceSpec::owner,
+         root:ref resourceSpec::owner,owners:slice<resourceSpec::owner>,opening:bool,wire:mut ref string)->bool {
+    let names=a.names
+    for tag in op.args {
+        if tag=="owned-out" {
+            signature::add(ref a.types,f"{owner.ctype} **")
+            signature::add(ref a.actual,"&owned")
+        } else if tag=="borrow" {
+            signature::add(ref a.types,f"{owner.ctype} *")
+            signature::add(ref a.actual,"handle")
+            parameter(a,"void *","mut ref void","handle",names.h)
+            wire.append(" self")
+        } else if tag=="parent" {
+            if a.count>=62 {return false}
+            a.retained=i64(1)<<a.count
+            signature::add(ref a.types,f"{root.ctype} *")
+            signature::add(ref a.actual,"parent")
+            parameter(a,"void *","mut ref void","parent",names.p)
+            wire.append(" parent")
+        } else if let some(t)=tag.stripPrefix("null:") {
+            if t.startsWith("int(") {signature::add(ref a.types,f"int (*){t[3..]}")}
+            else {signature::add(ref a.types,t)}
+            signature::add(ref a.actual,"NULL")
+        } else {
+            let name=f"arg{a.publicIndex}"
+            if tag.startsWith("borrow:") {
+                var found=false
+                for other in owners {
+                    if other.name!=op.peer {continue}
+                    found=true
+                    let slot=if other.name==root.name && owners.len()>1 {"handle[0]"} else {"handle"}
+                    let id=local(op,"other")
+                    let label=publicArg(a,op,name.view(),f"mut ref {other.name}")
+                    signature::add(ref a.types,f"{other.ctype} *")
+                    signature::add(ref a.actual,"peer")
+                    parameter(a,"void *","mut ref void","peer",id)
+                    a.guard.append(f"        var {id} = {label}.{slot}\n")
+                    a.guard.append(f"        if {id} == null {{ return failure(resourceError.closed) }}\n")
+                    a.setup.append("    if (handle == peer) { fault = 2; goto done; }\n")
+                }
+                if !found {return resourceSpec::fail("expected a synchronous borrow of a declared resource")}
+            } else if tag=="int" || tag=="index" {
+                signature::add(ref a.types,"int")
+                signature::add(ref a.actual,name.view())
+                let label=publicArg(a,op,name.view(),"i32")
+                parameter(a,"int32_t","i32",name.view(),label)
+                if tag=="index" {
+                    a.checks.append(scalars::prototype(op.bounds,"int",f"{owner.ctype} *"))
+                    a.setup.append(f"    if ({name} < 0 || {name} >= ({op.bounds})(handle)) {{ fault = 2; goto done; }}\n")
+                    wire.append(" index")
+                } else {wire.append(" i32")}
+            } else if !buffer(a,op,name.view(),tag,wire) {return false}
+        }
+    }
+    if op.result=="copy-cstr" || op.result=="copy-bytes" {
+        let label=publicArg(a,op,"output","mut slice<u8>")
+        parameter(a,"uint8_t *","?mut ref u8","output",f"{label}.data")
+        parameter(a,"int64_t","i64","capacity",f"{label}.len")
+        a.setup.append("    if (capacity < 0 || (capacity && !output)) { fault = 2; goto done; }\n")
+        wire.append(" out")
+    }
+    if op.length!="" {a.checks.append(scalars::prototype(op.length,"int",a.types.view()))}
+    if op.emptyError!="" {
+        a.checks.append(scalars::prototype(op.emptyError,"int",f"{root.ctype} *"))
+        parameter(a,"void *","mut ref void","parent",names.p)
+        wire.append(" held")
+    }
+    if opening {parameter(a,"int32_t *","mut ref i32","problem",f"ref {names.problem}")}
+    parameter(a,"int64_t *","mut ref i64","value",f"ref {names.value}")
+    wire.append("\n")
+    return a.count<=64
+}

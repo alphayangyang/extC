@@ -1,0 +1,378 @@
+// Build a proposed manifest in memory. Reparse every insertion and compare
+// unrelated tables so comments, CRLF and untouched entries survive an add.
+use bindUtil as b
+use bindHeader
+use bindCatalog as catalog
+use config
+use create
+use host
+use pkgArchive
+use pkgBind
+use pkgNative
+use pkgargs
+use pkglock
+use pkgstore
+use pkgtypes as t
+use process
+use std::text::string
+use std::text::ops
+
+struct edit {
+    text:slice<u8>
+    selected:slice<slice<u8>>
+    required:slice<slice<u8>>
+}
+fn preserves(before:config::node,after:config::node,group:slice<u8>,name:slice<u8>,extra:config::node)->bool {
+    let old=before.get(group)
+    let current=after.get(group)
+    if !t::same(current.get(name),extra) || current.count()!=old.count()+1 {return false}
+    if after.count()!=before.count()+if before.has(group) {0} else {1} {return false}
+    for row in before {
+        if row.key!=group && !t::same(row,after.get(row.key)) {return false}
+    }
+    for item in old {if !t::same(item,current.get(item.key)) {return false}}
+    return true
+}
+fn insert(text:slice<u8>,group:slice<u8>,name:slice<u8>,fields:slice<u8>)->?slice<u8> {
+    let old=config::parse(text)?
+    if old.get(group).has(name) {process::error(f"{name} is already in [{group}]") return none}
+    let patch=f"\"{name}\" = {{ {fields} }}".snapshot()
+    let expected=config::parse(patch)?
+    let newline=if text.contains("\r\n") {"\r\n"} else {"\n"}
+    var at:i64=0
+    var found=false
+    for raw in text.pieces("\n") {
+        let code=(raw.before("#") ?? raw).trim()
+        if code.startsWith("[") && code.endsWith("]") && code.len()>2 && code[1..code.len()-1].trim()==group {
+            // Insert after a trailing comment and all original whitespace.
+            at+=raw.len()
+            if raw.endsWith("\r") {at-=1}
+            found=true
+            break
+        }
+        at+=raw.len()+1
+    }
+    var out=string::from(text)
+    if found {
+        out.clear() out.append(text[..at]) out.append(newline) out.append(patch) out.append(text[at..])
+    } else {
+        out.append(newline) out.append(f"[{group}]") out.append(newline) out.append(patch) out.append(newline)
+    }
+    let updated=out.snapshot()
+    if let some(data)=config::parse(updated) {
+        if preserves(old,data,group,name,expected.get(name)) {return some(updated)}
+    }
+    process::error("cannot edit packages.toml without altering unrelated entries") return none
+}
+fn direct(a:pkgargs::args)->bool {return a.has("--include") || a.has("--c-source") || a.has("--library")}
+fn valueImport(a:pkgargs::args)->bool {return a.has("--only") || a.has("--raw")}
+fn check(a:pkgargs::args)->bool {
+    if a.names.len()==0 {return t::fail("add requires at least one package name")}
+    if !t::distinct(a.names) {return t::fail("duplicate package name in add")}
+    for name in a.names {if !create::valid(name) {return t::fail(f"invalid package name {name}")}}
+    let source=a.has("--path") || a.has("--archive")
+    let binding=a.has("--contract") || a.has("--header") || a.has("--as") || valueImport(a)
+    if a.has("--path") && a.has("--archive") {return t::fail("choose --path or --archive")}
+    if a.has("--sha256") {
+        if !a.has("--archive") {return t::fail("--sha256 requires --archive")}
+        if !t::digest(a.get("--sha256").lowerAscii().view()) {return t::fail("expected a SHA-256 digest for --sha256")}
+    }
+    if direct(a) {
+        if source || a.has("--catalog") || a.has("--native-only") || a.has("--version") {
+            return t::fail("direct C inputs cannot use --path, --archive, --catalog, --native-only or --version")
+        }
+        if !valueImport(a) && !a.has("--contract") {return t::fail("direct C inputs require --only, --raw or --contract")}
+    }
+    if a.names.len()>1 && (source || binding || a.has("--version") || a.has("--native-contract")) {
+        return t::fail("--path, --archive, --version, --header, --only, --raw, --as, --contract and --native-contract require a single package")
+    }
+    if a.has("--catalog") && (binding || a.has("--native-only")) {return t::fail("--catalog only applies to selected binding profiles")}
+    if a.has("--native-only") && (source || binding) {return t::fail("--native-only cannot be combined with binding or local package options")}
+    if a.has("--contract") && (source || a.has("--header") || valueImport(a)) {return t::fail("--contract cannot be combined with --path, --archive, --only, --raw or --header")}
+    if a.has("--native-contract") && !a.has("--path") {return t::fail("add --native-contract requires a local --path package")}
+    if a.has("--raw") && a.has("--only") {return t::fail("choose either --raw or --only")}
+    if a.has("--as") && !valueImport(a) {return t::fail("--as needs --raw or --only")}
+    if source && (valueImport(a) || a.has("--header")) {return t::fail("--only and --header require a pkg-config package")}
+    return true
+}
+fn selection(a:pkgargs::args)->?slice<u8> {
+    if a.has("--raw") {return some("[\"*\"]")}
+    return some(t::array(bindHeader::selection(a.get("--only"))?))
+}
+fn defaultHeader(root:slice<u8>,name:slice<u8>,a:pkgargs::args)->?slice<u8> {
+    if a.has("--header") {return some(a.get("--header"))}
+    let fallback=host::join(name,".h")
+    if direct(a) {return some(fallback)}
+    let cat=catalog::load(root,"")?
+    if cat.profiles.has(name) {return cat.header(name)}
+    return some(fallback)
+}
+fn extension(root:slice<u8>,a:pkgargs::args,text:slice<u8>,name:slice<u8>,sdk:config::node)->?slice<u8> {
+    let module=a.get("--as")
+    if module=="" || module==name {process::error(f"{name} is already in [native], use --as MODULE to add a distinct value module") return none}
+    if !bindHeader::identifier(module) {process::error(f"invalid module name {module}") return none}
+    let version=pkgBind::version(name,sdk)
+    if version=="" || version=="*" {process::error(f"{name} needs a versioned pkg-config dependency or local SDK for additional imports") return none}
+    let wanted=a.get("--version")
+    if wanted!="" && wanted!=version {process::error(f"{name} has version {version}, expected {wanted}") return none}
+    let headers=t::names(sdk,"headers")?
+    var header=a.get("--header")
+    if header=="" {
+        if headers.len()==1 {header=headers[0]} else {header=defaultHeader(root,name,a)?}
+    }
+    let ver=config::quote(version)
+    let h=config::quote(header)
+    let only=selection(a)?
+    return insert(text,"dependencies",module,f"system = true, version = {ver}, provider = \"{name}\", header = {h}, only = {only}")
+}
+fn system(root:slice<u8>,a:pkgargs::args,text:slice<u8>,name:slice<u8>,cat:?catalog::catalog)->?slice<u8> {
+    let wanted=if t::has(a.names,name) {a.get("--version")} else {""}
+    var provider=name
+    if let some(c)=cat {provider=c.provider(name)}
+    var version:slice<u8>="?"
+    if direct(a) {version="local"}
+    else if !a.has("--plan") {version=pkgNative::version(root,provider)?}
+    else if wanted!="" {version=wanted}
+    if wanted!="" && version!=wanted {process::error(f"{name} has version {version}, expected {wanted}") return none}
+    let quoted=config::quote(version)
+    var native=b::words()
+    if direct(a) {
+        for key in ["include","sources","libraries"] {
+            let option=match key {"include"=>"--include","sources"=>"--c-source",_=>"--library"}
+            let values=a.many(option)
+            if values.len()>0 {
+                let items=t::array(values)
+                native.push(f"{key} = {items}".snapshot())
+            }
+        }
+    } else {native.push(f"pkg-config = \"{provider}\", version = {quoted}".snapshot())}
+    var dep=f"system = true, version = {quoted}"
+    var generate=false
+    var header:slice<u8>=""
+    var binding=false
+    if a.has("--contract") {
+        let path=t::local(root,a.get("--contract"))?
+        let data=t::load(path)?
+        header=data.str("header")
+        if header=="" {process::error("a resource contract must specify header") return none}
+        dep.append(", contract = ") dep.append(config::quote(a.get("--contract")))
+        generate=true
+    } else if valueImport(a) || a.has("--header") {
+        header=defaultHeader(root,name,a)?
+        if valueImport(a) {
+            let module=if a.has("--as") {a.get("--as")} else {name}
+            if !bindHeader::identifier(module) {process::error(f"'{module}' is not a valid extC module name, choose one with --as") return none}
+            dep.append(f", module = \"{module}\", only = ") dep.append(selection(a)?)
+            generate=true
+        }
+    } else if let some(c)=cat {
+        if c.profiles.has(name) {
+            header=c.header(name)?
+            if c.relative!="" {dep.append(", catalog = ") dep.append(config::quote(c.relative))}
+            generate=true
+            binding=true
+        }
+    }
+    if header!="" {
+        let h=config::quote(header)
+        native.push(f"headers = [{h}]".snapshot())
+    }
+    if binding {native.push(f"binding = \"{name}\"".snapshot())}
+    var result=text
+    if generate {result=insert(result,"dependencies",name,dep.view())?}
+    return insert(result,"native",name,b::join(native.values(),", "))
+}
+fn source(root:slice<u8>,a:pkgargs::args,text:slice<u8>,manifest:config::node)->?edit {
+    let name=a.names[0]
+    let archive=a.has("--archive")
+    let item=if archive {a.get("--archive")} else {a.get("--path")}
+    let value=config::quote(item)
+    var meta=config::empty()
+    var fields=string::withCap(96)
+    var package:slice<u8>=""
+    if archive {
+        let data=pkgArchive::inspect(root,name,item,a.get("--sha256").lowerAscii().view())?
+        meta=pkgArchive::metadata(data)?
+        fields.append(f"source = {value}, sha256 = \"{data.hash}\"")
+    } else {
+        package=t::pathPackage(root,item)?
+        let path=t::local(package,"extpkg.toml")?
+        if process::kind(path)!=0 {meta=t::load(path)?}
+        fields.append(f"path = {value}")
+    }
+    let pkg=meta.get("package")
+    if pkg.kind!=0 && pkg.kind!=1 {process::error("expected a [package] table") return none}
+    let version=t::version(pkg,"")
+    let wanted=a.get("--version")
+    if pkg.has("version") && !t::plain(version) {process::error(f"invalid version for {name} in extpkg.toml") return none}
+    if archive && wanted=="?" {process::error("specify an exact --version for this archive") return none}
+    if wanted!="" && version!="" && wanted!=version {process::error(f"{name} has version {version}, expected {wanted}") return none}
+    if archive && (version=="" || version=="?") && wanted=="" {process::error("archive needs a [package] version in extpkg.toml or --version") return none}
+    let ver=if wanted!="" {wanted} else if version!="" {version} else {"local"}
+    fields.append(", version = ") fields.append(config::quote(ver))
+    var updated=insert(text,"dependencies",name,fields.view())?
+    if a.has("--native-contract") {
+        var contracts=b::words()
+        for input in a.many("--native-contract") {
+            let file=t::local(package,input)?
+            contracts.push(host::absolute(item,t::rel(package,file)))
+        }
+        updated=insert(updated,"native",name,host::join("contracts = ",t::array(contracts.values())))?
+    }
+    let required=pkgstore::requirements(name,meta)?
+    var selected=a.names
+    if required.len()>0 {
+        let cat=catalog::load(root,a.get("--catalog"))?
+        let extra=catalog::expand(ref cat,required,manifest,name)?
+        selected=b::both(selected,extra)
+        var i=extra.len()
+        while i>0 {i-=1 updated=system(root,a,updated,extra[i],some(cat))?}
+    } else if a.has("--catalog") {process::error(f"{name} has no [forge] bindings in extpkg.toml to resolve with --catalog") return none}
+    return some(edit{text:updated,selected:selected,required:required})
+}
+fn propose(root:slice<u8>,a:pkgargs::args,text:slice<u8>,manifest:config::node)->?edit {
+    if a.has("--path") || a.has("--archive") {return source(root,a,text,manifest)}
+    let name=a.names[0]
+    let sdk=manifest.get("native").get(name)
+    if direct(a) && sdk.kind!=0 {process::error(f"{name} is already in [native], change its paths in packages.toml") return none}
+    if valueImport(a) && sdk.kind!=0 {
+        let updated=extension(root,a,text,name,sdk)?
+        return some(edit{text:updated,selected:a.many("--as"),required:a.names[..0]})
+    }
+    var selected=a.names
+    var catalogData:?catalog::catalog=none
+    if !a.has("--native-only") && !a.has("--header") && !valueImport(a) && !a.has("--contract") {
+        let cat=catalog::load(root,a.get("--catalog"))?
+        selected=catalog::expand(ref cat,a.names,manifest,"")?
+        catalogData=some(cat)
+    }
+    var updated=text
+    // Insertion at the start of each table reverses order. Walk backwards
+    // to retain the user's exact library order, including transitive edges.
+    var i=selected.len()
+    while i>0 {i-=1 updated=system(root,a,updated,selected[i],catalogData)?}
+    return some(edit{text:updated,selected:selected,required:a.names[..0]})
+}
+
+fn report(p:t::project,a:pkgargs::args,proposal:edit,path:slice<u8>)->?slice<u8> {
+    let groups=catalog::groups(p.root,p.manifest)?
+    var rows=b::words()
+    var reused=b::words()
+    var bridges=b::words()
+    let plan=a.has("--plan")
+    let selected=proposal.selected
+    var out=string::withCap(192)
+    out.append(if plan {"would add "} else {"added "})
+    out.append(b::join(selected,", ")) out.append(" to ") out.append(path) out.push(10)
+    for name in selected {
+        let dep=p.manifest.get("dependencies").get(name)
+        let provider=t::value(dep,"provider",name)
+        let sdk=p.manifest.get("native").get(provider)
+        let version=t::version(dep,t::version(sdk,"?"))
+        let v=if version=="?" {"null"} else {config::quote(version)}
+        var row=f"{{\"name\":\"{name}\",\"version\":{v}"
+        var required=selected[..0]
+        var kind:slice<u8>="link"
+        var module:slice<u8>=""
+        out.append("  ") out.append(name)
+        if dep.has("source") || dep.has("path") {
+            let source=t::value(dep,"path",dep.str("source"))
+            let quoted=config::quote(source)
+            required=proposal.required
+            out.append(f" from {source}")
+            if dep.has("source") {
+                kind="archive"
+                let hash=dep.str("sha256")
+                row.append(f",\"source\":{quoted},\"sha256\":\"{hash}\"")
+                out.append(f"  sha256={hash}")
+            } else {
+                kind="source"
+                row.append(f",\"path\":{quoted}")
+                if sdk.has("contracts") {
+                    row.append(",\"contracts\":") row.append(t::array(sdk.names("contracts")))
+                    for file in sdk.names("contracts") {out.append(f"\n    trust process contract {file}")}
+                }
+            }
+        } else if dep.has("only") {
+            kind="values"
+            module=t::value(dep,"module",name)
+            row.append(",\"only\":") row.append(t::array(dep.names("only")))
+            if provider!=name {
+                row.append(f",\"provider\":\"{provider}\"")
+                var deps=b::words()
+                deps.push(provider)
+                required=deps.values()
+            }
+        } else if dep.has("contract") {
+            kind="contract"
+            let file=dep.str("contract")
+            let doc=t::load(host::absolute(p.root,file))?
+            module=t::value(doc,"module",name)
+            row.append(",\"contract\":") row.append(config::quote(file))
+        } else {
+            for g in groups {
+                if !t::has(g.selected,name) {continue}
+                kind="binding"
+                module=g.cat.module(name)?
+                required=g.cat.profiles.get(name).names("requires")
+                row.append(",\"catalog\":") row.append(config::quote(g.cat.relative))
+                break
+            }
+        }
+        if sdk.has("pkg-config") {row.append(",\"pkg-config\":") row.append(config::quote(sdk.str("pkg-config")))}
+        if dep.has("header") {
+            row.append(",\"headers\":[") row.append(config::quote(dep.str("header"))) row.push(93)
+        } else {
+            for key in ["headers","include","sources","libraries"] {
+                if sdk.has(key) {row.append(f",\"{key}\":") row.append(t::array(sdk.names(key)))}
+            }
+        }
+        if module!="" {
+            row.append(",\"module\":") row.append(config::quote(module))
+            out.append(f" use {module}")
+        } else if kind=="link" {out.append(f" linked only. Inspect declarations with extc bind {name} --header FILE.h")}
+        out.push(10)
+        if required.len()>0 {out.append("    requires ") out.append(b::join(required,", ")) out.push(10)}
+        for item in required {if !t::has(selected,item) {t::unique(ref reused,item)}}
+        row.append(f",\"kind\":\"{kind}\",\"requires\":") row.append(t::array(required)) row.push(125)
+        rows.push(row.snapshot())
+    }
+    let existing=b::sorted(reused.values())
+    if existing.len()!=0 {out.append("  reuse ") out.append(b::join(existing,", ")) out.push(10)}
+    for g in groups {
+        for edge in g.cat.bridges {
+            if !edge.active(g.selected) || !(t::has(selected,edge.provider) || t::has(selected,edge.consumer)) {continue}
+            let exports=t::array(edge.exports)
+            bridges.push(f"{{\"provider\":\"{edge.provider}\",\"consumer\":\"{edge.consumer}\",\"exports\":{exports}}}".snapshot())
+            out.append(f"  {edge.consumer} with {edge.provider} exports ") out.append(b::join(edge.exports,", ")) out.push(10)
+        }
+    }
+    if a.has("--json") {
+        let manifest=config::quote(path)
+        let packages=b::join(rows.values(),",")
+        let links=b::join(bridges.values(),",")
+        let kept=t::array(existing)
+        return some(f"{{\"schema\":1,\"plan\":{plan},\"manifest\":{manifest},\"packages\":[{packages}],\"reused\":{kept},\"bridges\":[{links}]}}".snapshot())
+    }
+    if plan {out.append("No changes made. SDK availability, ABI and locks are checked when adding.")}
+    return some(out.snapshot().trimEnd())
+}
+fn run(root:slice<u8>,a:pkgargs::args)->bool {
+    if !check(a) {return false}
+    let path=host::absolute(root,"packages.toml")
+    let original=t::load(path) ?? return false
+    if original.has("workspace") {return t::fail("select a workspace member with --project")}
+    let text=host::load(path,0) ?? return t::fail(f"cannot read {path}")
+    let proposal=propose(root,a,text,original) ?? return false
+    let manifest=config::parse(proposal.text) ?? return t::fail("invalid proposed manifest")
+    let p=t::describe(root,manifest) ?? return false
+    if !pkgBind::validate(p,false,false) {return false}
+    let message=report(p,a,proposal,path) ?? return false
+    if !a.has("--plan") {
+        let opts=pkglock::settings{cmd:"add",tool:a.tool(),locked:false,offline:true,update:a.names[..0],edit:proposal.text,
+            archive:if a.has("--archive") {a.names[0]} else {""}}
+        if !pkglock::update(p,opts) {return false}
+    }
+    println(message)
+    return true
+}

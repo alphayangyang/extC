@@ -1,0 +1,50 @@
+/** @file date.extc
+ * @brief 公历日期和显式 UTC 偏移。仅计算整数，不读取时钟、时区或区域设置。
+ */
+use std::text::ops as text
+
+/** @brief 1 至 9999 年公历日期相对 1970-01-01 的有符号天数。无效日期返回 none。 */
+fn dayNumber(year: i64, month: i64, day: i64) -> ?i64 {
+    if year < 1 || year > 9999 || month < 1 || month > 12 { return none }
+    let start: [13]i64 = [0,31,59,90,120,151,181,212,243,273,304,334,365]
+    var offset = start[month - 1]
+    var limit = start[month] - offset
+    if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) {
+        if month == 2 { limit += 1 }
+        if month > 2 { offset += 1 }
+    }
+    if day < 1 || day > limit { return none }
+    // y 已经过完的完整年份。1970 年元旦之前共有 719162 天。
+    let y = year - 1
+    return some(365*y + y/4 - y/100 + y/400 - 719162 + offset + day - 1)
+}
+
+/** @brief 解析 YYYY-MM-DDThh:mm:ssZ 或 YYYY-MM-DDThh:mm:ss±hh:mm 为 Unix 秒。
+ * 时分秒及偏移严格按 ASCII 十进制校验。拒绝闰秒和小数秒。
+ */
+fn unixSeconds(s: slice<u8>) -> ?i64 {
+    if s.len() != 20 && s.len() != 25 { return none }
+    if s[4] != '-' || s[7] != '-' || s[10] != 'T' || s[13] != ':' || s[16] != ':' {
+        return none
+    }
+    let year = i64(text::digits(u16, s[..4])?)
+    let month = i64(text::digits(u8, s[5..7])?)
+    let day = i64(text::digits(u8, s[8..10])?)
+    let days = dayNumber(year, month, day)?
+    let hour = i64(text::digits(u8, s[11..13])?)
+    let minute = i64(text::digits(u8, s[14..16])?)
+    let second = i64(text::digits(u8, s[17..19])?)
+    if hour > 23 || minute > 59 || second > 59 { return none }
+    var offset: i64 = 0
+    if s.len() == 20 {
+        if s[19] != 'Z' { return none }
+    } else {
+        if (s[19] != '+' && s[19] != '-') || s[22] != ':' { return none }
+        let h = i64(text::digits(u8, s[20..22])?)
+        let m = i64(text::digits(u8, s[23..])?)
+        if h > 23 || m > 59 { return none }
+        offset = h*60 + m
+        if s[19] == '-' { offset = -offset }
+    }
+    return some(((days*24 + hour)*60 + minute - offset)*60 + second)
+}

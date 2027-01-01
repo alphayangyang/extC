@@ -1,0 +1,59 @@
+/** @file heap.extc
+ * @brief 按 < 排序的最小堆，允许重复值。比较规则应保持稳定。
+ */
+use std::data::vector
+
+@noCopy
+struct minHeap<T> {
+    @private data: vector<T>
+
+    @empty
+    fn vacant() -> minHeap<T> { return {data: vector<T>::vacant()} }
+
+    fn withCap(cap: i64) -> minHeap<T> {
+        return {data: vector<T>::withCap(cap)}
+    }
+
+    @inline
+    fn len(self: ref minHeap<T>) -> i64 { return self.data.len() }
+
+    @inline
+    fn isEmpty(self: ref minHeap<T>) -> bool { return self.data.isEmpty() }
+
+    fn peek(self: ref minHeap<T>) -> ?T { return self.data.get(0) }
+
+    /** @brief 原地上浮。只接受可按位复制的元素，资源可留在所有者中并用索引排序。 */
+    fn push(self: mut ref minHeap<T>, value: T) {
+        comptime assert(T.caps.plainCopy, "minHeap requires plainCopy elements")
+        var i = self.data.len()
+        self.data.push(value)
+        var items = self.data.viewMut()
+        while i > 0 {
+            let parent = (i - 1) / 2
+            if !(value < items[parent]) { break }
+            items[i] = items[parent]
+            i = parent
+        }
+        items[i] = value
+    }
+
+    /** @brief 弹出一个最小元素，再用末项从根向下补位。 */
+    fn pop(self: mut ref minHeap<T>) -> ?T {
+        comptime assert(T.caps.plainCopy, "minHeap requires plainCopy elements")
+        let last = self.data.pop() ?? return none
+        let n = self.data.len()
+        if n == 0 { return some(last) }
+        var items = self.data.viewMut()
+        let result = items[0]
+        var i: i64 = 0
+        while i < n / 2 {
+            var child = i * 2 + 1
+            if child + 1 < n && items[child + 1] < items[child] { child += 1 }
+            if !(items[child] < last) { break }
+            items[i] = items[child]
+            i = child
+        }
+        items[i] = last
+        return some(result)
+    }
+}

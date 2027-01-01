@@ -1,0 +1,99 @@
+use contract
+use signature
+use std::text::string
+
+fn release(out:mut ref string,p:ref contract::plan,r:ref contract::rule) {
+    let name=r.owner
+    let child=r.name!="-"
+    let field=if child {", held: *mut c_void"} else {""}
+    out.append(f"pub struct {name} {{ handle: *mut c_void{field} }}\n")
+    out.append(f"impl Drop for {name} {{ fn drop(&mut self) {{ let _ = self.close(); }} }}\n")
+    out.append(f"impl {name} {{\n")
+    out.append("    pub fn isOpen(&self) -> bool { !self.handle.is_null() }\n")
+    out.append("    pub fn close(&mut self) -> Result<(),resource_error> {\n        if !self.isOpen() { return Ok(()); }\n")
+    out.append("        let h = core::mem::replace(&mut self.handle,core::ptr::null_mut());\n")
+    if r.result=="void" {
+        out.append(f"        unsafe {{ {r.symbol}(h) }};\n")
+    } else {
+        out.append(f"        let code = unsafe {{ {r.symbol}(h) }};\n")
+        if child {
+            let parent=p.rules[contract::lookup(p,r.name)]
+            out.append("        let parent = core::mem::replace(&mut self.held,core::ptr::null_mut());\n")
+            out.append(f"        let second = unsafe {{ {parent.symbol}(parent) }};\n")
+            out.append(f"        if code != {r.ok} {{ return Err(resource_error(1,code as i64)); }}\n")
+            out.append(f"        if second != {parent.ok} {{ return Err(resource_error(1,second as i64)); }}\n")
+        } else {out.append(f"        if code != {r.ok} {{ return Err(resource_error(1,code as i64)); }}\n")}
+    }
+    out.append("        Ok(())\n    }\n")
+    if child {
+        out.append(f"    pub fn finish(&mut self) -> Result<{r.name},resource_error> {{\n")
+        out.append("        if !self.isOpen() { return Err(resource_error(6,0)); }\n")
+        out.append("        let h = core::mem::replace(&mut self.handle,core::ptr::null_mut());\n")
+        out.append(f"        let code = unsafe {{ {r.symbol}(h) }};\n")
+        out.append(f"        let parent = {r.name} {{ handle: core::mem::replace(&mut self.held,core::ptr::null_mut()) }};\n")
+        out.append(f"        if code != {r.ok} {{ return Err(resource_error(1,code as i64)); }}\n")
+        out.append("        Ok(parent)\n    }\n")
+    }
+}
+
+fn body(out:mut ref string,c:ref contract::rule,sig:ref signature::parts) {
+    out.append(f"    pub fn {c.name}({sig.params}) -> Result<{sig.output},resource_error> {{\n")
+    if !sig.constructor {out.append("        if !self.isOpen() { return Err(resource_error(6,0)); }\n")}
+    let invoke=f"unsafe {{ {c.symbol}({sig.invoke}) }}"
+    if !contract::direct(c) {out.append("        let mut value: i64 = 0;\n")}
+    if contract::opening(c) {
+        if c.mode=="acquire" {out.append("        let mut fault: i32 = 0;\n")}
+        out.append(f"        let handle = {invoke};\n")
+        if c.mode=="acquire" {out.append("        if fault != 0 { return Err(resource_error(fault,value)); }\n")}
+        out.append("        if handle.is_null() { return Err(resource_error(4,0)); }\n")
+        if sig.child {
+            out.append("        let held = core::mem::replace(&mut self.handle,core::ptr::null_mut());\n")
+            out.append(f"        Ok({c.owner} {{ handle, held }})\n")
+        } else {out.append(f"        Ok({c.owner} {{ handle }})\n")}
+    } else if c.mode=="direct" {
+        out.append(f"        Ok({invoke})\n")
+    } else {
+        out.append(f"        let fault = {invoke};\n")
+        out.append("        if fault != 0 { return Err(resource_error(fault,value)); }\n")
+        if c.result=="branch" {out.append(f"        Ok(value == {c.ok})\n")}
+        else if sig.output=="()" {out.append("        Ok(())\n")}
+        else if sig.output=="i64" {out.append("        Ok(value)\n")}
+        else {out.append("        Ok(value as i32)\n")}
+    }
+    out.append("    }\n")
+}
+
+fn emit(p:ref contract::plan)->string {
+    // Fill each slot when declaring the foreign symbol. Owner slots
+    // are skipped in subsequent passes, which preserve interface order.
+    var sigs:mut slice<signature::parts> = new signature::parts[p.rules.len()]
+    var out=string::withCap(8192)
+    out.append("#[allow(non_camel_case_types, non_snake_case, dead_code)]\n")
+    out.append(f"pub mod forge_{p.package} {{\n")
+    out.append("use core::ffi::c_void;\n#[derive(Debug,Eq,PartialEq)]\npub struct resource_error(pub i32,pub i64);\n")
+    out.append("unsafe extern \"C\" {\n")
+    for j in 0..p.rules.len() {
+        let c=p.rules[j]
+        if c.mode=="owner" {
+            let ret=if c.result=="void" {"()"} else {"i32"}
+            out.append(f"    fn {c.symbol}(handle: *mut c_void) -> {ret};\n")
+        } else {
+            let sig=signature::lower(p,ref c,true)
+            sigs[j]=sig
+            out.append(f"    fn {c.symbol}({sig.raw}) -> {sig.checked};\n")
+        }
+    }
+    out.append("}\n")
+    for r in p.rules {
+        if r.mode!="owner" {continue}
+        release(ref out,p,ref r)
+        for j in 0..p.rules.len() {
+            let c=p.rules[j]
+            if c.mode=="owner" || contract::receiver(p,ref c)!=r.owner {continue}
+            body(ref out,ref c,ref sigs[j])
+        }
+        out.append("}\n")
+    }
+    out.append("}\n")
+    return out
+}

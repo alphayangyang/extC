@@ -12,9 +12,43 @@ static MirReclamation *decide(MirReclamation *r, MirGcTier tier, const char *rea
     return r;
 }
 
+/** @brief With no managed views, a byte span cannot refer into a pool. Keep
+ * other field projections and all managed array programs conservative. */
+static bool externalBytes(MirModule *m, const MirReclamation *gc, const MirInst *i) {
+    const MirType *t = mirType(m, i->typeId);
+    return !gc->views && i->opcode == MIR_LOAD && i->place.kind == MP_FIELD &&
+           i->place.key && !strcmp(i->place.key, "data") && i->place.base &&
+           mirType(m, i->place.base->typeId)->kind == MT_BYTES &&
+           t->kind == MT_REF && !t->writable && !gc->heapMaps[t->element].pool &&
+           mirType(m, t->element)->kind == MT_BUILTIN;
+}
+
+/** @brief A scalar import may borrow plain locals or unmanaged byte data.
+ * Require an explicit boundary. Group, partition and deferred calls have
+ * independent scheduling obligations even if their payload is scalar. */
+static bool scalarImport(MirModule *m, const MirReclamation *gc, const MirInst *i, const MirCallSite *site) {
+    if (site->kind != MIR_CALL_DIRECT || site->abi != MIR_ABI_C ||
+        site->group || site->partition || site->deferScope) return false;
+    const MirBoundary *b = mirForeign(m, i);
+    if (!b || !b->specified || b->exported || b->addresses || b->contents) return false;
+    const MirType *out = mirType(m, i->typeId);
+    if (!out || (out->kind != MT_VOID && out->kind != MT_BUILTIN)) return false;
+    for (size_t j = 0; j < i->inputs.len; ++j) {
+        MirInst *arg = i->inputs.data[j];
+        const MirType *t = mirType(m, arg->typeId);
+        if (t->kind == MT_BUILTIN) continue;
+        if (externalBytes(m, gc, arg)) continue;
+        if (gc->views || arg->opcode != MIR_ADDR ||
+            (arg->place.kind != MP_INDEX && arg->place.kind != MP_LOCAL) ||
+            t->kind != MT_REF || gc->heapMaps[t->element].pool ||
+            mirType(m, t->element)->kind != MT_BUILTIN) return false;
+    }
+    return true;
+}
+
 /** @brief Select plain data records with neither activation state nor resource ownership. */
 static bool plainStorage(MirModule *m, MirTypeId id, const MirRecord *r) {
-    return r && r->role == MIR_ROLE_DATA && !r->activation && !r->ownsStorage &&
+    return r && r->role == PROVIDER_DATA && !r->activation && !r->ownsStorage &&
            !(mirValueObligations(m, id).effective & MIR_VALUE_RESOURCE);
 }
 
@@ -34,6 +68,13 @@ static bool scalarCapture(MirModule *m, const MirReclamation *gc, MirTypeId id) 
     return target && target->kind == MT_BUILTIN && !map->pool && !map->repeated;
 }
 
+/** @brief Use identical closed-layout rules at heap, stack, static and call boundaries. */
+static bool scalarSum(MirModule *m, MirReclamation *gc, MirTypeId id) {
+    if (mirType(m, id)->kind != MT_ENUM) return false;
+    if (!gc->scalarSums) gc->scalarSums = mirGcScalarSums(m);
+    return gc->scalarSums[id];
+}
+
 /** @brief Build a trace layout, admitting closed environments only as direct frame values.
  * Inline values compose by field index. A reference terminates a path,
  * even when the pointee is the record currently being laid out. */
@@ -47,7 +88,7 @@ static bool traceLayoutAt(MirModule *m, MirReclamation *gc, MirTypeId id, bool l
     if (layout->visited) return layout->valid;
     layout->visited = true;
     const MirType *t = mirType(m, id);
-    if (t->kind == MT_BUILTIN) return layout->valid = true;
+    if (t->kind == MT_BUILTIN || scalarSum(m, gc, id)) return layout->valid = true;
     bool view = gc->views && mirIsView(t);
     if (id == gc->externalOption || view || (t->kind == MT_REF && gc->heapMaps[t->element].pool)) {
         layout->count = layout->width = 1;
@@ -154,7 +195,7 @@ static unsigned staticKind(MirModule *m, MirReclamation *gc, MirTypeId id) {
     if (*memo) return *memo;
     *memo = STATIC_UNKNOWN;
     const MirType *t = mirType(m, id);
-    if (t->kind == MT_BUILTIN) return *memo = STATIC_DATA;
+    if (t->kind == MT_BUILTIN || scalarSum(m, gc, id)) return *memo = STATIC_DATA;
     if (t->kind == MT_BYTES && !t->writable) return *memo = STATIC_BYTES;
     if (t->kind == MT_REF && t->nullable) return *memo = STATIC_NULL;
     if (t->kind == MT_ARRAY && t->length > 0) return *memo = staticKind(m, gc, t->element);
@@ -187,8 +228,8 @@ static bool closedType(MirModule *m, MirReclamation *gc, MirTypeId id) {
         const MirType *e = mirType(m, t->element);
         return e->kind == MT_BUILTIN || e->kind == MT_BYTES;
     }
-    return t->kind == MT_VOID || t->kind == MT_NEVER || t->kind == MT_BUILTIN ||
-           t->kind == MT_BYTES || t->kind == MT_STREAM;
+    return t->kind == MT_VOID || t->kind == MT_NEVER || t->kind == MT_BUILTIN || scalarSum(m, gc, id) ||
+           t->kind == MT_BYTES;
 }
 
 /** @brief Identify a direct field or indexed address step that preserves the owner's identity.
@@ -198,6 +239,21 @@ static bool closedType(MirModule *m, MirReclamation *gc, MirTypeId id) {
  */
 static bool projection(const MirInst *i) {
     return i && i->opcode == MIR_ADDR && (i->place.kind == MP_FIELD || i->place.kind == MP_INDEX);
+}
+
+/** @brief A direct address into a fixed local scalar array has no managed owner
+ * or child. Borrow validity and foreign retention are checked separately. */
+static bool localScalarElement(MirModule *m, const MirReclamation *gc, const MirInst *arg) {
+    const MirInst *base = arg->place.base;
+    if (arg->place.kind != MP_INDEX || !base || base->opcode != MIR_ADDR ||
+        base->place.kind != MP_LOCAL) return false;
+    const MirType *ref = mirType(m, base->typeId);
+    if (!ref || ref->kind != MT_REF || gc->heapMaps[ref->element].pool) return false;
+    const MirType *array = mirType(m, ref->element);
+    return array && array->kind == MT_ARRAY && array->length > 0 &&
+           mirType(m, array->element)->kind == MT_BUILTIN &&
+           !gc->heapMaps[array->element].pool && gc->layouts[ref->element].valid &&
+           !gc->layouts[ref->element].width;
 }
 
 /* A method on a plain captured value can receive &self.field. This
@@ -267,7 +323,7 @@ static const char *staticWriteGap(MirBody *fn, MirReclamation *gc, MirInst *v) {
         if (v->opcode == MIR_NULL || v->opcode == MIR_STRING) return NULL;
         if (v->opcode == MIR_ALLOC) return "managed-write";
         if (v->opcode == MIR_VIEW && v->inputs.len) {
-            v = *(MirInst **)vecAt(&v->inputs, 0);
+            v = v->inputs.data[0];
         } else if (v->opcode == MIR_LOAD) {
             if (v->place.kind == MP_GLOBAL) return NULL;
             if (v->place.kind == MP_LOCAL && ++copies <= 8) {
@@ -312,7 +368,7 @@ static bool staticRootsClosed(MirModule *m, MirReclamation *gc) {
                 escapeStatic(gc, i->calleeValue);
                 escapeStatic(gc, i->place.subscript);
                 for (size_t x = 0; x < i->inputs.len; ++x)
-                    escapeStatic(gc, *(MirInst **)vecAt(&i->inputs, x));
+                    escapeStatic(gc, i->inputs.data[x]);
                 if (i->opcode != MIR_STORE) continue;
                 MirGcGlobal *slot = i->place.kind == MP_GLOBAL ?
                     &gc->globals[i->place.globalId] : staticAddress(gc, i->place.base);
@@ -436,18 +492,18 @@ static bool singleScopeExit(MirAnalyses *a, const MirReclamation *r, MirBody *fn
         bool exited = false;
         for (size_t k = pos ? 0 : index + 1; k < b->code.len; ++k) {
             MirInst *i = *(MirInst **)vecAt(&b->code, k);
-            if (i->opcode == MIR_ARENA_EXIT && i->data.arenaId == home) {
+            if (mirScopeExit(i) && i->data.arenaId == home) {
                 exited = found = true;
                 break;
             }
-            if ((i->opcode == MIR_ARENA_ENTER && i->data.arenaId == home) ||
+            if ((mirScopeEnter(i) && i->data.arenaId == home) ||
                 i->opcode == MIR_VIEW || i->opcode == MIR_ENV ||
                 (i->opcode == MIR_ADDR && !projection(i))) return false;
             if (i->opcode == MIR_CALL) {
                 /* Scalar helpers may run between local reads and writes. */
                 if (r->layouts[i->typeId].width) return false;
                 for (size_t x = 0; x < i->inputs.len; ++x) {
-                    const MirInst *arg = *(MirInst **)vecAt(&i->inputs, x);
+                    const MirInst *arg = i->inputs.data[x];
                     if (mirType(m, arg->typeId)->kind != MT_BUILTIN) return false;
                 }
             }
@@ -491,7 +547,7 @@ static bool entryArrays(MirAnalyses *a, const MirReclamation *r, MirBody *fn, co
     if (entry->term != MIR_JUMP || entry->code.len != 1) return false;
     const MirInst *open = *(MirInst **)vecAt(&entry->code, 0);
     MirBlock *b = entry->yes;
-    if (open->opcode != MIR_ARENA_ENTER || open->data.arenaId != MIR_ROOT_REGION ||
+    if (!mirScopeEnter(open) || open->data.arenaId != MIR_ROOT_REGION ||
         b->scope != MIR_ROOT_REGION) return false;
     const MirStorage *s = mirStorage(a, fn->id);
     if (s->scopes[MIR_ROOT_REGION] != MIR_STORAGE_LOCAL) return false;
@@ -558,7 +614,7 @@ static MirReclamation *selectTier(MirAnalyses *a) {
                 const MirType *target = t && t->kind == MT_REF ? mirType(m, t->element) : NULL;
                 bool object = target && i->inputs.len <= 1 &&
                               (target->kind == MT_ARRAY || target->kind == MT_BUILTIN ||
-                               mirRecord(m, t->element));
+                               mirRecord(m, t->element) || scalarSum(m, r, t->element));
                 if ((!array && !object) || i->data.reuse || i->data.upgrade) {
                     unsupported = true;
                     continue;
@@ -585,7 +641,7 @@ static MirReclamation *selectTier(MirAnalyses *a) {
         }
     }
     if (!r->sites) return decide(r, MIR_GC_NONE, "no-allocation");
-#define GAP(why) return decide(r, MIR_GC_ARENA, why)
+#define GAP(why) return decide(r, MIR_GC_PENDING, why)
     if (unsupported) GAP("slot-layout");
     if (entry == SIZE_MAX || m->prologues.len || !staticRootsClosed(m, r)) GAP("external-roots");
     for (size_t id = 1; id < m->types.len; ++id) {
@@ -660,9 +716,10 @@ static MirReclamation *selectTier(MirAnalyses *a) {
                 if (projection(i->value) || projection(i->calleeValue) || projection(i->place.subscript))
                     GAP("interior-address");
                 for (size_t x = 0; x < i->inputs.len; ++x) {
-                    MirInst *arg = *(MirInst **)vecAt(&i->inputs, x);
+                    MirInst *arg = i->inputs.data[x];
                     if (projection(arg) &&
-                        !(i->opcode == MIR_CALL && plainCaptureArgument(m, r, fn, arg))) {
+                        !(i->opcode == MIR_CALL && (plainCaptureArgument(m, r, fn, arg) ||
+                            (localScalarElement(m, r, arg) && scalarImport(m, r, i, mirCallSite(m, i)))))) {
                         if (i->opcode != MIR_VIEW || x || !mirIsView(mirType(m, i->typeId)))
                             GAP("interior-address");
                         const MirInst *owner = slotOwner(m, arg, r);
@@ -682,8 +739,8 @@ static MirReclamation *selectTier(MirAnalyses *a) {
                 const MirType *t = mirType(m, i->typeId);
                 bool ref = t && t->kind == MT_REF && r->heapMaps[t->element].pool;
                 if (i->place.kind == MP_FIELD && i->place.base && i->place.key &&
-                    !strcmp(i->place.key, "data") && mirIsView(mirType(m, i->place.base->typeId)))
-                    GAP("view-data");
+                    !strcmp(i->place.key, "data") && mirIsView(mirType(m, i->place.base->typeId)) &&
+                    !externalBytes(m, r, i)) GAP("view-data");
                 /* &*p preserves the whole pool slot. A field/index address
                  * is never such a p (checked above), nor is a local/static
                  * address of a pool type admitted anywhere in this unit. */
@@ -711,7 +768,7 @@ static MirReclamation *selectTier(MirAnalyses *a) {
                         bulkSeen = true;
                         for (size_t x = l + 1; x < b->code.len; ++x) {
                             MirInst *end = *(MirInst **)vecAt(&b->code, x);
-                            if (end->opcode == MIR_ARENA_EXIT && end->data.arenaId == b->scope) {
+                            if (mirScopeExit(end) && end->data.arenaId == b->scope) {
                                 if (r->sites == 1) {
                                     if (spareCall && singleScopeExit(a, r, fn, b, l, true))
                                         r->spareCall = spareCall;
@@ -741,17 +798,17 @@ static MirReclamation *selectTier(MirAnalyses *a) {
                     }
                 } else if (i->opcode == MIR_VIEW) {
                     if (!mirIsView(t) || !i->inputs.len) GAP("byte-view");
-                    const MirInst *src = *(MirInst **)vecAt(&i->inputs, 0);
+                    const MirInst *src = i->inputs.data[0];
                     r->owners[i->uid] = slotOwner(m, src, r);
-                } else if (i->opcode == MIR_CALL) {
+                } else if (i->opcode == MIR_CALL && !mirProviderCall(i)) {
                     const MirCallSite *site = mirCallSite(m, i);
-                    if (site->output) continue;
+                    if (site->output || scalarImport(m, r, i, site)) continue;
                     Primitive op = mirMemoryOp(m, i);
                     if (op == PRIM_SIZE && !r->views) continue;
                     if (op == PRIM_SIZE) GAP("layout-query");
                     if (op && op != PRIM_COPY) GAP("memory-operation");
                     if (op == PRIM_COPY && r->views) {
-                        const MirInst *dst = *(MirInst **)vecAt(&i->inputs, 0);
+                        const MirInst *dst = i->inputs.data[0];
                         const MirType *view = mirType(m, dst->typeId);
                         if (!mirIsView(view) || !traceLayout(m, r, view->element)) GAP("copy-layout");
                         if (r->layouts[view->element].width) {
@@ -791,7 +848,7 @@ static MirReclamation *selectTier(MirAnalyses *a) {
                     const MirRecord *env = mirRecord(m, i->typeId);
                     if (!env || !env->closureEnv || !r->layouts[i->typeId].valid) GAP("environment");
                     compactFacts = false;
-                } else if (i->opcode == MIR_SYNC || i->opcode == MIR_AWAIT || i->opcode == MIR_UNKNOWN)
+                } else if (mirProviderCall(i) || i->opcode == MIR_GAP)
                     GAP("operation");
             }
         }
@@ -915,7 +972,7 @@ static bool privateReplacement(MirModule *m, MirBody *fn, MirBlock *block, size_
             if (privateValue(i->calleeValue, site, tmp, dst) ||
                 privateValue(i->place.subscript, site, tmp, dst)) return false;
             for (size_t x = 0; x < i->inputs.len; ++x)
-                if (privateValue(*(MirInst **)vecAt(&i->inputs, x), site, tmp, dst)) return false;
+                if (privateValue(i->inputs.data[x], site, tmp, dst)) return false;
             bool base = privateValue(i->place.base, site, tmp, dst);
             bool value = privateValue(i->value, site, tmp, dst);
             if (base) {
@@ -1032,8 +1089,7 @@ static MirReclamation *externalSlots(MirAnalyses *a, const MirReclamation *prior
                     width += r->layouts[i->typeId].width;
                     if (width > UINT32_MAX) return NULL;
                 }
-                if (i->typeId == node || i->opcode == MIR_UNKNOWN || i->opcode == MIR_SYNC ||
-                    i->opcode == MIR_AWAIT || i->opcode == MIR_ENV) return NULL;
+                if (i->typeId == node || i->opcode == MIR_GAP || mirProviderCall(i) || i->opcode == MIR_ENV) return NULL;
                 if (i->opcode == MIR_ADDR && i->place.base &&
                     poolRef(m, i->place.base->typeId, node)) return NULL;
                 if (i->opcode == MIR_ALLOC) {
@@ -1083,7 +1139,23 @@ static MirReclamation *externalSlots(MirAnalyses *a, const MirReclamation *prior
  * specializations. */
 MirReclamation *mirInferReclamation(MirAnalyses *a) {
     MirReclamation *r = selectTier(a);
-    if (r->tier != MIR_GC_ARENA) return r;
+    /* A bare target has no slab registry, VM or scheduling clock. Replan
+     * every such site with the verified general protocol. Do not retain any
+     * closed-protocol maps, assumptions or specialized ownership edges. */
+    if (a->moduleIR->freestanding && (r->tier == MIR_GC_SWEEP || r->tier == MIR_GC_EVENT)) {
+        size_t sites = r->sites;
+        *r = (MirReclamation){.sites = sites, .tier = MIR_GC_PENDING, .reason = "target-storage"};
+    }
+    if (r->tier != MIR_GC_PENDING) return r;
+    /* The common closed protocols need no second dataflow pass. For a
+     * general unit use the real storage and call contracts, never the
+     * additional assumptions of the diagnostic boundary model. */
+    GcPlan *plan = mirGcPlan(a);
+    if (!mirVerifyGcPlan(a, plan)) {
+        r->planError = "inconsistent production GC plan";
+        return r;
+    }
+    r->plan = plan;
     MirModule *m = a->moduleIR;
     for (size_t j = 0; j < m->bodies.len; ++j) {
         MirBody *fn = vecAt(&m->bodies, j);
@@ -1104,5 +1176,6 @@ MirReclamation *mirInferReclamation(MirAnalyses *a) {
             }
         }
     }
+    mirPlanJoint(a, r);
     return r;
 }

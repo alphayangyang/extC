@@ -6,7 +6,7 @@
 /** @brief Separate declared hooks from structural obligations; opaque layouts
  * supply no positive evidence for operations on their representation. */
 MirValueCapabilities mirClassifyValue(MirModule *m, MirTypeId id) {
-    MirValueCapabilities c = {.obligations = mirValueObligations(m, id), .emptyOp = MIR_UNKNOWN};
+    MirValueCapabilities c = {.obligations = mirValueObligations(m, id), .emptyOp = MIR_GAP};
     const MirType *t = mirType(m, id);
     if (!t) return c;
     unsigned own = c.obligations.declared, all = c.obligations.effective;
@@ -23,7 +23,7 @@ MirValueCapabilities mirClassifyValue(MirModule *m, MirTypeId id) {
         return c;
     }
     c.emptyOp = mirDefaultOperation(m, id);
-    if (c.emptyOp != MIR_UNKNOWN)
+    if (c.emptyOp != MIR_GAP)
         c.empty = c.emptyOp == MIR_AGGREGATE ? MIR_PROTOCOL_DERIVED : MIR_PROTOCOL_TRIVIAL;
     if (t->kind == MT_REF) {
         c.empty = t->nullable ? MIR_PROTOCOL_TRIVIAL : MIR_PROTOCOL_UNAVAILABLE;
@@ -53,13 +53,13 @@ MirValueCapabilities mirClassifyValue(MirModule *m, MirTypeId id) {
         c.release = all & MIR_VALUE_RELEASE ? MIR_PROTOCOL_DERIVED : MIR_PROTOCOL_TRIVIAL;
         c.localSwapOnly = shape == MIR_REFS;
         c.swap = all & MIR_VALUE_SWAP ? MIR_PROTOCOL_UNAVAILABLE : MIR_PROTOCOL_TRIVIAL;
-        if (c.emptyOp == MIR_UNKNOWN) c.empty = MIR_PROTOCOL_UNAVAILABLE;
-        c.take = c.emptyOp != MIR_UNKNOWN && !layout->variants[0].refKeys && c.swap == MIR_PROTOCOL_TRIVIAL ?
+        if (c.emptyOp == MIR_GAP) c.empty = MIR_PROTOCOL_UNAVAILABLE;
+        c.take = c.emptyOp != MIR_GAP && !layout->variants[0].refKeys && c.swap == MIR_PROTOCOL_TRIVIAL ?
                  MIR_PROTOCOL_DERIVED : MIR_PROTOCOL_UNAVAILABLE;
         return c;
     }
     if (layout && layout->variants[0].refKeys) {
-        if (c.emptyOp == MIR_UNKNOWN) c.empty = MIR_PROTOCOL_UNAVAILABLE;
+        if (c.emptyOp == MIR_GAP) c.empty = MIR_PROTOCOL_UNAVAILABLE;
         c.take = MIR_PROTOCOL_UNAVAILABLE;
     }
     /* A slice descriptor can be duplicated or exchanged without moving
@@ -70,7 +70,7 @@ MirValueCapabilities mirClassifyValue(MirModule *m, MirTypeId id) {
         if (layout && layout->hasRefs) return c;
         c.localSwapOnly = true;
         c.swap = MIR_PROTOCOL_TRIVIAL;
-        if (c.emptyOp == MIR_UNKNOWN) c.empty = c.take = MIR_PROTOCOL_UNAVAILABLE;
+        if (c.emptyOp == MIR_GAP) c.empty = c.take = MIR_PROTOCOL_UNAVAILABLE;
         else c.take = MIR_PROTOCOL_DERIVED;
         return c;
     }
@@ -78,9 +78,9 @@ MirValueCapabilities mirClassifyValue(MirModule *m, MirTypeId id) {
     if (own & MIR_VALUE_TAKE) c.take = MIR_PROTOCOL_DECLARED;
     if (own & MIR_VALUE_SWAP) c.swap = MIR_PROTOCOL_DECLARED;
     if (shape == MIR_OPAQUE && !scalarPayload) return c;
-    if (t->kind == MT_BUILTIN && c.emptyOp == MIR_UNKNOWN && !t->allowed) return c;
+    if (t->kind == MT_BUILTIN && c.emptyOp == MIR_GAP && !t->allowed) return c;
     /* Ruling out a zero does not rule out copying or swapping a live value. */
-    if (c.emptyOp == MIR_UNKNOWN && !(own & MIR_VALUE_EMPTY) &&
+    if (c.emptyOp == MIR_GAP && !(own & MIR_VALUE_EMPTY) &&
         (t->kind == MT_RECORD || t->kind == MT_ARRAY || layout || t->allowed))
         c.empty = MIR_PROTOCOL_UNAVAILABLE;
     if (!(own & MIR_VALUE_SWAP))
@@ -92,14 +92,14 @@ MirValueCapabilities mirClassifyValue(MirModule *m, MirTypeId id) {
         const MirRecord *r = mirRecord(m, id);
         bool reset = r && ((own & MIR_VALUE_EMPTY) || (r->ownsStorage && c.emptyOp == MIR_AGGREGATE));
         if (c.empty == MIR_PROTOCOL_UNAVAILABLE || (c.localSwapOnly && !reset)) c.take = MIR_PROTOCOL_UNAVAILABLE;
-        else if (c.emptyOp != MIR_UNKNOWN || (own & MIR_VALUE_EMPTY)) c.take = MIR_PROTOCOL_DERIVED;
+        else if (c.emptyOp != MIR_GAP || (own & MIR_VALUE_EMPTY)) c.take = MIR_PROTOCOL_DERIVED;
     }
     const MirRecord *env = mirRecord(m, id);
     if (env && env->closureEnv) {
         bool reset = true, clone = true;
         for (size_t j = 0; j < env->count; j++) {
             MirValueCapabilities field = mirClassifyValue(m, env->fields[j].type);
-            reset &= field.emptyOp != MIR_UNKNOWN || field.empty == MIR_PROTOCOL_DECLARED;
+            reset &= field.emptyOp != MIR_GAP || field.empty == MIR_PROTOCOL_DECLARED;
             clone &= field.clone == MIR_PROTOCOL_TRIVIAL || field.clone == MIR_PROTOCOL_DERIVED ||
                      field.clone == MIR_PROTOCOL_DECLARED;
         }
@@ -246,13 +246,11 @@ MirTransfers *mirResolveTransfers(MirAnalyses *a, MirBody *fn) {
                 }
                 continue;
             }
-            if (i->opcode == MIR_SYNC && (i->data.sync == MIR_SEND || i->data.sync == MIR_ADOPT)) {
-                MirInst *self = *(MirInst **)vecAt(&i->inputs, 0);
-                MirInst *value = *(MirInst **)vecAt(&i->inputs, 1);
-                MirTypeId owner = mirType(m, self->typeId)->element;
-                MirTypeId type = i->data.sync == MIR_ADOPT ? value->typeId :
-                                 mirHandleElement(m, owner, MIR_ROLE_CHANNEL);
-                record(a, &uses, bb, i, 1, MIR_USE_MESSAGE, value, type, false);
+            if (mirProviderCall(i)) {
+                if (!providerMethod(i->data.provider)->transfer) continue;
+                const MirCallContract *provider = mirCallContract(a, i);
+                MirInst *value = i->inputs.data[1];
+                record(a, &uses, bb, i, 1, MIR_USE_MESSAGE, value, provider->args[1].formal, false);
                 continue;
             }
             if (i->opcode != MIR_CALL && i->opcode != MIR_VARIANT && i->opcode != MIR_AGGREGATE) continue;
@@ -261,7 +259,7 @@ MirTransfers *mirResolveTransfers(MirAnalyses *a, MirBody *fn) {
             const MirEnum *layout = i->opcode == MIR_VARIANT ? mirEnum(m, i->typeId) : NULL;
             const MirVariant *v = layout ? &layout->variants[mirVariantIndex(layout, i->name)] : NULL;
             for (size_t n = 0; n < i->inputs.len; n++) {
-                MirInst *value = *(MirInst **)vecAt(&i->inputs, n);
+                MirInst *value = i->inputs.data[n];
                 MirTypeId to = value->typeId;
                 MirUseKind kind = MIR_USE_ARGUMENT;
                 bool external = false;
@@ -270,6 +268,10 @@ MirTransfers *mirResolveTransfers(MirAnalyses *a, MirBody *fn) {
                                !mirReceives(m, decl, n);
                     if (decl && n < decl->parameterTypes.len)
                         to = ((const MirTypeId *)decl->parameterTypes.data)[n];
+                    else if (call->signature) {
+                        const MirType *sig = mirType(m, call->signature);
+                        if (sig && n < sig->argCount) to = sig->argIds[n];
+                    }
                 } else if (v) {
                     kind = MIR_USE_PAYLOAD;
                     to = v->payloadTypes[n];
@@ -280,7 +282,7 @@ MirTransfers *mirResolveTransfers(MirAnalyses *a, MirBody *fn) {
                 record(a, &uses, bb, i, n, kind, value, to, external);
             }
         }
-        if (bb->term == MIR_RETURN && bb->value)
+        if (mirFinalReturn(bb) && bb->value)
             record(a, &uses, bb, NULL, 0, MIR_USE_RETURN, bb->value, fn->decl->returnType, false);
     }
     MirTransfers *result = arenaAlloc(m->arena, sizeof *result);

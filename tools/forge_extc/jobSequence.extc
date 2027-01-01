@@ -1,0 +1,163 @@
+// Bounded witnesses for a reviewed finite protocol. Edges, not examples,
+// define the protocol. Each selected trace reaches cleanup within 12 calls.
+use bindUtil as b
+use host
+use std::text::string
+
+struct edge {
+    source:slice<u8>
+    symbol:slice<u8>
+    target:slice<u8>
+    args:slice<u8>
+    result:i32
+    produced:i32
+}
+struct coverage {
+    paths:slice<slice<u8>>
+    adjacent:i64
+}
+fn route(edges:slice<edge>,root:slice<u8>,reverse:bool)->b::index<slice<u8>> {
+    var queue=b::words()
+    var found=b::table<slice<u8>>()
+    found.put(root,"")
+    queue.push(root)
+    var at:i64=0
+    while at<queue.n {
+        let state=queue.data[at]
+        let path=found.get(state)!
+        at+=1
+        for i in 0..edges.len() {
+            let e=edges[i]
+            let src=if reverse {e.target} else {e.source}
+            let dst=if reverse {e.source} else {e.target}
+            if state!=src || found.has(dst) {continue}
+            var data=string::withCap(path.len()+1)
+            if reverse {data.push(u8(i))}
+            data.append(path)
+            if !reverse {data.push(u8(i))}
+            found.put(dst,data.snapshot())
+            queue.push(dst)
+        }
+    }
+    return found
+}
+
+fn covers(path:slice<u8>,n:i64)->slice<i64> {
+    var fields=b::list<i64>()
+    for i in 0..path.len() {
+        let here=i64(path[i])
+        fields.push(here)
+        if i>0 {fields.push(n+i64(path[i-1])*n+here)}
+    }
+    return fields.values()
+}
+fn paths(edges:slice<edge>,start:slice<u8>,end:slice<u8>)->?coverage {
+    let n=edges.len()
+    if start==end || n==0 || n>128 {return none}
+    for i in 0..n {
+        let a=edges[i]
+        if a.source==end || a.target==start {return none}
+        for prior in edges[..i] {
+            if a.source==prior.source && a.target==prior.target && a.symbol==prior.symbol && a.args==prior.args &&
+               a.result==prior.result && a.produced==prior.produced {return none}
+        }
+    }
+    let to=route(edges,start,false)
+    let from=route(edges,end,true)
+    var missing=new bool[n+n*n]
+    var candidates=b::table<slice<i64>>()
+    var total:i64=0
+    for i in 0..n {
+        let head=to.get(edges[i].source)?
+        for j in 0..n+1 {
+            if j<n && edges[i].target!=edges[j].source {continue}
+            let last=if j==n {i} else {j}
+            let tail=from.get(edges[last].target)?
+            var path=string::from(head)
+            path.push(u8(i))
+            if j<n {path.push(u8(j))}
+            path.append(tail)
+            if path.len()>12 {return none}
+            let key=path.snapshot()
+            let goal=if j==n {i} else {n+i*n+j}
+            missing[goal]=true
+            total+=1
+            candidates.put(key,covers(key,n))
+        }
+    }
+    var remaining=total
+    var chosen=b::words()
+    var visited=new i64[missing.len()]
+    var generation:i64=0
+    while remaining>0 {
+        var best:i64=-1
+        var size:i64=0
+        var shortest:slice<u8>=""
+        for i in 0..candidates.keys.n {
+            generation+=1
+            var score:i64=0
+            for goal in candidates.values.data[i] {
+                if missing[goal] && visited[goal]!=generation {visited[goal]=generation score+=1}
+            }
+            let path=candidates.keys.data[i]
+            if score>size || score==size && (path.len()<shortest.len() ||
+               path.len()==shortest.len() && b::less(path,shortest)) {
+                best=i
+                shortest=path
+                size=score
+            }
+        }
+        if best<0 || size==0 {return none}
+        chosen.push(shortest)
+        for goal in candidates.values.data[best] {
+            if missing[goal] {remaining-=1 missing[goal]=false}
+        }
+    }
+    return some(coverage{paths:chosen.values(),adjacent:total-n})
+}
+
+// Reviewed SQLite 3.46.1 operations. SQL is restricted to constant expressions
+// in an in-memory database, plus a failed open in a private working directory.
+// produced 0, 1, 2 mean no output slot, a non-null result, or a null result.
+fn rule(src:slice<u8>,name:slice<u8>,dst:slice<u8>,args:slice<u8>,rc:i32,produced:i32)->edge {
+    return {source:src,symbol:host::join("sqlite3_",name),target:dst,args:args,result:rc,produced:produced}
+}
+fn sqlite()->slice<edge> {
+    var r=b::list<edge>()
+    r.push(rule("start","open","db",":memory:",0,1))
+    r.push(rule("start","open","failed_open","blocked/query.db",14,1))
+    r.push(rule("failed_open","close_v2","end","",0,0))
+    r.push(rule("db","changes","db","",0,0))
+    r.push(rule("db","close_v2","end","",0,0))
+    r.push(rule("db","prepare_v2","no_stmt"," ",0,2))
+    r.push(rule("db","prepare_v2","no_stmt","SELECT FROM",1,2))
+    r.push(rule("no_stmt","changes","restored","",0,0))
+    r.push(rule("no_stmt","close_v2","end","",0,0))
+    r.push(rule("restored","close_v2","end","",0,0))
+    r.push(rule("db","prepare_v2","overflow","SELECT abs(-9223372036854775808)",0,1))
+    r.push(rule("overflow","step","failure","",1,0))
+    r.push(rule("failure","finalize","released","",1,0))
+    r.push(rule("released","close_v2","end","",0,0))
+    r.push(rule("db","prepare_v2","ready","SELECT ?1+0, ?1+2",0,1))
+    r.push(rule("ready","bind_int","range","2 0",25,0))
+    r.push(rule("range","finalize","released","",0,0))
+    r.push(rule("done","reset","ready","",0,0))
+    r.push(rule("done","finalize","released","",0,0))
+    for i in 0..2 {
+        let value=if i==0 {-7} else {40}
+        let bound=f"bound{i}".snapshot()
+        let row=f"row{i}".snapshot()
+        let checked=f"checked{i}".snapshot()
+        let read=f"read{i}".snapshot()
+        r.push(rule("ready","bind_int",bound,f"1 {value}".snapshot(),0,0))
+        r.push(rule(bound,"step",row,"",100,0))
+        r.push(rule(row,"data_count",checked,"",2,0))
+        r.push(rule(row,"finalize","released","",0,0))
+        r.push(rule(read,"step","done","",101,0))
+        r.push(rule(read,"reset","ready","",0,0))
+        r.push(rule(read,"finalize","released","",0,0))
+        r.push(rule(checked,"column_int",read,"0",value,0))
+        r.push(rule(checked,"column_int",read,"1",value+2,0))
+    }
+    return r.values()
+}

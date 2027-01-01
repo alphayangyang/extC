@@ -1,0 +1,154 @@
+// Narrow optimisation for a plain Linux GCC + GNU ld invocation. Before
+// reusing a link, ask GCC for its current (non-executing) driver plan. The
+// linker trace supplies successful AND unsuccessful library/script probes.
+// An unsupported toolchain, flag, locale or trace keeps the ordinary link.
+use host
+use options
+use process
+use store
+use std::text::split as textSplit
+use std::text::ops as text
+use std::text::string
+
+fn eligible(root:slice<u8>,argv:slice<u8>,output:slice<u8>,obj:slice<u8>)->bool {
+    let args=process::unpack(argv)
+    if args.len()!=5 || args[0]!="cc" || args[1]!="-Wl,--gc-sections" ||
+       args[2]!="-o" || args[3]!=output || args[4]!=obj {return false}
+    for b in output {if b<32 {return false}}
+    for key in ["CC","COMPILER_PATH","GCC_EXEC_PREFIX","LIBRARY_PATH","LD_LIBRARY_PATH",
+                "LD_RUN_PATH","LD_PRELOAD","LD_AUDIT","LD","GNUTARGET","LDEMULATION"] {
+        if process::hasEnv(key) {return false}
+    }
+    let gcc=process::find(root,"cc")
+    let prefix="/usr/bin/x86_64-linux-gnu-gcc-"
+    let version=gcc.stripPrefix(prefix) ?? return false
+    return options::number(version)>=1 &&
+           process::find(root,"ld").endsWith("/x86_64-linux-gnu-ld.bfd") &&
+           process::real("/usr/bin/x86_64-linux-gnu-ld")==process::find(root,"ld")
+}
+
+fn probe(record:mut ref string,path:slice<u8>)->bool {
+    // Archive groups and script expansions often revisit the same library.
+    // Include a complete field pair, never match a path substring.
+    let pair=process::command("input",process::command(path,""))
+    if record.view().contains(pair) {return true}
+    if !host::exists(path,1) {return false}
+    let digest=host::digest(path,1)
+    if digest.len()!=64 {return false}
+    options::push(record,"sha256")
+    options::push(record,digest)
+    record.append(pair)
+    return true
+}
+
+// Keep startup objects, search order, specs, plugin paths, and flags in the
+// identity. Only GCC's six random temporary filename bytes are non-semantic.
+fn context(root:slice<u8>,work:slice<u8>,argv:slice<u8>,env:slice<u8>)->slice<u8> {
+    let path=host::join(work,"/link-driver")
+    let dry=host::join(argv,process::command("-###",""))
+    if !process::clear(path) || process::exec(root,dry,env,path,0)!=0 {return ""}
+    let text=host::load(path,0) ?? ""
+    let marker="\"-plugin-opt=-fresolution=/tmp/cc"
+    let offset=text.find(marker) ?? return ""
+    if !text.startsWith("Using built-in specs.") || !text.contains("LIBRARY_PATH=") {return ""}
+    let i=offset+marker.len()
+    if i+6>text.len() || !text[i+6..].startsWith(".res\"") {return ""}
+    var proof=string::withCap(1024)
+    proof.append(text[..i])
+    proof.append(text[i+6..])
+    let helper=text.find("\n /usr/") ?? return ""
+    let driver=text[helper+2..].splitOnce(" -plugin ") ?? return ""
+    if !driver.before.endsWith("/collect2") {return ""}
+    let plugin=driver.after.before(" ") ?? return ""
+    if !plugin.endsWith("/liblto_plugin.so") {return ""}
+    for file in [driver.before,plugin,"/usr/bin/x86_64-linux-gnu-ld",
+                 "/etc/ld.so.cache","/etc/ld.so.conf"] {
+        if !probe(ref proof,file) {return ""}
+    }
+    let conf=process::list("/etc/ld.so.conf.d")
+    if conf.len()==0 {return ""}
+    for name in process::unpack(conf) {
+        if name=="." || name==".." {continue}
+        if !probe(ref proof,host::join("/etc/ld.so.conf.d/",name)) {return ""}
+    }
+    return host::digest(proof.view(),0)
+}
+
+fn trace(root:slice<u8>,raw:slice<u8>,obj:slice<u8>)->slice<u8> {
+    let banner="\n/usr/bin/x86_64-linux-gnu-ld.bfd: mode elf_x86_64\n"
+    let events=raw.after(banner) ?? return ""
+    if !raw.startsWith("GNU ld ") || !raw.contains("using internal linker script:") {return ""}
+    var record=string::withCap(4096)
+    options::push(ref record,"version")
+    options::push(ref record,"1")
+    var object=false
+    var libc=false
+    var startup=false
+    var finished=false
+    var failed=false
+    let prefix="attempt to open "
+    for seg in events.splitByte(10) {
+        let line=seg.bytes
+        // GNU ld traces end in LF. Keep the strict byte protocol, including CR.
+        if !seg.terminated {
+            if line.len()!=0 {return ""}
+            break
+        }
+        if let some(event)=line.stripPrefix(prefix) {
+            if let some(missing)=event.stripSuffix(" failed") {
+                let path=host::absolute(root,missing)
+                if process::kind(path)!=0 {return ""}
+                options::push(ref record,"absent")
+                options::push(ref record,path)
+                failed=true
+            } else if let some(path)=event.stripSuffix(" succeeded") {
+                if !path.startsWith("/") || !probe(ref record,path) {return ""}
+                if path==obj {object=true}
+                if path.endsWith("/libc.so") {libc=true}
+                if path.endsWith("/Scrt1.o") {startup=true}
+                if path.endsWith("/crtn.o") {finished=true}
+            } else {return ""}
+        } else if let some(script)=line.stripPrefix("opened script file ") {
+            if !probe(ref record,script) {return ""}
+        } else if line.startsWith("/") {
+            // -t can list the same file multiple times, e.g. archive groups.
+            if !probe(ref record,line) {return ""}
+        } else if line.startsWith("(") {
+            let end=line.find(")") ?? return ""
+            if end<2 || !probe(ref record,line[1..end]) {return ""}
+        } else if line.startsWith("found ") {
+            let index=line.find(" at /") ?? return ""
+            if !probe(ref record,line[index+4..]) {return ""}
+        } else if !line.contains(" needed by /") {return ""}
+    }
+    if !object || !libc || !startup || !finished || !failed {return ""}
+    options::push(ref record,"complete")
+    options::push(ref record,"1")
+    return record.snapshot()
+}
+
+fn run(root:slice<u8>,work:slice<u8>,env:slice<u8>,argv:slice<u8>,output:slice<u8>,obj:slice<u8>)->i32 {
+    var key:slice<u8>=""
+    if eligible(root,argv,output,obj) {key=context(root,work,argv,env)}
+    let index=host::join(work,"/link-index")
+    if key!="" {
+        let saved=host::load(index,0) ?? ""
+        if saved.len()>192 && saved[64..128]==key && saved[..64]==host::digest(saved[64..],0) &&
+           process::kind(output)==1 && saved[128..192]==host::digest(output,1) &&
+           store::verifyInputs(saved[192..],false,root)==0 {return 0}
+    }
+    if !process::clear(output) {return process::error("cannot stage link output")}
+    if key=="" {return process::status(process::exec(root,argv,env,"",0))}
+    let log=host::join(work,"/link-trace")
+    if !process::clear(log) {return process::error("cannot stage link record")}
+    let traced=host::join(argv,process::command("-Wl,-t,--verbose",""))
+    let code=process::capture(root,traced,env,"",log,0)
+    if code!=0 {return process::status(code)}
+    let record=trace(root,host::load(log,0) ?? "",obj)
+    let digest=host::digest(output,1)
+    if record!="" && digest.len()==64 {
+        let body=host::join(host::join(key,digest),record)
+        host::publish(index,host::join(host::digest(body,0),body))
+    }
+    return 0
+}

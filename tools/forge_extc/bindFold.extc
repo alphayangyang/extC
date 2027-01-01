@@ -1,0 +1,148 @@
+// Ask Clang to evaluate expressions as C11 enum initializers. Preserve decimal
+// spellings: conversion to i64 here loses UINT64_MAX before the target checks it.
+use bindRun as run
+use bindTree as tree
+use bindUtil as b
+use config
+use host
+use std::text::ops
+use std::text::string
+
+const PREFIX="__extc_forge_probe_"
+
+fn native(ty:slice<u8>)->slice<u8> {
+    return match ty {
+        "i8"=>"int8_t", "i16"=>"int16_t", "i32"=>"int32_t","i64"=>"int64_t",
+        "u8"=>"uint8_t","u16"=>"uint16_t","u32"=>"uint32_t","u64"=>"uint64_t",
+        "f32"=>"float","f64"=>"double","bool"=>"_Bool","void"=>"void",_=>""
+    }
+}
+fn integer(kind:slice<u8>)->slice<u8> {
+    return match kind {
+        "-8"=>"i8","-16"=>"i16","-32"=>"i32","-64"=>"i64",
+        "8"=>"u8","16"=>"u16","32"=>"u32","64"=>"u64",_=>""
+    }
+}
+fn scalar(raw:slice<u8>)->bool {
+    return match raw {
+        "short"|"int"|"long"|"long long"|"unsigned short"|"unsigned int"|"unsigned long"|"unsigned long long"=>true,
+        "signed char"|"unsigned char"=>true,_=>false
+    }
+}
+fn storage(code:slice<u8>)->slice<u8> {
+    return match code {
+        "1"=>"i8","2"=>"i16","3"=>"i32","4"=>"i64",
+        "5"=>"u8","6"=>"u16","7"=>"u32","8"=>"u64",_=>""
+    }
+}
+fn kind(expr:slice<u8>)->slice<u8> {
+    var out=string::from(f"_Generic(({expr})")
+    for name in ["char","short","int","long","long long"] {
+        out.append(f", signed {name}: -(int)(sizeof({name}) * CHAR_BIT), unsigned {name}: (int)(sizeof({name}) * CHAR_BIT)")
+    }
+    out.append(", default: 0)")
+    return out.snapshot()
+}
+fn value(n:config::node)->slice<u8> {
+    var p=n
+    while p.str("kind")=="EnumConstantDecl" || p.str("kind")=="ImplicitCastExpr" {
+        let children=tree::inner(p)
+        if children.len()==0 {return ""}
+        p=children[0]
+    }
+    if p.str("kind")!="ConstantExpr" {return ""}
+    let s=p.str("value")
+    let digits=s.stripPrefix("-") ?? s
+    for c in digits {if !b::digit(c) {return ""}}
+    return if digits!="" {s} else {""}
+}
+
+struct probe {expr:slice<u8>,key:slice<u8>}
+
+fn batch(h:ref tree::header,probes:slice<probe>,result:mut ref b::index<slice<u8>>)->bool {
+    if probes.len()==0 {return true}
+    var input=string::from(h.source)
+    for i in 0..probes.len() {
+        let expr=probes[i].expr
+        input.append(f"enum {{ {PREFIX}{i} = ({expr}) }};\n")
+    }
+    let filter=["-ferror-limit=0","-Xclang","-ast-dump-filter","-Xclang",PREFIX]
+    let cmd=b::both(h.clang,filter[..])
+    let p=run::capture(h.root,cmd,input.view(),30) ?? return false
+    if p.code!=0 && p.code!=1 || p.code==0 && p.out.trim()=="" {
+        let msg=b::cut(p.err,900)
+        return b::fail(f"cannot fold C constants: {msg}")
+    }
+    // An AST filtered by name is a stream of objects, including when Clang
+    // reports an invalid constant. Split only between complete root objects.
+    var seen:mut slice<bool> = new bool[probes.len()]
+    var depth:i64=0
+    var start:i64=0
+    var quote=false
+    var escape=false
+    for i in 0..p.out.len() {
+        let ch=p.out[i]
+        if quote {
+            if escape {escape=false}
+            else if ch==92 {escape=true}
+            else if ch==34 {quote=false}
+            continue
+        }
+        if ch==34 {quote=true}
+        if ch==123 {depth+=1}
+        if ch!=125 {continue}
+        depth-=1
+        if depth!=0 {continue}
+        let node=config::json(p.out[start..i+1]) ?? return b::fail("invalid constant probe output")
+        start=i+1
+        let index=node.str("name").stripPrefix(PREFIX) ?? ""
+        let n=index.toI64() ?? -1
+        if n<0 || n>=probes.len() {return b::fail("unexpected constant probe declaration")}
+        seen[n]=true
+        let val=value(node)
+        if val!="" {result.put(probes[n].key,val)}
+    }
+    if depth!=0 || p.out[start..].trim()!="" {return b::fail("incomplete constant probe output")}
+    if probes.len()==1 {return true}
+    var pending=b::list<probe>()
+    for j in 0..probes.len() {if !seen[j] {pending.push(probes[j])}}
+    if pending.n==0 {return true}
+    let cut=(pending.n+1)/2
+    let retry=pending.values()
+    return batch(h,retry[..cut],result) && batch(h,retry[cut..],result)
+}
+
+fn evaluate(h:ref tree::header,wanted:slice<slice<u8>>)->?b::index<slice<u8>> {
+    var probes=b::list<probe>()
+    let mapping="int8_t: 1, int16_t: 2, int32_t: 3, int64_t: 4, uint8_t: 5, uint16_t: 6, uint32_t: 7, uint64_t: 8"
+    for ty in ["short","int","long","long long","unsigned short","unsigned int","unsigned long","unsigned long long","signed char","unsigned char"] {
+        probes.push(probe{expr:f"_Generic(({ty})0, {mapping}, default: 0)".snapshot(),key:host::join("scalar:",ty)})
+    }
+    var constants=b::words()
+    var names=b::table<bool>()
+    for s in wanted {
+        names.put(s,true)
+        let item=h.item(s)
+        if item.kind=="constant" || item.kind=="macro" && item.body.trim()!="" && !item.body.startsWith("(") {
+            constants.push(s)
+        }
+    }
+    for info in h.defs {
+        if info.tag!="enum" || info.node.get("inner").count()==0 {continue}
+        let t=info.ctype
+        probes.push(probe{expr:kind(f"({t})0"),key:host::join("type:",info.name)})
+        var selected=names.has(info.name)
+        let members=tree::inner(info.node)
+        for m in members {if names.has(m.str("name")) {selected=true}}
+        if selected {
+            for m in members {if m.str("kind")=="EnumConstantDecl" {constants.push(m.str("name"))}}
+        }
+    }
+    for s in b::sorted(constants.values()) {
+        probes.push(probe{expr:s,key:host::join("value:",s)})
+        probes.push(probe{expr:kind(s),key:host::join("kind:",s)})
+    }
+    var result=b::table<slice<u8>>()
+    if !batch(h,probes.values(),ref result) {return none}
+    return some(result)
+}

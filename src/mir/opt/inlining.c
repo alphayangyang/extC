@@ -9,7 +9,7 @@ typedef struct Edge {
 typedef struct {
     Edge *next;
     size_t index, low;
-    bool active, cyclic, otherUse;
+    bool active, cyclic, otherUse, onPath, loopTarget;
 } Vertex;
 
 /** @brief Add a directed adjacency entry owned by the graph's arena. */
@@ -36,13 +36,16 @@ static void markCycles(Arena *arena, Vertex *v, size_t n) {
             Vertex *p = v + id;
             if (!p->index) {
                 p->index = p->low = ++serial;
-                p->active = true;
+                p->active = p->onPath = true;
                 open[count++] = id;
             }
             if (p->next) {
                 size_t to = p->next->to;
                 p->next = p->next->next;
                 if (to == id) p->cyclic = true;
+                /* Count each distinct DFS ancestor once, regardless of the
+                 * number of continue edges. A backwards merge is not a loop. */
+                if (v[to].onPath) v[to].loopTarget = true;
                 if (!v[to].index) path[depth++] = to;
                 else if (v[to].active && v[to].index < p->low) p->low = v[to].index;
                 continue;
@@ -56,6 +59,7 @@ static void markCycles(Arena *arena, Vertex *v, size_t n) {
                     v[member].cyclic |= multi;
                 } while (member != id);
             }
+            p->onPath = false;
             --depth;
             if (depth && v[path[depth - 1]].low > p->low)
                 v[path[depth - 1]].low = p->low;
@@ -81,10 +85,15 @@ static void scan(MirAnalyses *a, MirBody *fn, Vertex *calls, MirInlineAdvice *ou
     }
     markCycles(m->arena, blocks, fn->blocks.len);
     MirInlineAdvice *info = out + fn->id;
+    bool loopTarget = false;
     for (size_t k = 0; k < fn->blocks.len; ++k) {
         if (!control->blocks[k].reached) continue;
         MirBlock *b = *(MirBlock **)vecAt(&fn->blocks, k);
         info->hasLoop |= blocks[k].cyclic;
+        if (blocks[k].loopTarget) {
+            info->multipleLoopTargets |= loopTarget;
+            loopTarget = true;
+        }
         for (size_t j = 0; j < b->code.len; ++j) {
             MirInst *i = *(MirInst **)vecAt(&b->code, j);
             ++info->cost;

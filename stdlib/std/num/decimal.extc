@@ -37,7 +37,7 @@ fn isDigit(c: u8) -> bool { return c >= 48 && c <= 57 }
 
 /** @brief 解析十进制有效数字和可选指数。scale 必须在 0 到 18 之间。溢出或需要舍入时返回 none。 */
 fn parseScaled(s: slice<u8>, scale: i64) -> ?i64 {
-    if scale < 0 || scale > 18 || s.len == 0 { return none }
+    if scale < 0 || scale > 18 || s.len() == 0 { return none }
     var i: i64 = 0
     let negative = s[0] == 45
     if negative || s[0] == 43 { i = 1 }
@@ -47,7 +47,7 @@ fn parseScaled(s: slice<u8>, scale: i64) -> ?i64 {
     var fraction: u64 = 0
     var point = false
     var digit = false
-    while i < s.len {
+    while i < s.len() {
         let c = s[i]
         if c == 69 || c == 101 { break }
         i += 1
@@ -80,13 +80,13 @@ fn parseScaled(s: slice<u8>, scale: i64) -> ?i64 {
     if !digit { return none }
     var power: u64 = 0
     var minus = false
-    if i < s.len {
+    if i < s.len() {
         i += 1
-        if i == s.len { return none }
+        if i == s.len() { return none }
         minus = s[i] == 45
         if minus || s[i] == 43 { i += 1 }
         digit = false
-        while i < s.len {
+        while i < s.len() {
             let c = s[i]
             i += 1
             if c == 95 {
@@ -173,7 +173,7 @@ fn writeScaled(value: i64, scale: i64, out: mut slice<u8>) -> ?i64 {
         buf[pos] = 45
     }
     let size = 21 - pos
-    if out.len < size { return none }
+    if out.len() < size { return none }
     i = 0
     while i < size {
         out[i] = buf[pos+i]

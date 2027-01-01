@@ -1,8 +1,42 @@
-#include "profile.h"
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE
+#endif
+#define _POSIX_C_SOURCE 200809L
 #include "driver.h"
+#include "host.h"
 #include "version.h"
 #include <stdio.h>
 #include <string.h>
+
+/** @brief Read build metadata only for an explicit development version query.
+ * The working directory and its Git checkout have no bearing on the result. */
+void driverPrintVersion(FILE *out, const char *argv0) {
+    fputs(EXTC_VERSION, out);
+    const char *slash = hostLastSlash(argv0);
+    const char *name = slash ? slash + 1 : argv0;
+    if (strcmp(name, "extc-dev") && strcmp(name, "extc-dev.exe")) return;
+    char path[4096];
+    int n = hostExecutable(path, sizeof path);
+    if (n <= 0 || (size_t)n > sizeof path - sizeof ".revision") return;
+    path[n] = 0;
+#ifdef __APPLE__
+    char *resolved = realpath(path, NULL);
+    if (!resolved) return;
+    n = snprintf(path, sizeof path, "%s", resolved);
+    free(resolved);
+    if (n <= 0 || (size_t)n > sizeof path - sizeof ".revision") return;
+#endif
+    memcpy(path + n, ".revision", sizeof ".revision");
+    FILE *file = hostOpen(path, "rb");
+    if (!file) return;
+    char revision[66];
+    size_t len = fread(revision, 1, sizeof revision, file);
+    fclose(file);
+    if (len < 9 || len > 65 || revision[len - 1] != '\n') return;
+    revision[--len] = 0;
+    if (strspn(revision, "0123456789abcdef") == len)
+        fprintf(out, "-dev+%s", revision);
+}
 
 /**
  * @brief Print a summary of the command line to stderr.
@@ -14,15 +48,29 @@
  * @param argv0  The name the compiler was invoked under, echoed as the program name.
  */
 void usage(const char *argv0) {
+    fputs("extC compiler ", stderr);
+    driverPrintVersion(stderr, argv0);
     fprintf(stderr,
-        "extC compiler " EXTC_VERSION "\n"
-        "\n"
+        "\n\n"
         "usage: %s [options] <file.extc>\n"
         "       %s run [<file.extc> | <dir>] [-- <program arguments>]\n"
         "       %s build [<file.extc> | <dir>] [options]\n"
         "\n"
-        "`run` and `build` are the `--run` and `--build` modes without the flags: with no\n"
-        "file they load [build] entry from packages.toml in the current directory.\n"
+        "Project commands (Forge protocol 1)\n"
+        "  new, add, lock, fetch, vendor      create a project and manage dependencies\n"
+        "  pack                               make a source archive from the files in extpkg.toml\n"
+        "  abi                                export a resource ABI and extC/C++/Rust bindings (native Forge)\n"
+        "  bind                               inspect C headers or generate a binding contract\n"
+        "  check, build, run, test, bench     operate on project entries\n"
+        "  query                              inspect semantic facts, e.g. query callers\n"
+        "  serve                              process local build/check/query JSON lines\n"
+        "  Use --help after a command for its options. Use --forge for an explicit file,\n"
+        "  --graph for concrete host/target dependencies, --why to explain rebuilds,\n"
+        "  --json for build/check/query reports, --fresh to\n"
+        "  recompute, --offline and --locked for pinned inputs, --units N for LLVM splits.\n"
+        "  build/run select project mode for directories containing packages.toml.\n"
+        "  build/run --manifest forge.toml [--target NAME] selects a mixed-language graph.\n"
+        "  Direct --build and --run keep the compiler interface without Python.\n"
         "Without an entry setting, try src/main.extc, main.extc, then a sole top-level\n"
         ".extc file. An explicit file always wins. Everything after -- goes to the\n"
         "program, so `extc run -- -m demo x` runs the `@module` entry `demo`.\n"
@@ -31,14 +79,14 @@ void usage(const char *argv0) {
         "  --version, -V    print the compiler version, target and how it finds the library\n"
         "  -o <file>        write the generated C to this file (default: stdout)\n"
         "  --run            write generated C to build/<name>.c, compile it, run it\n"
-        "                   (`extc run` is the same mode; it also discovers the entry file\n"
+        "                   (`extc run file.extc` is the same mode; it also discovers the entry file\n"
         "                   and passes arguments after `--` to the program)\n"
         "                   -o also saves a copy of the generated C at the requested path\n"
-        "                   (uses $CC, default `" EXTC_DEFAULT_CC "`; creates ./build/ in the CWD)\n"
+        "                   (uses $CC, default `cc`; creates ./build/ in the CWD)\n"
         "  --build          same, but stop before running: the binary is `-o <file>` if\n"
         "                   given, otherwise build/<name> (this is what a package's build\n"
         "                   step wants: link flags from <module>.link, no execution)\n"
-        "                   (`extc build` is the same mode, with entry discovery)\n"
+        "                   (`extc build file.extc` is the same mode)\n"
         "  --bundle <dir>   write the generated C to <dir>/prog.c plus a Makefile, then\n"
         "                   stop; build-time values too large for an initializer become\n"
         "                   side files next to it, so the directory moves and needs only\n"
@@ -62,103 +110,82 @@ void usage(const char *argv0) {
         "  --pkg-config <name>  add `pkg-config --cflags --libs <name>` (repeatable)\n"
         "                   -l, -L, --ccflag and --pkg-config keep command-line order\n"
         "  -O0 .. -O3       optimisation level for the generated C (default: -O2)\n"
-        "  -march=native    allow host-specific instructions (faster, less portable)\n"
+        "  -march=native    allow host-specific instructions (faster, less portable)\n", argv0, argv0, argv0);
+    fputs(
         "  --dump-tokens    lex only; print the token table\n"
         "  --dump-effects   print each function's effect summary (Addr/Cont, arena rule)\n"
+        "  --native-contract=FILE  trust a process ABI for this build (repeatable)\n"
         "  -fallow-c        allow `inline_c { }` outside the standard library (for fixtures)\n"
-#if EXTC_WITH_LEGACY
-        "  --rc-group=N     emit the group-certificate prototype (N=0 baseline, 1 metadata,\n"
-        "                   2 skipping, 3 container, 4 container plus a per-group round number)\n"
-#endif
 
-#if EXTC_WITH_MIR
         "  --emit-mir-c     emit typed MIR as standalone C on stdout\n"
+        "  --dump-mir-host  print target service requirements after MIR optimization\n"
+        "  --freestanding   emit MIR C for an independent host without a hosted C library\n"
         "  --dump-mir-gc-plan  verify and print GC plan\n"
         "  --dump-mir       print checked MIR including direct dependencies and retention paths, then stop\n"
-#endif
-#if EXTC_WITH_LEGACY
-        "  --dump-c-bodies  print every C body and file-level C block, for the inline C gate\n"
-#endif
+        "  --dump-c-bodies  print all checked inline C bodies and file-level C blocks\n"
         "  --no-line-map    do not emit `#line` directives (default: emit them)\n"
         "  --remap-path-prefix FROM=TO\n"
         "                   replace a source path prefix in generated C and runtime errors\n"
         "                   (repeatable, last matching directory or file wins)\n"
         "  --no-fuse        keep adjacent element loops separate\n",
-        argv0, argv0, argv0);
+        stderr);
     /* Keep each help literal below the 4095-byte minimum supported by ISO C. */
     fputs(
+        "  --target-cc <path>  C compiler for target layout and product (default $CC)\n"
+        "  --host-cc <path>    native compiler for MIR build-time evaluation\n"
+        "  --host-ccflag <arg> append one argument for value evaluation (repeatable)\n"
+        "                   These options and --freestanding keep --ccflag, libraries\n"
+        "                   and module flags on the target side. --freestanding --build\n"
+        "                   writes a single object to -o or build/<name>.o without linking.\n",
+        stderr);
+    fputs(
+        "  --diagnostics-report  print one JSON verification report (--check-only, --build or -o)\n"
         "  --diagnostics-json  print diagnostics as one JSON object per line (for editors)\n"
         "  --symbols-json   print this file's declarations as JSON; does not generate C\n"
-        "  --check-only     stop after type checking; does not generate C, except that a\n"
-        "                   unit starting a task also runs the code-generation task gates\n"
+        "  --module-index   check a source module and report declaration and ABI facts as JSON\n"
+        "  --module-ast     encode a relocatable standard library syntax tree\n"
+        "  --module-tape    encode a lexical image for SDK publication\n"
+        "  --module-lexemes report token spans of checked imports for staged publication\n"
+        "  --module-data    publish checked integer array constants for direct import\n"
+        "  --check-only     stop after semantic and MIR checks; value-level evaluation\n"
+        "                   and C emission remain unverified\n"
         "  --source-stdin   read the source from stdin, keeping the named path as its identity\n"
         "  --workspace-stdin  read unsaved path/source pairs (each NUL terminated) for\n"
         "                   --check-only or --symbols-json; include the named file. With\n"
         "                   --diagnostics-json, also report searched paths and imports\n"
         "\n", stderr);
     fprintf(stderr,
-#if EXTC_WITH_LEGACY && EXTC_WITH_MIR
-        "  --dump-mir-compare  include Legacy placement for comparison\n"
-#endif
-#if EXTC_WITH_MIR && EXTC_WITH_LEGACY
-        "  --backend=mir|legacy  default mir, no automatic fallback. classic aliases legacy.\n"
-#elif EXTC_WITH_MIR
-        "  --backend=mir    MIR-only compiler\n"
-#else
-        "  --backend=legacy Legacy-only compiler\n"
-#endif
+        "  --backend=mir    select the MIR backend (default)\n"
+        "  --backend=readable-c  export named C11 from the validated MIR program\n"
         "                      Overrides EXTC_BACKEND for checks, emission, run, build and bundle.\n\n"
-#if EXTC_WITH_LEGACY
-        "calibrated collector model (--backend=legacy, no OS-level limits):\n"
-        "  --contract-mem <size>  target resident bytes (512KiB, 7MB, 7000000, 1GiB).\n"
-        "                   Linux reserves startup RSS when available. Later native\n"
-        "                   allocations and residency changes can exceed this target.\n"
-        "  --contract-pause <dur>  target one modeled collector step (5us,\n"
-        "                   200ns, 5000000ps); picks the batch b* the budget buys\n"
-        "  --contract-live <size>  the live set the program is contracted to hold; defaults\n"
-        "                   to --contract-mem/3, and is required without --contract-mem\n"
-        "  --contract-enforce  close a round that would cross the contract's admission cap\n"
-        "                   instead of admitting past it (EXTC_RC_ROUND_CAP_ENFORCE=1)\n"
-        "  --explain-contract  print the calibration, P(1), M_min and the corner to stderr\n"
-        "  --contract-calib <file>  read the hardware constants from a `key=value` profile\n"
-        "                   instead of the built-in calibration\n"
-#endif
         "\n");
+    fputs(
+        "Shared semantic snapshots (saved files on POSIX)\n"
+        "  EXTC_SEMANTIC_DIR=DIR    use an absolute directory to share checked facts across\n"
+        "                           builds, queries and editor requests (off by default)\n"
+        "  EXTC_SEMANTIC_TRACE=1    report snapshot hits, publications and bypasses\n"
+        "\n"
+        "Internal Forge settings (set by the build driver)\n"
+        "  EXTC_FORGE_PROCEDURES=FILE  read and update the procedure checking snapshot\n"
+        "  EXTC_FORGE_LOWER=FILE       read and update the MIR lowering snapshot\n"
+        "  EXTC_FORGE_MIR=FILE         read and update the MIR analysis snapshot\n"
+        "  EXTC_FORGE_GRAPH=1          record host and target dependency graphs for --graph\n"
+        "  EXTC_FORGE_DIAGNOSTICS=1    include the source report in a Forge plan\n"
+        "  EXTC_FORGE_PARTITIONED=1    prepare eligible target code for --units splitting\n"
+        "\n", stderr);
     /* Split here, not for style: one concatenated literal over 4095 bytes is longer than
      * ISO C99 requires a compiler to support, and gcc says so with -Woverlength-strings.
      * The second half has no `%s`, so it is a plain one-argument fprintf. */
     fprintf(stderr,
-#if EXTC_WITH_MIR
         "  EXTC_MIR_GC_BASELINE=1  disable GC tier refinement for comparison\n"
         "  EXTC_MIR_GC_T1=0|1      choose event counting only where proven eligible\n"
         "  EXTC_MIR_GC_MODEL=1     use the collector model for differential tests\n"
-#endif
         "debug switches -- diagnostics only, **except the marked below**:\n"
-        "  EXTC_DBG_ARENA=1     check the arena level the checker computed vs codegen\n"
         "  EXTC_DBG_QN=1        trace how a qualified name (a::b::c) is parsed/resolved\n"
         "  EXTC_DBG_M=1         print the per-module renamed-declaration counts\n"
         "  EXTC_DBG_IMPL=1      print each `impl` block and the type it attaches to\n"
-        "  EXTC_DBG_HOME=1      print each function's home/zone flags and its arena sites\n"
         "  EXTC_DBG_OWNER=1     report each result slot first reached from another body\n"
-        "  EXTC_DBG_RCCOST=1    print each region's rc site census (reference stores / allocations /\n"
-        "                       max root-table slots, split by \"inside a loop\")\n"
-        "  EXTC_DBG_NO_ROOT_PRUNE=1  keep every local in the root table (the A/B side of the\n"
-        "                       liveness pruning; same product, different root count)\n"
-        "  EXTC_DBG_IDLEMEM=1   print the units the idle proof clears on references alone whose\n"
-        "                       garbage is a frame-level array a loop replaces (criterion (d) keeps\n"
-        "                       the runtime: the block survives the round)\n"
         "  EXTC_DUMP_EFFECTS=1  print each function's effect summary\n"
-        "  EXTC_NO_LEVELPASS=1  skip the arena level pass -- **CHANGES THE OUTPUT**: it moves arena\n"
-        "                       placement in 2 of the 414 golden programs\n"
-        "  EXTC_SELFCHECK=1     run the checker's self-check -- **CAN FAIL THE BUILD** (exit 1)\n"
-        "  EXTC_RECLAIM=0       turn reclamation off; it is **on by default** -- **CHANGES THE OUTPUT**.\n"
-        "                       A program with a governed allocation point (`new T` / `alloc<T>(n)` /\n"
-        "                       `@overwrite`) gets the slab allocator / holder-count / region-sweep\n"
-        "                       block; `=1` **allows** it (side-by-side runs) but does not force it: a\n"
-        "                       unit proved to have no reclaim work emits no reclamation runtime at all\n"
-        "  EXTC_RC_SHARDS=N     reclamation's shard count, the pause knob -- **CHANGES THE OUTPUT**.\n"
-        "                       Default 1 = one runtime region per logical one; N > 1 splits each\n"
-        "                       logical region into N runtime regions that sweep one at a time\n"
         "\n");
 
     /* The build-time switches are their own table: one fprintf kept out of the table above, so
@@ -191,73 +218,23 @@ void usage(const char *argv0) {
         "                       `build/<name>.c` and `build/<name>`. **Does not change the program's\n"
         "                       output** -- it only picks where the artifacts land, so two runs that\n"
         "                       share a source basename (`a/generic.extc` and `b/generic.extc`) do not\n"
-        "                       overwrite each other. Default `build`, the path every caller gets\n"
+        "                       overwrite each other. Default `build`.\n"
 
         "\n"
         "  -h, --help       show this help\n");
     /* These further diagnostic switches are printed **separately** from the big table
      * above: one independent fprintf keeps them out of that table's layout. */
     fprintf(stderr,
-        "  EXTC_RC_NOCOUNT=0    force holder counting on: the budget regime is chosen per unit by\n"
-        "                       the compile-time RcPlan (no-count / count / event), so counting is\n"
-        "                       off by default; \x60=0\x60 bypasses the plan and counts holders\n"
-        "                       everywhere -- **CHANGES THE OUTPUT**.\n"
-        "  EXTC_RC_DBG_LEVEL=1  diagnostic only: print, for every reference store site, whether the\n"
-        "                       value and its host object sit in the same arena level.\n"
-        "  EXTC_RC_LOCALSTORE=0 kill switch: turn OFF the local/parameter slot store entry\n"
-        "                       `extc_rc_storeRefLocal` (write-only: it skips the two `ownSlab`\n"
-        "                       probes the generic entry performs and discards, because the host\n"
-        "                       is a slot, not an object). **On by default**; no-count regime\n"
-        "                       only; `=0` restores the pre-flip output byte for byte.\n"
-        "  EXTC_TASK_ROOTS=0   kill switch: turn OFF task-root registration -- the emitter registers\n"
-        "                       the task id slots it proves alive for the whole task with the runtime's\n"
-        "                       task table (`extc_task_rootPush`/`extc_task_rootPop`), so\n"
-        "                       `extc_task_collect` can tell a live task-owned place from a dead one.\n"
-        "                       **On by default**; `=0` emits no registration line and restores the\n"
-        "                       pre-P0-6 product byte for byte.\n"
         "  EXTC_RC_TIME=1       diagnostic only: the generated program counts how often each\n"
         "                       reclamation component is called and prints the tally to stderr.\n"
-        "  EXTC_RC_SWEEPFREE=1  diagnostic only: event regime -- turn holder counting on and stop\n"
-        "                       sweeping entirely (reclaim only when a holder count hits zero).\n"
-        "  EXTC_DBG_ACYCLIC=1   diagnostic only: at compile time print one line per used function,\n"
-        "                       `[acyclic] <name> fn=<0|1> reason=<...>`, plus a summary.\n"
-        "  EXTC_DBG_RCIDLE=1    diagnostic only: at compile time print one line per used function,\n"
-        "                       `[rcidle] <name> idle=<0|1> reason=<...>` -- the `(a)(b)(c)` proof\n"
-        "                       that its region has no reclaim work to do.\n"
         "  EXTC_RC_PALLOC=1     diagnostic only: emit the per-allocation pause aggregation block, so a\n"
         "                       generated program reports the p50/p99/p99.9/max of the collector time\n"
         "                       one allocation request pays.\n"
         "                       Default off: the block is not emitted and the product is byte-identical.\n"
-        "  EXTC_FORCE_TIER=2    diagnostic only: keep the reclamation runtime in every unit that has a\n"
-        "                       governed allocation point -- skip the idle pruning (T0) and the\n"
-        "                       event-tier promotion (T1), so a shape runs in the sweep tier\n"
-        "                       regardless of what the idle and acyclicity decisions would pick.\n"
-        "                       **CHANGES THE OUTPUT**.\n"
-        "  EXTC_NO_TYPE_ACYCLIC=1\n"
-        "                       diagnostic only: do not build the type graph, so the reference-slot\n"
-        "                       store rule loses criterion (v) -- 'the written type cannot reach the\n"
-        "                       host type, so the store cannot close a cycle'. This is the\n"
-        "                       pre-Feature-2 acceptance exactly. **CHANGES THE OUTPUT** (units fall\n"
-        "                       back to the sweep tier).\n");
-    /* Split here, not for style: the switch block above sits just under the 4095 bytes ISO C
-     * requires a compiler to accept, and `-Woverlength-strings` counts a concatenation as one
-     * string (the same reason as the two blocks before it). */
-    fprintf(stderr,
-        "  EXTC_NO_REGION_CLS=1\n"
-        "                       diagnostic only: emit no per-region class table, so every region takes\n"
-        "                       the general (cyclic) path -- the pre-Feature-2 product exactly.\n"
-        "                       **CHANGES THE OUTPUT**.\n"
-        "  EXTC_DBG_REGIONCLS=1\n"
-        "                       diagnostic only: at compile time print one '[regcls] level <n>\n"
-        "                       cls=<cyclic|acyclic|noscan> ptr=<0|1> cyc=<0|1> seen=<0|1>' line per\n"
-        "                       classified arena level, plus a summary.\n"
-        "  EXTC_DBG_TYGRAPH=1   diagnostic only: at compile time print one '[tygraph] line <n>\n"
-        "                       kind=<type-acyclic|rejected> slot=<t> host=<t> mayCycle=<0|1>' line\n"
-        "                       per reference-slot store the type graph was asked about.\n"
         "  EXTC_RC_PAUSE=1      diagnostic only: the generated program times every real sweep (one\n"
         "                       clock read before and after) and prints max/total/collects at exit.\n"
         "                       Uses a monotonic clock when the platform exposes one, else ISO C\n"
-        "                       clock() (CPU time).\n");
+        "                       clock() (CPU time). See prototype/reclaim/sim.c for the method.\n");
 }
 
 /**

@@ -4,6 +4,7 @@
  */
 
 #include "base.h"
+#include "editor.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -33,9 +34,7 @@ bool dbgOn(const char *name) {
      * branch is what keeps a disabled switch free. */
     static int anyExtc = -1;
     if (anyExtc < 0) {
-#ifndef _WIN32
         extern char **environ;
-#endif
         anyExtc = 0;
         for (char **e = environ; e && *e; e++)
             if (strncmp(*e, "EXTC_", 5) == 0) { anyExtc = 1; break; }
@@ -494,8 +493,46 @@ void ctxInit(Ctx *c, Arena *a, const char *path, const char *src, size_t srcLen)
 
 #include "source.inc"
 
-static bool g_diagJson;
+static _Thread_local bool g_diagJson;
+static _Thread_local DiagPhase currentPhase;
+static const char *const phaseNames[] = {"check", "comptime", "emit", "output"};
+typedef struct {
+    Buf rows;
+    bool quiet, rejected;
+} DiagReport;
+static _Thread_local DiagReport *report;
+
+/** @brief Select the per-row stdout transport independently of a Forge report. */
 void ctxSetDiagJson(bool on) { g_diagJson = on; }
+
+/** @brief Allocate no report buffer on the normal CLI and editor paths. */
+void ctxBeginReport(Arena *arena, bool quiet) {
+    report = arenaAllocZero(arena, sizeof *report);
+    report->quiet = quiet;
+    bufInit(&report->rows, arena);
+}
+
+/** @brief Tag diagnostics by the phase that produced them, including delayed failures. */
+void ctxDiagPhase(DiagPhase phase) { currentPhase = phase; }
+
+/** @brief Unreached stages remain unverified. An I/O failure is not a rejected program. */
+const char *ctxFinishReport(bool ok) {
+    DiagReport *r = report;
+    report = NULL;
+    if (!r) return NULL;
+    Buf out;
+    bufInit(&out, r->rows.arena);
+    bufPrintf(&out, "{\"schema\":1,\"ok\":%s,\"verification\":{", ok ? "true" : "false");
+    for (int i = DIAG_CHECK; i < DIAG_DONE; ++i) {
+        const char *state = i < (int)currentPhase ? "passed" :
+                            i == (int)currentPhase && r->rejected ? "rejected" : "unverified";
+        bufPrintf(&out, "%s\"%s\":\"%s\"", i ? "," : "", phaseNames[i], state);
+    }
+    bufPuts(&out, "},\"diagnostics\":[");
+    if (r->rows.len) bufPutn(&out, r->rows.data, r->rows.len);
+    bufPuts(&out, "]}");
+    return bufCstr(&out);
+}
 
 /** @brief Copy a variable argument list and keep the formatted diagnostic in the context arena. */
 const char *diagFormat(Arena *a, const char *fmt, va_list ap) {
@@ -534,11 +571,11 @@ void bufJsonEscape(Buf *out, const char *s) {
 static void renderOneDiag(Ctx *c, Buf *out, const Diag *d) {
     const char *severity = d->warning ? "warning" : "error";
     Ctx *other = d->related && d->related->source ? d->related->source : c;
-    if (g_diagJson) {
+    if (g_diagJson || c->editor || report) {
         Buf j;
         bufInit(&j, c->arena);
-        bufPrintf(&j, "{\"severity\":\"%s\",\"code\":\"%s\",\"category\":\"%s\",\"file\":\"",
-                  severity, d->code, d->category);
+        bufPrintf(&j, "{\"severity\":\"%s\",\"code\":\"%s\",\"category\":\"%s\",\"phase\":\"%s\",\"file\":\"",
+                  severity, d->code, d->category, phaseNames[currentPhase]);
         bufJsonEscape(&j, c->path);
         bufPrintf(&j, "\",\"line\":%d,\"col\":%d,\"columnKnown\":%s,\"message\":\"",
                   d->line, d->col > 0 ? d->col : 1, d->col > 0 ? "true" : "false");
@@ -569,9 +606,18 @@ static void renderOneDiag(Ctx *c, Buf *out, const Diag *d) {
             jsonLocation(other, &j, r);
             bufPutc(&j, '}');
         }
-        bufPuts(&j, "}\n");
-        fputs(bufCstr(&j), stdout);
-        return;
+        bufPutc(&j, '}');
+        if (report) {
+            if (report->rows.len) bufPutc(&report->rows, ',');
+            bufPutn(&report->rows, j.data, j.len);
+            if (!d->warning) report->rejected = true;
+        }
+        bufPutc(&j, '\n');
+        if (c->editor)
+            c->editor->emit(c->editor->user, &(ExtcFact){.kind=EC_DIAG,
+                .site.path=c->path, .detail=bufCstr(&j)});
+        else if (g_diagJson) fputs(bufCstr(&j), stdout);
+        if (g_diagJson || (report && report->quiet)) return;
     }
     bufPuts(out, c->path);
     if (d->line > 0) bufPrintf(out, ":%d:%d", d->line, d->col > 0 ? d->col : 1);
@@ -755,4 +801,34 @@ char *readWholeFile(Arena *a, const char *path, size_t *outLen) {
     buf[got] = '\0';
     if (outLen) *outLen = got;
     return buf;
+}
+
+/** @brief Verify source spelling before publishing a name. Synthesized expressions
+ * and implicit conversions must never turn into phantom reference locations. */
+ExtcLocation editorLocation(Ctx *c, SourceSpan span, const char *name) {
+    if (!c || !c->editor || !name || !*name || span.end <= span.begin || span.end > c->srcLen)
+        return (ExtcLocation){0};
+    size_t n = strlen(name);
+    if (span.end-span.begin < n || memcmp(c->src + span.end-n, name, n))
+        return (ExtcLocation){0};
+    size_t start = span.end-n;
+    if (start != span.begin && c->src[start-1] != ':' && c->src[start-1] != '.')
+        return (ExtcLocation){0};
+    indexSource(c);
+    int line = sourceLine(c, start);
+    return (ExtcLocation){c->path, (uint32_t)start, span.end, line-1,
+                         utf16Column(c,line,start), utf16Column(c,line,span.end)};
+}
+
+/** @brief Keep the full MIR extent in bytes and an anchor for editor hints. */
+ExtcLocation editorExtent(Ctx *c, SourceSpan span) {
+    if (!c || !c->editor || span.begin>=span.end || span.end>c->srcLen)
+        return (ExtcLocation){0};
+    indexSource(c);
+    int line=sourceLine(c,span.begin);
+    size_t stop=span.end;
+    if ((size_t)line<c->lineCount && stop>=c->lineStarts[line])
+        stop=c->lineStarts[line]-1;
+    return (ExtcLocation){c->path,span.begin,span.end,line-1,
+        utf16Column(c,line,span.begin),utf16Column(c,line,stop)};
 }

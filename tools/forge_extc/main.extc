@@ -1,0 +1,90 @@
+use freeze
+use profiles
+use packages
+use abi
+use cli
+use host
+use process
+use create
+use options
+use output
+use jobcmd
+use jobhost
+use pkgcmd
+use service
+use queryProject
+use bindcmd
+use select
+use store
+
+fn main(argv:slice<slice<u8>>)->i32 {
+    if argv.len()<2 || argv[1]=="--help" || argv[1]=="-h" {return cli::usage()}
+    if argv[1]=="--version" || argv[1]=="-V" {println(f"forge {cli::VERSION}") return 0}
+    if argv[1]=="--freeze-profiles" && argv.len()==2 {return freeze::run()}
+    if argv[1]=="--protocol" {println("{\"protocol\":1,\"tool\":\"forge\"}") return 0}
+    if argv[1]=="--host-object" {return jobhost::run(argv[2..])}
+    if argv[1]=="--driver-v1" {
+        if argv.len()<4 || argv[2].len()==0 || argv[2][0]!=47 {return process::error("expected an absolute compiler path and command")}
+        return dispatch(argv[1..])
+    }
+    if argv[1].len()>=8 && argv[1][..8]=="--driver" {return process::error("unsupported Forge driver protocol")}
+    var requested=host::location(6)
+    var start:i64=1
+    if argv[1]=="--compiler" {
+        if argv.len()<4 || argv[2]=="" {return process::error("expected --compiler PATH COMMAND")}
+        requested=argv[2]
+        start=3
+    }
+    let tool=cli::compiler(requested)
+    let needs=cli::needsCompiler(argv[start..])
+    if tool=="" && (requested!="" || needs) {return process::error("cannot find extC compiler, set FORGE_EXTC")}
+    if needs && process::exec("",process::command(tool,"--forge-protocol=1\0"),"","",0)!=0 {
+        return process::error("compiler does not support Forge protocol 1")
+    }
+    var args:mut slice<slice<u8>> = new slice<u8>[argv.len()-start+2]
+    args[0]=argv[0]
+    args[1]=tool
+    for i in start..argv.len() {args[i-start+2]=argv[i]}
+    return dispatch(args)
+}
+
+fn dispatch(args:slice<slice<u8>>)->i32 {
+    if args[2]=="serve" {
+        return service::run(args,fn(req:slice<slice<u8>>,dir:slice<u8>)->i32 {return workspace(req,dir)})
+    }
+    if args[2]=="abi" {return abi::run(args[3..])}
+    if args[2]=="bind" && profiles::listing(args[3..]) {return 0}
+    if args[2]=="lock" || args[2]=="fetch" || args[2]=="vendor" {
+        if let some(status)=packages::run(args[2],args[3..]) {return status}
+    }
+    if args[2]=="bind" {return bindcmd::run(args)}
+    if args[2]=="new" {return create::run(args)}
+    if args[2]=="add" || args[2]=="pack" || args[2]=="lock" || args[2]=="vendor" || args[2]=="fetch" {
+        return pkgcmd::run(args)
+    }
+    return workspace(args,"")
+}
+
+fn workspace(args:slice<slice<u8>>,dir:slice<u8>)->i32 {
+    if args[2]!="query" {return jobcmd::run(args)}
+    var req:options::request={cmd:"",cwd:"",compiler:"",entry:"",selector:"",argv:"",workerArgs:"",contracts:"",pins:"",path:"",name:""}
+    let err=if queryProject::requested(args) {queryProject::parse(args,ref req)} else {options::parse(args,ref req)}
+    if err.len()>0 {return output::error(req.json,err)}
+    if req.help {
+        println("extc query KIND [entry.extc] [name|[path:]line[:column]] [options]")
+        println("Kinds: type definition references api dependencies diagnostics callers impact")
+        println("       effects inline allocation copy origins proofs lifetime why")
+        println("Options: --entry FILE --project DIR -I DIR --json --stdin --no-cache --limit N")
+        println("Use only trusted workspaces. Type selection may run native code.")
+        return 0
+    }
+    var data:store::snapshot={cache:"",token:"",parts:new slice<u8>[store::GROUPS],error:""}
+    store::obtain(ref req,ref data,dir)
+    if data.error.len()>0 {return output::error(req.json,data.error)}
+    if !options::resolve(ref req,dir) {return output::error(req.json,"invalid source position")}
+    var reply:output::report
+    output::start(ref reply,ref req,ref data)
+    select::run(ref req,ref data,ref reply)
+    output::finish(ref reply,ref req,ref data)
+    return data.status
+}

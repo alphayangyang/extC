@@ -100,7 +100,7 @@ static bool plainCopyTree(TypeTable *tt, Ctx *ctx, Type *t, Vec *done, unsigned 
     if (t->kind != TY_STRUCT && t->kind != TY_GENERIC) return false;
 
     StructDef *sd = t->sdef;
-    if (!sd || sd->reserved || sd->derived || sd->noCopy || sd->legacyValueCopy || sd->sharesStorage ||
+    if (!sd || (sd->reserved && !ttIsTuple(t)) || sd->derived || sd->noCopy || sd->sharesStorage ||
         sd->buffer || sd->owning || sd->copyMethod || sd->cloneMethod ||
         sd->emptyMethod || sd->takeMethod || sd->swapMethod || sd->releaseMethod ||
         !sd->fields.len || ttIsViewType(t) || anLamSig(sd)) return false;

@@ -1,0 +1,82 @@
+// Preserve the distinction between ordinary rejection, a timed-out process
+// and a successful process which returned an empty stream.
+use bindUtil as b
+use create
+use host
+use jobutil
+use process
+use std::text::ops
+use std::text::string
+
+extern!("query") fn fqRedirectInput(path:ref u8,n:i64)->i32 effects Addr=0 Cont=0
+extern!("query") fn fqTimedWait(pid:i32,seconds:i32)->i32 effects Addr=0 Cont=0
+extern!("query") fn fqCommitFile(a:ref u8,n:i64,b:ref u8,m:i64,replace:i32)->i32 effects Addr=0 Cont=0
+
+struct output {code:i32,out:slice<u8>,err:slice<u8>}
+
+fn spawn(work:slice<u8>,root:slice<u8>,argv:slice<slice<u8>>,input:slice<u8>,seconds:i32)->?output {
+    if argv.len()==0 || argv[0]=="" || seconds<=0 {return none}
+    for s in argv {if let some(_)=s.findByte(0) {return none}}
+    let inPath=host::join(work,"/in")
+    let outPath=host::join(work,"/out")
+    let errPath=host::join(work,"/err")
+    if !host::publish(inPath,input) {return none}
+    let packed=jobutil::packed(argv)
+    let pid=jobutil::fqFork(errPath.data,errPath.len())
+    if pid<0 {return none}
+    if pid==0 {
+        if fqRedirectInput(inPath.data,inPath.len())==0 {jobutil::fqFinish(2)}
+        jobutil::fqFinish(process::capture(root,packed,"","",outPath,1))
+        return none
+    }
+    let code=fqTimedWait(pid,seconds)
+    if code<0 {
+        let tool=argv[0]
+        b::fail(f"{tool} timed out".snapshot())
+        return none
+    }
+    let out=host::load(outPath,0) ?? return none
+    let err=host::load(errPath,0) ?? return none
+    return some(output{code:code,out:out,err:err})
+}
+
+fn capture(root:slice<u8>,argv:slice<slice<u8>>,input:slice<u8>,seconds:i32)->?output {
+    let work=b::stage()?
+    let result=spawn(work,root,argv,input,seconds)
+    b::discard(work)
+    return result
+}
+fn describe(argv:slice<slice<u8>>,stderr:slice<u8>,input:slice<u8>)->slice<u8> {
+    var message=string::from(b::join(argv," "))
+    message.append(" failed\n")
+    let detail=b::cut(stderr.trim(),1800)
+    message.append(detail)
+    for line in detail.pieces("\n") {
+        if let some(site)=line.stripPrefix("<stdin>:") {
+            let number=site.before(":") ?? ""
+            let row=number.toI64() ?? 0
+            if row>0 && row<=999999999 {
+                let text=input.pieces("\n").nth(row-1) ?? ""
+                let s=b::cut(text.trim(),240)
+                if s!="" && !detail.contains(s) {message.append(f"\n  {row} | {s}")}
+            }
+            break
+        }
+    }
+    return message.snapshot()
+}
+fn run(root:slice<u8>,argv:slice<slice<u8>>,input:slice<u8>)->?slice<u8> {
+    let result=capture(root,argv,input,30)?
+    if result.code!=0 {b::fail(describe(argv,result.err,input)) return none}
+    return some(result.out.trim())
+}
+fn publish(path:slice<u8>,data:slice<u8>,replace:bool)->bool {
+    let pattern=host::absolute(b::parent(path),".extc-bind-XXXXXX")
+    var dest:mut slice<u8> = new u8[pattern.len()]
+    for i in 0..pattern.len() {dest[i]=pattern[i]}
+    if create::fqStage(dest.data,dest.len())==0 {return false}
+    let file=host::join(dest,"/contract.toml")
+    let ok=host::projectFile(file,data) && fqCommitFile(file.data,file.len(),path.data,path.len(),if replace {1} else {0})!=0
+    b::discard(dest)
+    return ok
+}

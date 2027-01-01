@@ -1,0 +1,141 @@
+// The service owns a single parser cache. Only the request child uses
+// this descriptor. Standalone invocations run the compiler directly.
+use jobutil as u
+use host
+use options
+use process
+use std::text::ops
+use std::text::string
+
+extern!("query") fn fqChannel(cmd:ref u8,n:i64,fd:mut ref i32,response:mut ref i32)->i32 effects Addr=0 Cont=0
+extern!("query") fn fqPacket(fd:i32,response:i32,p:ref u8,n:i64,out:mut ref u8,cap:i32)->i32 effects Addr=0 Cont=0
+extern!("query") fn fqRestore(fd:i32,saved:i32)->i32 effects Addr=0 Cont=0
+
+var inputFd:i32 = -1
+var outputFd:i32 = -1
+var hits:i64 = 0
+var misses:i64 = 0
+var retained:i64 = -1
+
+fn open(compiler:slice<u8>)->i32 {
+    let cmd=process::command(compiler,"--forge-worker\0")
+    return fqChannel(cmd.data,cmd.len(),ref inputFd,ref outputFd)
+}
+
+fn close(pid:i32) {
+    fqRestore(-1,inputFd)
+    fqRestore(-1,outputFd)
+    inputFd=-1
+    outputFd=-1
+    var code:i32=0
+    u::wait(pid,ref code)
+}
+
+fn stats()->slice<u8> {
+    if retained<0 {return "[]"}
+    let s=f"[{{\"parsed_reused\":{hits},\"parsed_new\":{misses},\"retained_bytes\":{retained}}}]"
+    return s.snapshot()
+}
+
+fn send(data:slice<u8>,wait:bool)->i32 {
+    if data.len()>8388608 {return 2}
+    if process::fieldCount(data)>65536 {return 2}
+    var reply:[128]u8
+    let cap=if wait {128} else {0}
+    let n=fqPacket(inputFd,outputFd,data.data,data.len(),reply[..].data,cap)
+    if n<0 {return process::error("compiler worker exited, restart extc serve")}
+    if !wait {return 0}
+    var fields:[4]i64
+    var i:i64=0
+    for field in reply[..n].words(" ") {
+        if i>=4 {return 2}
+        fields[i]=options::number(field)
+        if fields[i]<0 {return 2}
+        i+=1
+    }
+    if i!=4 {return 2}
+    hits+=fields[1]
+    misses+=fields[2]
+    retained=fields[3]
+    return i32(fields[0])
+}
+
+fn prime(root:slice<u8>,record:slice<u8>,entry:slice<u8>) {
+    if inputFd<0 {return}
+    var packet=string::from("warm\0")
+    let fields=process::unpack(record)
+    var sum:slice<u8>=""
+    var n:i64=0
+    var i:i64=0
+    while i+1<fields.len() && n<160 {
+        let key=fields[i]
+        let v=fields[i+1]
+        i+=2
+        if key=="sha256" {sum=v}
+        else if key=="input" || key=="resource" {
+            let path=host::absolute(root,v)
+            if path!=entry && path.endsWith(".extc") && sum.len()==64 {
+                options::push(ref packet,path)
+                options::push(ref packet,sum)
+                n+=1
+            }
+            sum=""
+        }
+    }
+    if n!=0 {send(packet.view(),false)}
+}
+
+fn environment(dst:mut ref string,env:slice<u8>)->bool {
+    let changes=process::unpack(env)
+    if changes.len()%2!=0 {return false}
+    var raw=new u8[32768]
+    var n=u::fqEnvironment(raw.data,raw.len())
+    if n>raw.len() {
+        raw=new u8[n]
+        n=u::fqEnvironment(raw.data,raw.len())
+    }
+    if n<0 || n>raw.len() {return false}
+    for pair in process::unpack(raw[..n]) {
+        let key=pair.before("=") ?? continue
+        var i:i64=0
+        while i<changes.len() && changes[i]!=key {i+=2}
+        if i==changes.len() {options::push(dst,pair)}
+    }
+    var j:i64=0
+    while j<changes.len() {
+        let key=changes[j]
+        let value=changes[j+1]
+        var k=j+2
+        while k<changes.len() && changes[k]!=key {k+=2}
+        if k==changes.len() && value!="" {options::push(dst,f"{key}={value}")}
+        j+=2
+    }
+    dst.push(0)
+    return true
+}
+
+fn compile(compiler:slice<u8>,root:slice<u8>,argv:slice<u8>,env:slice<u8>,err:slice<u8>)->i32 {
+    if inputFd<0 {return process::exec(root,argv,env,err,0)}
+    if !argv.startsWith(compiler) || !argv[compiler.len()..].startsWith("\0--forge-plan\0") {return 2}
+    var packet=string::withCap(4096)
+    for arg in [root,"/dev/null","/dev/null",err] {options::push(ref packet,arg)}
+    if !environment(ref packet,env) {return 2}
+    packet.append(argv)
+    return send(packet.view(),true)
+}
+
+// Match the compiler's --forge-facts packet. The invocation already owns a
+// private input file, so an editor overlay never consumes the next request.
+fn query(r:ref options::request,dir:slice<u8>)->i32 {
+    let argv=process::unpack(r.workerArgs)
+    if inputFd<0 || argv.len()<5 || argv[1]!="--forge-facts" || argv[2]!="--record" {return 2}
+    var packet=string::withCap(4096)
+    options::push(ref packet,r.cwd)
+    for file in ["/stdin","/facts","/diagnostics"] {options::push(ref packet,host::join(dir,file))}
+    if !environment(ref packet,"") {return 2}
+    for i in 0..argv.len() {
+        if i==3 {options::push(ref packet,host::join(dir,"/manifest"))}
+        else {options::push(ref packet,argv[i])}
+    }
+    return send(packet.view(),true)
+}

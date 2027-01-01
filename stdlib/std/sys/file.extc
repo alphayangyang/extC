@@ -38,3 +38,58 @@ extern!("extc-runtime") fn extc_file_close(fd: i64) -> i64 effects Addr=0 Cont=0
 /* 非阻塞 socket 上的 `sendfile`：返回**这次**送出去多少（可能少于 n ⇒ 调用方补）。 */
 extern!("extc-runtime") fn extc_sendfile(outFd: i64, inFd: i64, off: i64, n: i64) -> i64
     effects Addr=0 Cont=0
+
+/* Native path rules are selected by the target C compiler. */
+extern!("extc-runtime") fn extc_path_windows() -> i64 effects Addr=0 Cont=0 Trap=0
+
+extern!("extc-runtime") fn extc_path_shares(dst: ref u8, len: i64, src: ref u8) -> i64
+    effects Addr=0 Cont=0 Trap=0
+
+/* Negative results are stable categories defined by runtime/platform/files.h.
+ * Names are copied into caller storage, directory streams are opaque. */
+extern!("extc-runtime") fn extc_fs_metadata(path: ref u8, len: i64, size: mut ref i64) -> i64
+    effects Addr=0 Cont=0
+extern!("extc-runtime") fn extc_fs_mkdir(path: ref u8, len: i64) -> i64 effects Addr=0 Cont=0
+extern!("extc-runtime") fn extc_fs_create(path: ref u8, len: i64) -> i64 effects Addr=0 Cont=0
+extern!("extc-runtime") fn extc_fs_replace(source: ref u8, n: i64, dest: ref u8, m: i64) -> i64
+    effects Addr=0 Cont=0
+extern!("extc-runtime") fn extc_fs_seek(fd: i32, offset: i64, origin: i32) -> i64
+    effects Addr=0 Cont=0
+extern!("extc-runtime") fn extc_fs_read_at(fd: i32, offset: i64, out: mut ref u8, len: i64) -> i64
+    effects Addr=0 Cont=0
+@private
+extern!("extc-runtime") fn extc_fs_dir_open(path: ref u8, len: i64, error: mut ref i64) -> ?ref u8
+    effects Addr=0 Cont=0 Ret=0 Owned=1
+@private
+extern!("extc-runtime") fn extc_fs_dir_next(handle: ref u8, name: mut ref u8, capacity: i64,
+                                         kind: mut ref i64) -> i64 effects Addr=0 Cont=0
+@private
+extern!("extc-runtime") fn extc_fs_dir_close(handle: ref u8) -> i64
+    effects Addr=0 Cont=0 Trap=0 Ends=1
+
+/* A directory is a single-owner opaque resource. Only this module may
+ * construct a handle from a native pointer or invalidate that pointer. */
+@noCopy
+struct dirStream {
+    @private handle: ?ref u8
+
+    fn open(path: slice<u8>) -> result<dirStream, i64> {
+        var error: i64 = 0
+        let handle = extc_fs_dir_open(path.data, path.len(), ref error)
+        if handle == null { return failure(error) }
+        return success(dirStream{handle:handle})
+    }
+
+    fn read(self: mut ref dirStream, name: mut slice<u8>, kind: mut ref i64) -> i64 {
+        let handle = self.handle
+        if handle == null { return -5 }
+        return extc_fs_dir_next(handle, name.data, name.len(), kind)
+    }
+
+    fn close(self: mut ref dirStream) -> i64 {
+        let handle = self.handle
+        if handle == null { return 0 }
+        self.handle = null
+        return extc_fs_dir_close(handle)
+    }
+}

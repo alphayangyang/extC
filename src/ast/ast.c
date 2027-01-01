@@ -83,48 +83,6 @@ Type *typeArraySym(Arena *a, const char *lenParam, Type *elem) {
 }
 
 /**
- * @brief Build a fixed-array type whose length is a `const` imported from another module.
- *
- * `asize = -2` marks a key that has to be looked up in the type table's imported-`const`
- * table before the type can be interned; a symbolic `const` parameter keeps `-1`, so the two
- * never collide.
- *
- * @param a    Arena that owns the node.
- * @param key  Full import path plus the name, e.g. `board::N`.
- * @param elem Element type.
- * @return     A TY_ARRAY type with an imported length.
- */
-Type *typeArrayImported(Arena *a, const char *key, Type *elem) {
-    Type *t = (Type *)arenaAllocZero(a, sizeof(Type));
-    t->kind = TY_ARRAY;
-    t->asize = -2;
-    t->param = key;
-    t->inner = elem;
-    return t;
-}
-
-/**
- * @brief Build a fixed-array type whose length is named without a module.
- *
- * `asize = -3` means "some imported module declares a `const` with this name"; the type
- * table searches the imported-`const` table by suffix and reports the ambiguity when two
- * modules match.
- *
- * @param a     Arena that owns the node.
- * @param name  The name as written, e.g. `N`.
- * @param elem  Element type.
- * @return      A TY_ARRAY type with an imported length.
- */
-Type *typeArrayImportedName(Arena *a, const char *name, Type *elem) {
-    Type *t = (Type *)arenaAllocZero(a, sizeof(Type));
-    t->kind = TY_ARRAY;
-    t->asize = -3;
-    t->param = name;
-    t->inner = elem;
-    return t;
-}
-
-/**
  * @brief Build a function type `fn(params...) -> ret` (TY_FN) from the pieces the parser
  * hands over.
  *
@@ -214,6 +172,9 @@ Stmt *stmtNew(Arena *a, StmtKind kind, int line) {
  * @param a  Arena the vectors allocate from.
  */
 void moduleInit(Module *m, Arena *a) {
+    m->hasMacros = false;
+    m->pendingBodies = NULL;
+    vecInit(&m->macroFacts, a, sizeof(MacroFact));
     vecInit(&m->structs, a, sizeof(void *));
     vecInit(&m->types, a, sizeof(void *));
     vecInit(&m->funcs, a, sizeof(void *));
@@ -241,6 +202,43 @@ Expr *exprIdent(Arena *a, const char *name, int line) {
     e->u.ident.name = name;
     e->u.ident.srcName = name;
     return e;
+}
+
+/** @brief Build the read-only borrow supplied by a call signature. */
+Expr *exprArgumentRef(Arena *a, Expr *value) {
+    Expr *ref = exprNew(a, EX_REF, value->line);
+    ref->u.ref.operand = value;
+    ref->u.ref.implicit = true;
+    return ref;
+}
+
+/** @brief Preserve the operator location on each implicit positional argument. */
+Expr *exprPipelineSlot(Arena *a, const Expr *marker, size_t ordinal) {
+    Expr *slot = exprIdent(a, marker->u.ident.name, marker->line);
+    slot->span = slot->focus = marker->span;
+    slot->pipeUse = true;
+    slot->pipeSlot = ordinal;
+    return slot;
+}
+
+/** @brief Specialize a lexical placeholder into a normal member access
+ * on the instance-local tree. Keep the use span, label and ordinal. */
+void exprProjectTuple(Arena *a, Expr *slot) {
+    Expr *base = exprIdent(a, slot->u.ident.name, slot->line);
+    base->span = base->focus = slot->span;
+    slot->kind = EX_FIELD;
+    slot->tupleProjection = true;
+    slot->u.field.obj = base;
+    slot->u.field.name = arenaPrintf(a, "_%zu", slot->pipeSlot);
+}
+
+/** @brief Build an independent typed scalar for a host evaluation request. */
+Expr *exprHostScalar(Arena *a, const Expr *source, bool boolean, int64_t number) {
+    Expr *value = boolean ? exprBoolNew(a, number != 0, source->line) :
+                            exprIntNew(a, number, source->line);
+    value->span = source->span;
+    value->type = source->type;
+    return value;
 }
 
 /**
@@ -348,27 +346,6 @@ void exprIndexRetarget(Expr *e, Expr *index) {
  */
 void funcDefSetModName(FuncDef *f, const char *modName) {
     f->modName = modName;
-}
-
-/**
- * @brief Give a module the `main` a build-time evaluation program needs, when it has none.
- *
- * The node is private and bodiless: the code generator recognizes the entry and emits the
- * build-time body in place of one, so the ordinary frame prologue (arena, home arena,
- * flushing) is not copied by hand.
- *
- * @param m  Module to inspect and, when needed, extend.
- * @param a  Arena that owns the node and its vectors.
- * @return   The appended node, or NULL when the module already has a `main`.
- */
-FuncDef *astModuleAddRunnerMain(Module *m, Arena *a) {
-    for (size_t i = 0; i < m->funcs.len; i++) {
-        FuncDef *f = *(FuncDef **)vecAt(&m->funcs, i);
-        if (f && !f->owner && f->name && strcmp(f->name, "main") == 0) return NULL;
-    }
-    FuncDef *f = astRunnerMain(a, NULL);
-    *(FuncDef **)vecPush(&m->funcs) = f;
-    return f;
 }
 
 /** @brief Construct a standalone host entry without changing the target module. */
@@ -560,6 +537,12 @@ bool funcIsMethod(const FuncDef *f) {
     /* vecAt takes a non-const Vec; here the elements are only read, never written. */
     Param *p0 = *(Param **)vecAt((Vec *)&f->params, 0);
     return strcmp(p0->name, "self") == 0;
+}
+
+/** @brief Bind the signature and its specialization policy together, before checking the body. */
+void funcStageBody(FuncDef *f, const Vec *params) {
+    if (params) f->typeParams = *params;
+    f->stagedBody = true;
 }
 
 /**
@@ -966,7 +949,8 @@ static bool visitExprList(const AstVisit *v, Vec *xs) {
  */
 /*@@all-kinds*/   bool astWalkStmtChildren(Stmt *s, const AstVisit *v) {
     if (!s) return true;
-    if (s->control && (!visitExpr(v, s->control->sequence) || !visitExpr(v, s->control->end))) return false;
+    if (s->control && (!visitExpr(v, s->control->sequence) || !visitExpr(v, s->control->end) ||
+                       !visitExprList(v, &s->control->message))) return false;
     switch (s->kind) {
     case ST_VAR:    return visitExpr(v, s->u.var.init);
     case ST_ASSIGN: return visitExpr(v, s->u.assign.target) && visitExpr(v, s->u.assign.value);
@@ -1074,6 +1058,12 @@ Type *astExpandType(AstExpansion *x, Type *source) {
         source->kind != TY_REF && source->kind != TY_FN) return source;
     Type *t = arenaAlloc(x->arena, sizeof *t);
     *t = *source;
+    if (t->kind == TY_ARRAY && t->bound) {
+        ArrayBound *bound = arenaAlloc(x->arena, sizeof *bound);
+        *bound = *t->bound;
+        bound->expr = astExpandExpr(x, bound->expr);
+        t->bound = bound;
+    }
     t->inner = astExpandType(x, t->inner);
     t->ret = astExpandType(x, t->ret);
     t->targs = expandedList(x, &t->targs, true);
@@ -1166,6 +1156,25 @@ static Vec expandedArms(AstExpansion *x, Vec *items) {
     return arms;
 }
 
+/** @brief A fragment may depend on its own static index, or never be invoked.
+ * Substitute the surrounding instance now, but let the fragment select
+ * its control flow only when its own arguments have been bound. */
+static Stmt *copyFragmentControl(AstExpansion *x, Stmt *source) {
+    CtControl *control = arenaAlloc(x->arena, sizeof *control);
+    *control = *source->control;
+    control->sequence = astExpandExpr(x, control->sequence);
+    control->end = astExpandExpr(x, control->end);
+    control->message = astExpandArguments(x, &control->message);
+    size_t mark = x->bindings->len;
+    if (control->binding) *(const char **)vecPush(x->bindings) = control->binding;
+    Stmt plain = *source;
+    plain.control = NULL;
+    Stmt *copy = astExpandStmt(x, &plain);
+    x->bindings->len = mark;
+    copy->control = control;
+    return copy;
+}
+
 /** @brief Expand one expression into a fresh checking context. */
 Expr *astExpandExpr(AstExpansion *x, Expr *source) {
     if (!source) return NULL;
@@ -1174,6 +1183,14 @@ Expr *astExpandExpr(AstExpansion *x, Expr *source) {
     e = arenaAlloc(x->arena, sizeof *e);
     *e = *source;
     if (e->kind == EX_IDENT && e->typeArg) e->typeArg = astExpandType(x, e->typeArg);
+    MacroCheck **dst = &e->macroChecks;
+    for (MacroCheck *m = source->macroChecks; m; m = m->next) {
+        *dst = arenaAllocZero(x->arena, sizeof **dst);
+        (*dst)->sameAs = m->sameAs;
+        (*dst)->actualName = m->actualName;
+        (*dst)->expected = astExpandType(x, m->expected);
+        dst = &(*dst)->next;
+    }
     e->spawnBlock = astExpandStmt(x, source->spawnBlock);
     if (x->copied) x->copied(x->ctx, source, e);
     /*@@all-kinds*/
@@ -1221,7 +1238,20 @@ Expr *astExpandExpr(AstExpansion *x, Expr *source) {
         e->u.conv.type = astExpandType(x, e->u.conv.type);
         e->u.conv.operand = astExpandExpr(x, e->u.conv.operand);
         break;
-    case EX_STRUCTLIT: e->u.lit.inits = expandedFields(x, &e->u.lit.inits); break;
+    case EX_STRUCTLIT: {
+        size_t before = e->u.lit.inits.len;
+        e->u.lit.inits = expandedFields(x, &e->u.lit.inits);
+        if (e->tupleLiteral && e->u.lit.inits.len != before) {
+            size_t n = e->u.lit.inits.len;
+            e->tupleLiteral = n != 0;
+            e->u.lit.name = n ? arenaPrintf(x->arena, "__extc_tuple%zu", n) : "unit";
+            for (size_t j = 0; j < n; ++j) {
+                FieldInit *field = *(FieldInit **)vecAt(&e->u.lit.inits, j);
+                field->name = arenaPrintf(x->arena, "_%zu", j + 1);
+            }
+        }
+        break;
+    }
     case EX_ARRAYLIT: e->u.arraylit.elems = expandedList(x, &e->u.arraylit.elems, false); break;
     case EX_CALL:
         e->u.call.callee = astExpandExpr(x, e->u.call.callee);
@@ -1275,7 +1305,10 @@ Expr *astExpandExpr(AstExpansion *x, Expr *source) {
         }
         e->u.lambda.params = params;
         e->u.lambda.ret = astExpandType(x, e->u.lambda.ret);
+        bool outer = x->fragment;
+        if (e->macroLiteral && x->deferFragments) x->fragment = true;
         e->u.lambda.body = astExpandStmt(x, e->u.lambda.body);
+        x->fragment = outer;
         if (x->bindings) x->bindings->len = saved;
         e->u.lambda.inits = expandedFields(x, &e->u.lambda.inits);
         break;
@@ -1287,6 +1320,7 @@ Expr *astExpandExpr(AstExpansion *x, Expr *source) {
 /** @brief Expand a template statement into independently checked syntax. */
 Stmt *astExpandStmt(AstExpansion *x, Stmt *source) {
     if (!source) return NULL;
+    if (x->fragment && source->control) return copyFragmentControl(x, source);
     Stmt *s = x->stmt ? x->stmt(x->ctx, source) : NULL;
     if (s) return s;
     s = arenaAlloc(x->arena, sizeof *s);
@@ -1332,6 +1366,8 @@ Stmt *astExpandStmt(AstExpansion *x, Stmt *source) {
             if (item == source->forStep) s->forStep = copy;
             if (x->bindings && item->kind == ST_VAR)
                 *(const char **)vecPush(x->bindings) = item->u.var.name;
+            if (x->bindings && item->kind == ST_YIELD && item->u.yield_.declares)
+                *(const char **)vecPush(x->bindings) = item->u.yield_.bind;
         }
         if (source->forStep && !s->forStep) s->forStep = astExpandStmt(x, source->forStep);
         if (x->bindings) x->bindings->len = saved;
@@ -1444,11 +1480,13 @@ Stmt *astFieldResult(Arena *a, Stmt *body, Type *array) {
 }
 
 /** @brief Record a resolved scalar parent without rewriting the parsed name. */
-TypeDef *astScalarChild(Arena *a, const TypeDef *src, const TypeDef *base) {
+TypeDef *astScalarChild(Arena *a, const TypeDef *src, const TypeDef *parent, Type *base) {
     TypeDef *td = arenaAlloc(a, sizeof *td);
     *td = *src;
-    td->scalarName = base->scalarName;
-    td->derivationDepth = base->derivationDepth + 1;
+    td->scalarName = parent ? parent->scalarName : base->name;
+    td->derivationDepth = parent ? parent->derivationDepth + 1 : 1;
+    if (!parent || base != src->representation) td->aliasParent = src->representation;
+    td->representation = parent ? base : NULL;
     td->type = NULL;
     return td;
 }
@@ -1549,12 +1587,26 @@ Expr *exprAtUse(Expr *e, const Expr *use) {
     if (e) {
         e->span = use->span;
         e->prefix = use->prefix;
+        e->argLabel = use->argLabel;
         e->originModule = use->originModule;
     }
     return e;
 }
 
 void exprBindOwner(Expr *e, Type *t) { e->typeArg = t; }
+
+/** @brief Preserve annotations and fill only missing inputs on this lambda instance. */
+void exprBindLambdaInput(Expr *e, size_t index, Type *t) {
+    Param *param = *(Param **)vecAt(&e->u.lambda.params, index);
+    if (!param->type && t) param->type = t;
+}
+
+/** @brief Replace a written list with its parameter bindings while retaining
+ * the order in which explicit runtime operands appeared in the source. */
+void exprBindArguments(Expr *call, Vec *args, Vec bound, const size_t *order) {
+    *args = bound;
+    call->argOrder = order;
+}
 
 void exprDirectCallee(Expr *e, Expr *id) { e->u.call.callee = id; }
 
@@ -1667,6 +1719,22 @@ void astForwardOperator(Arena *a, FuncDef *m, Type *type, Type *boolean, bool co
 }
 
 void exprLiteralAs(Expr *literal, Type *type) { literal->type = type; }
+
+/** @brief Fill only facts reproduced by the scalar procedure cache. Both
+ * type and lexical binding belong to the current parse and specialization.
+ * Calls and their implicit conversions still require the full checker. */
+void astReplayScalar(Expr *e, Type *type, void *binding) {
+    e->type = type;
+    if (e->kind == EX_CONV) e->u.conv.type = type;
+    if (e->kind == EX_IDENT) e->u.ident.sym = binding;
+}
+
+/** @brief Replay the checked type without inventing an annotation for an
+ * inferred local. The procedure probe admits ordinary scalar locals only. */
+void astReplayLocal(Stmt *s, Type *type) {
+    s->type = type;
+    if (s->u.var.ann) s->u.var.ann = type;
+}
 
 /** @brief Assign a stable position and transfer mode to one closure environment field. */
 FieldDef *astCaptureField(Arena *a, size_t index, int line, LamMode mode) {

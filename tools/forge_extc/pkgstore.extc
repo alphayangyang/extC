@@ -1,0 +1,277 @@
+// The lock describes bytes, not timestamps. Never edit a working tree while
+// checking it, and never use lock or archive paths as extraction destinations.
+use bindUtil as b
+use pkgtypes as t
+use config
+use create
+use host
+use process
+use options
+use std::text::string
+use std::text::ops
+use std::text::utf8
+
+const STAMP=".extpkg-source"
+struct tree {
+    files:slice<slice<u8>>
+    hash:slice<u8>
+}
+struct entry {
+    name:slice<u8>
+    version:slice<u8>
+    source:slice<u8>
+    checksum:slice<u8>
+    top:slice<u8>
+    contents:tree
+}
+fn find(rows:slice<entry>,name:slice<u8>)->?entry {
+    for item in rows {if item.name==name {return some(item)}}
+    return none
+}
+fn requirements(name:slice<u8>,meta:config::node)->?slice<slice<u8>> {
+    let forge=meta.get("forge")
+    if forge.kind!=0 && forge.kind!=1 {process::error(f"{name}: expected a [forge] table") return none}
+    let items=t::names(forge,"bindings")?
+    if !t::distinct(items) {process::error(f"{name}: duplicate binding requirement") return none}
+    for item in items {if !create::valid(item) {process::error(f"invalid package name {item}") return none}}
+    return some(items)
+}
+fn source(p:t::project,d:t::dep,dir:slice<u8>,missing:mut ref b::rows<slice<u8>>)->bool {
+    let path=host::absolute(dir,"extpkg.toml")
+    if d.kind=="system" || process::kind(path)==0 {return true}
+    if process::kind(path)!=1 {return t::fail(f"{path} must be a regular file")}
+    let meta=t::load(path) ?? return false
+    return sourceMeta(p,d,meta,missing)
+}
+fn sourceMeta(p:t::project,d:t::dep,meta:config::node,missing:mut ref b::rows<slice<u8>>)->bool {
+    let required=requirements(d.name,meta) ?? return false
+    var names=b::words()
+    for name in required {
+        if p.manifest.get("native").get(name).str("binding")!=name {
+            names.push(name)
+            t::unique(missing,name)
+        }
+    }
+    if names.n>0 {
+        let details=b::join(names.values()," ")
+        process::error(f"{d.name} requires binding profiles {details}")
+    }
+    return true
+}
+fn ready(missing:slice<slice<u8>>)->bool {
+    if missing.len()==0 {return true}
+    let list=b::join(missing," ")
+    return t::fail(f"Review the catalog and run extc add {list}")
+}
+fn walk(root:slice<u8>,dir:slice<u8>,installed:bool,items:mut ref b::rows<slice<u8>>)->bool {
+    let names=process::list(dir)
+    if names=="" {return t::fail(f"cannot list package directory {dir}")}
+    for name in process::unpack(names) {
+        if name=="." || name==".." {continue}
+        let path=host::absolute(dir,name)
+        let kind=process::kind(path)
+        if !utf8::valid(name) || kind<1 {return t::fail(f"expected regular package file or directory: {path}")}
+        if kind==2 {
+            if !walk(root,path,installed,items) {return false}
+        } else if !(installed && root==dir && name==STAMP) {
+            items.push(t::rel(root,path))
+        }
+    }
+    return true
+}
+fn inspect(root:slice<u8>,installed:bool)->?tree {
+    if process::kind(root)!=2 {process::error(f"missing package directory {root}") return none}
+    var items=b::words()
+    if !walk(root,root,installed,ref items) {return none}
+    let files=b::sorted(items.values())
+    var text=string::withCap(files.len()*80)
+    for item in files {
+        let path=host::absolute(root,item)
+        let sha=host::digest(path,1)
+        if sha=="" {process::error(f"cannot hash {path}") return none}
+        options::push(ref text,item)
+        text.append(sha)
+        text.push(10)
+    }
+    return some(tree{files:files,hash:host::digest(text.view(),0)})
+}
+fn identity(files:slice<t::file>)->tree {
+    var names=b::words()
+    for item in files {names.push(item.name)}
+    let paths=b::sorted(names.values())
+    var text=string::withCap(files.len()*80)
+    for name in paths {
+        options::push(ref text,name)
+        for item in files {if item.name==name {text.append(host::digest(item.data,0)) break}}
+        text.push(10)
+    }
+    return {files:paths,hash:host::digest(text.view(),0)}
+}
+fn same(a:tree,c:tree)->bool {return a.hash==c.hash && t::equal(a.files,c.files)}
+fn record(d:t::dep,checksum:slice<u8>,top:slice<u8>,contents:tree)->entry {
+    return {name:d.name,version:d.version,source:d.source,checksum:checksum,top:top,contents:contents}
+}
+fn stamp(row:entry)->slice<u8> {
+    return f"{row.source}\nsha256={row.checksum}\ntree_sha256={row.contents.hash}\n".snapshot()
+}
+fn checkHash(name:slice<u8>,want:slice<u8>,got:slice<u8>)->bool {
+    return want=="" || want==got || t::fail(f"{name} sha256 mismatch (哈希不符): expected {want}, got {got}")
+}
+fn checkTree(dir:slice<u8>,d:t::dep,row:entry,installed:bool)->bool {
+    let actual=inspect(dir,installed) ?? return false
+    if d.kind=="path" && !checkHash(d.name,row.checksum,actual.hash) {return false}
+    if !checkHash(d.name,row.contents.hash,actual.hash) {return false}
+    if !same(row.contents,actual) {return t::fail(f"{d.name} file list or contents differ from extc.lock")}
+    if installed {
+        let origin=host::load(host::absolute(dir,STAMP),0) ?? ""
+        let legacy=f"{row.source}\nsha256={row.checksum}\n".snapshot()
+        if origin!=stamp(row) && origin!=legacy {return t::fail(f"vendor origin for {d.name} differs from extc.lock")}
+    }
+    return true
+}
+fn oldCopy(dir:slice<u8>,actual:tree)->bool {
+    let marker=host::load(host::absolute(dir,STAMP),0) ?? ""
+    let parts=marker.trimEnd().split("\n")
+    let expected=f"tree_sha256={actual.hash}".snapshot()
+    return parts.len()==3 && parts[1].startsWith("sha256=") && parts[2]==expected
+}
+fn lockText(rows:slice<entry>)->slice<u8> {
+    var out=string::from(create::content("/extc.lock","",false))
+    for e in rows {
+        out.append("\n[[package]]\n")
+        out.append("name = ") out.append(config::quote(e.name))
+        out.append("\nversion = ") out.append(config::quote(e.version))
+        out.append("\nsource = ") out.append(config::quote(e.source))
+        out.append("\nsha256 = ") out.append(config::quote(e.checksum))
+        out.append("\nroot = ") out.append(config::quote(e.top))
+        out.append("\ntree_sha256 = ") out.append(config::quote(e.contents.hash))
+        out.append("\nfiles = ") out.append(t::array(e.contents.files))
+        out.push(10)
+    }
+    return out.snapshot()
+}
+fn read(root:slice<u8>,required:bool)->?slice<entry> {
+    let path=host::absolute(root,"extc.lock")
+    if !required && process::kind(path)==0 {return some(new entry[0])}
+    if process::kind(path)!=1 {process::error(f"missing or invalid lock {path}") return none}
+    let data=t::load(path)?
+    let rows=data.get("package")
+    if data.get("version").kind!=4 || data.get("version").value!="1" || rows.kind!=0 && rows.kind!=2 {
+        process::error(f"{path} needs version = 1 and [[package]] records") return none
+    }
+    var result=b::list<entry>()
+    for row in rows {
+        let name=row.str("name")
+        let checksum=row.str("sha256")
+        let src=row.str("source")
+        var treeHash=row.str("tree_sha256")
+        if !row.has("tree_sha256") && src.startsWith("path:") {treeHash=checksum}
+        if !create::valid(name) || row.get("files").kind!=2 || !t::plain(row.str("version")) ||
+            !t::plain(src) || !t::plain(row.str("root")) ||
+            !(src.startsWith("system:") && checksum=="-" || t::digest(checksum)) ||
+            row.has("tree_sha256") && !t::digest(treeHash) {
+            process::error(f"invalid package record {name} in {path}") return none
+        }
+        if let some(_)=find(result.values(),name) {process::error(f"duplicate {name} in {path}") return none}
+        let files=t::names(row,"files")?
+        let contents:tree={hash:treeHash,files:files}
+        result.push(entry{name:name,checksum:checksum,version:row.str("version"),source:src,top:row.str("root"),contents:contents})
+    }
+    return some(result.values())
+}
+fn origin(root:slice<u8>,d:t::dep)->slice<u8> {
+    if let some(item)=d.source.stripPrefix("archive:") {
+        return t::uri(process::resolve(host::absolute(root,item)))
+    }
+    return d.source
+}
+fn matches(root:slice<u8>,d:t::dep,e:entry)->bool {
+    return e.version==d.version && (e.source==d.source || e.source==origin(root,d))
+}
+fn check(p:t::project,rows:slice<entry>)->bool {
+    if p.deps.len()!=rows.len() {return t::fail("packages.toml dependencies differ from extc.lock")}
+    for d in p.deps {
+        if let some(e)=find(rows,d.name) {
+            if matches(p.root,d,e) && checkHash(d.name,d.checksum,e.checksum) {continue}
+        }
+        return t::fail(f"{d.name} differs between packages.toml and extc.lock")
+    }
+    return true
+}
+
+extern!("query") fn fqPackageMove(a:ref u8,n:i64,b:ref u8,m:i64)->i32 effects Addr=0 Cont=0
+fn rename(src:slice<u8>,dest:slice<u8>)->bool {
+    return fqPackageMove(src.data,src.len(),dest.data,dest.len())!=0
+}
+fn writeProject(path:slice<u8>,data:slice<u8>)->bool {
+    if data.len()==0 {return host::fqPublish(path.data,path.len(),".".data,0,1)!=0}
+    return host::projectFile(path,data)
+}
+struct change {src:slice<u8> dest:slice<u8> kind:i32}
+struct transaction {
+    root:slice<u8>
+    stage:slice<u8>
+    changes:b::rows<change>
+    vendor:bool
+    preserve:bool
+
+    fn add(self:mut ref transaction,src:slice<u8>,dest:slice<u8>)->bool {
+        if !self.vendor && t::parent(dest)==host::absolute(self.root,"vendor") {
+            self.vendor=true
+            let dir=t::parent(dest)
+            if process::kind(dir)==0 {
+                let empty=host::absolute(self.stage,"vendor")
+                let placeholder=host::absolute(empty,"empty")
+                if !host::publish(placeholder,"") || !process::clear(placeholder) {return t::fail("cannot stage vendor directory")}
+                self.changes.push(change{src:empty,dest:dir,kind:0})
+            } else if process::kind(dir)!=2 {return t::fail(f"cannot replace {dir}")}
+        }
+        let kind=process::kind(dest)
+        if kind<0 || kind!=0 && kind!=process::kind(src) {return t::fail(f"cannot replace {dest}")}
+        self.changes.push(change{src:src,dest:dest,kind:kind})
+        return true
+    }
+    fn write(self:mut ref transaction,name:slice<u8>,data:slice<u8>)->bool {
+        let dest=host::absolute(self.root,name)
+        if process::kind(dest)==1 && host::digest(dest,1)==host::digest(data,0) {return true}
+        let src=host::absolute(self.stage,name)
+        if !writeProject(src,data) {return t::fail(f"cannot stage {dest}")}
+        return self.add(src,dest)
+    }
+    fn rollback(self:mut ref transaction,upto:i64) {
+        var i=upto
+        while i>0 {
+            i-=1
+            let pair=self.changes.data[i]
+            let backup=f"{self.stage}/previous-{i}".snapshot()
+            if !rename(pair.dest,pair.src) || pair.kind!=0 && !rename(backup,pair.dest) {self.preserve=true}
+        }
+    }
+    fn commit(self:mut ref transaction)->bool {
+        for i in 0..self.changes.n {
+            let pair=self.changes.data[i]
+            let backup=f"{self.stage}/previous-{i}".snapshot()
+            if pair.kind!=0 && !rename(pair.dest,backup) {
+                self.rollback(i)
+                return t::fail(f"cannot back up {pair.dest}")
+            }
+            if !rename(pair.src,pair.dest) {
+                if pair.kind!=0 && !rename(backup,pair.dest) {self.preserve=true}
+                self.rollback(i)
+                return t::fail(f"cannot install {pair.dest}")
+            }
+        }
+        return true
+    }
+    fn cleanup(self:ref transaction) {
+        if self.preserve {process::error(f"rollback incomplete, recover files from {self.stage}")}
+        else {b::discard(self.stage)}
+    }
+}
+fn begin(root:slice<u8>)->?transaction {
+    let path=host::absolute(root,".forge-lock-XXXXXX")
+    var stage:mut slice<u8> = new u8[path.len()]
+    for i in 0..path.len() {stage[i]=path[i]}
+    if create::fqStage(stage.data,stage.len())==0 {process::error(f"cannot stage transaction in {root}") return none}
+    return some(transaction{root:root,stage:stage,changes:b::list<change>()})
+}

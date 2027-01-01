@@ -1,0 +1,80 @@
+// Byte entries only. No filesystem extraction or implicit overwrite.
+@private extern!("resource") fn extcZipOpen(path: ?ref u8, n: i64, create: i32) -> ?mut ref void effects Addr=0 Cont=0 Ret=0
+@private extern!("resource") fn extcZipDiscard(z: mut ref void) -> void effects Addr=0 Cont=0 Trap=0
+@private extern!("resource") fn extcZipCommit(z: mut ref void) -> i32 effects Addr=0 Cont=0
+@private extern!("resource") fn extcZipAdd(z: mut ref void, name: ?ref u8, n: i64, p: ?ref u8, len: i64) -> i32 effects Addr=0 Cont=0
+@private extern!("resource") fn extcZipCount(z: mut ref void) -> i64 effects Addr=0 Cont=0
+@private extern!("resource") fn extcZipFind(z: mut ref void, name: ?ref u8, n: i64, size: mut ref i64) -> i64 effects Addr=0 Cont=0
+@private extern!("resource") fn extcZipRead(z: mut ref void, index: i64, dst: ?mut ref u8, n: i64) -> i32 effects Addr=0 Cont=0
+
+struct entry {
+    name: slice<u8>
+    data: slice<u8>
+}
+
+@private @noCopy
+struct writer {
+    @private handle: mut ref void
+    @private committed: bool
+
+    @private @release(now)
+    fn dispose(self: mut ref writer) {
+        if !self.committed { extcZipDiscard(self.handle) }
+    }
+}
+
+fn create(path: slice<u8>, items: slice<entry>) -> bool {
+    if items.len() == 0 { return false }
+    var p = extcZipOpen(path.data, path.len(), 1)
+    if p == null { return false }
+    var file = writer{handle:p, committed:false}
+    for item in items {
+        if extcZipAdd(file.handle, item.name.data, item.name.len(), item.data.data, item.data.len()) == 0 {
+            return false
+        }
+    }
+    if extcZipCommit(file.handle) == 0 { return false }
+    file.committed = true
+    return true
+}
+
+@noCopy
+struct archive {
+    @private handle: mut ref void
+    @private @release(now)
+    fn dispose(self: mut ref archive) { extcZipDiscard(self.handle) }
+
+    fn count(self: mut ref archive) -> ?i64 {
+        let n = extcZipCount(self.handle)
+        if n < 0 { return none }
+        return some(n)
+    }
+
+    fn read(self: mut ref archive, name: slice<u8>, limit: i64) -> ?slice<u8> {
+        var n: i64 = 0
+        let i = extcZipFind(self.handle, name.data, name.len(), ref n)
+        if i < 0 || n > limit { return none }
+        if n == 0 {
+            if extcZipRead(self.handle, i, null, 0) == 0 { return none }
+            return some("")
+        }
+        var data: mut slice<u8> = new u8[n]
+        if extcZipRead(self.handle, i, data.data, n) == 0 { return none }
+        return some(data[..])
+    }
+
+    // A short destination is untouched. An I/O error may leave a partial prefix.
+    fn readInto(self: mut ref archive, name: slice<u8>, dst: mut slice<u8>) -> ?i64 {
+        var n: i64 = 0
+        let i = extcZipFind(self.handle, name.data, name.len(), ref n)
+        if i < 0 || n > dst.len() { return none }
+        if extcZipRead(self.handle, i, dst.data, n) == 0 { return none }
+        return some(n)
+    }
+}
+
+fn open(path: slice<u8>) -> ?archive {
+    var p = extcZipOpen(path.data, path.len(), 0)
+    if p == null { return none }
+    return some(archive{handle:p})
+}

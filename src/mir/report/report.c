@@ -8,7 +8,7 @@ static void names(FILE *out, const MirFacts *f, MirSet set);
 /** @brief Print the module's interned type identities and their storage descriptions. */
 static void dumpTypes(FILE *out, MirModule *m) {
     static const char *const kinds[] = {"unknown", "void", "builtin", "record", "enum",
-        "ref", "array", "function", "dyn", "any", "param", "stream", "bytes", "view", "coroutine", "never"};
+        "ref", "array", "function", "dyn", "any", "param", "bytes", "view", "coroutine", "never"};
     for (size_t j = 1; j < m->types.len; j++) {
         const MirType *t = mirType(m, j);
         fprintf(out, "  T%zu = %s", j, kinds[t->kind]);
@@ -30,6 +30,7 @@ static void dumpTypes(FILE *out, MirModule *m) {
             for (size_t k = 0; k < r->count; k++)
                 fprintf(out, " %s T%zu", r->fields[k].name, r->fields[k].type);
         }
+        if (t->kind == MT_ARRAY && t->argCount) fputs(" index", out);
         if ((r || t->kind == MT_ENUM) && t->argCount) fputs(" args", out);
         for (size_t k = 0; k < t->argCount; k++) fprintf(out, " T%zu", t->argIds[k]);
         if (t->kind == MT_FUNCTION) fprintf(out, " -> T%zu", t->element);
@@ -169,9 +170,31 @@ void mirPrintMemory(FILE *out, MirAnalyses *a) {
 static void dump(FILE *out, MirBody *fn, MirAnalyses *a, const MirFacts *f) {
     MirOrigins *origins = a->origins;
     static const char *const opNames[] = {
-        "scalar", "null", "alloc", "load", "aggregate", "store", "call", "env", "addr",
-        "int", "float", "bool", "string", "binary", "unary", "cast", "arena.enter", "arena.exit", "arena.quiesce", "view",
-        "variant", "is_variant", "payload", "active", "end", "sync", "await", "format", "reserve", "unknown"
+        [MIR_SCALAR] = "scalar",
+        [MIR_NULL] = "null",
+        [MIR_ALLOC] = "alloc",
+        [MIR_LOAD] = "load",
+        [MIR_AGGREGATE] = "aggregate",
+        [MIR_STORE] = "store",
+        [MIR_CALL] = "call",
+        [MIR_ENV] = "env",
+        [MIR_ADDR] = "addr",
+        [MIR_INT] = "int",
+        [MIR_FLOAT] = "float",
+        [MIR_BOOL] = "bool",
+        [MIR_STRING] = "string",
+        [MIR_BINARY] = "binary",
+        [MIR_UNARY] = "unary",
+        [MIR_CAST] = "cast",
+        [MIR_SCOPE_EVENT] = "arena.exit",
+        [MIR_VIEW] = "view",
+        [MIR_VARIANT] = "variant",
+        [MIR_IS_VARIANT] = "is_variant",
+        [MIR_PAYLOAD] = "payload",
+        [MIR_ACTIVE] = "active",
+        [MIR_END] = "end",
+        [MIR_RESERVE] = "reserve",
+        [MIR_GAP] = "unknown",
     };
     fprintf(out, "\nfn %s file=%s\n", fn->decl->name, *(const char **)vecAt(&origins->files, fn->id));
     if (fn->decl->command) fprintf(out, "  command %s\n", fn->decl->command);
@@ -189,7 +212,9 @@ static void dump(FILE *out, MirBody *fn, MirAnalyses *a, const MirFacts *f) {
         if (inst->receiver) fprintf(out, " receiver=T%zu", inst->receiver);
         const MirTypeId *args = (const MirTypeId *)inst->arguments.data;
         for (size_t j = 0; j < inst->arguments.len; j++) {
-            if (inst->values && inst->values[j].present)
+            if (inst->values && inst->values[j].bytes)
+                fprintf(out, " bytes%zu=T%zu[%lld]", j, args[j], (long long)inst->values[j].number);
+            else if (inst->values && inst->values[j].present)
                 fprintf(out, " value%zu=T%zu(%lld)", j, args[j], (long long)inst->values[j].number);
             else fprintf(out, " type%zu=T%zu", j, args[j]);
         }
@@ -253,7 +278,7 @@ static void dump(FILE *out, MirBody *fn, MirAnalyses *a, const MirFacts *f) {
         fprintf(out, "  bb%zu scope=S%zu\n", j, p->scope);
         for (size_t k = 0; k < p->code.len; k++) {
             MirInst *i = *(MirInst **)vecAt(&p->code, k);
-            const char *op = opNames[i->opcode];
+            const char *op = mirScopeEnter(i) ? "arena.enter" : mirScopeDrain(i) ? "arena.quiesce" : opNames[i->opcode];
             if (i->place.kind == MP_LOCAL && i->opcode == MIR_LOAD) op = "read";
             if (i->place.kind == MP_LOCAL && i->opcode == MIR_STORE) op = "bind";
             fprintf(out, "    L%d %%%zu = %s%s", mirLine(origins, i->uid), k, op, i->isRef ? "_ref" : "");
@@ -269,15 +294,14 @@ static void dump(FILE *out, MirBody *fn, MirAnalyses *a, const MirFacts *f) {
             case MIR_STRING: fprintf(out, " \"%s\"", i->data.string); break;
             case MIR_ENV: fprintf(out, " entry=D%zu", i->data.function - 1); break;
             case MIR_BINARY: if (i->data.uncheckedBinary) fputs(" unchecked", out); break;
-            case MIR_SYNC: fprintf(out, " %s", mirSyncName(i->data.sync)); break;
             case MIR_ALLOC: if (i->data.reuse) fputs(" overwrite", out); break;
             case MIR_CAST: if (i->data.checkedCast) fputs(" checked", out); break;
-            case MIR_ARENA_ENTER: case MIR_ARENA_EXIT: case MIR_QUIESCE: {
+            case MIR_SCOPE_EVENT: {
                 size_t scope = i->data.arenaId;
                 fprintf(out, " S%zu", scope);
-                if (mirGroup(fn, scope) && i->opcode == MIR_ARENA_ENTER)
+                if (mirGroup(fn, scope) && mirScopeEnter(i))
                     fputs(mirGroup(fn, scope) == MIR_GROUP_DOMAIN ? " domain" : " nursery", out);
-                if (mirGroup(fn, scope) && i->opcode == MIR_QUIESCE)
+                if (mirGroup(fn, scope) && mirScopeDrain(i))
                     fputs(i->data.cancel ? " cancel" : " join", out);
                 break;
             }
@@ -295,12 +319,9 @@ static void dump(FILE *out, MirBody *fn, MirAnalyses *a, const MirFacts *f) {
             if (i->opcode == MIR_PAYLOAD) fprintf(out, "[%zu]", i->data.payloadIndex);
             if (i->value) fprintf(out, " %%%zu", i->value->id);
             for (size_t arg = 0; arg < i->inputs.len; arg++)
-                fprintf(out, " %%%zu", (*(MirInst **)vecAt(&i->inputs, arg))->id);
-            if (i->opcode == MIR_ALLOC || i->opcode == MIR_CALL) {
-                if (mirLevel(origins, i->uid) == MIR_HOME) fputs(" arena=home", out);
-                else if (mirLevel(origins, i->uid) > 0) fprintf(out, " arena=level%d", mirLevel(origins, i->uid));
-                else fputs(" arena=unrecorded", out);
-            }
+                fprintf(out, " %%%zu", (i->inputs.data[arg])->id);
+            /* MIR v1 separates the unannotated instruction from its solved arena operand. */
+            if (i->opcode == MIR_ALLOC || i->opcode == MIR_CALL) fputs(" arena=unrecorded", out);
             const MirProvenance *v = mirProvenance(a, i->uid);
             if (v && (v->sources || (i->isRef && i->opcode != MIR_STORE) || i->opcode == MIR_NULL)) {
                 fputs(" sources=", out);
@@ -313,15 +334,17 @@ static void dump(FILE *out, MirBody *fn, MirAnalyses *a, const MirFacts *f) {
                 const MirCallSite *site = mirCallSite(a->moduleIR, i);
                 const MirDecl *decl = mirDecl(a->moduleIR, site->declId);
                 static const char *const modes[] = {"unknown", "direct", "indirect", "virtual", "intrinsic"};
-                const char *kind = site->output ? "contract" : mirMemoryOp(a->moduleIR, i) ? "operation" : mirForeign(a->moduleIR, i) ? "foreign" : !decl ? "unresolved" :
+                const char *kind = mirProviderCall(i) ? "protocol" : site->output ? "contract" :
+                    mirMemoryOp(a->moduleIR, i) ? "operation" : mirForeign(a->moduleIR, i) ? "foreign" :
+                    !decl ? "unresolved" :
                     decl->bodyId != SIZE_MAX ? "local" : decl->kind == MIR_DECL_EXTERN ? "extern" :
                     decl->kind == MIR_DECL_BUILTIN ? "builtin" : "outside";
                 fprintf(out, " target=%s site=C%zu mode=%s abi=%s", kind, i->callId,
                         modes[site->kind], abiName(site->abi));
                 if (decl) fprintf(out, " decl=D%zu", decl->id);
                 if (site->output) {
-                    static const char *const names[] = {"none", "print", "line", "bytes", "flush",
-                                                        "flush-all", "stdout", "stderr", "trap-prefix", "diagnostic"};
+                    static const char *const names[] = {"none", "print", "bytes", "flush",
+                                                        "flush-all", "trap-prefix", "diagnostic"};
                     fprintf(out, " io=%s ordered no-retain no-arena", names[site->output]);
                 }
                 if (site->boxedFrame) fprintf(out, " frame=T%zu yield=T%zu", decl->returnType, decl->yieldType);
@@ -375,7 +398,7 @@ static void dump(FILE *out, MirBody *fn, MirAnalyses *a, const MirFacts *f) {
             }
             if (i->typeId) fprintf(out, " : T%zu", i->typeId);
             if (i->opcode == MIR_ALLOC || i->opcode == MIR_CALL) {
-                size_t scope = mirArenaOperand(fn, origins, p->scope, i->uid);
+                size_t scope = SIZE_MAX;
                 if (i->opcode == MIR_CALL) {
                     const MirCallRegions *map = mirCallRegions(a, i->callId);
                     if (map) scope = map->home;
@@ -390,12 +413,20 @@ static void dump(FILE *out, MirBody *fn, MirAnalyses *a, const MirFacts *f) {
                     scope = SIZE_MAX;
                 }
                 if (scope != SIZE_MAX) fprintf(out, " arena-operand=S%zu", scope);
+                if (i->opcode == MIR_ALLOC) {
+                    const MirReclamation *gc = mirReclamation(a);
+                    static const char *const routes[] = {
+                        "missing", "scope", "reuse", "weak", "cleanup", "sync", "trace", "anchored"
+                    };
+                    if (gc->routes && !gc->planError)
+                        fprintf(out, " gc-route=%s", routes[gc->routes[i->uid]]);
+                }
             }
             fputc('\n', out);
         }
         fprintf(out, "    L%d %s", p->line, p->term == MIR_BRANCH ? "branch" :
                 p->term == MIR_JUMP ? "goto" : p->term == MIR_TRAP ? "trap" :
-                p->term == MIR_SUSPEND ? "suspend" : p->term == MIR_DIVERGE ? "diverge" : "return");
+                mirResumableReturn(p) ? "suspend" : p->term == MIR_DIVERGE ? "diverge" : "return");
         if (p->value) fprintf(out, " %%%zu", p->value->id);
         if (p->yes) fprintf(out, " bb%zu", p->yes->id);
         if (p->no) fprintf(out, " bb%zu", p->no->id);
@@ -421,8 +452,7 @@ static void region(FILE *out, const MirRegions *r, size_t j) {
     if (mirHas(f->params, j) || mirHas(f->projectionSites, j)) fprintf(out, "arg(%s)", f->sites[j].name);
     else if (f->sites[j].producer == MIR_ENV || f->sites[j].producer == MIR_AGGREGATE) fputs("value", out);
     else if (f->sites[j].producer == MIR_ADDR) fprintf(out, "slot(%s)", f->sites[j].name);
-    else if (r->sites[j].placement == SIZE_MAX) fputs("unresolved", out);
-    else fprintf(out, "S%zu", r->sites[j].placement);
+    else fputs("unresolved", out);
 }
 
 /** @brief Show the solution of a region constraint or its unresolved state. */
@@ -516,18 +546,20 @@ static void printFlow(FILE *out, MirBody *fn, const MirFacts *f, const MirConstr
         fputs(" via-result=", out);
         names(out, f, r->exits[n].viaResult);
         fputc('\n', out);
+        size_t e = 0;
         for (MirSet s = live; s; s = s->rest) {
             size_t from = (size_t)s->id;
             fprintf(out, "      %s in ", f->sites[from].name);
             selectedRegion(out, c, from);
             if (c->sites[from].inferred && c->sites[from].selected > 0) fputs(" review-local", out);
             fputc('\n', out);
-            for (size_t k = 0; k < f->width; k++) {
-                for (MirSet t = x->edges[from * f->width + k]; t; t = t->rest) {
+            while (e < x->edgeCount && x->edges[e].site == from) {
+                const MirExitEdge *edge = &x->edges[e++];
+                for (MirSet t = edge->targets; t; t = t->rest) {
                     size_t to = (size_t)t->id;
                     fputs("      ", out);
                     selectedRegion(out, c, from);
-                    fprintf(out, " --%s--> ", f->fieldNames[k]);
+                    fprintf(out, " --%s--> ", f->fieldNames[edge->field]);
                     selectedRegion(out, c, to);
                     fprintf(out, " (%s -> %s)\n", f->sites[from].name, f->sites[to].name);
                 }
@@ -545,10 +577,6 @@ static void printPaths(FILE *out, const MirPaths *paths) {
         case PATH_EDGE:
             fprintf(out, "      retains %s (store L%d)\n", e->detail, e->line);
             break;
-        case PATH_REVIEW:
-            fprintf(out, "      review returned/retained local arena=level%d via %s\n",
-                    e->level, e->detail);
-            break;
         case PATH_TRUNCATED:
             fprintf(out, "    detail truncated bb%zu reason=%s\n", e->blockId, e->detail);
             break;
@@ -559,7 +587,6 @@ static void printPaths(FILE *out, const MirPaths *paths) {
             break;
         case PATH_EXIT: fprintf(out, "    exit bb%zu L%d\n", e->blockId, e->line); break;
         case PATH_RETURN: fprintf(out, "      returns %s\n", e->detail); break;
-        case PATH_LOCAL: fprintf(out, "      review returned local arena=level%d\n", e->level); break;
         case PATH_LIMIT: fputs("    unknown reason=analysis-limit\n", out); break;
         }
     }
@@ -621,7 +648,7 @@ static void printCapabilities(FILE *out, MirBody *fn, const MirCapabilities *c) 
 }
 
 /** @brief Render the region constraints together with their solutions. */
-static void printConstraints(FILE *out, const MirConstraints *c) {
+static void printConstraints(FILE *out, MirAnalyses *a, const MirConstraints *c) {
     if (!c) return;
     const MirFacts *f = c->regions->facts;
     if (c->gaps) {
@@ -631,12 +658,10 @@ static void printConstraints(FILE *out, const MirConstraints *c) {
         printGaps(out, c->globalGaps, ",");
         fputc('\n', out);
     }
-    static const char *const comparisons[] = {
-        "unchecked", "match", "wider", "short", "missing", "symbolic", "partial"
-    };
     for (size_t j = 0; j < f->siteCount; j++) {
         const MirRequirement *s = &c->sites[j];
-        if (s->comparison == MIR_PLAN_UNCHECKED && !s->holders && !s->roots) continue;
+        bool reached = s->fresh && mirProvenance(a, f->sites[j].uid);
+        if (!reached && !s->holders && !s->roots) continue;
         fprintf(out, "    constraint %s candidate=", f->sites[j].name);
         switch (s->candidate.kind) {
         case MIR_DOMAIN_LOCAL: fprintf(out, "S%zu", s->candidate.index); break;
@@ -651,7 +676,7 @@ static void printConstraints(FILE *out, const MirConstraints *c) {
         fputs(" roots=", out);
         names(out, f, s->roots);
         fprintf(out, " result=%d", s->result);
-        if (s->comparison != MIR_PLAN_UNCHECKED) {
+        if (reached) {
             fputs(" plan=", out);
             region(out, c->regions, j);
             if (c->gaps) {
@@ -660,8 +685,10 @@ static void printConstraints(FILE *out, const MirConstraints *c) {
             }
             if (s->homeReason)
                 fprintf(out, " selected=S%zu home-proof=%s", s->selected, s->homeReason);
-            fprintf(out, " comparison=%s source=%s", comparisons[s->comparison],
-                    s->inferred ? "mir" : "unresolved");
+            /* Keep the v1 report vocabulary local to the renderer. */
+            const char *label = s->gaps || s->candidate.kind == MIR_DOMAIN_UNKNOWN ? "partial" :
+                                s->roots ? "symbolic" : "missing";
+            fprintf(out, " comparison=%s source=%s", label, s->inferred ? "mir" : "unresolved");
         }
         fputc('\n', out);
     }
@@ -764,14 +791,41 @@ static void gcFacts(FILE *out, MirAnalyses *a, MirBody *fn, const MirReclamation
     }
 }
 
+/** @brief Preserve the single-ticket spelling. When one parameter exposes
+ * several completions, print the exact projection each proof applies to. */
+static void completion(FILE *out, MirModule *m, MirBody *fn, size_t slot, const char *outcome) {
+    size_t param = slot % fn->params.len, leaf = slot / fn->params.len;
+    MirTypeId id = ((MirParam *)vecAt(&fn->params, param))->typeId;
+    fprintf(out, "  completes param[%zu]", param);
+    if (mirLeaseCount(m, id) > 1) {
+        const MirField *f;
+        while ((f = mirLeaseField(m, id, &leaf))) {
+            fprintf(out, ".%s", f->name);
+            id = f->type;
+        }
+    }
+    fputs(" on-return", out);
+    if (outcome) fprintf(out, "=%s", outcome);
+    fputc('\n', out);
+}
+
 /** @brief Render module and function analysis results to the supplied stream. */
 void mirPrintReport(FILE *out, MirAnalyses *a) {
     fputs("MIR v1 diagnostic only; root functions and direct dependencies; S0=caller; values local to bb\n", out);
     dumpTypes(out, a->moduleIR);
     dumpGlobals(out, a->moduleIR);
     const MirReclamation *gc = mirReclamation(a);
-    static const char *const tiers[] = {"none", "idle", "arena", "T2", "T1"};
+    static const char *const tiers[] = {"none", "idle", "blocked", "T2", "T1", "T2", "owned"};
     fprintf(out, "  reclamation tier=%s reason=%s sites=%zu", tiers[gc->tier], gc->reason, gc->sites);
+    if (gc->closedGap) fprintf(out, " closed-gap=%s", gc->closedGap);
+    if (gc->plan || gc->planError)
+        fprintf(out, " production-plan=%s", gc->planError ? "invalid" : "verified");
+    if (gc->routes && !gc->planError) {
+        const size_t *c = gc->routeCounts;
+        fprintf(out, " scope=%zu reuse=%zu weak=%zu cleanup=%zu sync=%zu trace=%zu anchored=%zu",
+                c[MIR_ROUTE_SCOPE], c[MIR_ROUTE_REUSE], c[MIR_ROUTE_WEAK],
+                c[MIR_ROUTE_CLEANUP], c[MIR_ROUTE_SYNC], c[MIR_ROUTE_TRACE], c[MIR_ROUTE_ANCHORED]);
+    }
     if (gc->spareCall)
         fprintf(out, " arena-spare=B%zu->D%zu", gc->spareCall->caller, gc->spareCall->declId);
     if (gc->tier == MIR_GC_SWEEP)
@@ -804,14 +858,13 @@ void mirPrintReport(FILE *out, MirAnalyses *a) {
             for (MirSet p = frame->saved; p; p = p->rest)
                 fprintf(out, "%s%s", p == frame->saved ? "" : ",", frame->bindings[p->id].name);
             fputs("}\n", out);
-            for (size_t k = 0; k < fn->blocks.len; k++) {
-                MirBlock *block = *(MirBlock **)vecAt(&fn->blocks, k);
-                if (block->term != MIR_SUSPEND || !control->blocks[k].reached) continue;
+            for (size_t k = 0; k < frame->pointCount; k++) {
+                const MirContinuation *point = &frame->points[k];
                 fprintf(out, "  suspension L%d resume=bb%zu close=bb%zu live={",
-                        block->line, block->yes->id, block->no->id);
-                for (MirSet p = frame->across[k]; p; p = p->rest)
-                    fprintf(out, "%s%s", p == frame->across[k] ? "" : ",", frame->bindings[p->id].name);
-                fputs("}\n", out);
+                        point->from->line, point->resume->id, point->close->id);
+                for (MirSet p = point->live; p; p = p->rest)
+                    fprintf(out, "%s%s", p == point->live ? "" : ",", frame->bindings[p->id].name);
+                fprintf(out, "} state=%zu\n", mirReturnState(point->from));
             }
         }
         fprintf(out, "  control neverReturns=%d mayTrap=%d", control->neverReturns, !!control->mayTrap);
@@ -823,7 +876,7 @@ void mirPrintReport(FILE *out, MirAnalyses *a) {
         fputc('\n', out);
         if (a->moduleIR->globals.len) dumpGlobalEffects(out, a, j);
         printFlow(out, fn, facts, mirConstraints(a, j));
-        printConstraints(out, mirConstraints(a, j));
+        printConstraints(out, a, mirConstraints(a, j));
         const MirCapabilities *caps = mirCapabilities(a, j);
         printEvidence(out, facts, caps);
         printCapabilities(out, fn, caps);
@@ -846,6 +899,17 @@ void mirPrintReport(FILE *out, MirAnalyses *a) {
             if (access->blocked) fprintf(out, "  access blocked: %s\n", access->blocked);
         }
         const MirExecution *execution = mirExecution(a, j);
+        for (MirSet p = execution->completed; p; p = p->rest)
+            completion(out, a->moduleIR, fn, p->id, NULL);
+        if (execution->outcomes) {
+            const MirEnum *e = mirEnum(a->moduleIR, fn->decl->returnType);
+            for (size_t arm = 0; arm < 2; ++arm) {
+                const char *name = e && e->count == 2 ? e->variants[arm].name : (arm ? "true" : "false");
+                for (MirSet p = execution->outcomes->on[arm]; p; p = p->rest)
+                    if (!mirHas(execution->completed, p->id))
+                        completion(out, a->moduleIR, fn, p->id, name);
+            }
+        }
         static const char *const kinds[] = {
             "create", "resume", "suspend", "register", "spawn", "partition", "wait",
             "join", "cancel", "publish", "read", "hold"

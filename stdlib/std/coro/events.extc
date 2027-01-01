@@ -1,0 +1,13 @@
+use std::sys::domain
+
+// Drive all registered resumable procedures on the calling thread.
+fn run(body: macro()) {
+    let d = domain::single()
+    d.run { body() }
+}
+
+// Keep construction at registration, in the caller's domain. The domain
+// owns each frame until completion and ignores intermediate yields.
+fn post(comptime T: type, create: macro() -> coroutine<T>) {
+    ext create()
+}

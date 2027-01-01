@@ -1,0 +1,165 @@
+use bindUtil as b
+use bindCatalog as cat
+use bindHeader
+use pkgNative
+use pkgtypes as t
+use host
+use process
+use std::text::ops
+use std::text::string
+
+struct request {
+    compiler:slice<u8>
+    root:slice<u8>
+    mode:slice<u8>
+    pkg:slice<u8>
+    cc:slice<u8>
+    names:slice<slice<u8>>
+    includes:slice<slice<u8>>
+    sources:slice<slice<u8>>
+    libs:slice<slice<u8>>
+    flags:slice<slice<u8>>
+    others:slice<slice<u8>>
+    keys:slice<slice<u8>>
+    pairs:slice<slice<u8>>
+    options:b::index<slice<u8>>
+
+    fn has(self:ref request,key:slice<u8>)->bool {return self.options.has(key)}
+    fn arg(self:ref request,key:slice<u8>)->slice<u8> {return self.options.get(key) ?? ""}
+}
+fn invalid(message:slice<u8>)->?request {b::fail(message) return none}
+
+fn parse(argv:slice<slice<u8>>)->?request {
+    if argv.len()<3 {return invalid("missing bind command")}
+    var names=b::words()
+    var includes=b::words()
+    var sources=b::words()
+    var libs=b::words()
+    var flags=b::words()
+    var others=b::words()
+    var pairs=b::words()
+    var keys=b::words()
+    var opts=b::table<slice<u8>>()
+    var mode:slice<u8>=""
+    var i:i64=3
+    var positional=false
+    while i<argv.len() {
+        let token=argv[i]
+        i+=1
+        if positional || !token.startsWith("-") {names.push(token) continue}
+        if token=="--" {positional=true continue}
+        var key=token.before("=") ?? token
+        if key.startsWith("-o") && !key.startsWith("--") {key="-o"}
+        if key=="--list" || key=="--api" || key=="--generate" || key=="--infer" {
+            if mode!="" && mode!=key {return invalid("choose a single binding mode")}
+            mode=key
+        }
+        if token=="--list" || token=="--api" || token=="--infer" || token=="--json" || token=="--check" || token=="--probe" {
+            opts.put(token,"1")
+            continue
+        }
+        let valued=match key {
+            "--header"|"--include"|"--c-source"|"--library"|"--only"|"--project"|"--cc"|"--ccflag"=>true,
+            "--sample"|"--key"|"--chain"|"--confirm"|"--pair"|"--gi"|"--generate"|"--catalog"|"--contract"|"-o"|"--with-contract"=>true,
+            _=>false
+        }
+        if !valued {return invalid(f"unknown binding option {token}")}
+        var value:slice<u8>=""
+        if key==token {
+            if i>=argv.len() || argv[i].startsWith("--") {return invalid(f"{key} needs an argument")}
+            value=argv[i]
+            i+=1
+        } else if key=="-o" && !token.startsWith("-o=") {value=token[2..]}
+        else {value=token.after("=") ?? ""}
+        if (key=="--chain" || key=="--sample") && opts.has(key) {return invalid(f"duplicate {key}")}
+        if value=="" && key!="--only" && key!="--key" && key!="--sample" {return invalid(f"{key} needs a non-empty argument")}
+        match key {
+            "--include"=>{includes.push(value)}
+            "--c-source"=>{sources.push(value)}
+            "--library"=>{libs.push(value)}
+            "--ccflag"=>{flags.push(value)}
+            "--with-contract"=>{others.push(value)}
+            "--key"=>{keys.push(value)}
+            "--pair"=>{pairs.push(value)}
+            _=>{opts.put(key,value)}
+        }
+    }
+    let api=mode=="--list" || mode=="--api"
+    if (opts.has("--sample") || keys.n>0) && (mode!="--infer" || opts.has("--gi") || !opts.has("--chain") && !opts.has("--only")) {
+        return invalid("--sample and --key require --infer with --chain or --only, without --gi")
+    }
+    if opts.has("--chain") && (mode!="--infer" || opts.has("--only") || opts.has("--gi")) {
+        return invalid("--chain requires --infer without --only or --gi")
+    }
+    let generate=mode=="--generate"
+    if includes.n>0 && (api || generate) {return invalid("--include requires header inspection")}
+    if opts.has("--catalog") && !api {return invalid("--catalog needs --list or --api")}
+    if opts.has("--contract") && mode!="--api" {return invalid("bind --contract needs --api")}
+    if mode!="--infer" {
+        if opts.has("--confirm") || opts.has("--probe") || pairs.n>0 || opts.has("--gi") {
+            return invalid("--confirm, --probe, --gi and --pair require --infer")
+        }
+        if sources.n>0 || libs.n>0 {return invalid("--c-source and --library require --infer")}
+        if generate {
+            if names.n>0 || opts.has("--header") || opts.has("--only") || opts.has("--json") || flags.n>0 {
+                return invalid("--generate runs a host recipe separately from header inspection")
+            }
+        } else if opts.has("-o") || opts.has("--check") || others.n>0 {
+            return invalid("-o, --check and --with-contract require --generate")
+        }
+        if api && (opts.has("--header") || opts.has("--only") || opts.has("--cc") || flags.n>0) {
+            return invalid("catalog inspection does not take header or C compiler options")
+        }
+        if !api && names.n>1 {return invalid("inspect one C header at a time, or use --api for multiple profiles")}
+    }
+    var cc=opts.get("--cc") ?? ""
+    if cc=="" && generate {cc=host::env("EXTC_HOST_CC")}
+    if cc=="" {cc=host::env("CC")}
+    if cc=="" {cc="cc"}
+    let root=process::real(host::absolute(host::location(0),opts.get("--project") ?? "."))
+    if root=="" || process::kind(root)!=2 {return invalid("expected project directory")}
+    if mode=="--infer" && cc.contains("/") {cc=host::absolute(root,cc)}
+    let pkg=if names.n>0 {names.data[0]} else {""}
+    return some(request{compiler:argv[1],root:root,mode:mode,pkg:pkg,cc:cc,names:names.values(),includes:includes.values(),
+        sources:sources.values(),libs:libs.values(),flags:flags.values(),others:others.values(),pairs:pairs.values(),keys:keys.values(),options:opts})
+}
+
+struct inputs {header:slice<u8>,version:slice<u8>,flags:slice<slice<u8>>,only:slice<slice<u8>>}
+fn inspect(q:ref request)->?inputs {
+    let name=q.pkg
+    if q.names.len()>0 && !b::validPackage(name) {b::fail(f"invalid package name '{name}'") return none}
+    var h=q.arg("--header")
+    var provider=name
+    if h=="" && q.includes.len()==0 && name!="" {
+        let c=cat::load(q.root,"")?
+        if c.profiles.has(name) {
+            h=c.header(name)?
+            provider=c.provider(name)
+        }
+    }
+    var flags=b::words()
+    flags.extend(q.flags)
+    var version:slice<u8>=""
+    if q.includes.len()>0 {
+        for folder in q.includes {
+            let dir=pkgNative::path(q.root,folder,2)?
+            flags.push(host::join("-I",dir))
+        }
+    } else if name!="" {
+        version=pkgNative::version(q.root,provider)?
+        let sdk=pkgNative::pkgFlags(q.root,provider,"--cflags")?
+        var indices:mut slice<i64> = new i64[sdk.len()]
+        for i in 0..sdk.len() {indices[i]=i}
+        flags.extend(pkgNative::sdkFlags(q.root,sdk,indices,q.flags))
+    }
+    if name=="" && h=="" {b::fail("bind needs a pkg-config package or --header") return none}
+    if h=="" {h=host::join(name,".h")}
+    var only:slice<slice<u8>> = new slice<u8>[0]
+    if q.has("--only") {only=bindHeader::selection(q.arg("--only"))?}
+    else if q.mode!="--infer" {
+        var all:mut slice<slice<u8>> = new slice<u8>[1]
+        all[0]="*"
+        only=all
+    }
+    return some(inputs{header:h,version:version,flags:flags.values(),only:only})
+}

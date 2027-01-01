@@ -1,0 +1,86 @@
+// Freeze the target-independent catalog and portable ABI at install time.
+// Keep the v1 wire format readable by previous releases.
+use bindCatalog
+use bindApi
+use bindUtil as b
+use abigen
+use config
+use host
+use options
+use pkgtypes as t
+use process
+use std::text::ops
+use std::text::string
+
+fn index(root:slice<u8>,payload:mut ref string)->bool {
+    let cat=bindCatalog::load(root,"") ?? return false
+    let keys=t::keys(cat.profiles)
+    var human:string
+    var json=string::from("{\"schema\": 1, \"bindings\": [")
+    for i in 0..keys.len() {
+        let row=bindApi::describe(ref cat,keys[i],keys) ?? return false
+        let name=b::pad(row.name,16)
+        let label=b::pad(host::join("use ",row.module),21)
+        human.append(f"{name} {label} <{row.header}>")
+        if row.requires.len()>0 {human.append("  requires ") human.append(b::join(row.requires,", "))}
+        human.push(10)
+        if i!=0 {json.append(", ")}
+        let id=config::quote(row.name)
+        let ns=config::quote(row.module)
+        let header=config::quote(row.header)
+        let required=t::array(row.requires)
+        json.append(f"{{\"name\": {id}, \"module\": {ns}, \"header\": {header}, \"requires\": {required}, \"contract\": {row.schema}, \"bridges\": [")
+        for k in 0..row.bridges.len() {
+            let edge=row.bridges[k]
+            let exports=b::join(edge.exports,", ")
+            human.append(f"                 with {edge.provider}: {exports}\n")
+            if k!=0 {json.append(", ")}
+            let library=config::quote(edge.provider)
+            let items=t::array(edge.exports)
+            json.append(f"{{\"with\": {library}, \"exports\": {items}}}")
+        }
+        json.append("]}")
+    }
+    json.append("]}\n")
+    options::push(payload,human.view())
+    options::push(payload,json.view())
+    return true
+}
+
+fn build()->?slice<u8> {
+    let root=process::library()
+    let path=host::absolute(root,"bindings")
+    var buf=string::withCap(40960)
+    options::push(ref buf,"forge-profiles-v1")
+    for file in process::unpack(process::list(path)) {
+        if !(file.endsWith(".toml") || file.endsWith(".extc") || file.endsWith(".c")) {continue}
+        let key=host::absolute(path,file)
+        let sum=host::digest(key,1)
+        if sum.len()!=64 {return none}
+        options::push(ref buf,file)
+        options::push(ref buf,sum)
+    }
+    buf.push(0)
+    if !index(root,ref buf) {return none}
+    for name in ["sqlite3","zlib"] {
+        let data=host::load(host::absolute(path,host::join(name,".toml")),0)?
+        let out=abigen::portable(name,data)?
+        let values=[out.adapter,data,out.meta,out.wire,out.source]
+        let keys=["adapter.c","contract.toml","extpkg.toml","interface.abi",host::join(name,".extc")]
+        for i in 0..keys.len() {
+            let content=values[i]
+            for c in content {if c==0 {return none}}
+            options::push(ref buf,f"{name}/{keys[i]}")
+            options::push(ref buf,content)
+        }
+    }
+    return some(host::join(host::digest(buf.view(),0),buf.view()))
+}
+
+fn run()->i32 {
+    let bytes=build() ?? return process::error("cannot freeze built-in profiles")
+    if !host::publish(host::absolute(process::library(),"profiles.bin"),bytes) {
+        return process::error("cannot publish built-in profiles")
+    }
+    return 0
+}

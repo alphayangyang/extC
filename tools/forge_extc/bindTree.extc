@@ -1,0 +1,380 @@
+// Declaration inventory. Keep C tag and typedef identities distinct until the
+// whole translation unit has been read, including forward declarations.
+use bindRun as run
+use bindUtil as b
+use config
+use std::json as js
+use std::text::ops
+use std::text::string
+
+struct entry {
+    kind:slice<u8>
+    node:config::node
+    body:slice<u8>
+    // AST index of the earliest checked prototype, or zero for untrusted chains.
+    first:i64
+}
+struct record {
+    tag:slice<u8>
+    node:config::node
+    name:slice<u8>
+    ctype:slice<u8>
+    direct:bool
+}
+struct header {
+    root:slice<u8>
+    file:slice<u8>
+    source:slice<u8>
+    target:slice<u8>
+    cc:slice<slice<u8>>
+    clang:slice<slice<u8>>
+    items:b::index<entry>
+    aliases:b::index<slice<u8>>
+    types:b::index<record>
+    direct:slice<slice<u8>>
+    defs:slice<record>
+    members:b::index<record>
+
+    fn item(self:ref header,name:slice<u8>)->entry {
+        return self.items.get(name) ?? entry{kind:"missing",node:config::empty(),body:""}
+    }
+    fn macro(self:ref header,name:slice<u8>)->bool {
+        if let some(e)=self.items.get(name) {return e.kind=="macro"}
+        return false
+    }
+}
+fn ctype(n:config::node)->slice<u8> {return n.get("type").str("qualType")}
+fn inner(n:config::node)->slice<config::node> {return n.get("inner").children()}
+fn flag(n:config::node,k:slice<u8>)->bool {return n.get(k).value=="true"}
+fn splitArgs(decl:slice<u8>)->(slice<u8>,slice<u8>) {
+    var depth:i64=0
+    var cut:i64= -1
+    for i in 0..decl.len() {
+        if decl[i]==40 {if depth==0 {cut=i} depth+=1}
+        if decl[i]==41 {depth-=1}
+    }
+    let last=decl.rfind(")") ?? -1
+    if cut<0 || last<=cut {return (decl.trim(),"")}
+    return (decl[..cut].trim(),decl[cut+1..last].trim())
+}
+fn params(n:config::node)->slice<slice<u8>> {
+    var out=b::words()
+    for p in inner(n) {if p.str("kind")=="ParmVarDecl" {out.push(ctype(p))}}
+    return out.values()
+}
+fn inHeader(file:slice<u8>,name:slice<u8>)->bool {
+    if file==name {return true}
+    let path=b::replace(file,"\\","/")
+    return path.len()>name.len() && path.endsWith(name) && path[path.len()-name.len()-1]==47
+}
+fn origin(n:config::node,last:slice<u8>)->slice<u8> {
+    var loc=n.get("loc")
+    if loc.has("expansionLoc") {loc=loc.get("expansionLoc")}
+    return if loc.has("file") {loc.str("file")} else {last}
+}
+
+// Clang emits a complete JSON tree including function bodies, repeated source
+// locations, and the token tree of every comment. Validate the whole document
+// with std::json, then keep only declarations, their attributes and provenance.
+fn project(out:mut ref config::reader,parent:i64,key:slice<u8>,v:js::value,depth:i32) {
+    if !v.isObject() && !v.isArray() {
+        out.add(parent,key,i32(v.kind()),config::decode(v))
+        return
+    }
+    let id=out.add(parent,key,i32(v.kind()),"")
+    var children=v.children()
+    while true {
+        var k:slice<u8>=""
+        if let some(field)=children.key() {k=config::decode(field)}
+        let child=children.next() ?? break
+        if k=="inner" {
+            // Translation unit, declaration, field/parameter, field attributes.
+            if depth<3 {project(out,id,k,child,depth+1)}
+            continue
+        }
+        if k=="range" {
+            let kind=v.member("kind") ?? continue
+            if depth!=2 || config::decode(kind)!="FullComment" {continue}
+        }
+        if k=="loc" && depth!=1 || k=="includedFrom" || k=="spellingLoc" ||
+           k=="referencedDecl" || k=="decl" || k=="text" {continue}
+        project(out,id,k,child,depth)
+    }
+}
+
+fn declarations(text:slice<u8>)->?config::node {
+    var capacity:i64=4
+    for c in text {if c==44 || c==58 || c==91 || c==123 {capacity+=1}}
+    var buf:mut slice<js::node> = new js::node[capacity]
+    let status=js::parse(text,buf)
+    if !js::isOk(status) {return none}
+    let doc=js::doc::of(text,buf,status)
+    let unit=doc.root()
+    let decls=unit.member("inner")?
+    if !decls.isArray() {return none}
+    var out=config::makeReader(text,32+capacity/12)
+    project(ref out,0,"",unit,0)
+    return some(config::root(out.rows))
+}
+
+fn hasBody(n:config::node)->bool {
+    for child in inner(n) {if child.str("kind")=="CompoundStmt" {return true}}
+    return false
+}
+
+fn ordinaryABI(name:slice<u8>,n:config::node)->bool {
+    if flag(n,"variadic") || flag(n,"isInvalid") || n.get("loc").has("expansionLoc") ||
+       n.has("mangledName") && n.str("mangledName")!=name {return false}
+    let local=n.str("storageClass")=="static"
+    if local!=flag(n,"inline") {return false}
+    let qual=ctype(n)
+    let (ret,args)=splitArgs(qual)
+    if args=="" || ret.contains("(") || qual.contains("__attribute__") {return false}
+    for child in inner(n) {
+        let kind=child.str("kind")
+        if kind=="ParmVarDecl" {
+            for attr in inner(child) {
+                if attr.str("kind")!="UnusedAttr" {return false}
+            }
+        } else if kind!="CompoundStmt" && kind!="FullComment" && kind!="AlwaysInlineAttr" &&
+                  kind!="UnusedAttr" && kind!="NoInlineAttr" && kind!="PureAttr" &&
+                  kind!="ArtificialAttr" && kind!="NoThrowAttr" &&
+                  kind!="ConstAttr" && kind!="VisibilityAttr" && kind!="WarnUnusedResultAttr" {
+            // In particular: unavailable, deprecated, alias, asm labels,
+            // non-default calling conventions and unknown ABI annotations.
+            return false
+        }
+    }
+    return true
+}
+
+// Accept one direct prototype or exactly a static inline prototype followed
+// by its definition. A compatible target C type alone cannot prove that two
+// distinct declarations carry the same ownership contract.
+fn checkedIndex(h:ref header,name:slice<u8>,n:config::node,here:bool)->i64 {
+    if !here || !ordinaryABI(name,n) {return 0}
+    if let some(prior)=h.items.get(name) {
+        let first=prior.node
+        if prior.first==0 || prior.first!=first.index || !flag(first,"inline") || !flag(n,"inline") ||
+           first.str("id")=="" || n.str("previousDecl")!=first.str("id") ||
+           ctype(first)!=ctype(n) || hasBody(first) || !hasBody(n) {return 0}
+        return first.index
+    }
+    return if n.has("previousDecl") {i64(0)} else {n.index}
+}
+fn comment(n:config::node)->config::node {
+    for item in inner(n) {if item.str("kind")=="FullComment" {return item}}
+    return config::empty()
+}
+fn prototype(h:ref header,name:slice<u8>)->?config::node {
+    let e=h.item(name)
+    if e.kind!="function" || !b::publicName(name) || name=="main" {return none}
+    if e.first==0 || flag(e.node,"inline") && !hasBody(e.node) {return none}
+    let first=e.node.at(e.first)
+    if comment(first).kind!=0 {return some(first)}
+    return some(e.node)
+}
+
+fn divider(line:slice<u8>)->bool {
+    if line.len()<8 {return false}
+    for c in line {if c!=42 && c!=45 && c!=61 {return false}}
+    return true
+}
+fn section(text:slice<u8>)->bool {
+    // One MARK heading between two rules. Additional prose, tags, and
+    // multiple lines must still go through review.
+    let top=text.trim().splitOnce("\n") ?? return false
+    let tail=top.after.splitOnce("\n") ?? return false
+    if !divider(top.before.trim()) || !divider(tail.after.trim()) {return false}
+    let title=tail.before.trim().stripPrefix("* MARK: - ") ?? return false
+    if title.len()==0 || title.len()>80 {return false}
+    for word in title.words(" ") {
+        let label=word.stripPrefix("(") ?? word
+        if label.len()==0 || label[0]<65 || label[0]>90 {return false}
+        for ch in label {if !b::part(ch) && ch!=41 {return false}}
+    }
+    return true
+}
+
+// Do not let a second ownership comment silently disappear. Clang can repeat
+// a comment on both declarations, or attach a decorative separator line.
+// An otherwise valid heading still needs the caller's negative evidence
+// checks. It can disqualify a candidate, never authorize one.
+fn secondaryDoc(h:ref header,name:slice<u8>,source:slice<u8>)->?slice<u8> {
+    let e=h.item(name)
+    if e.first==0 {return none}
+    let last=e.node
+    if e.first==last.index {return some("")}
+    let early=comment(last.at(e.first)).get("range")
+    let late=comment(last).get("range")
+    if early.kind==0 || late.kind==0 {return some("")}
+    let start=late.get("begin").get("offset").value
+    let end=late.get("end")
+    if start==early.get("begin").get("offset").value &&
+       end.get("offset").value==early.get("end").get("offset").value {return some("")}
+    let lo=start.toI64() ?? return none
+    let hi=(end.get("offset").value.toI64() ?? -1)+(end.get("tokLen").value.toI64() ?? 0)
+    if lo<0 || hi<=lo || hi>source.len() {return none}
+    if section(source[lo..hi]) {return some(source[lo..hi])}
+    for ch in source[lo..hi] {
+        if ch!=9 && ch!=10 && ch!=13 && ch!=32 && ch!=42 && ch!=45 && ch!=47 && ch!=61 {return none}
+    }
+    return some("")
+}
+
+fn collect(h:mut ref header,ast:config::node,direct:mut ref b::rows<slice<u8>>) {
+    var records=b::table<record>()
+    var tags=b::table<slice<u8>>()
+    var aliases=b::list<record>()
+    var file:slice<u8>=""
+    for n in inner(ast) {
+        file=origin(n,file)
+        if flag(n,"isImplicit") {continue}
+        let name=n.str("name")
+        let kind=n.str("kind")
+        let here=inHeader(file,h.file)
+        if kind=="FunctionDecl" && name!="" {
+            let first=checkedIndex(h,name,n,here)
+            h.items.put(name,entry{kind:"function",node:n,body:"",first:first})
+            if here {direct.push(name)}
+        } else if kind=="TypedefDecl" && name!="" {
+            let c=ctype(n)
+            h.aliases.put(name,c)
+            aliases.push(record{tag:"",node:n,name:name,ctype:c,direct:here})
+        } else if kind=="RecordDecl" || kind=="EnumDecl" {
+            var tag=n.str("tagUsed")
+            if kind=="EnumDecl" {tag="enum"}
+            if tag=="" {tag="struct"}
+            let key=f"{tag} {name}".snapshot()
+            if name!="" && n.get("inner").count()==0 && tags.has(key) {continue}
+            let id=n.str("id")
+            records.put(id,record{tag:tag,node:n,name:name,ctype:key,direct:here})
+            if name!="" {tags.put(key,id)}
+            if tag=="enum" {
+                for member in inner(n) {
+                    if member.str("kind")!="EnumConstantDecl" {continue}
+                    let k=member.str("name")
+                    h.items.put(k,entry{kind:"constant",node:member,body:""})
+                    if here {direct.push(k)}
+                }
+            }
+        }
+    }
+    for k in tags.keys.values() {
+        let id=tags.get(k) ?? continue
+        let row=records.get(id) ?? continue
+        h.types.put(k,row)
+        if !h.items.has(row.name) {
+            h.items.put(row.name,entry{kind:row.tag,node:row.node,body:""})
+            if row.direct {direct.push(row.name)}
+        }
+    }
+    for decl in aliases.values() {
+        let target=decl.ctype
+        var owner:slice<u8>=""
+        for child in inner(decl.node) {
+            if child.has("ownedTagDecl") {owner=child.get("ownedTagDecl").str("id") break}
+        }
+        var info=h.types.get(target) ?? records.get(owner) ?? continue
+        if !h.types.has(target) || info.ctype.contains(" ") {
+            info.name=decl.name
+            info.ctype=decl.name
+            h.types.put(target,info)
+        }
+        h.types.put(decl.name,info)
+        h.items.put(decl.name,entry{kind:info.tag,node:info.node,body:""})
+        if decl.direct {direct.push(decl.name)}
+    }
+    var seen=b::table<bool>()
+    var defs=b::list<record>()
+    for r in h.types.values.values() {
+        let id=r.node.str("id")
+        if seen.has(id) {continue}
+        seen.put(id,true)
+        defs.push(r)
+        if r.tag=="enum" {
+            for child in inner(r.node) {
+                if child.str("kind")=="EnumConstantDecl" {h.members.put(child.str("name"),r)}
+            }
+        }
+    }
+    h.defs=defs.values()
+}
+
+fn macros(h:mut ref header,listing:slice<u8>,direct:mut ref b::rows<slice<u8>>) {
+    var file:slice<u8>=""
+    var known=b::table<slice<u8>>()
+    var local=b::table<bool>()
+    for line in listing.pieces("\n") {
+        if line.startsWith("# ") {
+            if let some(rest)=line.after("\"") {file=rest.before("\"") ?? file}
+            continue
+        }
+        if file=="" || file.startsWith("<") {continue}
+        if let some(removed)=line.stripPrefix("#undef ") {
+            known.put(removed.trim(),"")
+            local.put(removed.trim(),false)
+            continue
+        }
+        let token=line.stripPrefix("#define ") ?? continue
+        var i:i64=0
+        while i<token.len() && b::part(token[i]) {i+=1}
+        if i==0 {continue}
+        let name=token[..i]
+        let body=token[i..]
+        // Prefix distinguishes '#define X' (empty) from '#undef X'.
+        known.put(name,token[i-1..])
+        local.put(name,inHeader(file,h.file) && body.trim()!="" && !name.startsWith("__"))
+    }
+    let missing=config::empty()
+    for name in known.keys.values() {
+        let data=known.get(name) ?? continue
+        if data=="" {continue}
+        h.items.put(name,entry{kind:"macro",node:missing,body:data[1..]})
+        if local.get(name) ?? false {direct.push(name)}
+    }
+}
+fn includes(name:slice<u8>,resolved:slice<u8>)->?slice<u8> {
+    var text=string::from("#include <stdint.h>\n#include <stdbool.h>\n#include <stddef.h>\n#include <limits.h>\n")
+    if resolved!="" {
+        if !resolved.startsWith("/") || b::base(resolved)!=name || resolved.contains("\"") ||
+           resolved.contains("\\") || resolved.contains("\n") || resolved.contains("\r") {
+            b::fail("invalid resolved native header") return none
+        }
+        text.append(f"#include \"{resolved}\"\n")
+    } else {
+        if !b::validHeader(name) {b::fail(f"invalid header name '{name}'") return none}
+        text.append(f"#include <{name}>\n")
+    }
+    return some(text.snapshot())
+}
+fn open(root:slice<u8>,name:slice<u8>,cc:slice<u8>,flags:slice<slice<u8>>,resolved:slice<u8>,comments:bool)->?header {
+    let source=includes(name,resolved)?
+    var argv=b::words()
+    argv.push(cc)
+    argv.extend(flags)
+    argv.push("-dumpmachine")
+    let target=run::run(root,argv.values(),"")?
+    argv.n-=1
+    for s in ["-std=c11","-fsyntax-only","-x","c","-"] {argv.push(s)}
+    var clang=b::words()
+    for s in ["clang","-target",target] {clang.push(s)}
+    clang.extend(flags)
+    for s in ["-std=c11","-x","c","-"] {clang.push(s)}
+    if comments {clang.push("-fparse-all-comments")}
+    let dump=["-fsyntax-only","-Xclang","-ast-dump=json"]
+    let read=["-E","-dD"]
+    var h:header={root:root,file:if resolved!="" {resolved} else {name},source:source,target:target,
+        cc:argv.values(),clang:b::both(clang.values(),dump[..]),items:b::table<entry>(),
+        aliases:b::table<slice<u8>>(),types:b::table<record>(),direct:new slice<u8>[0],
+        defs:new record[0],members:b::table<record>()}
+    let text=run::run(root,h.clang,source)?
+    let ast=declarations(text) ?? return invalid()
+    var direct=b::words()
+    collect(ref h,ast,ref direct)
+    let listing=run::run(root,b::both(clang.values(),read[..]),source)?
+    macros(ref h,listing,ref direct)
+    h.direct=b::sorted(direct.values())
+    return some(h)
+}
+fn invalid()->?header {b::fail("cannot read Clang AST") return none}

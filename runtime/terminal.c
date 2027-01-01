@@ -10,7 +10,7 @@ static void extc_terminal_restore(void);
 
 static inline void extc_raw_enter(int32_t fd, const uint8_t *bytes, int64_t length) {
     if (!bytes || length < (int64_t)sizeof(ExtcMode)) trap_text(__FILE__, __LINE__, "invalid terminal snapshot");
-    ExtcTerminal *t = malloc(sizeof *t);
+    ExtcTerminal *t = extc_rt_malloc(sizeof *t);
     if (!t) {
         (void)extc_terminal_set(fd, 0, bytes);
         trap_text(__FILE__, __LINE__, "out of memory");
@@ -35,7 +35,7 @@ static inline int32_t extc_raw_leave(void) {
     int rc = extc_mode_set(t->fd, 0, &t->mode);
     if (!rc) {
         extc_terminal = t->previous;
-        free(t);
+        extc_rt_free(t);
     }
     return rc;
 }
@@ -44,7 +44,7 @@ static void extc_terminal_restore(void) {
         ExtcTerminal *t = extc_terminal;
         if (extc_raw_leave()) {
             extc_terminal = t->previous;
-            free(t);
+            extc_rt_free(t);
         }
     }
 }

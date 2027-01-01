@@ -1,0 +1,213 @@
+/** @file deque.extc
+ * @brief 借用定长存储的 ring 和拥有可增长存储的 deque。
+ */
+use std::data::dense::{block}
+
+// 两种队列共用游标。调用者先检查非满或非空，再保留或交回一个槽。
+// 先用减法判断绕回，避免 head + i 溢出。
+@private
+struct cursor {
+    head: i64
+    n: i64
+
+    @inline
+    fn slot(self: ref cursor, cap: i64, i: i64) -> i64 {
+        let tail = cap - self.head
+        if i < tail { return self.head + i }
+        return i - tail
+    }
+
+    @inline
+    fn addFront(self: mut ref cursor, cap: i64) -> i64 {
+        if self.head == 0 { self.head = cap }
+        self.head -= 1
+        self.n += 1
+        return self.head
+    }
+
+    @inline
+    fn addBack(self: mut ref cursor, cap: i64) -> i64 {
+        let pos = self.slot(cap, self.n)
+        self.n += 1
+        return pos
+    }
+
+    @inline
+    fn removeFront(self: mut ref cursor, cap: i64) -> i64 {
+        let pos = self.head
+        self.head += 1
+        if self.head == cap { self.head = 0 }
+        self.n -= 1
+        return pos
+    }
+
+    @inline
+    fn removeBack(self: mut ref cursor, cap: i64) -> i64 {
+        self.n -= 1
+        return self.slot(cap, self.n)
+    }
+}
+
+/** @brief 借用现有存储，初始为空。满队列不覆盖旧数据。 */
+@noCopy
+struct ring<T> {
+    @private slots: mut slice<T>
+    @private pos: cursor
+
+    fn from(storage: mut slice<T>) -> ring<T> {
+        comptime assert(T.caps.plainCopy, "ring requires plainCopy elements")
+        return {slots: storage, pos: cursor{head: 0, n: 0}}
+    }
+
+    @inline
+    fn len(self: ref ring<T>) -> i64 { return self.pos.n }
+
+    @inline
+    fn isEmpty(self: ref ring<T>) -> bool { return self.pos.n == 0 }
+
+    @inline
+    fn capacity(self: ref ring<T>) -> i64 { return self.slots.len() }
+
+    @inline
+    fn tryPushFront(self: mut ref ring<T>, value: T) -> bool {
+        let cap = self.capacity()
+        if self.pos.n == cap { return false }
+        let i = self.pos.addFront(cap)
+        self.slots[i] = value
+        return true
+    }
+
+    @inline
+    fn tryPushBack(self: mut ref ring<T>, value: T) -> bool {
+        let cap = self.capacity()
+        if self.pos.n == cap { return false }
+        let i = self.pos.addBack(cap)
+        self.slots[i] = value
+        return true
+    }
+
+    @inline
+    fn popFront(self: mut ref ring<T>) -> ?T {
+        if self.isEmpty() { return none }
+        let i = self.pos.removeFront(self.capacity())
+        return some(self.slots[i])
+    }
+
+    @inline
+    fn popBack(self: mut ref ring<T>) -> ?T {
+        if self.isEmpty() { return none }
+        let i = self.pos.removeBack(self.capacity())
+        return some(self.slots[i])
+    }
+
+    fn clear(self: mut ref ring<T>) { self.pos = cursor{head: 0, n: 0} }
+}
+
+// block 只管理存储。存活元素可能分成两段，不向 block 声明连续前缀，
+// 也不向用户暴露搬迁后可能失效的槽视图。
+@noCopy
+struct deque<T> {
+    @private slots: block<T>
+    @private pos: cursor
+
+    @empty
+    fn vacant() -> deque<T> {
+        return {slots: block<T>::vacant(), pos: cursor{head: 0, n: 0}}
+    }
+
+    fn withCap(cap: i64) -> deque<T> {
+        var q = deque<T>::vacant()
+        q.reserve(cap)
+        return q
+    }
+
+    @inline
+    fn len(self: ref deque<T>) -> i64 { return self.pos.n }
+
+    @inline
+    fn isEmpty(self: ref deque<T>) -> bool { return self.pos.n == 0 }
+
+    @inline
+    fn capacity(self: ref deque<T>) -> i64 { return self.slots.capacity() }
+
+    /** @brief 确保能再追加 more 项，非正数不做任何事。 */
+    fn reserve(self: mut ref deque<T>, more: i64) {
+        let cap = self.capacity()
+        let n = self.len()
+        if more <= cap - n { return }
+        let limit = 9223372036854775807 / extc_sizeOf<T>()
+        if more > limit - n { trap("deque: capacity exceeds the byte range") }
+        var target = n + more
+        if cap <= limit / 2 { target = target.max(cap * 2) }
+        if limit >= 4 { target = target.max(4) }
+        var grown = block<T>::withCap(target)
+        comptime if T.caps.plainCopy {
+            if n > 0 {
+                let start = self.pos.head
+                let first = n.min(cap - start)
+                let rest = n - first
+                copyInto<T>(grown.viewMut(0, first), self.slots.view(start, start + first), first)
+                if rest > 0 {
+                    copyInto<T>(grown.viewMut(first, n), self.slots.view(0, rest), rest)
+                }
+            }
+        } else {
+            for i in 0..n {
+                let pos = self.pos.slot(cap, i)
+                grown[i] = self.slots.take(pos)
+            }
+        }
+        self.slots.adopt(ref grown)
+        self.pos.head = 0
+    }
+
+    @inline
+    fn pushFront(self: mut ref deque<T>, take value: T) {
+        if self.len() == self.capacity() { self.reserve(1) }
+        let i = self.pos.addFront(self.capacity())
+        self.slots[i] = value
+    }
+
+    @inline
+    fn pushBack(self: mut ref deque<T>, take value: T) {
+        if self.len() == self.capacity() { self.reserve(1) }
+        let i = self.pos.addBack(self.capacity())
+        self.slots[i] = value
+    }
+
+    @inline
+    fn popFront(self: mut ref deque<T>) -> ?T {
+        if self.isEmpty() { return none }
+        let i = self.pos.removeFront(self.capacity())
+        return some(self.slots.take(i))
+    }
+
+    @inline
+    fn popBack(self: mut ref deque<T>) -> ?T {
+        if self.isEmpty() { return none }
+        let i = self.pos.removeBack(self.capacity())
+        return some(self.slots.take(i))
+    }
+
+    /** @brief 只清理未出队的元素，保留容量。 */
+    fn clear(self: mut ref deque<T>) {
+        comptime if T.caps.plainCopy {
+            self.pos.n = 0
+        } else {
+            while self.pos.n > 0 {
+                let i = self.pos.removeBack(self.capacity())
+                self.slots.dropAt(i)
+            }
+        }
+        self.pos.head = 0
+    }
+
+    fn release(self: mut ref deque<T>) {
+        self.clear()
+        self.slots.release()
+    }
+
+    @private
+    @drop
+    fn finish(self: mut ref deque<T>) { self.clear() }
+}

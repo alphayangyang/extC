@@ -35,26 +35,13 @@ static MirTypeId displayBytes(MirModule *m) {
     return mirInternType(m, (MirType){.kind = MT_BYTES, .name = "slice", .element = byte});
 }
 
-/** @brief Convert a scalar in a non-escaping scratch buffer at its single consumer. */
-static MirInst *formatted(Builder *b, int line, MirInst *v) {
-    const MirType *t = v ? mirType(b->moduleIR, v->typeId) : NULL;
-    if (!t || t->kind != MT_BUILTIN) return v;
-    MirInst *f = emit(b, MIR_FORMAT, line, NULL);
-    f->typeId = displayBytes(b->moduleIR);
-    vecInit(&f->inputs, b->arena, sizeof(MirInst *));
-    *(MirInst **)vecPush(&f->inputs) = v;
-    return f;
-}
-
 /** @brief Register an ordered output effect with no retention or allocation. */
 static MirInst *displayWrite(Builder *b, int line, const char *label, MirInst *v, MirOutput op) {
     MirModule *m = b->moduleIR;
     if (b->diagnostic && op == MIR_IO_PRINT) op = MIR_IO_DIAGNOSTIC;
-    v = formatted(b, line, v);
     MirInst *call = emit(b, MIR_CALL, line, label);
     call->typeId = mirInternType(m, (MirType){.kind = MT_VOID, .name = "void"});
-    vecInit(&call->inputs, b->arena, sizeof(MirInst *));
-    if (v) *(MirInst **)vecPush(&call->inputs) = v;
+    if (v) mirAppendInput(b->arena, &call->inputs, v);
     call->callId = m->calls.len;
     MirCallSite *site = vecPush(&m->calls);
     *site = (MirCallSite){.uid = call->uid, .caller = b->fn->id, .declId = SIZE_MAX, .abi = MIR_ABI_UNKNOWN};
@@ -122,7 +109,7 @@ static MirInst *displayReceiver(Builder *b, int line) {
 static void displayEnum(Builder *b, MirTypeId id, int line) {
     const MirEnum *layout = mirEnum(b->moduleIR, id);
     if (!layout) {
-        emit(b, MIR_UNKNOWN, line, "missing-display-variants");
+        emit(b, MIR_GAP, line, "missing-display-variants");
         return;
     }
     MirBlock *done = block(b, b->current->scope);
@@ -203,10 +190,9 @@ static MirInst *writeBuffer(Builder *b, const MirDecl *decl, Type *array, MirIns
     zero->typeId = count->typeId;
     MirInst *bytes = emit(b, MIR_VIEW, line, NULL);
     bytes->typeId = displayBytes(b->moduleIR);
-    vecInit(&bytes->inputs, b->arena, sizeof(MirInst *));
-    *(MirInst **)vecPush(&bytes->inputs) = addr;
-    *(MirInst **)vecPush(&bytes->inputs) = zero;
-    *(MirInst **)vecPush(&bytes->inputs) = count;
+    mirAppendInput(b->arena, &bytes->inputs, addr);
+    mirAppendInput(b->arena, &bytes->inputs, zero);
+    mirAppendInput(b->arena, &bytes->inputs, count);
     return bytes;
 }
 
@@ -255,7 +241,7 @@ static void lowerDisplay(Builder *b, Type *t, int line) {
             displayMember(b, memberType(b, t, fd), member, line);
         }
         displayText(b, line, " }");
-    } else emit(b, MIR_UNKNOWN, line, "missing-display-shape");
+    } else emit(b, MIR_GAP, line, "missing-display-shape");
     end(b, MIR_RETURN, line, NULL, NULL, NULL);
 }
 
@@ -284,7 +270,7 @@ static MirInst *displayArguments(Builder *b, Expr *call, Vec *actuals, PlanOutpu
         Expr *arg = *(Expr **)vecAt(actuals, k);
         Type *t = concrete(b->instance, arg->type);
         if (requiresValue(b, ttBase(t), arg, DERIVE_DISPLAY))
-            return emit(b, MIR_UNKNOWN, arg->line, "private-representation-display");
+            return emit(b, MIR_GAP, arg->line, "private-representation-display");
         /* A later expression may mutate this argument. For the last
          * argument the place is still current when traversal starts. */
         bool last = k + 1 == actuals->len;
@@ -333,7 +319,7 @@ static MirInst *displayArguments(Builder *b, Expr *call, Vec *actuals, PlanOutpu
         }
     }
     if (output == OUTPUT_LINE)
-        result = displayWrite(b, line, label, displayLiteral(b, line, "\\n"), MIR_IO_LINE);
+        result = displayWrite(b, line, label, displayLiteral(b, line, "\\n"), MIR_IO_PRINT);
     else if (!result)
         result = displayWrite(b, line, label, displayLiteral(b, line, ""), MIR_IO_PRINT);
     for (size_t k = values.len; k; k--) {

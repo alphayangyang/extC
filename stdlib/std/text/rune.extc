@@ -31,7 +31,7 @@ impl rune {
     @comptime
     fn literal(s: slice<u8>) -> ?rune {
         if let some(d) = decode(s, 0) {
-            if d.width == s.len { return some(d.value) }
+            if d.width == s.len() { return some(d.value) }
         }
         return none
     }
@@ -40,7 +40,7 @@ impl rune {
 /** @brief 从给定字节下标解一个标量。拒绝孤立续字节、截断、过长编码和非法码位。 */
 @inline
 fn decode(s: slice<u8>, at: i64) -> ?decoded {
-    if at < 0 || at >= s.len { return none }
+    if at < 0 || at >= s.len() { return none }
     let first = u32(s[at])
     if first < 0x80 {
         return some(decoded{value: rune(first), width: 1})
@@ -60,7 +60,7 @@ fn decode(s: slice<u8>, at: i64) -> ?decoded {
     }
     /* 宽度已确定。先检查整个标量的容量，再按需读一到三个续字节。
      * 所有路径共用最短编码与 rune 值域检查。 */
-    if width > s.len - at { return none }
+    if width > s.len() - at { return none }
     let b = u32(s[at + 1])
     if (b & 0xc0) != 0x80 { return none }
     code = (code << 6) | (b & 0x3f)
@@ -85,7 +85,7 @@ fn decode(s: slice<u8>, at: i64) -> ?decoded {
 @inline
 fn encode(value: rune, out: mut slice<u8>) -> ?i64 {
     let n = value.width()
-    if out.len < n { return none }
+    if out.len() < n { return none }
     var code = u32(value)
     var i = n - 1
     while i > 0 {

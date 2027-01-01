@@ -1,0 +1,24 @@
+// Shared ABI outputs and C declaration checks.
+use std::text::ops
+use std::text::string
+
+struct output {
+    wire:slice<u8>
+    adapter:slice<u8>
+    source:slice<u8>
+    meta:slice<u8>
+}
+
+fn header(s:slice<u8>)->bool {
+    if s.len()==0 || s[0]==47 {return false}
+    for b in s {
+        if b>=65 && b<=90 || b>=97 && b<=122 || b>=48 && b<=57 {continue}
+        if b!=95 && b!=46 && b!=47 && b!=43 && b!=45 {return false}
+    }
+    for part in s.pieces("/") {if part==".." || part=="" {return false}}
+    return true
+}
+
+fn prototype(symbol:slice<u8>,result:slice<u8>,args:slice<u8>)->slice<u8> {
+    return f"_Static_assert(_Generic(&{symbol}, {result} (*)({args}): 1, default: 0), \"ABI mismatch: {symbol}\");\n".snapshot()
+}

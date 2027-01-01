@@ -1,0 +1,12 @@
+/* A lexical FIFO. Each job owns its captures until it runs or is cancelled. */
+"typedef struct Job Job;\n"
+"struct Job { Job *next; void (*run)(Job *); %s};\n"
+"typedef struct { Job *first, *last; } Domain;\n"
+"static inline void domain_add(Domain *d, Job *j) {\n"
+"    if (d->last) d->last->next = j; else d->first = j;\n"
+"    d->last = j;\n}\n"
+"static inline void domain_wait(Domain *d, bool cancel) {\n"
+"    while (d->first) { Job *j = d->first; d->first = j->next;\n"
+"        if (!cancel) j->run(j);\n"
+"        %sextc_disown(j);\n    }\n"
+"    d->last = NULL;\n}\n"

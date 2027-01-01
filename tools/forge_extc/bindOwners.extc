@@ -1,0 +1,171 @@
+// Both discovery paths feed the same conservative selection rule. An
+// ambiguous constructor never authorizes a method or a destructor.
+use bindJson as j
+use bindTree as tree
+use bindUtil as b
+use config
+use host
+use std::text::ops
+use std::text::string
+
+struct evidence {symbol:slice<u8>,text:slice<u8>,line:i64}
+struct method {symbol:slice<u8>,result:slice<u8>,samples:slice<slice<u8>>,ptr:slice<u8>,cite:evidence}
+struct owner {
+    ctype:slice<u8>
+    name:slice<u8>
+    acquire:slice<u8>
+    drop:slice<u8>
+    samples:slice<slice<u8>>
+    methods:slice<method>
+    citations:slice<evidence>
+}
+struct discovery {
+    owners:slice<owner>
+    withheld:b::index<slice<u8>>
+    symbols:slice<slice<u8>>
+    stamp:slice<u8>
+}
+
+fn emptyArgs()->slice<slice<u8>> {
+    var samples:mut slice<slice<u8>> = new slice<u8>[1]
+    samples[0]=""
+    return samples
+}
+
+fn camel(ctype:slice<u8>)->slice<u8> {
+    let s=ctype.stripPrefix("struct ") ?? ctype
+    var out=string::withCap(s.len())
+    var head=true
+    for word in s.pieces("_") {
+        if word!="" {
+            var c=word[0]
+            if head && c>=65 && c<=90 {c+=32}
+            if !head && c>=97 && c<=122 {c-=32}
+            out.push(c)
+            out.append(word[1..])
+        }
+        head=false
+    }
+    return out.snapshot()
+}
+fn ordinary(name:slice<u8>,n:config::node)->bool {
+    if !b::publicName(name) || n.has("previousDecl") || tree::flag(n,"inline") ||
+       tree::flag(n,"variadic") || n.str("storageClass")=="static" {return false}
+    for attr in tree::inner(n) {
+        let tag=attr.str("kind")
+        if tag=="DeprecatedAttr" || tag=="UnavailableAttr" || tag=="AsmLabelAttr" {return false}
+    }
+    return true
+}
+fn select(owners:slice<owner>,methods:slice<method>,reasons:b::index<slice<u8>>,
+          only:slice<slice<u8>>,pairs:ref b::index<slice<u8>>,stamp:slice<u8>)->discovery {
+    var accepted=b::list<owner>()
+    var blocked=b::table<slice<u8>>()
+    for name in reasons.keys.values() {blocked.put(name,reasons.get(name) ?? "")}
+    for o in owners {
+        let ptr=host::join(o.ctype," *")
+        var matching=b::list<method>()
+        var citations=b::list<evidence>()
+        citations.extend(o.citations)
+        for m in methods {
+            if m.ptr==ptr {matching.push(m) citations.push(m.cite)}
+        }
+        if only.len()>0 && !b::has(only,o.acquire) {
+            var count:i64=0
+            var chosen=false
+            for other in owners {
+                if other.ctype==o.ctype {
+                    count+=1
+                    if b::has(only,other.acquire) {chosen=true}
+                }
+            }
+            if chosen || matching.n==0 && !b::has(only,o.drop) {continue}
+            if count>1 {
+                let why="multiple constructors, add a specific constructor to --only"
+                for m in matching.values() {blocked.put(m.symbol,why)}
+                blocked.put(o.drop,why)
+                continue
+            }
+        }
+        var copy=o
+        copy.methods=matching.values()
+        copy.citations=citations.values()
+        accepted.push(copy)
+    }
+    var unique=b::list<owner>()
+    var used=b::words()
+    for o in accepted.values() {
+        var count:i64=0
+        for other in accepted.values() {if o.name==other.name {count+=1}}
+        if count>1 {blocked.put(o.acquire,"ambiguous owner, select one constructor with --only") continue}
+        unique.push(o)
+        used.push(o.acquire)
+        used.push(o.drop)
+        for m in o.methods {used.push(m.symbol)}
+    }
+    var held=b::table<slice<u8>>()
+    let keys=if only.len()>0 {only} else {blocked.keys.values()}
+    for name in keys {
+        if !b::has(used.values(),name) {held.put(name,blocked.get(name) ?? "not a supported function in this header")}
+    }
+    for name in pairs.keys.values() {
+        var ok=false
+        let drop=pairs.get(name) ?? ""
+        for o in unique.values() {if o.acquire==name && o.drop==drop {ok=true}}
+        if !ok && !held.has(name) {held.put(name,"unsupported or conflicting --pair")}
+    }
+    return {owners:unique.values(),withheld:held,symbols:b::sorted(used.values()),stamp:stamp}
+}
+
+fn sampleJson(values:slice<slice<u8>>)->slice<u8> {
+    if values.len()==1 && values[0]=="" {return "[null]"}
+    let data=b::join(values,",")
+    return f"[{data}]".snapshot()
+}
+fn json(owners:slice<owner>)->slice<u8> {
+    var items=b::words()
+    for o in owners {
+        var citations=b::words()
+        for entry in o.citations {
+            var fields=b::table<slice<u8>>()
+            fields.put("symbol",config::quote(entry.symbol))
+            fields.put("text",config::quote(entry.text))
+            if entry.line>0 {fields.put("line",f"{entry.line}".snapshot())}
+            citations.push(j::object(ref fields))
+        }
+        var methods=b::words()
+        for m in o.methods {
+            var fields=b::table<slice<u8>>()
+            fields.put("symbol",config::quote(m.symbol))
+            fields.put("result",config::quote(m.result))
+            fields.put("samples",sampleJson(m.samples))
+            methods.push(j::object(ref fields))
+        }
+        let calls=b::join(methods.values(),",")
+        let evidenceText=b::join(citations.values(),",")
+        var fields=b::table<slice<u8>>()
+        fields.put("ctype",config::quote(o.ctype))
+        fields.put("owner",config::quote(o.name))
+        fields.put("acquire",config::quote(o.acquire))
+        fields.put("drop",config::quote(o.drop))
+        fields.put("samples",sampleJson(o.samples))
+        fields.put("methods",f"[{calls}]".snapshot())
+        fields.put("evidence",f"[{evidenceText}]".snapshot())
+        items.push(j::object(ref fields))
+    }
+    let result=b::join(items.values(),",")
+    return f"[{result}]".snapshot()
+}
+fn contract(header:slice<u8>,module:slice<u8>,owners:slice<owner>)->slice<u8> {
+    var data=f"schema = 3\nmodule = \"{module}\"\nheader = \"{header}\"\n"
+    for o in owners {
+        data.append(f"\n[owners.{o.name}]\nctype = \"{o.ctype}\"\ndrop = \"{o.drop}\"\n")
+        data.append(f"\n[[calls]]\nname = \"{o.acquire}\"\nsymbol = \"{o.acquire}\"\nresult = \"{o.name}\"\n")
+        if o.samples[0]!="" {data.append("args = \"level:i32\"\n")}
+        for m in o.methods {
+            data.append(f"\n[[calls]]\nname = \"{m.symbol}\"\nsymbol = \"{m.symbol}\"\nreceiver = \"{o.name}\"\nresult = \"{m.result}\"\n")
+            if m.samples[0]!="" {data.append("args = \"amount:size\"\n")}
+        }
+    }
+    return data.snapshot()
+}

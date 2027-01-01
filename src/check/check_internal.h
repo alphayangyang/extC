@@ -10,17 +10,12 @@
 #define EXTC_CHECK_INTERNAL_H
 
 #include "check.h"
+#include "provider.h"
 #include "derived.h"
 #include "typelayer.h"   /* the read-only type questions, shared with codegen */
 
-/* The compilation plan does not live on this AST: storage and accessors are on the plan side
- * (`plan.h` accessors/setters plus per-node side tables), and codegen reads it only through those
- * accessors. A seam check enforces that codegen never reads a plan field directly, that no
- * moved field reappears on the AST, and that plan write-backs stay at their ceiling.
- * Held by the plan: arenaLevel/zoneLevel/arenaArg/needTemp, usesHome/mayUseArena/makesPool/
- * condAllocs, isCoro/yieldType/coroFrameType/coroNeedsZone/coroProto. Still on the AST:
- * Expr.func, FuncDef.tmpl, instName, coroKind, Stmt.forStep (half syntax: the parser and the
- * checker each own half). */
+/* The checker records resolved types and transfers through plan.h.
+ * Target storage and cleanup decisions belong to MIR. */
 /* The checker phase. Defined here because `Checker` stores it (contract in the "phase contract"
  * section below). */
 typedef enum {
@@ -108,13 +103,13 @@ typedef struct SymField {
 } SymField;
 
 typedef struct Sym {
+    SourceSpan editorSpan; /* declaration identity within its source context */
     const char *name;    /* name as written in the source */
     const char *cname;   /* name used in generated C; a shadowed `a` becomes `a__2` */
     Type       *type;    /* declared type, or the inferred one for an unannotated `let` */
     size_t      integerVersion; /* invalidate branch evidence on writes and resets */
     bool        mut;     /* true for `var`; false for `let` and for payload bindings */
     bool        patternBinding, ownedPayload, ownedInput, projectedBorrow;
-    unsigned char outputGlobal; /* resolved standard stream or newline */
     bool        declConst; /* a module-level `const` (immutable *and* promised at parse time) */
     bool        comptimeBind;   /* a module-level `@comptime` binding: the value is known at build time */
     /* Line that moved this binding's value out, or 0 while the name still holds one. Only
@@ -139,6 +134,7 @@ typedef struct Sym {
      * outright, which removes the false rejections where writing null or a shallower
      * value could not lower the recorded depth. */
     bool        addressed;
+    struct LoopMove *loopMoves; /* outer owners borrowed later on a loop backedge */
     /* True when this binding holds a view whose storage this frame owns: `new T[n]` was taken
      * for it here, or it is a slice of such a view. Only such a view may be indexed for a
      * reference, because a plate behind a container can be resized out from under the view.
@@ -256,35 +252,17 @@ typedef struct Sym {
      * in both arms of an `if`; the publication records are the authority for that, and this
      * field is a shortcut for the chain-of-assignments case. */
     Expr       *heldSrc;
-    /* This slot serves **pool promotion** only: when a binding is initialized by a pool-creating call,
- * that call's expression is recorded here.
- *
- * Why not reuse `origin`: `originOf` recognizes only allocation-site shapes (`new` / `alloc`) and
- * returns NULL for a call, because an arena's level is decided at the call site rather than by the
- * call (see `origin`); a pool's level, however, **is** decided at the call site (the second
- * argument of `extc_pool_new_at`). A separate slot leaves every other consumer (the `origin`
- * family) untouched. */
-    Expr       *poolSite;
 
     int         line;      /* source line of the declaration, for diagnostics */
     /* The module this binding belongs to; set for globals, NULL for locals. Name
      * resolution uses it to reject an unqualified reference to another module's name. */
     const char *modName;
-    /* Line of the `spawn` that lent this value to a nursery, or 0 while it is not lent. While
-     * nonzero the binding is **frozen** (R3): the parent may read it, but not write, grow, move
-     * or drop it, because a task on the other thread reads the same bytes. The nursery exit
-     * restores the value that was in force before, so nested nurseries unwind in order. */
-    int         lentLine;
 } Sym;
 
 /** @brief A static lifetime is independent of lexical name visibility and parameter depth. */
 static inline bool ckStaticStorage(const Sym *s) {
     return s && (s->moduleSlot || s->blockSlot);
 }
-
-/* One lent binding. The nursery's exit writes `prevLine` back, which keeps a nested nursery
- * from unfreezing a value an enclosing one still holds. */
-typedef struct { Sym *root; int prevLine; } CkLend;
 
 /* Pins the binding a name resolved to onto the AST node that used it.
  *
@@ -339,36 +317,6 @@ typedef struct { const char *name; int count; } NameUse;
 /* One lexical scope: the bindings declared in it. The innermost scope is last. */
 typedef struct { Vec syms; } Scope;
 
-/* A call site whose choice of home arena depends on which locals escape.
- *
- * Everything needed to recompute that choice is recorded here, so the pass that runs
- * after all bodies have been checked does not have to look anything up in a scope that
- * is gone by then. */
-typedef struct {
-    Expr  *call;         /* the EX_CALL / EX_METHOD / EX_ASSOC node; its arenaArg is
-                          * rewritten by the later pass */
-    char  *argRoot[8];   /* root name of each `mut ref` argument, NULL when that position
-                          * is not a `mut ref` argument */
-    int    argDepth[8];  /* depth of that argument at the call site; 0 = a parameter or a
-                          * global, which already outlives this frame */
-    int    n;            /* number of slots in use, at most 8 */
-    bool   overflow;     /* more arguments than slots, so the picture is incomplete and
-                          * the call is treated as receiving the home arena: conservative
-                          * but sound */
-} EArenaSite;
-
-/**
- * @brief Tell whether codegen opens a place boundary for this statement.
- *
- * The answer must cover codegen's behavior: the set that answers "yes" may only be larger, never
- * miss a block that codegen really brackets. No such boundary is opened inside a coroutine body,
- * so this returns false when `inCoro` is true.
- *
- * @param s       Statement to classify.
- * @param inCoro  Whether the statement lies inside a coroutine body.
- * @return        True when the statement contains `new` or creates a pool; false otherwise.
- */
-bool stmtNeedsPlaceBoundary(Stmt *s, bool inCoro);
 
 /**
  * @brief Tell whether a type contains the given protocol marker at any depth.
@@ -394,10 +342,6 @@ typedef struct {
     int            line;
 } CoroBind;
 
-typedef struct {
-    const char *owner;   /* container the view borrows from */
-    const char *view;    /* binding name of the view */
-} LiveView;
 
 /* A local that a `return` moved, with the line the mark recorded; see `Checker.moveLog`. */
 typedef struct {
@@ -405,12 +349,6 @@ typedef struct {
     int   line;
 } MoveMark;
 
-/** Per-block list of tracked views; see `liveViewsStmtPre`. */
-typedef struct {
-    LiveView *items;   /* arena-allocated, grows by doubling; NULL while empty */
-    size_t    len;     /* how many are tracked */
-    size_t    cap;     /* how many `items` can hold */
-} LiveViews;
 
 /** One memo entry of the borrow-depth walk (see `borrowDepthAnywhere`).
  *
@@ -439,47 +377,28 @@ typedef struct Checker {
     CheckOrigin origin;
     Vec checkedSignatures; /* original staged bodies checked for unused parameters */
     struct GenerationSite *generations; /* per concrete staged body, scanned only for diagnostics */
-    /* How many enclosing blocks will reclaim their own storage (codegen brackets them with
-     * `zoneEnter`/`zoneLeaveTo` + `arena_release`). A `yield` inside one of them is a compile
-     * error: that block's arena would be gone before the coroutine is resumed. */
-    int      placeBoundaryDepth;
 
     /* Only a whole statement or return operand can currently terminate via a never call. */
     Expr *terminalExpr;
 
-    /* Set while checking a `var`/`let` initializer: a `@noCopy` place may be moved into the new
-     * binding instead of being rejected as a copy. `moveIntoName` is the destination's name, for
-     * the diagnostic that tells the reader where the value went. */
-    bool        moveOkHere;
-    const char *moveIntoName;
-    /* A `return` of a local is a move **on that path only**: recording it permanently would make
-     * the rest of the function a use-after-move (`if e { return out }  out.push(x)` is legal). The
-     * mark is remembered on `moveLog` and undone when the block that holds the `return` ends --
-     * anything after the `return` in that block is dead, so no real use is ever lost. */
-    bool        moveIsReturn;
     Vec         moveLog;       /* MoveMark: symbols a `return` moved, with the recorded line */
 
-    /* The two operands of the `EX_BIN` node being checked, both NULL outside one. An operator
-     * desugars to a method call, so whether its parameter borrows or copies is a property of the
-     * declaration -- not of the operand's spelling. The operands therefore pass through the
-     * value-position copy rule unmolested here (`rejectNoCopy`), and `setOpCallArgs` re-applies
-     * that rule once the parameter types are known. */
-    Expr       *opOperandL;
-    Expr       *opOperandR;
 
-    Vec      coroDeferred;
     Vec      coroBinds;        /* `var x = yield e` bindings (CoroBind), consumed by coroFrameLay */
 
     Ctx       *ctx;         /* parser and module context, for diagnostics and lookup */
     Arena     *arena;       /* arena the checker allocates its own bookkeeping from */
     TypeTable *tt;          /* type table of the module being checked */
     Module    *m;           /* the module being checked */
+    struct FunctionIndex *functionIndex; /* after type procedures leave the runtime list */
     Vec        scopes;      /* Scope*, innermost last */
     FuncDef   *curFunc;     /* body being checked, or NULL outside a function body */
     /* True while the body of a `@comptime` function is being checked. That body is build-time
      * code: references, heap allocation, loops and calls with run-time arguments are all ordinary
      * there. The boundary rules apply to the value the body hands back, not to how it gets there. */
     bool        inComptime;
+    bool        ctArgument;  /* proving the input of a native build request */
+    bool        ctArm;       /* only the selected value arm may execute */
     /* `-fallow-c`: the driver is compiling the compiler fixtures, where the standard-library
      * rule that a C body is only allowed in the library is waived. The rule exists so that user
      * code cannot hide C in an extC program; the fixtures need the diagnostics exercised. */
@@ -509,11 +428,6 @@ typedef struct Checker {
      * is what the forward scan it replaces did too. */
     Sym      **gsymSlots;
     size_t     gsymCap, gsymLen;
-    /* Every binding the checker has declared, appended by `declare`.
-     *
-     * The self-check mode walks this list to verify that the `refDepth` of a binding
-     * agrees with the allocation site it came from. */
-    Vec        allSyms;
     /* Binding stack of the current `promoteFieldsAt` walk (cycle guard).
  *
  * Source tables can form cycles (`a = b  b = a`, or two structs' field tables pointing at each
@@ -564,17 +478,6 @@ typedef struct Checker {
      * by then, `lookup` cannot find the parameters, the depth comes out as 0 and the
      * check silently stops working. */
     Vec        refChecks;   /* RefCheck*: reference rules re-run at instantiation */
-    /* Level-dependent rejections, recorded so the same question can be asked again once
-     * the data flow and the level pass have settled the numbers. Reporting stays where it
-     * was; the record is what makes the two answers comparable. */
-    Vec        lvlRejects;  /* LvlRejection* */
-    /* Deferred storage verdicts (writes like `(*cur).f = v` whose destination depth is not settled):
- * re-judged by min once the DFA settles. See `PendingRefStore`. */
-    Vec        pendingRefStores;  /* PendingRefStore* */
-    /* Borrow results whose storage reached a depth (see `BorrowSettled`): a view-returning call
-     * keeps that answer even when re-deriving it from the argument's records would answer higher. */
-    Vec        borrowSettled;  /* BorrowSettled* */
-    Vec        lendRestore;    /* CkLend*: values lent to the nursery being checked (R3) */
     /* Functions the `par` / `spawn` safety walk is currently inside. A recursive target re-enters
      * a body that is already being checked; the property under test is the same one, so the walk
      * answers "safe" there instead of refusing at the depth cap. */
@@ -589,32 +492,15 @@ typedef struct Checker {
     /* Merging of candidate regions for "possible cycles" (see `CycleMerge`): the allocation sites a
  * possible-cycle heap reference write's host binding may point at are collected after the DFA
  * (while `lookup` still works) and merged after the global level solve. */
-    Vec        cycleMerges;  /* CycleMerge* */
     Vec        callChecks;  /* CallCheck*: call sites resolved at instantiation */
     Vec       *substParams; /* type arguments substituted while an instance is being
                              * re-checked, NULL when not re-checking */
     Vec       *substArgs;
-    int        noHoist;     /* non-zero while a statement prefix cannot be emitted */
-    /* Non-zero while the position being checked may not be evaluated at all: the
-     * right side of `&&` / `||`, and the fallback of `??`. A construct that needs a
-     * statement prefix (an impure `??` subject, a value `match`) is rejected there
-     * instead of being evaluated unconditionally. */
-    int        skipEval;
     /* How many allocation sites have been created so far. A loop condition asks for the
      * difference across its own check to learn whether it allocates at all (`Stmt.condAllocs`),
      * which is what decides between the plain `while (cond)` and the per-round-release shape. */
     int        allocSites;
     CheckPhase phase;      /* see the "phase contract" above: misuse is caught by an assert */
-    /* How many subexpressions with a side effect have already been checked in the
-     * current statement.
-     *
-     * A `??` whose subject is not pure has to be evaluated into a temporary, and that
-     * prefix is emitted before the whole statement, which would move it ahead of earlier
-     * side effects in the same statement. Once a side effect has been seen and this `??`
-     * still needs a temporary, the program is rejected and the user is asked to split
-     * the line. Only calls count, because the relative order of allocations, literals
-     * and conversions is not observable. */
-    int        stmtFx;
     /* Depth of the expression walk right now, for the "expression too deep" guard.
      *
      * The parser bounds *syntactic* nesting (`PARSE_DEPTH_LIMIT` levels of parentheses), but a
@@ -633,110 +519,16 @@ typedef struct Checker {
      * the shape the "buffer kept across iterations" warning points at (see the `ST_ASSIGN`
      * case in `checkStmt`). */
     int        loopBodyDepth;
-    /* Nodes in the current function body whose arena assignment has to be decided again
-     * once every effect summary is closed: `new` sites, and the call sites whose
-     * allocation arena is still open. After the body has been checked they move to
-     * `FuncDef.arenaSites`, and their levels are fixed once the pass that computes
-     * `needsHome` has run. */
-    Vec        curArenaSites;
-    /* Call sites whose choice of home arena depends on which locals escape.
-     *
-     * That choice has to wait until the effect summaries of all functions are closed,
-     * because the rule "pass my home arena when the callee may move the argument out of
-     * this function" depends on the set of escaping locals, and computing that set needs
-     * the summary of the callee. The summary is not closed while bodies are still being
-     * checked, so with an empty summary the call would look like one that never
-     * publishes its argument, the home arena would be taken to be the caller's own
-     * frame, and everything the callee stored in that container would be released as
-     * soon as the call returned. The call sites are recorded here and recomputed by the
-     * final pass. */
-    Vec        eSites;      /* EArenaSite* */
-    /* The table of "this value was stored at level k" requirements.
-     *
-     * Every entry is handed over by an escape check that was going to run anyway, so no
-     * extra traversal is written to find the store sites. The final pass replays them to
-     * a fixed point, and the level of an allocation site ends up as the smallest of all
-     * the requirements that reached it, since a smaller level lives longer.
-     *
-     * The fixed point is needed because one requirement only moves the sites it reaches,
-     * and once those live longer, further requirements start to reach further sites.
-     * This has the same shape as the call-site arena decision and as the transitive
-     * closure of `needsHome`. */
-    Vec        lvlFacts;    /* LvlFact* */
-    /* Publications, appended while the bodies are checked one after another.
-     *
-     * The vector is **module-wide** (a body's records have to survive the body, because the
-     * module-wide requirement replay and the `[store]` dump read them), but every reader asks a
-     * question about **one** body, and each record carries the body it came from (`StoreSite.fn`)
-     * plus the index that body's records start at (`storeBase`). A reader that wants "the
-     * publications of this body" walks `[storeBase, stores.len)` and skips records whose `fn` is
-     * not its own (a nested body's records fall inside the slice, hence the second test). The
-     * module-wide requirement table, which is deliberately kept across bodies, is `lvlFacts`. */
-    Vec        stores;      /* StoreSite* -- publications, folded over by the level pass */
-    size_t     storeBase;   /* index in `stores` where the current body's records begin */
-    /* ---- place-level verification (`EXTC_DBG_LVL=1`, see `check_lvl.c`) ----
-     *
-     * `lvlOn` caches the switch so the hot paths that record a site pay one branch, and
-     * `lvlSites` collects the call sites whose arguments the callee may store. Nothing here
-     * is read or written unless the switch is on; `lvlAnalyze` returns before doing any work
-     * when it is off, so a normal run is byte-for-byte unchanged. */
-    bool       lvlOn;       /* `EXTC_DBG_LVL`, read once when the checker is built */
-    Vec        lvlSites;    /* LvlSite*, module-wide, filtered by `LvlSite.fn` when reporting */
-    /* ---- `EXTC_DBG_FX=1`: what the level pass and the effect closures cost ----
-     *
-     * Cheap counters, in the style of the other `EXTC_DBG_*` switches: each one is bumped
-     * next to work that already walks a value, so reading them costs nothing that the pass
-     * was not already doing, and they are printed once by `checkModule` when the switch is
-     * on. They exist because "the front end is quadratic in the length of a call chain"
-     * cannot be told apart from "the front end is linear and slow" without knowing which
-     * quantity is growing: the counters below separate the records a pass **visits** from
-     * the records that are its own, and the table **comparisons** from the calls that make
-     * them. `fxOn` caches the switch so the per-element loops never call `dbgOn`. */
     bool       fxOn;          /* `EXTC_DBG_FX`, read once per pass */
-    long       fxLvlPasses;   /* level-pass runs (one per checked body) */
-    long       fxStoresSeen;  /* store records the level-pass loops looked at */
-    long       fxStoresOwn;   /* ... of those, records of the body being solved */
-    long       fxTailRecords; /* sum over bodies of the records each body owns */
-    long       fxSymCalls;    /* `symLevel` + `setSymLevel` calls */
-    long       fxSymCmp;      /* level-table entries compared by those calls */
-    long       fxTblSum;      /* sum over passes of the table size at the end */
-    long       fxTblMax;      /* largest table a single pass built */
-    long       fxLvlRounds1;  /* rounds the "binding level" fixed point ran */
-    long       fxLvlRounds2;  /* rounds the "site level" fixed point ran */
-    long       fxLvlMoved;    /* bindings whose level really moved */
-    long       fxAliasWalks;  /* extra values walked by the join rule of step two */
-    long       fxDedupSteps;  /* backward scans of `recordStore`'s duplicate test */
-    long       fxPreBodyStores;  /* records made before the first body was walked */
-    long       fxAltScan;     /* store records the "every assignment of `dst`" loop looked at */
-    long       fxReplayRounds, fxReplayFacts;   /* the module-wide fact replay */
     long       fxEffCalls, fxEffEdges;          /* `computeEffectsTransitive` */
     long       fxEffCached;   /* those calls answered from the memo instead of recursing */
-    long       fxReachRounds;                   /* rounds of the `closeReach` driver */
-    long       fxReachVisits;                   /* functions a round of `closeReach` considered */
     unsigned   stmtDepth; /* syntax recursion, including unbraced else-if chains */
-    bool       legacyPlacement; /* classic emission or placement comparison */
-    /* True while requirements are being replayed. Recording a new requirement during a
-     * replay would make the table grow without bound, so recording is suppressed then. */
-    bool       lvlSolving;
     Vec        narrow;      /* const char*: non-null facts, NULL for revoked entries */
     Expr      *declaredSlot;  /* examine this place's declared type on a write or null test */
     struct NarrowLoop *narrowLoop;  /* loop entry obligations, innermost first */
     bool       narrowDead; /* unreachable code contributes no loop edges or reads */
     /* A conjunction hands its surviving facts to its immediate consumer. */
     struct { Expr *test; const char **facts; size_t factCount; } trueFacts;
-    /* Names of the locals of the current function that can be moved out of it.
-     *
-     * This set belongs to classic placement and diagnostic comparison.
-     * Native MIR calls use formal sites and field projections instead. */
-    Vec        escapees;    /* const char* */
-    /* Name-hash mirror of `escapees`: the escape fixed point asks "is this name in E?" for
-     * every name occurrence on every round, and the linear scan behind that question was one
-     * of the hottest loops in the checker. Same contents, open addressing keyed by FNV-1a of
-     * the spelling; `escapees` stays the ordered record (diagnostics print it, the driver
-     * compares lengths). NULL until the first insertion. */
-    const char **escSlots;
-    size_t     escCap, escLen;
-
     Vec        narrowMarks; /* size_t: length of `narrow` when each scope was entered;
                              * popping the scope truncates `narrow` back to it */
 
@@ -772,10 +564,8 @@ typedef struct Checker {
      * the coroutine protocol is. `nurseryDepth` is the scoping rule for `spawn`: a task is
      * created, joined and forgotten inside one nursery block, so the depth being zero is what
      * makes `spawn` illegal and what makes a `task<T>` handle in an annotation an escape. */
-    StructDef *taskDef;         /* prelude `task<T>` */
-    StructDef *chanDef;         /* prelude `chan<T>` */
-    StructDef *cellDef;         /* prelude `cell<T>`: the single-writer snapshot cell */
-    StructDef *snapDef;         /* prelude `snap<T>`: one reader's read-only snapshot */
+    StructDef **providers; /* Canonical prelude identities, never inferred from layout. */
+    StructDef *completionType;
     Type      *tUnit;           /* prelude `unit`: the element of a `task` whose call returns void */
     int        nurseryDepth;    /* > 0 inside a `nursery { ... }` body */
 
@@ -791,10 +581,17 @@ typedef struct Checker {
     int        inSpawnCall;
 } Checker;
 
-/** @brief Record a placement site only when collecting the Legacy Arena plan. */
-static inline void recordArenaSite(Checker *c, Expr *site) {
-    if (c->legacyPlacement) *(Expr **)vecPush(&c->curArenaSites) = site;
+/** @brief Resolve the authority of a nominal prelude definition. */
+static inline ProviderFamily ckProviderRole(const Checker *c, const StructDef *owner) {
+    if (owner && c->providers)
+        for (size_t n = 0; n < c->tt->providers->families.len; ++n)
+            if (c->providers[n] == owner)
+                return *(ProviderFamily *)vecAt(&c->tt->providers->families, n);
+    return PROVIDER_DATA;
 }
+
+/** @brief Return the named parameter index, or -1 when absent. */
+int paramIndexByName(FuncDef *f, const char *name);
 
 /* One reference rule deferred to instantiation. */
 typedef struct {
@@ -830,118 +627,12 @@ typedef struct {
      * concrete decision, with the symbol marked moved, is in `checkStoreEscape`), and a
      * temporary has no owner to drop it. Only a move is allowed; anything else stays rejected. */
     bool        viewMove;
-    /* A fifth kind: an owning value read out of storage the reader does not own, handed to a
-     * by-value position. The destination type is opaque while the template is checked, so the
-     * decision waits for the instance -- see `runRefCheck`. */
-    bool        ownRead;
-    /* A sixth kind: an `@value` argument passed by value from inside a generic body.
-     *
-     * A by-value parameter of an owning `@value` type is the callee's copy: the callee drops it
-     * on the way out, so the caller has to hand over a **clone** of a place or a temporary it
-     * owns. While the body is a template the parameter type is opaque (`T`), so the decision is
-     * deferred to the instance -- see `runRefCheck`. */
-    bool        argClone;
     Type       *declType;/* declared type the deferred rule applies to */
     int         line;    /* source line to report */
     const char *what;    /* short noun phrase naming the operation, for the diagnostic */
     FuncDef    *func;    /* the generic function this rule belongs to */
     Ctx        *ctx;     /* the file this store was written in: the diagnostic names it */
 } RefCheck;
-
-/* The requirement "this value has to fit into level `at`".
- *
- * It is kept as a fact rather than as a decision because a smaller level means a longer life,
- * so the final level of an allocation site is the smallest of all the requirements that
- * reached it, while which requirements reach it depends on the level the site currently has.
- * Replaying to a fixed point settles both. Recording a decision as soon as a `new` is seen
- * would allow movement in one direction only and make it impossible to tell afterwards whether
- * a level was decided or computed. */
-typedef struct { Expr *val; int at; } LvlFact;
-
-/* One publication: a value observed being handed to a place that may outlive it.
- *
- * Every store, return, and "may keep it" argument call is one of these. Recording is
- * the checking pass's entire involvement with arena levels; deciding which arena each
- * allocation site ends up in is a separate pass that folds over this table. Keeping the
- * two apart is what makes the decision independent of the order the checker walks the
- * tree in.
- *
- * Params are captured rather than derived later, because `at` needs the scope stack and
- * because the binding's origin may legitimately be retargeted later in the body. */
-typedef struct {
-    Expr       *value;   /* the value being published */
-    Expr       *target;  /* the place it is published into; for a return, the returned value */
-    int         at;      /* arena level of the destination; 0 = beyond this frame */
-    int         line;    /* for diagnostics */
-    /* The body this publication came out of (`Checker.curFunc` at the time), or NULL for one
-     * recorded outside every body.
-     *
-     * The record table is per module, because it is filled while the functions are checked
-     * one after another, but every reader of it asks a question about **one** body: the level
-     * pass folds the publications "recorded while the body was checked", and the extent of a
-     * walk is a property of the body's own expressions and bindings. The owner is what lets a
-     * reader say which records are its own, so the level pass of one function neither re-folds
-     * every other function's publications nor enters their bindings into a level table that
-     * cannot reach them. A record made outside every body has no owner and is never folded. */
-    FuncDef    *fn;
-} StoreSite;
-
-/* A rejection that depends on a level, recorded so it can be re-judged against the
- * numbers that are final rather than the ones that happened to hold while the body was
- * being walked. */
-typedef struct {
-    Expr       *val;    /* the value that was rejected */
-    int         at;     /* the depth it was judged against */
-    int         depth;  /* the depth the check saw */
-    int         line;   /* source line */
-    int         late;   /* depth the settled numbers gave */
-} LvlRejection;
-
-/* One call site whose arguments the callee may store, recorded while `checkCallRefArgs`
- * decides about them (`check_lvl.c`).
- *
- * These are **not** the `StoreSite` publications: a `StoreSite` covers assignments, returns,
- * and the "may keep it" argument rules, while the call-argument rules have always judged on
- * the spot and only recorded a `LvlFact`. `EXTC_DBG_LVL` asks a different question -- "what
- * does a whole-body place-level analysis say about *this* argument, and what did the
- * check-time rule say" -- so the site, its destination level `h`, and the per-argument
- * decision are captured here, where both numbers are exact.
- *
- * Nothing reads this outside the verification pass. `decision` codes are ranked
- * (`none < skip < accept < reject`), so several rules looking at the same argument resolve
- * to the strongest answer, matching the fact that an emitted diagnostic is final. */
-typedef struct {
-    Expr        **kids;      /* arguments, in parameter order (copied out of the caller's Vec);
-                              * named `kids` because `args` is an AST field name, and the AST-freeze
-                              * gate reads any `.args =` as an AST write */
-    int           nargs;     /* argument count */
-    unsigned char *decision; /* per argument: 0 not a candidate, 1 accepted, 2 rejected,
-                              * 3 the callee may store it but no rule judged it */
-    unsigned char *role;     /* per argument: `LVL_ROLE_VALUE` (the bytes are stored into the
-                              * callee) or `LVL_ROLE_DEST` (the argument is the place a
-                              * reference points into) */
-    int           h;         /* place level the callee may store into */
-    int           place;     /* place level of the call statement itself */
-    int           line;      /* source line of the call */
-    const char   *fname;     /* callee name, for the report */
-    FuncDef      *fn;        /* body the call was checked in, or NULL outside every body */
-} LvlSite;
-
-/** @brief Argument the callee cannot store: not a candidate for the store rule. */
-#define LVL_CAND_NONE 0
-/** @brief Argument the check-time rule accepted. */
-#define LVL_CAND_ACCEPT 1
-/** @brief Argument the check-time rule rejected (its diagnostic is final). */
-#define LVL_CAND_REJECT 2
-/** @brief Argument the callee may store but no rule judged (a type or generic filter). */
-#define LVL_CAND_SKIP 3
-
-/** @brief Argument whose bytes the callee may store: the store rule reads its level. */
-#define LVL_ROLE_VALUE 0
-/** @brief Argument that is itself a destination place: `argLvl` is the pointee's level. */
-#define LVL_ROLE_DEST 1
-/** @brief No role recorded yet, because no rule looked at this argument. */
-#define LVL_ROLE_UNSET 255
 
 /* Classification of "write into a reference slot" at an assignment site, recorded in the
  * statement's result slot (`anSetStoreRefKind`) and read by `computeFnAcyclic` after the body walk.
@@ -974,59 +665,6 @@ enum {
     SR_BAD   = 7    /* none of (i)(ii)(iii)(i')(v) holds */
 };
 
-/* A **deferred** storage verdict: the destination depth of `(*cur).f = v` is read through
- * `anRefDepth(cur)`, which is written in lexical order during the body walk with no join, whereas
- * `dfAnalyze` runs only after the walk. The verdict is recorded here and the diagnostic is held
- * back; once the DFA settles it is re-judged using the **shallowest** level the pointee may have
- * (`Sym.minPointee`), so word order does not affect the answer.
- *
- * The record keeps the `at`/`depth` seen at the time: when the DFA overflows (its whole result is
- * discarded) the verdict is reported as-is, keeping the conservative behavior. */
-typedef struct {
-    Expr          *val;
-    Expr          *target;
-    Sym           *destSym;  /* the reference binding the destination reaches through `*` (resolved at the time) */
-    int            line;
-    int            at;      /* destination depth used at the time */
-    int            depth;   /* depth of the value seen at the time */
-    const char    *what;    /* operation name used in diagnostics ("this reference" / "this assignment") */
-    const FuncDef *fn;      /* owning function: only records from the current round are re-judged */
-} PendingRefStore;
-
-/* A settled borrow result: the call hands back a view of storage that lives in one of its
- * arguments, and that storage reached `depth` (a smaller number is a longer life). The record is
- * written only after the promotion succeeded, so an answer kept here is a fact about the storage,
- * not an estimate; later requirements can only lower it. */
-typedef struct {
-    Expr          *site;   /* the view-returning call site */
-    int            depth;  /* depth its storage reached */
-} BorrowSettled;
-
-/* One record of the "possible cycle" candidate-region merge (route C).
- *
- * The trigger is a **possibly cyclic** heap reference write -- classified `SR_BAD` by the acyclic
- * criteria (the value is neither null nor freshly allocated nor younger than the host). The cycle
- * may then span two regions: the objects the host (the `*cur` of `(*cur).f`) may point at are
- * spread over several regions, and the value sits in a third. Region marks are precise iff the
- * partition cuts no strongly connected component, so a cross-region seed is dropped only when the
- * slot holding it is released; a cyclic garbage cycle therefore pins two regions to each other and
- * neither gets swept.
- *
- * The fix is to **merge these candidate regions into the shallowest one** (equivalent to "never
- * cut a possible cycle"): every allocation site the host may point at is moved to the same level.
- * The direction is sound (it only lengthens lifetimes, so it only retains more).
- *
- * Two-phase: `base`/`value` and the candidate sites are recorded **on the spot** during the check
- * walk (while `lookup` works); the merge runs **after the global level solve**
- * (`applyCycleMerges`), when the sites' final levels are settled. All scopes are closed by then, so
- * only pointers are stored here and names are never looked up again. */
-typedef struct {
-    Sym     *base;       /* host binding: the `cur` of `(*cur).f = v` (or the `p` of `p.f = v`) */
-    Expr    *value;      /* the value written */
-    int      line;
-    FuncDef *fn;         /* owning function */
-    Vec      sites;      /* Expr*: allocation sites `base` may point at (collected on the spot, while `lookup` works) */
-} CycleMerge;
 
 /* An operator use on a type parameter, deferred to instantiation: recorded while an
  * expression is checked and consumed by the pass that runs afterwards.
@@ -1156,6 +794,12 @@ typedef struct {
  * @return      The matching template or ordinary function; NULL when there is none.
  */
  FuncDef *findFunc (Checker *c, const char *name);
+/** @brief Build the declaration-order index for the current module. */
+ void ckIndexFunctions(Checker *c);
+/** @brief Find the first declaration, excluding generated instances, or SIZE_MAX. */
+ size_t ckFirstFunction(Checker *c, const char *name);
+/** @brief Follow declarations with the same spelling in source order. */
+ size_t ckNextFunction(Checker *c, size_t index);
 /**
  * @brief Find a method by name on a type.
  *
@@ -1264,6 +908,11 @@ void warnSharedReturn(Checker *c, Expr *e, Type *t);
  */
  Sym *lookup (Checker *c, const char *name);
 
+ /** @brief Probe only after the concrete signature and parameter scope are available. */
+ bool ckReplayProcedure(Checker *c, FuncDef *f);
+ /** @brief Publish a checked body only if the probe covered all of its dependencies. */
+ void ckRecordProcedure(Checker *c, FuncDef *f);
+
 /**
  * @brief Add a module-level binding to the name index behind `lookup`.
  *
@@ -1282,91 +931,6 @@ void globalsInsert(Checker *c, Sym *s);
  * @param stmts  The block's statements.
  * @param i      Index of the statement about to be checked.
  */
-/**
- * @brief Record that a `@noCopy` binding is moved into a new name.
- *
- * The annotated form passes through `rejectNoCopy`, which honours `Checker.moveOkHere`; the
- * unannotated form takes `checkExpr`, which never looks at copies, so the transfer is recorded
- * here. Only a plain name moves.
- *
- * @param c     Checker.
- * @param e     Initializer of the new binding.
- * @param dest  Name of the destination binding, for the diagnostic.
- * @return      `true` when a transfer was recorded.
- */
-bool ckMoveNoCopyInto(Checker *c, Expr *e, const char *dest);
-
-/**
- * @brief Reject a copy of a `@noCopy` value, with the same diagnostic the annotated form gives.
- *
- * The unannotated binding path checks its initializer as an expression, which never looks at
- * copies, so an initializer that is a **place inside an aggregate** -- a field or an element of
- * a view -- would be copied silently: two names for one plate, and the second destructor to run
- * hands the storage back twice. A plain name is a transfer (`ckMoveNoCopyInto`) and a call result
- * is a fresh value, so only the aggregate-place case reaches the rejection.
- *
- * @param c  Checker, for reporting.
- * @param e  Initializer of the new binding.
- * @param t  Its type.
- * @return   `true` when an error was reported.
- */
-bool ckRejectNoCopyCopy(Checker *c, Expr *e, Type *t);
-/**
- * @brief Reject a read of an owned value out of storage the reader does not own.
- *
- * `outer.view()[0]`, `box.c` and `*p` all produce a value whose bytes belong to an
- * aggregate that still frees them; handing that value to a by-value position would leave two
- * names owning one storage, and the second destructor to run hands it back a second time.
- *
- * @param c  Checker, for reporting.
- * @param e  Expression in value position.
- * @param t  Its type.
- * @return   `true` when an error was reported.
- */
-bool ckRejectOwningRead(Checker *c, Expr *e, Type *t);
-
-/**
- * @brief Defer an owning-read rejection to instantiation.
- *
- * A generic body is checked once on the template, where a parameter type is opaque: `T` may be
- * an owning type or a plain number, so the rule cannot be decided there. The record is replayed
- * for every instance, with the value and the destination substituted.
- *
- * @param c     Checker; the record is appended to `c->refChecks`.
- * @param dst   Destination type, as written in the template body.
- * @param a     Value read out of storage.
- * @param what  Short noun phrase naming the operation, for the diagnostic.
- */
-void ckDeferOwningRead(Checker *c, Type *dst, Expr *a, const char *what);
-/**
- * @brief Defer deciding that a by-value argument has to be cloned until the template is
- *        instantiated.
- *
- * Inside a template the parameter type is still `T`, so `structOf` has nothing to test and the
- * code generator cannot know either: it decides per instance with the substituted type, and the
- * hook has to be recorded as used here or reachability pruning drops its body and the emitted C
- * names a function nobody wrote.
- *
- * @param c    Checker; the record is appended to `c->refChecks`.
- * @param dst  Parameter type, as written in the template body.
- * @param a    The argument expression.
- */
-void ckDeferArgClone(Checker *c, Type *dst, Expr *a);
-/**
- * @brief Reject handing an owning value to a by-value position that cannot transfer it.
- *
- * Every position that stores its operand inside a new owner (a by-value argument, an enum
- * payload, a struct-literal field) transfers a `@noCopy` value instead of copying it. A plain
- * name transfers; a field, an element or a dereference cannot be taken out of the aggregate it
- * belongs to, so copying it would give one storage two owners.
- *
- * @param c     The checker.
- * @param dst   The type of the destination.
- * @param a     The expression handed over.
- * @param what  Short name of the destination, for the transfer bookkeeping.
- */
-void ckOwningArgMoveOnly(Checker *c, Type *dst, Expr *a, const char *what);
-
 /**
  * @brief Whether an expression produces a view of storage that its container can move.
  *
@@ -1413,33 +977,6 @@ bool ckReturnViewOfFrame(Checker *c, Expr *e, int line);
  * @return       true when the argument is a view of movable storage.
  */
 bool ckViewOfMovableStorage(Checker *c, Expr *e, const char **owner);
-
-/**
- * @brief Note the views bound by statement `i` before it is checked.
- *
- * @param c     Checker.
- * @param lv    Per-block list of live views.
- * @param stmts Block statements.
- * @param i     Index of the statement about to be checked.
- */
-void liveViewsStmtPre (Checker *c, LiveViews *lv, Vec *stmts, size_t i);
-
-/**
- * @brief Remember a view bound by the statement that was just checked.
- *
- * @param c   Checker; unused, kept for a uniform signature.
- * @param lv  Views of the enclosing block.
- * @param s   The statement that was just checked.
- */
-void liveViewsStmtPost(Checker *c, LiveViews *lv, Stmt *s);
-
-/**
- * @brief Whether a callee's body may move the storage of a container it was handed.
- *
- * @param f  Callee; a body-less function cannot grow anything.
- * @return   true when the body contains a growing call at any depth.
- */
-bool ckCalleeMayGrow(FuncDef *f);
 
 /**
  * @brief Whether this expression is a call shape that carries a callee.
@@ -1489,7 +1026,7 @@ bool ckGrowMethodName(const char *n, Type *receiver);
  *   |---|---|---|---|
  *   | `PHASE_DECLS` | struct/enum/trait/`@export`/C-ABI checks | declaration tables, type table | any fact about function bodies |
  *   | `PHASE_BODIES` | one function body at a time | **scopes** (`lookup`/`placeRoot` work), `stores`, every `recordXxx` recorder | effect summaries (not computed yet, or only from signatures), `makesPool` |
- *   | `PHASE_POST` | effect summaries -> deferred-call fixpoint -> operator/protocol/result-type/reference-rule replay -> arena and zone channels of `eSites` -> `lvlFacts` replay -> `allSyms` promotion -> union fixpoint of escape sets | all tables; the deferred machinery (`refChecks`/`opChecks`/`lvlFacts`) exists for this phase | **scopes** (all closed) => resolving a **local** name necessarily fails or hits an unrelated global |
+ *   | `PHASE_POST` | finish deferred calls and replay generic constraints | recorded bindings, effects and instantiations | lexical scopes |
  *
  * So anything in `PHASE_POST` that must identify something has to use information **recorded on
  * the node or symbol** (`identBindOf`, `FuncDef.paramSyms`), never `lookup`. `lookup`/`placeRoot`
@@ -1675,18 +1212,6 @@ Type *ckDeclaredSlot(Checker *c, Expr *place);
  */
  Type *checkValue (Checker *c, Expr *e);
 /**
- * @brief Fetch the type of a `match` scrutinee without treating it as a copy point.
- *
- * `match` reads the subject through a byte-wise temporary that carries no destructor, so the
- * subject is not where an owned value is copied. This is `checkValue` without the `@noCopy` /
- * `@drop` rejection; references in value position are still errors.
- *
- * @param c  Checker.
- * @param e  Scrutinee expression.
- * @return   The subject's type; the pointee type when a reference appears in value position.
- */
- Type *checkMatchSubject (Checker *c, Expr *e);
-/**
  * @brief Fetch the type of the k-th payload of a variant.
  *
  * When the enum is a generic instance, type parameters inside the payload type are substituted
@@ -1760,16 +1285,6 @@ void ckNoteInstUse (FuncDef *m, Type *t);
 FuncDef *ckBufferConstructor(Checker *c, Expr *site, StructDef *owner);
 
 /**
- * @brief Bookkeeping for a `new T[n]` that becomes a `@buffer` constructor call.
- *
- * @param c     The checker.
- * @param e     The `new` expression standing for the call.
- * @param ctor  The associated function taking the element count.
- * @param owner The type instance the call is made on.
- * @param args  A one-element vector holding the element-count expression.
- */
-void ckNewAsBufferCall (Checker *c, Expr *e, FuncDef *ctor, Type *owner, Vec *args);
-/**
  * @brief Find a variant by name in an enum definition.
  *
  * @param td    Enum definition to search.
@@ -1842,50 +1357,6 @@ void ckNewAsBufferCall (Checker *c, Expr *e, FuncDef *ctor, Type *owner, Vec *ar
  _Bool checkStoreEscape (Checker *c, Expr *val, Expr *target, int line);
 
 /**
- * @brief Record one publication: a value is placed at level `at`; no verdict is made here.
- *
- * The check pass only records; a later fold solves the levels together with the depth fixpoint, so
- * no verdict depends on traversal order. Recording is skipped when the same value and destination
- * have already been recorded at a level no deeper. Records hang off `c->stores` and carry their
- * function body for the per-body fold.
- *
- * @param c       Checker; the record is appended to its publication table.
- * @param val     Value being published.
- * @param target  Destination; NULL means a return-value publication.
- * @param at      Destination level; 0 means it must outlive this frame.
- * @param line    Source line number, for diagnostics.
- */
- void recordStore (Checker *c, Expr *val, Expr *target, int at, int line);
-
-/**
- * @brief Record a level-related rejection for later re-checking.
- *
- * No error is reported here; only the value, the level, and the depth seen by the verdict are
- * kept.
- *
- * @param c      Checker; the record is appended to its rejection table.
- * @param val    Rejected value.
- * @param at     Depth used by the verdict.
- * @param depth  Depth seen at check time.
- * @param line   Source line number.
- */
- void recordLvlRejection (Checker *c, Expr *val, int at, int depth, int line);
-
-/**
- * @brief Depth verdict with a destination: when the destination is reached through a named
- *        reference, the rejection is deferred and re-judged after the DFA.
- *
- * @param c       Checker.
- * @param val     Value being stored.
- * @param at      Destination depth.
- * @param line    Source line number.
- * @param what    Operation name for the diagnostic.
- * @param target  Place it is stored into; NULL behaves like `checkEscape`.
- * @return        True when the verdict is a rejection.
- */
-bool checkEscapeDefer(Checker *c, Expr *val, int at, int line, const char *what, Expr *target);
-
-/**
  * @brief Tell whether an expression contains `new` (or a generic `alloc<T>(n)`).
  *
  * The question the "buffer kept across iterations" warning asks: an assignment whose value
@@ -1912,76 +1383,6 @@ bool exprContainsNew(Expr *e);
  */
 Sym *destDerefSym(Checker *c, Expr *e);
 
-/**
- * @brief Re-judge deferred storage verdicts once the DFA settles; report only what is still too
- *        shallow.
- *
- * The destination depth here is the **shallowest** level the pointee may have (`Sym.minPointee`),
- * not the DFA's max: the max would let dangling references of the `q2_dualpointee` kind (possibly
- * a parameter (0) or a frame-local `new` (1)) through.
- *
- * @param c           Checker; scopes must still be open.
- * @param dfaSettled  Whether the DFA produced a usable result (on overflow, the recorded numbers
- *                    are reported as-is).
- */
-void recheckPendingRefStores(Checker *c, bool dfaSettled);
-
-/**
- * @brief Record a "possibly cyclic" heap reference write for the candidate-region merge after the
- *        level solve.
- *
- * Recorded only when the acyclic classification is `SR_BAD` and the host is reached through a
- * named reference (a stack slot is not this case). Records are deduplicated by
- * `(base, value, fn)`: the driver checks the same site over several rounds. The allocation sites
- * the host may point at are collected on the spot (scopes are still open, so `lookup` works); the
- * merge itself waits until after the global level solve (see `applyCycleMerges`).
- *
- * @param c      Checker (scopes still open).
- * @param base   Host binding (the `cur` of `(*cur).f = v`).
- * @param value  Value being written.
- * @param line   Source line number.
- */
-void noteCycleMerge(Checker *c, Sym *base, Expr *value, int line);
-
-/**
- * @brief After the global level solve: merge the candidate regions of "possible cycles" into the
- *        shallowest one.
- *
- * Runs before placement and only changes `anMinAt` (placement then writes `arenaLevel`/`refDepth`
- * from it). As soon as any candidate is in the home region (`needsHome` is settled) nothing is
- * moved: the home-region decision cannot be changed, and that is the boundary of this step.
- *
- * @param c  Checker.
- */
-void applyCycleMerges(Checker *c);
-
-/**
- * @brief Re-check recorded rejections against the numbers solved by each pass.
- *
- * Only the recorded later depth is updated and a line may optionally be printed; diagnostics
- * already reported are not changed.
- *
- * @param c  Checker.
- */
- void recheckLevelRejections (Checker *c);
-
-/**
- * @brief Promote the allocation points reachable through a binding's field table to the level
- *        they must live to.
- *
- * Only the promotion half is done here: only slots with a recorded source are promoted, and only
- * after a promotion succeeds may that slot's accounting drop to the destination level. A binding
- * whose address was taken is still promoted (promotion only moves the allocation into a
- * longer-lived arena); its accounting just skips the drop.
- *
- * @param c     Checker.
- * @param sy    Binding whose field table is walked.
- * @param at    Depth the container is stored at; 0 means it must outlive this frame.
- * @param hops  Number of carrier steps already taken.
- * @return      True when every field that has a source was promoted; false when some field cannot
- *              be promoted, in which case the caller reports the depth error.
- */
- bool promoteFieldsAt (Checker *c, Sym *sy, int at, int hops);
 /**
  * @brief Tell whether C can compare values of this type directly.
  *
@@ -2099,20 +1500,6 @@ void applyCycleMerges(Checker *c);
  */
  _Bool isPlace (Expr *e);
 /**
- * @brief Does copying this expression into a `@value` place have to build a new value?
- *
- * True when the destination is a `@value` struct with a `clone` method and the source is a **place**:
- * the source keeps its storage, so the copy calls that method instead of copying the bytes. A
- * temporary is a move and answers false. A true answer also records the plan bit and marks the hook
- * as used, so the call site needs no second decision.
- *
- * @param c    The checker state.
- * @param dst  The destination type.
- * @param src  The source expression.
- * @return     True when the caller must mark `src` for cloning.
- */
- bool ckValueCopyNeedsClone (Checker *c, Type *dst, Expr *src);
-/**
  * @brief Tell whether a value of this type may be passed to `print` or `println`.
  *
  * Structs, generic instances, and arrays are printed recursively by compiler-generated `_debug`
@@ -2203,24 +1590,6 @@ _Bool structLitNameMatches (const struct StructDef *sd, const char *written);
  * @param body  Function body block statement.
  */
 void checkFuseFuncBody (Checker *c, Stmt *body);
-/**
- * @brief Hoist `?` nested in a statement's value positions into temporary declarations, leaving
- *        `*pi` pointing at the original statement.
- *
- * The expansion of `e?` is "evaluate, test for null, return on failure", and C has no statement
- * expressions, so it can only land where a value position can be rewritten. Here `e?` in a
- * position that is **always evaluated** is hoisted to `var __extc_tqN = e?` inserted before the
- * statement (same failure semantics as a hand-written temporary), and the original position is
- * replaced with a reference to the temporary. Positions where this would change the number or
- * timing of evaluations are left alone.
- *
- * @param c      Checker.
- * @param stmts  Statement table (inserted declarations are written into this table).
- * @param pi     Index of the current statement; on return it points at the original statement
- *               (the inserted declaration comes before it).
- */
-void checkHoistStatementTrys (Checker *c, Vec *stmts, size_t *pi);
-
 /**
  * @brief Check the subject, pattern domain and exhaustiveness of a match.
  *
@@ -2464,17 +1833,6 @@ bool typeHasDrop (Checker *c, Type *t, int depth);
 /* Check a whole module: the declarations, the function bodies, the deferred rules, and the arena
  * decisions that wait for closed effect summaries. */
 /**
- * @brief Tell whether a local name is in the escape set.
- *
- * The escape set E is an over-approximation of the local names that may leave this frame, closed to
- * a fixpoint; one extra name only costs memory, one missing name leaves a dangling pointer.
- *
- * @param c  Checker; the escape set is its `escapees`.
- * @param n  Binding name.
- * @return   True when the name is in the set; false when `n` is NULL or absent.
- */
- bool isEscapeeName (Checker *, const char *);
-/**
  * @brief Transitively close a function's effect summary.
  *
  * A summary is computed and cached only when actually needed; a function whose summary is being
@@ -2573,7 +1931,7 @@ bool typeHasDrop (Checker *c, Type *t, int depth);
  * @return          Arena depth to pass; 0 when there is no `mut ref` argument, -1 when the
  *                  caller's home arena is passed.
  */
-  int callHomeDepth (Checker *c, Vec *args, Vec *params, Expr *callNode);
+  int callHomeDepth(Checker *c, Vec *args, Vec *params);
 /**
  * @brief Compute the reference depth of the value a store records.
  *
@@ -2667,21 +2025,6 @@ int valDepthForStore (Checker *, Expr *);
  */
  _Bool valTracesToParam (Checker *c, FuncDef *f, Expr *val);
 /**
- * @brief Promote every allocation site inside a value to the level it must reach.
- *
- * Walks only the value's carriers (bindings, `!`, `??`, struct literals, enum payloads, array
- * literals); it does not chase aliases or reason across functions, and stops after 32 steps.
- * Promotion only lengthens a lifetime, so it never turns an unsafe store into an accepted one.
- *
- * @param c    Checker.
- * @param val  Value being stored or returned.
- * @param at   Level the value must reach; 0 means it must outlive this frame.
- * @return     True when every allocation site in the value reached `at`; false when some carrier
- *             cannot be promoted, in which case the caller falls back to the depth rule and
- *             reports the error.
- */
- _Bool promoteInto (Checker *c, Expr *val, int at);
-/**
  * @brief Record the source of a binding's value and flatten the carrier chain to its root.
  *
  * The source must be flattened: a binding in the middle of the chain may already be out of scope by
@@ -2716,6 +2059,20 @@ int valDepthForStore (Checker *, Expr *);
  * @param want  Type the context expects.
  */
  void adoptContextType (Expr *e, Type *want);
+/** @brief Is this the desugared outer block of a sequential range? */
+bool ckRangeBlock(Stmt *block);
+/** @brief Return the range variable type given the two bound types, or NULL without both. */
+Type *ckRangeIndexType(Type *lo, Type *hi);
+/** @brief Apply the read-only permissions of an unannotated let binding. */
+Type *ckInferredLetType(TypeTable *tt, Type *init);
+/** @brief Compute the result of a resolved scalar operator. */
+Type *ckNumericResult(Expr *e, Type *left, Type *right);
+/** @brief Substitute known arguments only if the result is fully concrete. */
+Type *ckKnownType(Checker *c, Type *formal, Vec *params, Vec *args);
+/** @brief Does this lambda still need a parameter type? */
+bool ckImplicitLambda(Expr *e);
+/** @brief Query a callback consumer after its other arguments have been inferred. */
+bool ckInferCallback(Checker *c, Expr *literal, FuncDef *fn, size_t index, Vec *args);
 /**
  * @brief Check that a call's reference arguments outlive the call, and fix the arena level from
  *        that.
@@ -2765,6 +2122,8 @@ int valDepthForStore (Checker *, Expr *);
  Type *checkTerminalExpr(Checker *c, Expr *e, Type *want);
 /** @brief Check a lexical block, producing its tail value before popping the scope. */
  Type *checkValueBlock(Checker *c, Stmt *body, Expr *tail, Type *want);
+/** @brief Test whether a checked statement can finish normally. */
+ bool ckFallsThrough(Stmt *body);
 /** @brief Resolve names, types and flow facts in a single statement. */
  void checkStmt (Checker *c, Stmt *s);
 /**
@@ -2797,6 +2156,8 @@ int valDepthForStore (Checker *, Expr *);
  Type *ckReportedError(Checker *c);
 /** @brief Count required arguments from `first` up to the suffix of defaulted parameters. */
  size_t ckMinArgsFor(FuncDef *f, size_t first);
+/** @brief Report a fixed-arity method mismatch at the offending method name. */
+ void ckMethodArityError(Checker *c, Expr *e, size_t want);
 /** @brief Attach an unambiguous spelling fix to one fresh diagnostic, subject to visibility and type. */
  void ckSuggest(Checker *c, int before, Expr *e, const char *bad, StructDef *sd, Type *want);
 /**
@@ -2861,17 +2222,10 @@ void ckWarnNarrowWiden(Checker *c, Type *want, Expr *node, Expr *other);
  */
  Type *checkCompoundOp(Checker *c, const char *op, Expr *target, Expr *value,
                        Type *tgt, Type *val, Expr **out);
-/**
- * @brief Rewrite a bare constructor name in place into a qualified variant construction.
- *
- * Only the four names `success` / `failure` / `some` / `none` are recognized, and the expected type
- * must be the matching `result` or `option` instance; a name the user defined as a function stays as
- * written. `none` is the only one whose parentheses may be omitted.
- *
- * @param c     Checker.
- * @param e     Expression to rewrite; left untouched when it is not such a shape.
- * @param want  Expected type, for telling whether the name is a known constructor.
- */
+/** @brief Recognize a bare variant first, then rewrite in place once the
+ * specialized destination is known. Visible value names take precedence. */
+ const char *ckBareCtorName(Checker *c, Expr *e, Type *want);
+/** @brief Rewrite a confirmed bare variant using its concrete destination. */
  void desugarBareCtor (Checker *c, Expr *e, Type *want);
 /**
  * @brief Require a condition expression to have type `bool`, reporting an error otherwise.
@@ -2885,67 +2239,8 @@ void ckWarnNarrowWiden(Checker *c, Type *want, Expr *node, Expr *other);
  */
  void expectBool (Checker *c, Type *t, Expr *node);
 
-/* Mark the call as allocating into the caller's home arena when the value it produces escapes
- * the current frame. */
-/* ---------------------------------------------------------------- Write point: one entry
- *
- * One write does four things at once, and the **order must not change**:
- *   1 `recordStore`  -- record that this value is published at level `at` (the level solver folds
- *                      on this)
- *   2 `promoteInto`  -- try to promote the allocation sites behind the value to that level (stay
- *                      conservative when that fails)
- *   3 `markCallHomeIfEscaping` -- the escape-set half
- *   4 field table    -- a whole-value write goes through `noteWholeValueDepthWrite`, a field or
- *                      element write through `noteFieldDepthWrite` (the latter records `src`
- *                      internally so that later promotion can find the site)
- *
- * Every write that can go through this entry does; only writes with genuinely different semantics
- * (return values, argument publication, proof invalidation `unNarrow`, fresh-set invalidation
- * `freshDrop`) combine the parts themselves, and each such call site states why. */
-/* ---------------------------------------------------------------- Write-point invalidation
- *
- * A write does more than publish: it must also **invalidate the derived facts about the written
- * root**. Those facts live in two passes, so "unifying" them here can only mean "one concept, and
- * two implementations that name each other", not a single forced function:
- *
- *   | fact | who invalidates it | which pass it lives in | consequence of not invalidating |
- *   |---|---|---|---|
- *   | non-null proof (`?ref T` proven non-null, including the field path `h.p`) | `unNarrow(c, cname)` | check time (the `Checker.narrow` stack) | after a `mut ref` method call the proof survives => the generated code dereferences NULL |
- *   | fresh set (this name holds a frame-local allocation) | `freshDrop(fresh, name)` | summary time (a local `Vec` used by the summary) | after a retarget the set survives => the summary calls it "naturally safe" => the whole call-site check is skipped |
- *
- * The two **trigger conditions differ** and are written at their own definitions; only their common
- * shape is recorded here: "make this root, and every path through it, stop holding any fact that
- * still stands".
- * When a new fact of this kind is added, add a row to this table and trigger it at the **same
- * write point**, so that "write" and "invalidation" appear as a pair. */
-
-/**
- * @brief Single entry point for a write: publication, promotion, escape marking, and the field
- *        table in a fixed order.
- *
- * The order must not change: `recordStore` comes before `promoteInto` so the solver sees the
- * requirement first, and the field table comes after promotion because promoting the field table
- * reads it. A whole-value write goes through `noteWholeValueDepthWrite`, a field or element write
- * through `noteFieldDepthWrite`; a write that involves no reference returns directly.
- *
- * @param c       Checker.
- * @param value   Value being written.
- * @param target  Target place; with no target, only publication and promotion are done.
- * @param at      Arena level of the target; 0 means it must outlive this frame.
- * @param line    Source line, for diagnostics.
- */
- void noteStore (Checker *c, Expr *value, Expr *target, int at, int line);
-/**
- * @brief Publish a return value at level 0.
- *
- * The target is the value itself: anything handed back to the caller is published as "outlives this
- * frame". The two return sites share this half and differ in their later steps.
- *
- * @param c      Checker.
- * @param value  Value being returned.
- * @param line   Source line, for diagnostics.
- */
- void noteReturnPublish (Checker *c, Expr *value, int line);
+/** @brief Track field and whole-value writes for reference depth checks. */
+ void noteStore(Checker *c, Expr *value, Expr *target);
 /**
  * @brief Record which parameter a returned view borrows its storage from.
  *
@@ -2958,151 +2253,6 @@ void ckWarnNarrowWiden(Checker *c, Type *want, Expr *node, Expr *other);
  */
  void noteReturnBorrow (Checker *c, Expr *value);
 
-/**
- * @brief When a call's result escapes the current block, mark the call as using the caller's home
- *        arena.
- *
- * Handles only calls with a concrete callee that needs a home arena. When the destination is
- * shallower than the current scope (`at` less than the scope count), `homeDepth` becomes -1;
- * otherwise it becomes the current block's depth. `setCallArenaArg` is then called right away so that
- * `homeDepth` and the arena actually passed stay in sync.
- *
- * @param c   Checker, which reads the scope stack.
- * @param v   Call expression whose result is stored; other shapes are ignored.
- * @param at  Scope depth of the place receiving the result; 0 means the result is returned.
- */
- void markCallHomeIfEscaping (Checker *c, Expr *v, int at);
-/**
- * @brief Resolve a call's `homeDepth` into the arena argument it actually passes.
- *
- * `homeDepth` -1 passes the home arena; 1 or more passes the corresponding block's arena;
- * otherwise no `mut ref` argument justifies it, so the current block is recorded and
- * `arenaArgPending` is set, to be decided by the last pass after every function body has been
- * checked. codegen reads only what is written here.
- *
- * @param c  Checker, which reads the scope stack.
- * @param e  Call expression whose `homeDepth` is already set.
- */
- void setCallArenaArg (Checker *c, Expr *e);
-
-/**
- * @brief Decide which zone level this pool-creating call uses.
- *
- * Inside a library function (`modName` non-empty) the library is transparent about places and the
- * choice goes to the caller (`ZONE_HOME`); a function in the entry file uses the current block by
- * default. It only lowers and never raises: the same node may be checked more than once, and
- * promotion may already have lowered this cell.
- *
- * @param c  Checker, which reads the current function and the scope stack.
- * @param e  Call expression.
- */
- void setCallZoneArg (Checker *c, Expr *e);
-
-/**
- * @brief Tell whether a callee's result may live in a place.
- *
- * This asks about the type's nature: a closure that resolves to `makesPool` counts, and the `new` /
- * `withCap` / `withParent` associated-function family relaxes through a mark on the struct. A
- * generic method's template and its instance are two `FuncDef`s, so that mark is what carries the
- * answer from one to the other.
- *
- * @param f  Callee definition; NULL counts as no.
- * @return   True when the closure finds that the function makes a place, or it is an associated
- *           function of a place-making type; false otherwise.
- */
- bool calleeMakesPool (FuncDef *f);
-/* Place sites are decided without a name table: the closure answers `makesPool`, and the
- * `new` / `withCap` / `withParent` family relaxes through a mark on the struct. An unresolved
- * callee is not a site -- an `extern!` helper, a builtin primitive, or an associated function on a
- * type parameter cannot build a place. */
-
-/**
- * @brief Tell whether this call may land its result in a place.
- *
- * A different question from "may the result live in a place": this asks only whether the callee
- * side creates one, for the block-level zone hook. An unresolved callee returns false: what stays
- * unresolved is an `extern!` helper, a builtin primitive, or an associated function on a type
- * parameter, and none of them can build a place.
- *
- * @param f  Callee definition; NULL (unresolved) returns false.
- * @return   True when the closure finds that the function makes a place, or it is an associated
- *           function of a place-making type; false otherwise.
- */
-bool calleeCreatesPool (FuncDef *f);
-
-/**
- * @brief Install the hook that resolves a callee from an expression.
- *
- * A protocol method on a type parameter inside a generic body deliberately records no callee on the
- * node (one template body, many instances); the hook is called with the type arguments substituted
- * during the instance round to find it again. Without the hook the answer stays conservative.
- *
- * @param fn  Resolver; NULL removes the hook.
- */
- void setPoolCalleeResolver (FuncDef *(*fn)(Expr *e));
-
-/**
- * @brief Record the level fact "this value must be placed into a certain level".
- *
- * Recorded on the site rather than on the binding: the replay runs after every function body has
- * been checked, and local bindings cannot be looked up by then. An identifier value is
- * replaced by its source site or its pool-creation site. Nothing is recorded while the level solve
- * runs, so the fact table cannot grow without bound.
- *
- * @param c    Checker; the record is appended to `c->lvlFacts`.
- * @param val  Value being stored or returned.
- * @param at   Level the value must be placed into; negative values are ignored.
- */
- void recordLvlFact (Checker *c, Expr *val, int at);
-/**
- * @brief Record a call site whose arguments the callee may store (`check_lvl.c`).
- *
- * Verification only: returns NULL when `EXTC_DBG_LVL` is unset, so the recording costs one
- * branch in a normal run. The argument vector is copied into the arena, because a method
- * call passes a temporary `Vec` of its own.
- *
- * @param c      Checker.
- * @param args   Argument vector, in parameter order.
- * @param h      Place level the callee may store into.
- * @param line   Source line of the call.
- * @param fname  Callee name, for the report.
- * @return       The recorded site, or NULL when the analysis is off.
- */
- LvlSite *lvlSiteNew (Checker *c, Vec *args, int h, int line, const char *fname);
-/**
- * @brief Record what the existing checker decided about one argument of a call site.
- *
- * Decision codes are ranked (`none < skip < accept < reject`), so a rejection is never
- * overwritten by an acceptance.
- *
- * @param s     Site returned by `lvlSiteNew`; NULL does nothing.
- * @param j     Argument index.
- * @param what  One of `LVL_CAND_NONE`, `LVL_CAND_ACCEPT`, `LVL_CAND_REJECT`, `LVL_CAND_SKIP`.
- */
- void lvlSiteMark (LvlSite *s, size_t j, unsigned char what);
-/**
- * @brief Record what an argument's expression *is* at a call site.
- *
- * A destination argument (`ref *a`, a `mut ref` parameter) asks "does the place it points
- * into live long enough"; a value argument asks "do the bytes being stored live long
- * enough". The two are reported apart because only the second is a store of the argument's
- * own bytes.
- *
- * @param s     Site returned by `lvlSiteNew`; NULL does nothing.
- * @param j     Argument index.
- * @param role  `LVL_ROLE_VALUE` or `LVL_ROLE_DEST`.
- */
- void lvlSiteRole (LvlSite *s, size_t j, unsigned char role);
-/**
- * @brief Run the verification-only place-level data flow over one checked body.
- *
- * Returns immediately unless `EXTC_DBG_LVL` is set; it reads the tree, prints disagreements
- * to stderr, and never writes a diagnostic, a plan bit, or a generated byte.
- *
- * @param c  Checker.
- * @param f  Function whose body has just been checked.
- */
- void lvlAnalyze (Checker *c, FuncDef *f);
 /**
  * @brief Check a constructor's signature at its definition.
  *
@@ -3125,12 +2275,10 @@ bool calleeCreatesPool (FuncDef *f);
  * @param c          Checker.
  * @param what       Name being referenced.
  * @param whatMod    Module that owns the name.
- * @param qualified  Whether the reference came from a qualified name; qualified names are rewritten
- *                   into flat names at load time, so this flag is the only trace of how the
- *                   reference was written.
+ * @param home       Lexical module of the unqualified expression, NULL for the root.
  * @param line       Source line for the error.
  */
- void requireQualified (Checker *c, const char *what, const char *whatMod, bool qualified, int line);
+ void requireQualified (Checker *c, const char *what, const char *whatMod, const char *home, int line);
 /**
  * @brief Tell whether an import brought a name into the current module's scope.
  *
@@ -3286,18 +2434,6 @@ NarrowFork ckNarrowFork(Checker *c);
 void ckNarrowElse(Checker *c, NarrowFork split, bool firstContinues);
 /** @brief Keep only facts valid on every continuing path. */
 void ckNarrowJoin(Checker *c, NarrowFork split, bool secondContinues);
-/**
- * @brief Tell whether a statement can create a pool, directly or through a function it calls.
- *
- * The answer reads the callee, so the call site must have resolved it first; a block and a domain
- * block are each a "place", so a false `descendBlocks` stops here and a true one walks in, for
- * transitive closure.
- *
- * @param s              Statement to check; NULL counts as no.
- * @param descendBlocks  Whether to walk into nested blocks and domain blocks.
- * @return               True when a pool-constructing call appears in the statement; false otherwise.
- */
- bool stmtMakesPool (Stmt *s, bool descendBlocks);
 
 /** @brief Depth of a borrowing call result, for the store rule (see check_escape.c). */
 bool borrowDepthOf(Checker *c, Expr *e, int *out);
@@ -3331,7 +2467,8 @@ void ckCheckNursery(Checker *c, Stmt *s);
 /**
  * @brief Validate a type annotation against the thread rules (R6/R7/R8).
  *
- * A `task<T>` may only name a value inside a nursery (R6), and a `chan<X>` element type must be
+ * A `task<T>` stays in its nursery (R6). Signature resolution handles
+ * direct borrowed MIR parameters separately. A `chan<X>` element type must be
  * something that can be moved between threads (R7). Called wherever a written type is resolved,
  * so the rule is stated once instead of per syntax position.
  *
@@ -3350,19 +2487,6 @@ void ckValidateThreadType(Checker *c, Type *t, int line);
 bool ckTransferable(Checker *c, Type *t);
 /** @brief Whether a task's result may cross back to its parent thread (views allowed). */
 bool ckTaskResult(Checker *c, Type *t);
-/**
- * @brief Tell whether a function may run on a task, by the same walk `par` uses.
- *
- * The walk reads the body and follows calls: a name that is neither a parameter nor a local is
- * refused (a module-level `var` falls in that class), and a call must target a declaration signed
- * `effects Thread=0` or another function that passes this same gate.
- *
- * @param c      Checker.
- * @param f      Function to walk.
- * @param depth  Recursion depth, starting at 0.
- * @return       NULL when it passes; otherwise the reason, as English text.
- */
-const char *ckThreadSafeProblem(Checker *c, FuncDef *f, int depth);
 /**
  * @brief Fill a block task's parameters with the names its block captures.
  *
@@ -3386,38 +2510,6 @@ const char *ckThreadSafeProblem(Checker *c, FuncDef *f, int depth);
  *           caller then reports the expression's type as an error).
  */
 bool ckTaskBlockLower(Checker *c, Expr *e, FuncDef *f);
-
-/**
- * @brief The lend stack's current length: the mark a nursery unwinds to when its block ends.
- *
- * @param c  Checker.
- * @return   Number of lends recorded so far.
- */
-size_t ckLendMark(Checker *c);
-/**
- * @brief Freeze one `spawn` argument for the lifetime of the enclosing nursery (R3).
- *
- * Only a read-only view or a read-only reference is lent; a mutable one was already rejected
- * (R2). The bindings the argument's expression is rooted at become frozen until the nursery
- * block ends, which the write checks consult through `Sym.lentLine`.
- *
- * Read-only-ness is read off the **parameter** type, not the argument's: the promise is the
- * callee's (`ref T`, `slice<T>`), while the caller passes a plain place (`s`, `b[0..4]`) whose
- * own type says nothing about how the callee will use it.
- *
- * @param c      Checker.
- * @param arg    The argument expression, already checked.
- * @param ptype  The callee's parameter type; NULL falls back to the argument's type.
- * @param line   Line of the `spawn`, for diagnostics.
- */
-void ckLendArg(Checker *c, Expr *arg, Type *ptype, int line);
-/**
- * @brief Undo every lend recorded after `mark` (called when a nursery block ends).
- *
- * @param c     Checker.
- * @param mark  Value returned by `ckLendMark` before the body was checked.
- */
-void ckLendUnwind(Checker *c, size_t mark);
 
 /**
  * @brief Ask whether a type may cross the build-time boundary as a value.
@@ -3456,6 +2548,10 @@ void ckCtCall(Checker *c, Expr *e, FuncDef *f);
 bool ckExpandBody(Checker *c, FuncDef *f);
 /** @brief Expand the selected statements into an instance-owned body using its lexical bindings. */
 bool ckExpandSelection(Checker *c, FuncDef *f, FuncDef *source, Vec *choices);
+/** @brief Canonicalize inferred array lengths before selecting a body. */
+void ckNormalizeLengths(Checker *c, FuncDef *tmpl, Vec *targs);
+/** @brief Preview only the active callbacks on a private copy of the body. */
+Stmt *ckCallbackSelection(Checker *c, FuncDef *source, Vec *args);
 /** @brief Register type procedures and remove them from the runtime overload set before signature checking. */
 void ckTypeProcedures(Checker *c);
 /** @brief Resolve set definitions and declaration bounds in their lexical environments. */
@@ -3500,6 +2596,8 @@ bool ckFoldInteger(Checker *c, Expr *e, int64_t *out, const char **why);
 bool ckFoldBoolean(Checker *c, Expr *e, bool *out);
 /** @brief Split erased arguments from the actual run-time parameters before inference. */
 bool ckBuildArguments(Checker *c, Expr *e, FuncDef *f);
+/** @brief Extract static arguments and preserve the relative order of all other inputs. */
+bool ckSplitBuildArguments(Checker *c, FuncDef *f, int line, Vec *args, Vec *types);
 /** @brief Resolve a staged application to a vector of concrete build arguments. */
 bool ckGeneratorArguments(Checker *c, Expr *application, FuncDef *f, Vec *out);
 /** @brief Match a written argument against its generic formal before substitution. */

@@ -19,7 +19,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+#include "semantic.h"
 #include "driver.h"
+#include "forge_record.h"
+#include "forge_facts.h"
 #include "version.h"
 
 #define EXTC_DRIVER
@@ -42,25 +45,19 @@
 #include "sha256.h"
 #include "check.h"
 #include "derived.h"
-#include "profile.h"
 #include "product.h"
 #include "runtime_inputs.h"
-#if EXTC_WITH_LEGACY
-#include "codegen.h"
-#include "legacy_analysis.h"
-#include "contract.h"  /* the SLA contract solver: exact verdict, corner-optimal knobs */
-#endif
-#if EXTC_WITH_MIR
 #include "checked_mir.h"
 #include "mir_report.h"
+#include "editor_mir.h"
 #include "passes.h"
 #include "mir_c.h"
-#endif
 #include "plan.h"      /* planBuiltinHolder: a builtin-name struct needs no C definition */
 #include "lexer.h"
 #include "parser.h"
 #include "modules.h"
 #include "prelude.h"
+#include "forge_worker.h"
 #include <time.h>
 #include "host.h"
 #ifdef __APPLE__
@@ -111,6 +108,23 @@ static int timeOn(void) { static int v = -1; if (v < 0) v = getenv("EXTC_DBG_TIM
  */
 static double nowSec(void) { return (double)clock() / (double)CLOCKS_PER_SEC; }
 
+/** @brief Include child process execution in optional stage timings. */
+static double stageTime(void) {
+    if (!timeOn()) return 0;
+    struct timespec t = {0};
+#ifdef _WIN32
+    timespec_get(&t, TIME_UTC);
+#else
+    clock_gettime(CLOCK_MONOTONIC, &t);
+#endif
+    return (double)t.tv_sec + (double)t.tv_nsec / 1e9;
+}
+
+/** @brief Keep wall durations separate from the compiler process CPU clock. */
+static void stageElapsed(const char *name, double start) {
+    if (timeOn()) fprintf(stderr, "[wall-time] %s %.6f s\n", name, stageTime() - start);
+}
+
 /**
  * @brief Print one line of stage timing; does nothing while the switch is off.
  *
@@ -118,14 +132,12 @@ static double nowSec(void) { return (double)clock() / (double)CLOCKS_PER_SEC; }
  * @param t0    CPU seconds when the stage started.
  */
 static void phase(const char *name, double t0) { if (timeOn()) fprintf(stderr, "[time] %-9s %.3f s\n", name, nowSec() - t0); }
-#if EXTC_WITH_MIR
 /** @brief Cumulative CPU and main arena usage. Compare consecutive checkpoints
  * separately from peak RSS, which also includes transient working sets. */
 static void mirCheckpoint(const Arena *arena, const char *stage) {
     if (timeOn()) fprintf(stderr, "[mir-time] %s cpu=%.6f arena=%zu\n",
                           stage, nowSec(), arenaUsed(arena));
 }
-#endif
 #define PHASE(name, call) do { double t_ = nowSec(); call; phase((name), t_); } while (0)
 
 /* ------------------------------------------------------------- utilities */
@@ -171,6 +183,12 @@ static const char *baseName(Arena *a, const char *path) {
     size_t n = dot ? (size_t)(dot - base) : strlen(base);
     return arenaStrndup(a, base, n);
 }
+#include "constfold.h"
+#include "semantic_image.h"
+#include "module_index.inc"
+#define EXTC_TAPE_WRITER
+#include "token_image.inc"
+#undef EXTC_TAPE_WRITER
 
 /**
  * @brief Run a program and wait for it to finish.
@@ -1127,12 +1145,7 @@ static size_t ctSelected(const unsigned char *bytes, size_t len, size_t count) {
  * @param want  Number of sites the checker recorded.
  * @return      true when every site has one record that fits the file.
  */
-static bool ctValuesValid(const unsigned char *v, size_t vn, int want, void *program, const char **why) {
-#if EXTC_WITH_MIR
-    MirModule *host = program;
-#else
-    (void)program;
-#endif
+static bool ctValuesValid(const unsigned char *v, size_t vn, int want, MirModule *host, const char **why, int *bad) {
     if (why) *why = "malformed";
     if (!v || want <= 0 || vn < 8 || memcmp(v, "EXTCCMP1", 8) != 0) return false;
     bool *seen = (bool *)calloc((size_t)want, sizeof *seen);
@@ -1144,6 +1157,7 @@ static bool ctValuesValid(const unsigned char *v, size_t vn, int want, void *pro
         memcpy(&id, v + off, sizeof id);
         memcpy(&n, v + off + 4, sizeof n);
         off += 8;
+        if (bad) *bad = id < (unsigned int)want ? (int)id : -1;
         if (n > EXTC_CT_MAX_RESULT) {
             if (why) *why = "too-big";
             ok = false;
@@ -1153,32 +1167,29 @@ static bool ctValuesValid(const unsigned char *v, size_t vn, int want, void *pro
             ok = false;
             break;
         }
-#if EXTC_WITH_MIR
-        if (host) {
-            MirTypeId type = 0;
-            for (size_t k = 0; k < host->globals.len; k++) {
-                const MirGlobal *g = vecAt(&host->globals, k);
-                if (g->buildSlot == id + 1) { type = g->typeId; break; }
-            }
-            const CtSite *request = planCtAt((int)id);
-            if (request->sequence && !ctFieldIndices(v + off, n, request->choices, NULL)) {
-                if (why) *why = "invalid-field-selection";
-                ok = false;
-                break;
-            }
-            if (request->choices && !request->sequence && !ctSelected(v + off, n, request->choices)) {
-                if (why) *why = "invalid-type-selection";
-                ok = false;
-                break;
-            }
-            if (!type || !mirPackedValid(host, type, v + off, n) || !planCtAccepts((int)id, v + off, n)) {
-                if (why) *why = "invalid-value";
-                ok = false;
-                break;
-            }
+        MirTypeId type = 0;
+        for (size_t k = 0; k < host->globals.len; k++) {
+            const MirGlobal *g = vecAt(&host->globals, k);
+            if (g->buildSlot == id + 1) { type = g->typeId; break; }
         }
-#endif
+        const CtSite *request = planCtAt((int)id);
+        if (request->sequence && !ctFieldIndices(v + off, n, request->choices, NULL)) {
+            if (why) *why = "invalid-field-selection";
+            ok = false;
+            break;
+        }
+        if (request->choices && !request->sequence && !ctSelected(v + off, n, request->choices)) {
+            if (why) *why = "invalid-type-selection";
+            ok = false;
+            break;
+        }
+        if (!type || !mirPackedValid(host, type, v + off, n) || !planCtAccepts((int)id, v + off, n)) {
+            if (why) *why = "invalid-value";
+            ok = false;
+            break;
+        }
         seen[id] = true;
+        if (bad) *bad = -1;
         off += n;
     }
     if (ok && off != vn) ok = false;
@@ -1196,7 +1207,7 @@ typedef struct {
     size_t               n;          /**< Byte count. */
     const char          *objName;    /**< The linker-visible symbol. */
     const char          *blobPath;   /**< The file the assembler includes. */
-    size_t               word;       /**< Integer array element size, or zero on Legacy. */
+    size_t               word;       /**< Integer array element size. */
     const char          *incbin;     /**< How the assembly names it (relative in a bundle). */
 } CtSidecar;
 
@@ -1297,12 +1308,12 @@ static bool ctEmitSidecars(Ctx *ctx, Arena *arena, const char *dir, const char *
         const unsigned char *b = planCtResult(id, &n);
         const CtSite        *s = planCtAt(id);
         if (!b || !s || !s->siteType || n <= EXTC_CT_SIDE_FILE_MIN) continue;
-        size_t word = ctx->mirTransfers ? ctSideWord(s->siteType) : 0;
-        if (ctx->mirTransfers && !word) continue;
+        size_t word = ctSideWord(s->siteType);
+        if (!word) continue;
         int at = -1;
         for (size_t k = 0; k < done.len; k++) {
             const CtSidecar *c = (const CtSidecar *)vecAt(&done, k);
-            if (!c->named && !(ctx->mirTransfers && s->siteBinding) &&
+            if (!c->named && !s->siteBinding &&
                 c->constType == s->siteType && c->n == n && memcmp(c->b, b, n) == 0) {
                 at = (int)k;
                 break;
@@ -1313,7 +1324,7 @@ static bool ctEmitSidecars(Ctx *ctx, Arena *arena, const char *dir, const char *
             CtSidecar sc;
             sc.constType = s->siteType;
             sc.word = word;
-            sc.named = ctx->mirTransfers && s->siteBinding;
+            sc.named = s->siteBinding;
             sc.b = b;
             sc.n = n;
             sc.objName = arenaPrintf(arena, "__extc_ct_%.8s_%d", keyHex, at);
@@ -1332,38 +1343,30 @@ static bool ctEmitSidecars(Ctx *ctx, Arena *arena, const char *dir, const char *
         planCtSetExternal(id, ((const CtSidecar *)vecAt(&done, (size_t)at))->objName);
     }
     if (done.len == 0) return true;
-    const char *sp = arenaPrintf(arena, "%s/%s.ct.%s", dir, base, ctx->mirTransfers ? "S" : "s");
+    const char *sp = arenaPrintf(arena, "%s/%s.ct.S", dir, base);
     Buf         t;
     bufInit(&t, arena);
     for (size_t k = 0; k < done.len; k++) {
         const CtSidecar *c = (const CtSidecar *)vecAt(&done, k);
-        if (ctx->mirTransfers) {
-            /* Let the target assembler choose section and symbol decoration,
-             * including when a bundle moves between operating systems. */
-            bufPrintf(&t, "#if defined(__APPLE__)\n\t.section __TEXT,__const\n"
-                          "\t.balign 16\n\t.globl _%s\n_%s:\n"
-                          "#else\n#ifdef _WIN32\n\t.section .rdata,\"dr\"\n"
-                          "#else\n\t.section .rodata\n#endif\n"
-                          "\t.balign 16\n\t.globl %s\n%s:\n#endif\n",
-                      c->objName, c->objName, c->objName, c->objName);
-            if (c->word > 1) {
-                bufPuts(&t, "#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__\n");
-                const char *be = relIncbin ? arenaPrintf(arena, "%s.ct%zu.be.bin", base, k)
-                                           : arenaPrintf(arena, "%s/%s.ct%zu.be.bin", absDir, base, k);
-                if (!ctIncludeBlob(ctx, &t, be)) return false;
-                bufPuts(&t, "#elif (defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__) || defined(_WIN32)\n");
-            }
-            if (!ctIncludeBlob(ctx, &t, c->incbin)) return false;
-            if (c->word > 1) bufPuts(&t, "#else\n#error Unsupported target byte order\n#endif\n");
-            continue;
+        /* Let the target assembler choose section and symbol decoration,
+         * including when a bundle moves between operating systems. */
+        bufPrintf(&t, "#if defined(__APPLE__)\n\t.section __TEXT,__const\n"
+                      "\t.balign 16\n\t.globl _%s\n_%s:\n"
+                      "#else\n#ifdef _WIN32\n\t.section .rdata,\"dr\"\n"
+                      "#else\n\t.section .rodata\n#endif\n"
+                      "\t.balign 16\n\t.globl %s\n%s:\n#endif\n",
+                  c->objName, c->objName, c->objName, c->objName);
+        if (c->word > 1) {
+            bufPuts(&t, "#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__\n");
+            const char *be = relIncbin ? arenaPrintf(arena, "%s.ct%zu.be.bin", base, k)
+                                       : arenaPrintf(arena, "%s/%s.ct%zu.be.bin", absDir, base, k);
+            if (!ctIncludeBlob(ctx, &t, be)) return false;
+            bufPuts(&t, "#elif (defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__) || defined(_WIN32)\n");
         }
-        bufPrintf(&t,
-                  "\t.section .rodata\n\t.balign 16\n\t.globl %s\n%s:\n\t.incbin \"%s\"\n"
-                  "\t.size %s, %lu\n",
-                  c->objName, c->objName, c->incbin, c->objName, (unsigned long)c->n);
+        if (!ctIncludeBlob(ctx, &t, c->incbin)) return false;
+        if (c->word > 1) bufPuts(&t, "#else\n#error Unsupported target byte order\n#endif\n");
     }
-    if (ctx->mirTransfers)
-        bufPuts(&t, "#if defined(__ELF__)\n\t.section .note.GNU-stack,\"\",%progbits\n#endif\n");
+    bufPuts(&t, "#if defined(__ELF__)\n\t.section .note.GNU-stack,\"\",%progbits\n#endif\n");
     if (!writeFile(sp, t.data, t.len)) {
         ctxError(ctx, 1, 1, NULL, "The build-time evaluation could not write %s.", sp);
         return false;
@@ -1372,31 +1375,26 @@ static bool ctEmitSidecars(Ctx *ctx, Arena *arena, const char *dir, const char *
     return true;
 }
 
-/** @brief Select the compiler for the requested target. */
-static const char *productCompiler(void) {
-    const char *cc = getenv("CC");
-    return cc && *cc ? cc : EXTC_DEFAULT_CC;
-}
+#include "native_tools.inc"
 
-#if EXTC_WITH_MIR
 #include "target_layout.inc"
-#endif
-
-/* An explicit host compiler lets a build use a different target toolchain.
- * CC and EXTC_HOST_CC each name a single executable, including spaces. */
-/** @brief Select the host compiler for build-time evaluation. */
-static const char *evaluatorCompiler(bool mir) {
-    const char *cc = mir ? getenv("EXTC_HOST_CC") : NULL;
-    return cc && *cc ? cc : productCompiler();
-}
 
 /** @brief Identify the target object format used for linking. */
-static const char *targetObject(Arena *arena, const char *cc) {
-    char *query[] = {(char *)cc, (char *)"-dumpmachine", NULL};
+static const char *targetObject(Arena *arena, NativeTools *tools, bool local) {
+    Vec query;
+    vecInit(&query, arena, sizeof(char *));
+    *(char **)vecPush(&query) = (char *)tools->target;
+    appendArguments(&query, &tools->machineFlags);
+    *(char **)vecPush(&query) = "-dumpmachine";
+    *(char **)vecPush(&query) = NULL;
     Buf out;
     bufInit(&out, arena);
-    if (runCapture(query, &out) != 0) return NULL;
+    if (runCapture((char **)query.data, &out) != 0) return NULL;
     const char *triple = bufCstr(&out);
+    if (local && !strcmp(hostPlatform.cpu, "x86_64") &&
+        strncmp(triple, "x86_64-", 7) && strncmp(triple, "amd64-", 6)) return NULL;
+    if (local && !strcmp(hostPlatform.cpu, "aarch64") &&
+        strncmp(triple, "aarch64-", 8) && strncmp(triple, "arm64-", 6)) return NULL;
     if (strstr(triple, "mingw") || strstr(triple, "windows")) return "coff";
     if (strstr(triple, "darwin") || strstr(triple, "apple") || strstr(triple, "macos")) return "mach-o";
     if (strstr(triple, "linux")) return "elf";
@@ -1411,6 +1409,20 @@ static void mirLinkLibs(Vec *args, const CProduct *product, const char *object) 
     } else if (product->threads) {
         *(char **)vecPush(args) = (char *)"-pthread";
     }
+}
+
+/** @brief Detect target options that can introduce arbitrary C macros.
+ * These share the same spelling constraint as a file-level native prologue.
+ * Check the expanded module and command-line arguments, including response files.
+ */
+static bool nativePreprocessorInput(Vec *flags) {
+    for (size_t i = 0; i < flags->len; ++i) {
+        const char *arg = *(char **)vecAt(flags, i);
+        if (arg[0] == '@' || !strncmp(arg, "-D", 2) || !strncmp(arg, "-include", 8) ||
+            !strncmp(arg, "-imacros", 8) || !strncmp(arg, "-Wp,", 4) ||
+            !strcmp(arg, "-Xpreprocessor") || !strcmp(arg, "-Xclang")) return true;
+    }
+    return false;
 }
 
 /* Preserve each flag as one shell argument through make's assignment
@@ -1441,10 +1453,11 @@ static void bundleFlag(Buf *mk, const char *flag) {
  * @param c      The generated C text.
  * @param ctLink Side assembly files this build produced (paths inside `dir`).
  * @param extra  Link and include flags to keep in the Makefile.
+ * @param machine  Target selection arguments for the Makefile's object format query.
  * @return       true when every file was written.
  */
 static bool writeBundle(Ctx *ctx, Arena *arena, const char *dir, Buf *c, Vec *ctLink,
-                        Vec *extra, const CProduct *product) {
+                        Vec *extra, Vec *machine, const CProduct *product, McProject *project) {
     if (!mkdirParents(dir)) {
         ctxError(ctx, 1, 1, NULL, "The bundle directory `%s` cannot be created.", dir);
         return false;
@@ -1456,6 +1469,17 @@ static bool writeBundle(Ctx *ctx, Arena *arena, const char *dir, Buf *c, Vec *ct
             return false;
         }
     }
+    if (project) {
+        for (size_t k = 0; k < project->files.len; ++k) {
+            McFile *file = *(McFile **)vecAt(&project->files, k);
+            const char *dest = arenaPrintf(arena, "%s/%s", dir, file->path);
+            const char *parent = arenaStrndup(arena, dest, strrchr(dest, '/') - dest);
+            if (!mkdirParents(parent) || !writeFile(dest, bufCstr(&file->content), file->content.len)) {
+                ctxError(ctx, 1, 1, NULL, "The readable C file `%s` cannot be written.", dest);
+                return false;
+            }
+        }
+    }
     const char *progPath = arenaPrintf(arena, "%s/prog.c", dir);
     if (!writeFile(progPath, bufCstr(c), c->len)) {
         ctxError(ctx, 1, 1, NULL, "The bundle file `%s` cannot be written.", progPath);
@@ -1464,9 +1488,17 @@ static bool writeBundle(Ctx *ctx, Arena *arena, const char *dir, Buf *c, Vec *ct
     Buf mk;
     bufInit(&mk, arena);
     if (product) {
-        bufPuts(&mk, "# Generated by extc --backend=mir. Run make in this directory.\n"
-                     "CC ?= cc\nCFLAGS ?= -std=c11 -O2 -fwrapv\n"
-                     "TARGET := $(shell $(CC) -dumpmachine)\n"
+        bufPuts(&mk, project ? "# Generated by extc --backend=readable-c. Run make in this directory.\n"
+                             : "# Generated by extc --backend=mir. Run make in this directory.\n");
+        bufPuts(&mk,
+                     "CC ?= cc\nCFLAGS ?= -std=c11 -O2 -fwrapv\n");
+        if (machine->len) {
+            bufPuts(&mk, "MACHINE :=");
+            for (size_t i = 0; i < machine->len; ++i)
+                bundleFlag(&mk, *(const char **)vecAt(machine, i));
+            bufPuts(&mk, "\nTARGET := $(shell $(CC) $(MACHINE) -dumpmachine)\n");
+        } else bufPuts(&mk, "TARGET := $(shell $(CC) -dumpmachine)\n");
+        bufPuts(&mk,
                      "ifneq (,$(or $(findstring mingw,$(TARGET)),$(findstring windows,$(TARGET))))\n"
                      "PROG ?= prog.exe\nRUNTIME := -lshell32");
         if (product->winsock) bufPuts(&mk, " -lws2_32");
@@ -1477,7 +1509,24 @@ static bool writeBundle(Ctx *ctx, Arena *arena, const char *dir, Buf *c, Vec *ct
             bundleFlag(&mk, *(const char **)vecAt(extra, k));
         bufPuts(&mk, "\nASM :=");
         if (ctLink->len) bufPuts(&mk, " prog.ct.S");
-        bufPuts(&mk, "\n.PHONY: all clean\nall: $(PROG)\n"
+        if (project) {
+            if (!project->length)
+                bufPuts(&mk, "\n# Native preprocessor input requires original C names and one translation unit.");
+            bufPuts(&mk, "\n# Only separate sources go on the compiler command line.\nSOURCES := prog.c");
+            for (size_t k = 0; k < project->files.len; ++k) {
+                McFile *file = *(McFile **)vecAt(&project->files, k);
+                if (file->separate) bufPrintf(&mk, " %s", file->path);
+            }
+            bufPuts(&mk, "\nINCLUDED :=");
+            for (size_t k = 0; k < project->files.len; ++k) {
+                McFile *file = *(McFile **)vecAt(&project->files, k);
+                if (!file->separate) bufPrintf(&mk, " %s", file->path);
+            }
+            bufPuts(&mk, "\n.PHONY: all clean\nall: $(PROG)\n"
+                         "$(PROG): Makefile $(SOURCES) $(INCLUDED) $(ASM) $(wildcard prog.ct*.bin prog.ct.inc)\n"
+                         "\t$(CC) $(CFLAGS) -o \"$@\" $(SOURCES) $(ASM) $(EXTRAS) $(RUNTIME)\n"
+                         "clean:\n\trm -f \"$(PROG)\"\n");
+        } else bufPuts(&mk, "\n.PHONY: all clean\nall: $(PROG)\n"
                      "$(PROG): Makefile prog.c $(ASM) $(wildcard prog.ct*.bin prog.ct.inc)\n"
                      "\t$(CC) $(CFLAGS) -o \"$@\" prog.c $(ASM) $(EXTRAS) $(RUNTIME)\n"
                      "clean:\n\trm -f \"$(PROG)\"\n");
@@ -1520,54 +1569,58 @@ static bool writeBundle(Ctx *ctx, Arena *arena, const char *dir, Buf *c, Vec *ct
     return true;
 }
 
-/**
- * @brief Find an `extern!` function the build-time code can reach.
- *
- * An external function can touch anything -- a file, the clock, another process -- and the
- * compiler cannot record what it touched, so a value computed through one is never cached.
- *
- * @param m      The module whose `@comptime` functions are searched.
- * @param arena  Allocator for the search stacks.
- * @return       The name of the first external function found, or NULL when the build-time
- *               code stays inside extC.
- */
-static const char *ctExternCallee(Module *m, Arena *arena) {
-    Vec seen, stack;
-    vecInit(&seen, arena, sizeof(FuncDef *));
-    vecInit(&stack, arena, sizeof(FuncDef *));
-    for (size_t i = 0; i < m->funcs.len; i++) {
-        FuncDef *f = *(FuncDef **)vecAt(&m->funcs, i);
-        if (f->isComptime) *(FuncDef **)vecPush(&stack) = f;
-    }
-    const char *hit = NULL;
-    while (stack.len > 0 && !hit) {
-        FuncDef *f = *(FuncDef **)vecAt(&stack, stack.len - 1);
-        stack.len--;
-        bool dup = false;
-        for (size_t i = 0; i < seen.len; i++)
-            if (*(FuncDef **)vecAt(&seen, i) == f) {
-                dup = true;
-                break;
-            }
-        if (dup) continue;
-        *(FuncDef **)vecPush(&seen) = f;
-        for (size_t i = 0; i < f->callees.len && !hit; i++) {
-            FuncDef *g = *(FuncDef **)vecAt(&f->callees, i);
-            /* The library's own extern calls are the instrumented boundary: the runtime layer
-             * records every file it opens, so those stay cacheable. An extern call written in
-             * the file being compiled is a C function the compiler never sees, and it counts. */
-            if ((g->isExtern || g->cBody) && !planIsStdlib(g)) hit = g->name;
-            else *(FuncDef **)vecPush(&stack) = g;
+#include "forge_host.inc"
+#include "forge_graph.inc"
+
+/** @brief Attribute failed host work to its source expression, never to a line in
+ * generated C. Do not guess the first site if several calls could have failed. */
+static void ctFailure(Ctx *root, Vec *modules, int id, const char *message, const char *note) {
+    const CtSite *site = planCtAt(id < 0 && planCtCount() == 1 ? 0 : id);
+    Ctx *ctx = root;
+    if (site && site->siteFile && strcmp(root->path, site->siteFile)) {
+        for (size_t i = 0; modules && i < modules->len; i++) {
+            Ctx *candidate = *(Ctx **)vecAt(modules, i);
+            if (candidate && !strcmp(candidate->path, site->siteFile)) { ctx = candidate; break; }
         }
+        if (ctx == root) site = NULL;
     }
-    return hit;
+    Diag d = {.category="comptime", .code="E0601", .msg=message, .note=note};
+    if (site) {
+        d.line = site->line;
+        if (site->siteCall) d.span = site->siteCall->span;
+    }
+    ctxReport(ctx, d);
+    if (ctx != root) ctxFlushErrors(ctx);
+}
+
+/** @brief Read only the bounded failure envelope of a failed evaluator. A signal
+ * can prevent it from reaching its exit handler. Raw user output stays on stderr. */
+static void ctChildFailure(Ctx *root, Vec *modules, const char *path, int status) {
+    const char *message = status == -3 ? "build-time evaluation exceeded EXTC_COMPTIME_MEM" :
+                          status == -2 ? "build-time evaluation was killed (EXTC_COMPTIME_TIMEOUT)" :
+                          status == -4 ? "build-time evaluation crashed" :
+                          status == -1 ? "cannot run the build-time evaluator" : "build-time evaluation failed";
+    char header[8], reason[512] = {0};
+    int id = -1;
+    FILE *file = fopen(path, "rb");
+    if (file) {
+        uint32_t slot;
+        if (fread(header, 1, 8, file) == 8 && !memcmp(header, "EXTCERR1", 8) &&
+            fread(&slot, sizeof slot, 1, file) == 1 && slot && slot <= (uint32_t)planCtCount()) {
+            id = (int)slot - 1;
+            size_t n = fread(reason, 1, sizeof reason - 1, file);
+            reason[n] = 0;
+        }
+        fclose(file);
+    }
+    ctFailure(root, modules, id, message, reason[0] ? reason : NULL);
 }
 
 /**
  * @brief Produce the value of every recorded comptime site.
  *
  * The plan holds the sites the checker recorded. This pass emits the same program again with
- * the entry body replaced by the runner (Ctx.ctRunner), compiles that second unit with the
+ * the reachable declarations lowered into a host MIR runner, compiles that second unit with the
  * host C compiler, runs it, and hands each record back to the plan. The product is generated
  * afterwards and reads the values out of the plan, so the bytes cross the boundary once and
  * no type layout enters the compiler.
@@ -1590,101 +1643,90 @@ static const char *ctExternCallee(Module *m, Arena *arena) {
  * @param allow        comma-separated --comptime-allow list; non-empty disables the cache.
  * @param sidecarDir   Directory for side files, or NULL to keep every value inline.
  * @param sidecarBase  Base name for side files, taken from the source path.
- * @param linkExtra    Receives the path of an assembly file the product must link.
+ * @param linkExtra    Receives side assembly paths. NULL keeps all values inline in one object.
  * @param relIncbin    true when the assembly file must name its blobs relatively (bundle).
  * @return             true when every site has a value; false after reporting why not.
  */
 static bool runComptimePass(Ctx *ctx, Arena *arena, TypeTable *tt, Module *m,
                             Vec *ccExtra, Vec *modExtra, bool useCache, const char *allow,
                             const char *sidecarDir, const char *sidecarBase,
-                            Vec *linkExtra, bool relIncbin) {
+                            Vec *linkExtra, bool relIncbin, Vec *modules) {
     int want = planCtCount();
     if (want == 0) return true;
     /* A permitted nondeterministic call (the clock, the environment) makes the result
      * depend on something the key cannot name, so a cached value would be handed back
      * under a matching key for a different answer. Permitting the call turns caching off. */
-    if (allow && *allow) useCache = false;
+    if ((allow && *allow) || forgeHostOverrides()) useCache = false;
     /* An `extern!` call is the other thing the key cannot name: the external function may read
      * a file or a clock through code the compiler never sees. It is allowed, but never cached. */
-    const char *impure = ctExternCallee(m, arena);
-    if (impure) {
-        useCache = false;
-        fprintf(stderr, "extc: comptime code calls %s; result is not cached\n", impure);
-    }
+    const char *impure = NULL;
 
     Buf runner;
     bufInit(&runner, arena);
     CProduct runnerProduct = {0};
-#if EXTC_WITH_MIR
     MirModule program;
-    MirModule *host = ctx->mirTransfers ? &program : NULL;
-    if (host) {
-        MirOrigins origins;
-        if (!mirLowerRunner(arena, tt, m, ctx, host, &origins)) {
-            if (!ctx->hasError) ctxError(ctx, 1, 1, NULL, "invalid MIR for the build-time program");
-            return false;
+    MirOrigins origins;
+    MirModule *host = &program;
+    if (!mirLowerRunner(arena, tt, m, ctx, host, &origins)) {
+        if (!ctx->hasError) ctxError(ctx, 1, 1, NULL, "invalid MIR for the build-time program");
+        return false;
+    }
+    /* Every declaration in the runner was reached from a build site.
+     * This includes ordinary functions reached through a value block,
+     * generated methods and other roots without a comptime modifier. */
+    for (size_t k = 0; k < host->declarations.len && !impure; ++k) {
+        const MirDecl *d = mirDecl(host, k);
+        if (d->boundary && d->boundary->untrackedInput)
+            impure = d->boundary->symbol ? d->boundary->symbol : d->name;
+    }
+    if (planCtAt(0)->choices) {
+        /* A selector may compute over local scalars and aggregates. Any hidden
+         * call (including a resource protocol) needs a purity proof as well. */
+        bool closed = host->globals.len == host->runnerSlots && host->calls.len == host->runnerSlots;
+        for (size_t k = 0; k < host->calls.len && closed; k++) {
+            const MirCallSite *call = vecAt(&host->calls, k);
+            const MirDecl *d = mirDecl(host, call->declId);
+            closed = !call->caller && d && d->abi == MIR_ABI_NATIVE && d->bodyId != SIZE_MAX;
         }
-        /* A cache hit cannot replay writes to the build log. */
-        if (planCtAt(0)->choices) {
-            /* A selector may compute over local scalars and aggregates. Any hidden
-             * call (including a resource protocol) needs a purity proof as well. */
-            bool closed = host->globals.len == host->runnerSlots && host->calls.len == host->runnerSlots;
-            for (size_t k = 0; k < host->calls.len && closed; k++) {
-                const MirCallSite *call = vecAt(&host->calls, k);
-                const MirDecl *d = mirDecl(host, call->declId);
-                closed = !call->caller && d && d->abi == MIR_ABI_NATIVE && d->bodyId != SIZE_MAX;
-            }
-            if (!closed) {
-                ctxError(ctx, planCtAt(0)->line, 1, NULL,
-                         "type procedures cannot depend on shared state or unverified effects");
-                return false;
-            }
-        }
-        for (size_t k = 0; k < host->calls.len; k++)
-            if (((MirCallSite *)vecAt(&host->calls, k))->output) useCache = false;
-        MirAnalyses *a = mirAnalyses(host, &origins);
-        const char *incomplete = NULL;
-        const char *error = mirCheckProtocols(a, NULL, &incomplete, NULL);
-        if (!error && !incomplete) error = mirValidateProgram(a).diag.msg;
-        if (!error) error = incomplete ? incomplete : mirEmitC(host, &origins, a, &runner, &runnerProduct);
-        if (error) {
-            ctxError(ctx, 1, 1, NULL, "build-time program: %s", error);
+        if (!closed) {
+            ctxError(ctx, planCtAt(0)->line, 1, NULL,
+                     "type procedures cannot depend on shared state or unverified effects");
             return false;
         }
     }
-#else
-    void *host = NULL;
-#endif
-#if EXTC_WITH_LEGACY
-    if (!host) {
-        FuncDef *synthMain = astModuleAddRunnerMain(m, arena);
-        ctx->ctRunner = true;
-        bool emitted = generateC(ctx, arena, tt, m, (CSourceOptions){.omitLines=true}, &runner);
-        ctx->ctRunner = false;
-        if (synthMain) m->funcs.len--;
-        if (!emitted) return false;
+    /* A cache hit cannot replay writes to the build log. */
+    for (size_t k = 0; k < host->calls.len; k++)
+        if (((MirCallSite *)vecAt(&host->calls, k))->output) useCache = false;
+    MirAnalyses *a = mirAnalyses(host, &origins);
+    const char *incomplete = NULL;
+    const char *error = mirCheckProtocols(a, NULL, &incomplete, NULL);
+    if (!error && !incomplete) error = mirValidateProgram(a).diag.msg;
+    if (!error) error = incomplete ? incomplete : mirEmitC(host, &origins, a, &runner, &runnerProduct);
+    if (error) {
+        ctxError(ctx, 1, 1, NULL, "build-time program: %s", error);
+        return false;
     }
-#endif
 
+    if (!impure && runnerProduct.externalNative) impure = "an external native contract";
+    if (impure) {
+        useCache = false;
+        fprintf(stderr, "extc: comptime code calls %s; result is not cached\n", impure);
+    }
     char          keyHex[65];
     unsigned char digest[32];
     Sha256        sh;
     sha256Init(&sh);
-    if (host) {
-        const char *format = planCtAt(0)->choices ? "mir-selector-v1" : "mir-value-v1";
-        sha256Update(&sh, format, strlen(format) + 1);
-        for (int id = 0; id < want; id++) {
-            size_t limit = planCtAt(id)->choices;
-            unsigned char selection = planCtAt(id)->sequence;
-            sha256Update(&sh, &selection, 1);
-            sha256Update(&sh, &limit, sizeof limit);
-        }
+    const char *format = planCtAt(0)->choices ? "mir-selector-v1" : "mir-value-v1";
+    sha256Update(&sh, format, strlen(format) + 1);
+    for (int id = 0; id < want; id++) {
+        size_t limit = planCtAt(id)->choices;
+        unsigned char selection = planCtAt(id)->sequence;
+        sha256Update(&sh, &selection, 1);
+        sha256Update(&sh, &limit, sizeof limit);
     }
-    const char *runnerCC = evaluatorCompiler(host != NULL);
-    if (host) {
-        sha256Update(&sh, "mir-packed-v1", 13);
-        sha256Update(&sh, runnerCC, strlen(runnerCC) + 1);
-    }
+    const char *runnerCC = tt->native->host;
+    sha256Update(&sh, "mir-packed-v1", 13);
+    sha256Update(&sh, runnerCC, strlen(runnerCC) + 1);
     sha256Update(&sh, "extc-comptime-cache-v2", 22);
     sha256Update(&sh, "\0", 1);
     sha256Update(&sh, EXTC_VERSION, strlen(EXTC_VERSION));
@@ -1702,8 +1744,8 @@ static bool runComptimePass(Ctx *ctx, Arena *arena, TypeTable *tt, Module *m,
         sha256Update(&sh, "\0", 1);
     }
     sha256Update(&sh, "\0", 1);
-    /* The runner is compiled with the command line's and the modules' own C flags, so a flag
-     * that changes arithmetic changes the bytes and belongs in the key. */
+    /* Hash the flags passed to the native runner compiler. Target layout
+     * constants actually read by the runner are present in its C text. */
     for (size_t k = 0; k < ccExtra->len; k++) {
         const char *f = *(const char **)vecAt(ccExtra, k);
         sha256Update(&sh, f, strlen(f));
@@ -1730,7 +1772,7 @@ static bool runComptimePass(Ctx *ctx, Arena *arena, TypeTable *tt, Module *m,
         vals = ctCacheLoad(cachePath, &vn, arena, &deps);
         /* A cache file is a hint, not a fact: one truncated by a crash or written by an older
          * format is thrown away, and the pass evaluates again. */
-        if (vals && !ctValuesValid(vals, vn, want, host, NULL)) {
+        if (vals && !ctValuesValid(vals, vn, want, host, NULL, NULL)) {
             free(vals);
             vals = NULL;
             vn = 0;
@@ -1739,6 +1781,8 @@ static bool runComptimePass(Ctx *ctx, Arena *arena, TypeTable *tt, Module *m,
     bool        fromCache = vals != NULL;
     /* A hit is a use even though it writes nothing: this is what keeps a hot entry from
      * being evicted by a cold one written later. */
+    if (timeOn()) fprintf(stderr, "[ct-time] %s sites=%d\n",
+                          fromCache ? "hit" : useCache ? "miss" : "volatile", want);
     if (fromCache) ctCacheTouch(cachePath);
     char        tmpl[4096];
     const char *cPath = NULL;
@@ -1769,20 +1813,23 @@ static bool runComptimePass(Ctx *ctx, Arena *arena, TypeTable *tt, Module *m,
             *(char **)vecPush(&av) = (char *)"-O2";
             *(char **)vecPush(&av) = (char *)"-fwrapv";
             *(char **)vecPush(&av) = (char *)"-w";
-            if (!host) *(char **)vecPush(&av) = (char *)"-pthread";
 #ifdef _WIN32
             *(char **)vecPush(&av) = (char *)"-Wl,--stack,536870912";
 #endif
             *(char **)vecPush(&av) = (char *)"-o";
             *(char **)vecPush(&av) = (char *)exePath;
             *(char **)vecPush(&av) = (char *)cPath;
-            for (size_t k = 0; k < ccExtra->len; k++)
-                *(char **)vecPush(&av) = *(char **)vecAt(ccExtra, k);
-            for (size_t k = 0; k < modExtra->len; k++)
-                *(char **)vecPush(&av) = *(char **)vecAt(modExtra, k);
-            if (host) mirLinkLibs(&av, &runnerProduct, runnerPlatform->object);
+            appendArguments(&av, ccExtra);
+            appendArguments(&av, modExtra);
+            mirLinkLibs(&av, &runnerProduct, runnerPlatform->object);
             *(char **)vecPush(&av) = NULL;
-            if (runCmd((char **)av.data) != 0) {
+            double start = stageTime();
+            int result = !ccExtra->len && !modExtra->len
+                ? forgeHostBuild(arena, (char **)av.data, manifestPath, &useCache)
+                : runCmd((char **)av.data);
+            stageElapsed("ct-build", start);
+            if (result != 0) {
+                ctFailure(ctx, modules, -1, "the build-time evaluation program does not compile", NULL);
                 fprintf(stderr, "extc: the build-time evaluation program does not compile -- "
                                 "this is an extc bug, not a mistake in your program\n");
                 ok = false;
@@ -1793,7 +1840,10 @@ static bool runComptimePass(Ctx *ctx, Arena *arena, TypeTable *tt, Module *m,
             char *rav[2];
             rav[0] = (char *)exePath;
             rav[1] = NULL;
+            double start = stageTime();
             int st = ctRunChild((char *const *)rav, valPath, manifestPath, tmpl, allow);
+            stageElapsed("ct-execute", start);
+            if (st != 0) ctChildFailure(ctx, modules, valPath, st);
             if (st == -3) {
                 const char *ms = getenv("EXTC_COMPTIME_MEM");
                 fprintf(stderr, "extc: the build-time evaluation exceeded %s "
@@ -1829,17 +1879,16 @@ static bool runComptimePass(Ctx *ctx, Arena *arena, TypeTable *tt, Module *m,
         }
         if (ok) {
             const char *vwhy = NULL;
-            if (!ctValuesValid(vals, vn, want, host, &vwhy)) {
+            int bad = -1;
+            if (!ctValuesValid(vals, vn, want, host, &vwhy, &bad)) {
                 if (vwhy && strcmp(vwhy, "too-big") == 0)
-                    ctxError(ctx, 1, 1, NULL,
-                             "One build-time value is larger than %u MiB, the limit for a "
-                             "single value.",
-                             (unsigned)(EXTC_CT_MAX_RESULT >> 20));
+                    ctFailure(ctx, modules, bad, arenaPrintf(arena,
+                              "One build-time value is larger than %u MiB, the limit for a single value.",
+                              (unsigned)(EXTC_CT_MAX_RESULT >> 20)), NULL);
                 else if (vwhy && !strcmp(vwhy, "invalid-field-selection"))
-                    ctxError(ctx, planCtAt(0)->line, 1, NULL,
-                             "field sequence contains duplicate or invalid field indices");
+                    ctFailure(ctx, modules, bad, "field sequence contains duplicate or invalid field indices", NULL);
                 else if (vwhy && !strcmp(vwhy, "invalid-value"))
-                    ctxError(ctx, 1, 1, NULL, "invalid packed build-time result (non-finite number, invalid tag or size)");
+                    ctFailure(ctx, modules, bad, "invalid packed build-time result (non-finite number, invalid tag or size)", NULL);
                 else
                     ctxError(ctx, 1, 1, NULL,
                              "The build-time evaluation did not write a usable value file.");
@@ -1852,8 +1901,10 @@ static bool runComptimePass(Ctx *ctx, Arena *arena, TypeTable *tt, Module *m,
              * A written file is an effect a cache hit would not replay, and a read file
              * that cannot be hashed now cannot be checked later: neither is cacheable. */
             if (!ctDepsFromManifest(manifestPath, arena, &deps, &wrote)) {
+                useCache = false;
                 ctDepsFree(&deps);
             } else if (useCache && wrote) {
+                useCache = false;
                 fprintf(stderr, "extc: the build-time evaluation wrote a file, so its "
                                 "result is not cached\n");
                 ctDepsFree(&deps);
@@ -1896,10 +1947,22 @@ static bool runComptimePass(Ctx *ctx, Arena *arena, TypeTable *tt, Module *m,
         }
     }
 
+    if (ok && forgePlanning()) {
+        if (getenv("EXTC_FORGE_GRAPH")) forgeTraceProgram(host, &origins, true);
+        if (!useCache) forgeEvent("volatile", "comptime");
+        forgeEvent(fromCache ? "ct-hit" : "ct-run", keyHex);
+        for (size_t j = 0; j < deps.len; ++j) {
+            CtDep *dep = *(CtDep **)vecAt(&deps, j);
+            char hex[65];
+            sha256Hex(dep->depDigest, hex);
+            forgeEvent("sha256", hex);
+            forgeEvent("resource", dep->depPath);
+        }
+    }
     if (ok && sidecarDir) {
         ok = ctWriteDepsFile(arena, sidecarDir, sidecarBase, &deps);
-        if (ok) ok = ctEmitSidecars(ctx, arena, sidecarDir, sidecarBase, keyHex, linkExtra,
-                                    relIncbin);
+        if (ok && linkExtra)
+            ok = ctEmitSidecars(ctx, arena, sidecarDir, sidecarBase, keyHex, linkExtra, relIncbin);
     }
     if (ok && !sidecarDir) {
         unsigned long long inlineBytes = 0;
@@ -1929,6 +1992,7 @@ static bool runComptimePass(Ctx *ctx, Arena *arena, TypeTable *tt, Module *m,
 /** @brief Run a closed batch through the same host MIR, cache and child limits
  * as ordinary evaluation. No user-provided file or linker capabilities follow it. */
 static bool runTypeBatch(TypeTable *tt, Ctx *ctx, Vec *batch) {
+    forgeFactsUncached(ctx->editor);
     if (!batch->len) return true;
     CtGroup saved = planCtBeginGroup();
     bool ok = true;
@@ -1945,7 +2009,7 @@ static bool runTypeBatch(TypeTable *tt, Ctx *ctx, Vec *batch) {
     Vec flags = {0};
     Module isolated = {0};
     if (ok) ok = runComptimePass(ctx, tt->arena, tt, &isolated, &flags, &flags,
-                                 tt->cacheTypes, NULL, NULL, NULL, NULL, false);
+                                 tt->cacheTypes, NULL, NULL, NULL, NULL, false, NULL);
     for (size_t k = 0; ok && k < batch->len; k++) {
         TypeSelection *job = vecAt(batch, k);
         size_t n;
@@ -2011,15 +2075,23 @@ static bool viewContractOk(Module *m) {
  * @param arena  arena for the prelude's tokens, tree, and diagnostics.
  * @param tt     the type table shared with the user file.
  * @param m      module the prelude declarations are merged into, ahead of the user's.
- * @param legacyPlacement  run the classic placement solver for this compilation.
  * @param entry  Inherit the command-line protocol and warning mode.
  * @param source  Keep the prelude context for deferred diagnostics.
  * @return       false when the prelude failed to compile or does not satisfy the view
  *               contract, in which case the driver stops.
  */
-static bool loadPrelude(Arena *arena, TypeTable *tt, Module *m, bool legacyPlacement, const Ctx *entry, Ctx **source) {
+static bool loadPrelude(Arena *arena, TypeTable *tt, Module *m, const Ctx *entry, Ctx **source) {
     size_t len = 0;
     const char *src = preludeSource(&len);
+    const Buf *extra = &tt->providers->declarations;
+    if (extra->len) {
+        Buf joined;
+        bufInit(&joined, arena);
+        bufPutn(&joined, src, len);
+        bufPutn(&joined, extra->data, extra->len);
+        src = bufCstr(&joined);
+        len = joined.len;
+    }
 
     /* The prelude's `Ctx` lives in the arena, not on this frame: bodies of prelude functions
      * are checked **after** this function returns (the deferred pass), and they read the
@@ -2027,8 +2099,6 @@ static bool loadPrelude(Arena *arena, TypeTable *tt, Module *m, bool legacyPlace
      * frame -- a use-after-scope that only a sanitized build reports. */
     Ctx *ctx = arenaAlloc(arena, sizeof(Ctx));
     ctxInit(ctx, arena, PRELUDE_PATH, src, len);
-    *source = ctx;
-    ctx->mirTransfers = entry->mirTransfers;
     ctx->noWarn = entry->noWarn;
 
     Module pm;
@@ -2039,11 +2109,15 @@ static bool loadPrelude(Arena *arena, TypeTable *tt, Module *m, bool legacyPlace
     arenaInit(&tokens, 0);
     Vec toks;
     vecInit(&toks, &tokens, sizeof(Token));
-    lexAll(ctx, &toks);
-    if (!ctx->hasError) parseModule(ctx, arena, &toks, &pm);
+    if (!forgeParsed(&ctx, &pm, &toks.len)) {
+        lexAll(ctx, &toks);
+        if (!ctx->hasError) parseModule(ctx, arena, &toks, &pm);
+    }
+    *source = ctx;
     arenaReset(&tokens);
     if (!ctx->hasError) {
         ttRegister(tt, &pm);        /* the same table the user file will use */
+        ttBindLengths(tt, &pm);
         /* The prelude **is** the standard library: mark its declarations the way the loader
          * marks a `std/…` module. That is what lets a C body live in `stdlib/prelude.extc`
          * under the same review rule as the rest of the library, and what tells the build-time
@@ -2054,12 +2128,13 @@ static bool loadPrelude(Arena *arena, TypeTable *tt, Module *m, bool legacyPlace
             (*(CBodyDecl **)vecAt(&pm.cprologues, i))->fromStdlib = true;
         g_explainRoot = false;      /* a report about the prelude is noise */
         hostSet("EXTC_EXPLAIN_ROOT", "0", 1);
-        checkModule(ctx, arena, tt, &pm, legacyPlacement);
+        checkModule(ctx, arena, tt, &pm);
     }
 
     if (ctx->hasError) {
         Buf diag;
         bufInit(&diag, arena);
+        ctx->editor = entry->editor;
         ctxRenderDiag(ctx, &diag);
         fputs("extc: internal error -- the bundled prelude does not compile\n", stderr);
         fputs(bufCstr(&diag), stderr);
@@ -2114,6 +2189,15 @@ static bool sameDestination(Arena *a, const char *x, const char *y) {
 #endif
 }
 
+/** @brief Protect every selected ABI input along with the primary source. */
+static bool overlapsInput(Arena *a, const char *output, const char *source, Vec *contracts) {
+    if (!output) return false;
+    if (sameDestination(a, output, source)) return true;
+    for (size_t k = 0; k < contracts->len; ++k)
+        if (sameDestination(a, output, *(const char **)vecAt(contracts, k))) return true;
+    return false;
+}
+
 /* ---------------------------------------------------------------- project discovery */
 
 /**
@@ -2129,48 +2213,8 @@ static bool pathIsDir(const char *p) {
 
 /* ---------------------------------------------------------------- main */
 
-#if EXTC_WITH_LEGACY
-/**
- * @brief Tell whether any function body in the unit holds a `spawn`.
- *
- * `--check-only` stops after the checker, but two of the rules about tasks are decided in code
- * generation: the reclamation runtime and the task runtime would share process-wide state in this
- * milestone, so a unit that starts a task and also needs reclamation is refused there. The checker
- * cannot restate that decision: it needs the unit's pruned function set and its generic instances,
- * which code generation assembles. So a unit that starts a task runs code generation into a buffer
- * that is thrown away, and the same code decides -- by construction, not by agreement.
- *
- * @param m  The module whose functions are scanned.
- * @return   true when at least one function body holds a `spawn` call.
- */
-static bool unitSpawnsTasks(Module *m) {
-    for (size_t i = 0; i < m->funcs.len; i++) {
-        FuncDef *f = *(FuncDef **)vecAt(&m->funcs, i);
-        if (f && planFuncSpawns(f)) return true;
-    }
-    return false;
-}
+#include "c_bodies.inc"
 
-/**
- * @brief Print every C body in the unit in the form the inline C gate reads.
- *
- * The gate compares the standard library against a manifest and needs the exact text, so each entry
- * is a header line naming the source position and the byte count, then exactly that many bytes.
- * The byte count is what makes the format unambiguous: C text contains newlines and braces, so no
- * delimiter alone would survive it.
- *
- * @param out  Stream to write to, usually stdout.
- * @param m    The unit; its C bodies and file-level C blocks are printed in declaration order.
- */
-static void emitCBodiesDump(FILE *out, Ctx *ctx, Arena *arena, TypeTable *tt, Module *m) {
-    Buf d;
-    bufInit(&d, arena);
-    dumpCBodies(ctx, arena, tt, m, &d);
-    if (d.len > 0) fwrite(d.data, 1, d.len, out);
-}
-#endif
-
-#if EXTC_WITH_MIR
 /** @brief Foreign declarations have no MIR body. Recover their exact identifier
  * and context only on a failed call, using the source identity and symbol
  * already recorded for C emission. */
@@ -2212,11 +2256,24 @@ static void reportMir(Ctx *root, Vec *modules, MirOrigins *origins, MirDiagnosti
     ctxReport(ctx, issue.diag);
     if (!issue.diag.warning) ctxFlushErrors(ctx);
 }
-#endif
+
+/** @brief Only the final target product can publish a new analysis snapshot.
+ * Native build-time evaluation, provisional lowering and editor requests do
+ * not share mutable analysis tables with that product. */
+static void finishMirSnapshot(Arena *arena, MirAnalyses *a, const char *path) {
+    if (!path || !*path || !a) return;
+    Buf stats;
+    bufInit(&stats, arena);
+    const Buf *data = mirReuseFinish(a, &stats);
+    if (data && writeFile(path, data->len ? data->data : "", data->len))
+        forgeEvent("mir_reuse", bufCstr(&stats));
+}
 
 /** @brief Process one command using caller-owned storage. Tokens can be
  * discarded after parsing, even when the source and its spans stay live. */
-static int runDriver(int argc, char **argv, Arena *arena, Arena *tokens) {
+static int runDriver(int argc, char **argv, Arena *arena, Arena *tokens, const ExtcRequest *editor) {
+    Vec contracts;
+    vecInit(&contracts, arena, sizeof(const char *));
     const char *path = NULL;
     const char *outPath = NULL;
     const char *optLevel = NULL;     /* `-O0` .. `-O3`; the default is `-O2` */
@@ -2228,24 +2285,10 @@ static int runDriver(int argc, char **argv, Arena *arena, Arena *tokens) {
                                       * portability for speed */
     bool dumpTokens = false;
     bool dumpPlan = false, dumpMir = false, emitMirC = false;
-    bool comparePlacement = false;
+    bool freestanding = false, dumpHost = false;
     const char *backend = NULL;
     bool dumpCBodies = false;        /* `--dump-c-bodies`: print the C bodies and stop */
     bool allowC = false;             /* `-fallow-c`: let a test fixture write a C body */
-    int rcGroup = -1;                /* `--rc-group=N`: emit the group-certificate prototype */
-    /* The compile-time SLA contract (`--contract-*`). Off unless a budget is named: the
-     * generator reads nothing here for a build without the flags, so the product of such a
-     * build is unchanged. */
-    ContractSpec contract;
-#if EXTC_WITH_LEGACY
-    contractSpecInit(&contract);
-    /* The constants the contract is judged with; `--contract-calib` overwrites the copy. */
-    ContractCalib contractCalib = contractCalibDefault;
-    const char *contractCalibPath = NULL;   /* `--contract-calib <file>`: a profile */
-#else
-    contract = (ContractSpec){0};
-    ContractCalib contractCalib = {0};
-#endif
     bool doRun = false;
     /* `--build`: compile and link, but do not execute. A package manager needs exactly
      * this -- the same flag handling as `--run` (including each module's `<module>.link`)
@@ -2275,14 +2318,20 @@ static int runDriver(int argc, char **argv, Arena *arena, Arena *tokens) {
      * checker; `--source-stdin` reads the source from stdin while keeping `path` as the
      * file's identity, which is what lets an editor compile an unsaved buffer without
      * writing it to disk (the module name comes from the path, not from the buffer). */
-    bool diagJson = false;
+    bool diagJson = false, reportJson = false;
+    ctxDiagPhase(DIAG_CHECK);
     bool symbolsJson = false;
     bool checkOnly = false;
+    bool astOnly = false, tapeOnly = false, indexOnly = false, moduleTokens = false, tableOnly = false;
     bool sourceStdin = false;
     bool workspaceStdin = false;
     /* Keep link arguments in source order, including repeated libraries and
      * pkg-config expansions. Only descriptive metadata is sorted later. */
     typedef struct { const char *option; char *value; } NativeArg;
+    NativeTools tools = {0};
+    vecInit(&tools.hostFlags, arena, sizeof(char *));
+    vecInit(&tools.compileFlags, arena, sizeof(char *));
+    vecInit(&tools.machineFlags, arena, sizeof(char *));
     Vec searchDirs, nativeArgs;
     vecInit(&searchDirs, arena, sizeof(const char *));
     vecInit(&nativeArgs, arena, sizeof(NativeArg));
@@ -2293,8 +2342,10 @@ static int runDriver(int argc, char **argv, Arena *arena, Arena *tokens) {
     /* `--version` is answered here, before the subcommands and before any file is looked
      * for: a version question must not depend on the working directory. */
     if (argc == 2 && (strcmp(argv[1], "--version") == 0 || strcmp(argv[1], "-V") == 0)) {
-        printf("extc %s\n", EXTC_VERSION);
-        printf("host %s/%s (%s, %s), runner %s/%s, target selected by $CC (default `" EXTC_DEFAULT_CC "`)\n",
+        fputs("extc ", stdout);
+        driverPrintVersion(stdout, argv[0]);
+        fputc('\n', stdout);
+        printf("host %s/%s (%s, %s), runner %s/%s, target selected by $CC (default `cc`)\n",
                hostPlatform.os, hostPlatform.cpu, hostPlatform.abi, hostPlatform.object, runnerPlatform->os, runnerPlatform->cpu);
         printf("stdlib: $EXTC_STD, else <directory of extc>/../stdlib\n");
         return 0;
@@ -2371,98 +2422,60 @@ static int runDriver(int argc, char **argv, Arena *arena, Arena *tokens) {
             noFuse = true;
         } else if (strcmp(argv[i], "--diagnostics-json") == 0) {
             diagJson = true;
+        } else if (!strcmp(argv[i], "--diagnostics-report")) {
+            reportJson = true;
         } else if (strcmp(argv[i], "--symbols-json") == 0) {
             symbolsJson = true;
+        } else if (strcmp(argv[i], "--module-data") == 0) {
+            tableOnly = indexOnly = checkOnly = true;
+        } else if (strcmp(argv[i], "--module-ast") == 0) {
+            astOnly = checkOnly = true;
+        } else if (strcmp(argv[i], "--module-tape") == 0) {
+            tapeOnly = checkOnly = true;
+        } else if (strcmp(argv[i], "--module-lexemes") == 0) {
+            moduleTokens = indexOnly = checkOnly = true;
+        } else if (strcmp(argv[i], "--module-index") == 0) {
+            indexOnly = checkOnly = true;
         } else if (strcmp(argv[i], "--check-only") == 0) {
             checkOnly = true;
-        } else if (strncmp(argv[i], "--rc-group=", 11) == 0) {
-            const char *v = argv[i] + 11;
-            if (!(v[0] >= '0' && v[0] <= '4' && v[1] == '\0')) {
-                fprintf(stderr, "extc: `--rc-group` takes 0, 1, 2, 3 or 4\n");
-                return 2;
-            }
-            rcGroup = v[0] - '0';
-        /* The SLA contract. Every one of the four value-taking forms accepts both
-         * `--flag value` and `--flag=value`, and each is refused with the offending text
-         * rather than silently defaulted: a budget the compiler guessed is not a promise. */
-#if EXTC_WITH_LEGACY
-        } else if (strncmp(argv[i], "--contract-mem", 14) == 0) {
-            const char *v = optValue(argv[i], "--contract-mem", &i, argc, argv);
-            char why[128];
-            if (!v) {
-                fprintf(stderr, "extc: `--contract-mem` needs a size (e.g. 7MB, 256KiB, 4483156)\n");
-                return 2;
-            }
-            if (!contractParseSize(v, &contract.memBytes, why, sizeof why)) {
-                fprintf(stderr, "extc: --contract-mem %s: %s\n", v, why);
-                return 2;
-            }
-            contract.haveMem = true;
-        } else if (strncmp(argv[i], "--contract-pause", 16) == 0) {
-            const char *v = optValue(argv[i], "--contract-pause", &i, argc, argv);
-            char why[128];
-            if (!v) {
-                fprintf(stderr, "extc: `--contract-pause` needs a duration (e.g. 5us, 200ns)\n");
-                return 2;
-            }
-            if (!contractParsePause(v, &contract.pausePs, why, sizeof why)) {
-                fprintf(stderr, "extc: --contract-pause %s: %s\n", v, why);
-                return 2;
-            }
-            contract.havePause = true;
-        } else if (strncmp(argv[i], "--contract-live", 15) == 0) {
-            const char *v = optValue(argv[i], "--contract-live", &i, argc, argv);
-            char why[128];
-            if (!v) {
-                fprintf(stderr, "extc: `--contract-live` needs a size (e.g. 2333000, 2.2MiB)\n");
-                return 2;
-            }
-            unsigned long long live = 0;
-            if (!contractParseSize(v, &live, why, sizeof why)) {
-                fprintf(stderr, "extc: --contract-live %s: %s\n", v, why);
-                return 2;
-            }
-            contract.liveBytes = (long long)live;
-            contract.haveLive = true;
-        } else if (strncmp(argv[i], "--contract-calib", 16) == 0) {
-            const char *v = optValue(argv[i], "--contract-calib", &i, argc, argv);
-            if (!v) {
-                fprintf(stderr, "extc: `--contract-calib` needs a profile path\n");
-                return 2;
-            }
-            contractCalibPath = v;
-        } else if (strcmp(argv[i], "--contract-enforce") == 0) {
-            contract.enforce = true;
-        } else if (strcmp(argv[i], "--explain-contract") == 0) {
-            contract.explain = true;
-#endif
+        } else if (!strncmp(argv[i], "--native-contract=", 18)) {
+            const char *file = argv[i] + 18;
+            if (!*file) { fputs("extc: --native-contract= needs a file\n", stderr); return 2; }
+            *(const char **)vecPush(&contracts) = file;
         } else if (strcmp(argv[i], "-fallow-c") == 0) {
             allowC = true;
         } else if (!strcmp(argv[i], "--backend") || !strncmp(argv[i], "--backend=", 10)) {
             const char *choice = strchr(argv[i], '=');
             choice = choice ? choice + 1 : (++i < argc ? argv[i] : NULL);
-            if (choice && !strcmp(choice, "classic")) choice = "legacy";
-            if (!choice || (strcmp(choice, "mir") && strcmp(choice, "legacy"))) {
-                fprintf(stderr, "extc: --backend requires mir or legacy (classic is an alias)\n");
+            if (choice && (!strcmp(choice, "legacy") || !strcmp(choice, "classic"))) {
+                fprintf(stderr, "extc: requested backend or report unavailable in this build\n");
                 return 2;
             }
-            if (backend && strcmp(backend, choice)) {
-                fprintf(stderr, "extc: conflicting --backend selections\n");
+            if (!choice || (strcmp(choice, "mir") && strcmp(choice, "readable-c"))) {
+                fprintf(stderr, "extc: --backend requires mir or readable-c\n");
                 return 2;
             }
             backend = choice;
-        } else if (strcmp(argv[i], "--emit-mir-c") == 0) {
+        } else if (!strcmp(argv[i], "--freestanding")) {
+            freestanding = true;
+        } else if (!strcmp(argv[i], "--dump-mir-host") || !strcmp(argv[i], "--emit-mir-c")) {
+            bool report = !strcmp(argv[i], "--dump-mir-host");
+            if (emitMirC && report != dumpHost) {
+                fprintf(stderr, "extc: choose either --dump-mir-host or --emit-mir-c\n");
+                return 2;
+            }
+            dumpHost = report;
             emitMirC = true;
-        } else if (!strcmp(argv[i], "--dump-mir-gc-plan") || !strcmp(argv[i], "--dump-mir") ||
-                   !strcmp(argv[i], "--dump-mir-compare")) {
+        } else if (!strcmp(argv[i], "--dump-mir-compare")) {
+            fprintf(stderr, "extc: requested backend or report unavailable in this build\n");
+            return 2;
+        } else if (!strcmp(argv[i], "--dump-mir-gc-plan") || !strcmp(argv[i], "--dump-mir")) {
             bool plan = !strcmp(argv[i], "--dump-mir-gc-plan");
-            bool compare = !strcmp(argv[i], "--dump-mir-compare");
-            if (dumpMir && (plan != dumpPlan || compare != comparePlacement)) {
+            if (dumpMir && plan != dumpPlan) {
                 fprintf(stderr, "choose a single MIR report\n");
                 return 2;
             }
             dumpPlan = plan;
-            comparePlacement = compare;
             dumpMir = true;
         } else if (strcmp(argv[i], "--dump-c-bodies") == 0) {
             dumpCBodies = true;
@@ -2486,13 +2499,33 @@ static int runDriver(int argc, char **argv, Arena *arena, Arena *tokens) {
         } else if (strcmp(argv[i], "-I") == 0) {
             if (++i >= argc) { fprintf(stderr, "extc: `-I` needs a directory\n"); return 2; }
             *(const char **)vecPush(&searchDirs) = argv[i];
-        } else if (!strcmp(argv[i], "-l") || !strcmp(argv[i], "-L") ||
-                   !strcmp(argv[i], "--ccflag") || !strcmp(argv[i], "--pkg-config")) {
+        } else if (!strcmp(argv[i], "--target-cc") || !strncmp(argv[i], "--target-cc=", sizeof("--target-cc")) ||
+                   !strcmp(argv[i], "--host-cc") || !strncmp(argv[i], "--host-cc=", sizeof("--host-cc"))) {
+            bool target = argv[i][2] == 't';
+            const char *key = target ? "--target-cc" : "--host-cc";
+            const char *value = optValue(argv[i], key, &i, argc, argv);
+            const char **slot = target ? &tools.target : &tools.host;
+            if (!value || !*value || *slot) {
+                fprintf(stderr, "extc: %s requires one compiler path and can be specified only once\n", key);
+                return 2;
+            }
+            *slot = value;
+        } else if (!strcmp(argv[i], "--ccflag") || !strncmp(argv[i], "--ccflag=", sizeof("--ccflag")) ||
+                   !strcmp(argv[i], "--host-ccflag") || !strncmp(argv[i], "--host-ccflag=", sizeof("--host-ccflag"))) {
+            bool host = argv[i][2] == 'h';
+            const char *key = host ? "--host-ccflag" : "--ccflag";
+            char *flag = (char *)optValue(argv[i], key, &i, argc, argv);
+            if (!flag || !*flag) {
+                fprintf(stderr, "extc: `%s` needs a flag\n", key);
+                return 2;
+            }
+            if (host) *(char **)vecPush(&tools.hostFlags) = flag;
+            else *(NativeArg *)vecPush(&nativeArgs) = (NativeArg){key, flag};
+        } else if (!strcmp(argv[i], "-l") || !strcmp(argv[i], "-L") || !strcmp(argv[i], "--pkg-config")) {
             const char *option = argv[i];
             if (++i >= argc) {
                 const char *what = !strcmp(option, "-l") ? "library name" :
-                                   !strcmp(option, "-L") ? "directory" :
-                                   !strcmp(option, "--ccflag") ? "flag" : "package name";
+                                   !strcmp(option, "-L") ? "directory" : "package name";
                 fprintf(stderr, "extc: `%s` needs a %s\n", option, what);
                 return 2;
             }
@@ -2520,49 +2553,15 @@ static int runDriver(int argc, char **argv, Arena *arena, Arena *tokens) {
         }
     }
 
-    /* Settle the contract before anything is read: a budget that cannot be met is worth
-     * saying so before the compiler spends a build on it. `--contract-enforce` and
-     * `--explain-contract` alone name no budget, which is a mistake rather than a default:
-     * a contract is the pair of numbers, and the switches only shape how it is delivered. */
-    if (!contract.haveMem && !contract.havePause) {
-        if (contract.enforce || contract.explain) {
-            fprintf(stderr, "extc: `--contract-enforce` and `--explain-contract` need a budget:"
-                            " pass --contract-mem and/or --contract-pause\n");
-            return 2;
-        }
-    } else if (contract.haveMem && !contract.haveLive) {
-        /* The documented default: a program contracted to stay under M_max is taken to
-         * hold a third of it live, which is the ratio at which the runtime's own implicit
-         * wall (3 x live) would have sat exactly at M_max. */
-        contract.liveBytes = contract.memBytes / 3;
-        contract.haveLive = true;
-    }
-    if (contract.haveLive && !contract.haveMem && !contract.havePause) {
-        fprintf(stderr, "extc: `--contract-live` states the live set; a contract also needs"
-                        " --contract-mem and/or --contract-pause\n");
+    if (indexOnly && (doRun || doBuild || symbolsJson || dumpTokens || dumpCBodies || outPath || diagJson || workspaceStdin || reportJson || freestanding || doBundle)) return 2;
+    if (reportJson && (diagJson || doRun || dumpMir || emitMirC || symbolsJson || dumpCBodies ||
+                       dumpTokens || workspaceStdin || (!checkOnly && !doBuild && !outPath))) {
+        fprintf(stderr, "extc: --diagnostics-report requires --check-only, --build or -o and exclusive stdout\n");
         return 2;
     }
-    if (contract.haveLive && contract.liveBytes == 0) {
-        fprintf(stderr, "extc: the live set is zero bytes after rounding: pass --contract-live"
-                        " above 0 and above a third of --contract-mem\n");
-        return 2;
-    }
-    contract.active = contract.haveMem || contract.havePause;
-#if EXTC_WITH_LEGACY
-    if (contractCalibPath) {
-        char why[256];
-        if (!contractCalibLoad(&contractCalib, contractCalibPath, why, sizeof why)) {
-            fprintf(stderr, "extc: --contract-calib %s: %s\n", contractCalibPath, why);
-            return 2;
-        }
-    }
-#endif
-
-    /* A mode that stops before code generation cannot judge a contract: the verdict depends on
-     * the reclamation tier the unit settles on, and only that pass decides it (a T0 unit meets
-     * any contract by doing nothing, a sweeping one may not). Saying so is better than leaving
-     * an infeasible contract looking accepted. */
-    if ((dumpMir || emitMirC) && ((dumpMir && emitMirC) || doBundle || dumpCBodies || symbolsJson || dumpTokens || checkOnly || doRun || doBuild || outPath || contract.active)) {
+    if (reportJson || (forgePlanning() && getenv("EXTC_FORGE_DIAGNOSTICS")))
+        ctxBeginReport(arena, reportJson);
+    if ((dumpMir || emitMirC) && ((dumpMir && emitMirC) || doBundle || dumpCBodies || symbolsJson || dumpTokens || checkOnly || doRun || doBuild || outPath)) {
         fprintf(stderr, "--dump-mir and --emit-mir-c each require a standalone invocation\n");
         return 1;
     }
@@ -2577,36 +2576,27 @@ static int runDriver(int argc, char **argv, Arena *arena, Arena *tokens) {
     if (!backend && !dumpMir && !emitMirC) {
         const char *env = getenv("EXTC_BACKEND");
         if (env && *env) {
-            if (!strcmp(env, "legacy") || !strcmp(env, "classic")) backend = "legacy";
-            else if (!strcmp(env, "mir")) backend = "mir";
-            else {
-                fprintf(stderr, "extc: EXTC_BACKEND requires mir or legacy (classic is an alias)\n");
+            if (!strcmp(env, "legacy") || !strcmp(env, "classic")) {
+                fprintf(stderr, "extc: requested backend or report unavailable in this build\n");
+                return 2;
+            }
+            if (strcmp(env, "mir")) {
+                fprintf(stderr, "extc: EXTC_BACKEND requires mir\n");
                 return 2;
             }
         }
     }
-    bool useMir = backend ? !strcmp(backend, "mir") : EXTC_WITH_MIR;
-    if ((!EXTC_WITH_MIR && (useMir || dumpMir || emitMirC)) ||
-        (!EXTC_WITH_LEGACY && (!useMir || dumpCBodies || comparePlacement))) {
-        fprintf(stderr, "extc: requested backend or report unavailable in this build\n");
-        return 2;
-    }
-    if (backend && (dumpMir || (emitMirC && strcmp(backend, "mir")))) {
+    bool readable = backend && !strcmp(backend, "readable-c");
+    if (backend && dumpMir) {
         fprintf(stderr, "extc: --backend conflicts with the selected MIR output mode\n");
         return 2;
     }
-    if (useMir && rcGroup >= 0) {
-        fprintf(stderr, "extc: --rc-group requires --backend=legacy\n");
+    if (freestanding && (dumpMir || dumpCBodies || symbolsJson || dumpTokens ||
+                         doRun || doBundle || checkOnly)) {
+        fprintf(stderr, "extc: --freestanding requires MIR C output, --build or --dump-mir-host\n");
         return 2;
     }
-    if (useMir && contract.active) {
-        fprintf(stderr, "extc: reclamation contracts require --backend=legacy\n");
-        return 2;
-    }
-    if (contract.active && (checkOnly || symbolsJson || dumpTokens)) {
-        fprintf(stderr, "extc: [contract] this mode stops before code generation, so the contract"
-                        " is judged there and not here\n");
-    }
+    selectCompilers(&tools, freestanding);
 
     if (doRun && doBuild) {
         fprintf(stderr, "extc: choose either --run or --build\n");
@@ -2670,7 +2660,7 @@ static int runDriver(int argc, char **argv, Arena *arena, Arena *tokens) {
     char *src;
     EditorInputs *inputs = NULL;
     if (workspaceStdin) {
-        inputs = editorRead(arena);
+        inputs = editor ? editorBuffers(arena, editor) : editorRead(arena);
         if (!inputs) {
             fprintf(stderr, "extc: expected distinct NUL-terminated path/source pairs on stdin\n");
             return 2;
@@ -2710,23 +2700,25 @@ static int runDriver(int argc, char **argv, Arena *arena, Arena *tokens) {
     ctxSetDiagJson(diagJson);
 
     Ctx ctx;
+    const ExtcRequest *observer = editor;
+    if (!contracts.len && !observer && forgePlanning() && !freestanding && !noWarn &&
+        !noNarrowArith && !warnOwnedView && !noFuse && !inputs && !memchr(src, 0, srcLen)) {
+        observer = forgeCollect(arena, path, src, &searchDirs);
+        if (observer) inputs = editorBuffers(arena, observer);
+    }
+    forgeSource(path, src, srcLen);
     ctxInit(&ctx, arena, path, src, srcLen);
-    ctx.mirTransfers = dumpMir || useMir;
-    /* Only Legacy and the comparison report need a second
-     * placement solver. The prelude must follow the same policy. */
-    bool legacyPlacement = !useMir || comparePlacement;
+    ctx.editor = observer;
     ctx.noWarn = noWarn;
     ctx.warnOwnedView = warnOwnedView;
     ctx.noNarrowArith = noNarrowArith;
     ctx.allowC = allowC;
-    ctx.rcGroup = rcGroup;
-    ctx.contract = contract;
-    ctx.contractCalib = contractCalib;
 
     /* Token text and source spans survive parsing in the main context. */
     Vec toks;
     vecInit(&toks, tokens, sizeof(Token));
     PHASE("lex", lexAll(&ctx, &toks));
+    if (tapeOnly && !ctx.hasError) return tapeWrite(&ctx, &toks);
 
     if (!ctx.hasError && dumpTokens) {
         Buf out;
@@ -2747,25 +2739,25 @@ static int runDriver(int argc, char **argv, Arena *arena, Arena *tokens) {
     /* One type table for the whole run. Types are interned and compared by pointer,
      * so a second table would turn the same `bool` into two different pointers. */
     TypeTable *tt = ttNew(arena, NULL);
-#if EXTC_WITH_LEGACY
-    if (legacyPlacement) {
-        tt->collectEscapes = legacyCollectEscapes;
-        tt->finishPlacement = legacyFinishPlacement;
+    tt->providers = providerNew(arena);
+    if (!tt->providers) return 1;
+    for (size_t k = 0; k < contracts.len; ++k) {
+        const char *file = *(const char **)vecAt(&contracts, k);
+        size_t bytes = 0;
+        const char *abi = readWholeFile(arena, file, &bytes);
+        if (!providerLoad(tt->providers, file, abi, bytes)) return 1;
+        forgeSource(file, abi, bytes);
     }
-#endif
-#if EXTC_WITH_MIR
-    if (useMir) {
-        tt->queryCapability = mirQueryCapability;
-        tt->measure = measureTarget;
-    }
-#endif
+    tt->native = &tools;
+    tt->queryCapability = mirQueryCapability;
+    tt->measure = measureTarget;
     tt->selectTypes = runTypeBatch;
     tt->cacheTypes = !noComptimeCache;
 
     /* 1. the prelude */
     checkSetNoFuse(noFuse);
     Ctx *preludeCtx = NULL;
-    if (!ctx.hasError && !loadPrelude(arena, tt, &m, legacyPlacement, &ctx, &preludeCtx)) return 1;
+    if (!ctx.hasError && !loadPrelude(arena, tt, &m, &ctx, &preludeCtx)) return 1;
 
     /* 2. the root file is parsed into a module of its own first, because which
      *    modules to load is known only from its `use` declarations */
@@ -2773,6 +2765,7 @@ static int runDriver(int argc, char **argv, Arena *arena, Arena *tokens) {
     memset(&rootm, 0, sizeof rootm);
     moduleInit(&rootm, arena);
     if (!ctx.hasError) PHASE("parse", parseModule(&ctx, arena, &toks, &rootm));
+    if (astOnly && !ctx.hasError) return sdkWrite(&ctx, &rootm);
 
     /* 3. load the imported modules recursively, in topological order, merging them
      *    into the main module, so that the checker still sees one flat table: the
@@ -2784,11 +2777,11 @@ static int runDriver(int argc, char **argv, Arena *arena, Arena *tokens) {
         /* The loader (and the AST rewrites it drives) sits between parse and check; it
          * is timed separately here. */
         double t_ld = nowSec();
-        modsOk = loadModules(arena, &m, &rootm, &ctx, &toks, path, &searchDirs, &moduleCtxs, tt, inputs);
+        modsOk = loadModules(arena, &m, &rootm, &ctx, path, &searchDirs, &moduleCtxs, inputs);
         phase("load", t_ld);
     }
     arenaReset(tokens);
-    if (inputs && diagJson) editorReport(inputs, &rootm, &ctx);
+    if (inputs && (diagJson || observer)) editorReport(inputs, &rootm, &ctx);
 
     /* Auto-link: every loaded module's own requirements (`<module>.link`). They are kept
      * apart from the command line's flags so the link order stays predictable -- the
@@ -2799,8 +2792,15 @@ static int runDriver(int argc, char **argv, Arena *arena, Arena *tokens) {
     vecInit(&modLibs, arena, sizeof(const char *));
     Vec modPkgs;
     vecInit(&modPkgs, arena, sizeof(const char *));
-    if (modsOk && !loadModuleLinks(arena, &moduleCtxs, &modExtra, &modLibs, &modPkgs))
-        return 2;
+    if (modsOk && !loadModuleLinks(arena, &moduleCtxs, &modExtra, &modLibs, &modPkgs,
+                                   freestanding || strcmp(tools.target, tools.host) ? NULL : moduleHost(arena)))
+        return editor ? 1 : 2;
+    *(char **)vecPush(&tools.compileFlags) = "-std=c11";
+    *(char **)vecPush(&tools.compileFlags) = (char *)(optLevel ? optLevel : "-O2");
+    *(char **)vecPush(&tools.compileFlags) = "-fwrapv";
+    if (marchNative) *(char **)vecPush(&tools.compileFlags) = "-march=native";
+    if (freestanding) *(char **)vecPush(&tools.compileFlags) = "-ffreestanding";
+    if (!targetFlags(&tools, &ccExtra) || !targetFlags(&tools, &modExtra)) return 2;
 
     /* Hand the bare-name mappings the loader collected to the type table. The loader
      * does not know TypeTable and ttResolve knows nothing else, so the two are joined
@@ -2835,6 +2835,7 @@ static int runDriver(int argc, char **argv, Arena *arena, Arena *tokens) {
             modDiag = true;
         }
     }
+    if (editor && (modDiag || !modsOk || ctx.hasError)) editorPartialImports(&rootm,&ctx);
     if (modDiag || !modsOk) {
         if (ctx.hasError) ctxFlushErrors(&ctx);
         return 1;
@@ -2843,6 +2844,7 @@ static int runDriver(int argc, char **argv, Arena *arena, Arena *tokens) {
     /* Type checking is a pass of its own that writes its results back into the tree.
      * Code generation then performs no type inference at all. */
     planCtReset();
+    const char *lowerSnapshot = NULL;
     if (!ctx.hasError) {
         if (!ttPrepareDerived(tt, &ctx, &m)) {
             if (ctx.hasError) ctxFlushErrors(&ctx);
@@ -2856,9 +2858,57 @@ static int runDriver(int argc, char **argv, Arena *arena, Arena *tokens) {
             return 1;
         }
         ttRegister(tt, &m);
+        ttBindLengths(tt, &m);
         g_explainRoot = true;       /* this is the file the user named */
         hostSet("EXTC_EXPLAIN_ROOT", "1", 1);
-        PHASE("check", checkModule(&ctx, arena, tt, &m, legacyPlacement));
+        /* Keep published SDK records immutable. A target may have a private
+         * Forge snapshot as well. Editor requests always observe the walk. */
+        Buf published;
+        bufInit(&published, arena);
+        bool capture = false;
+        for (size_t k = 0; !observer && k < moduleCtxs.len; ++k) {
+            Ctx *dep = *(Ctx **)vecAt(&moduleCtxs,k);
+            if (!dep || !dep->sdkId) continue;
+            if (moduleTokens) {
+                dep->sdkLowered = arenaAlloc(arena,sizeof(Buf));
+                bufInit(dep->sdkLowered,arena);
+            }
+            if (moduleTokens && !dep->sdkSize) {
+                dep->sdkCapture = arenaAlloc(arena,sizeof(Buf));
+                bufInit(dep->sdkCapture,arena);
+                capture = true;
+            } else if (dep->sdkSize && !dep->warnOwnedView) {
+                bufPutn(&published, dep->sdkFacts, dep->sdkSize);
+            }
+        }
+        const char *procedures = forgePlanning() && !observer
+                               ? getenv("EXTC_FORGE_PROCEDURES") : NULL;
+        if (procedures && *procedures) {
+            size_t length = 0;
+            const char *prior = noComptimeCache ? NULL : readWholeFile(arena, procedures, &length);
+            lowerSnapshot = freestanding ? NULL : getenv("EXTC_FORGE_LOWER");
+            if (lowerSnapshot && *lowerSnapshot) {
+                size_t n = 0;
+                const char *data = noComptimeCache ? NULL : readWholeFile(arena, lowerSnapshot, &n);
+                mirLowerCacheBegin(tt, data, n);
+            }
+            if (published.len && length) bufPutn(&published,prior,length);
+            if (!published.len) checkProceduresBegin(tt,prior,length,false);
+        }
+        if (published.len || capture) {
+            checkProceduresBegin(tt,published.data,published.len,!procedures || !*procedures);
+        }
+        PHASE("check", checkModule(&ctx, arena, tt, &m));
+        if (tt->procedures) {
+            Buf stats;
+            bufInit(&stats, arena);
+            const Buf *next = checkProceduresEnd(tt, &stats);
+            if (published.len && getenv("EXTC_DBG_TIME"))
+                fprintf(stderr,"[sdk] facts=%zu procedures=%s\n",published.len,bufCstr(&stats));
+            if (procedures && *procedures && writeFile(procedures, next->len ? next->data : "", next->len))
+                forgeEvent("procedures", bufCstr(&stats));
+        }
+        if (observer) editorDeclarations(&ctx,&m);
     }
 
     /* A body that lives in a module is checked under **that file's** context, so a mistake
@@ -2872,6 +2922,10 @@ static int runDriver(int argc, char **argv, Arena *arena, Arena *tokens) {
     for (size_t i = 0; i < moduleCtxs.len; i++) {
         Ctx *mc = *(Ctx **)vecAt(&moduleCtxs, i);
         if (!mc || !mc->hasError) continue;
+        /* The prelude can share a parsed tree and has no editor observer
+         * during loading. Its deferred diagnostics still belong to this
+         * request. Writing raw JSON here would corrupt the worker stream. */
+        if (mc == preludeCtx) mc->editor = observer;
         Buf d;
         bufInit(&d, arena);
         ctxRenderDiag(mc, &d);
@@ -2883,28 +2937,53 @@ static int runDriver(int argc, char **argv, Arena *arena, Arena *tokens) {
      * `--symbols-json` implies "do not generate C": the caller wants the outline, not a
      * translation, and keeping the two apart is what makes the LSP response small. */
     const char *ctBase = path ? baseName(arena, path) : "stdin";
-    if (useMir) ctBase = doBundle ? "prog" : arenaPrintf(arena, "%s.mir", ctBase);
+    ctBase = doBundle ? "prog" : arenaPrintf(arena, "%s.mir", ctBase);
     const char *ctRunDir = getenv("EXTC_RUN_DIR");
     if (!ctRunDir || !*ctRunDir) ctRunDir = "build";
     Vec ctLink;
     vecInit(&ctLink, arena, sizeof(char *));
     bool materialized = false;
-    CProduct product = {.allowNoEntry = !emitMirC && !doRun && !doBuild && !doBundle,
+    Buf hostReport;
+    bufInit(&hostReport, arena);
+    McProject *project = readable && doBundle ? arenaAllocZero(arena, sizeof *project) : NULL;
+    size_t productPrefix = 0;
+    CProduct product = {.hostReport = dumpHost ? &hostReport : NULL,
+                        .partitioned = !readable && forgePlanning() && getenv("EXTC_FORGE_PARTITIONED"),
+                        .allowNoEntry = !freestanding && !emitMirC && !doRun && !doBuild && !doBundle,
                         .source = sourceOptions};
-#if EXTC_WITH_MIR
     MirModule unit;
     MirOrigins origins;
     MirAnalyses *analyses = NULL;
-    const char *mirMode = emitMirC ? "--emit-mir-c" : "--backend=mir";
+    const char *mirSnapshot = forgePlanning() && !editor ? getenv("EXTC_FORGE_MIR") : NULL;
+    bool rootsOnly = false;
+    const char *mirMode = dumpHost ? "--dump-mir-host" : emitMirC ? "--emit-mir-c" :
+                          readable ? "--backend=readable-c" : "--backend=mir";
 validateProduct:
-    if (!ctx.hasError && !bodyDiag && (dumpMir || useMir) && !dumpCBodies && !symbolsJson) {
+    if (!ctx.hasError && !bodyDiag && !dumpCBodies && !symbolsJson) {
         mirCheckpoint(arena, "frontend");
-        if (!mirLower(arena, tt, &m, path, &unit, &origins, comparePlacement)) {
+        if (!mirLowerProduct(arena, tt, &m, path, &unit, &origins, rootsOnly)) {
             fprintf(stderr, "invalid MIR for %s\n", path);
             return 1;
         }
+        if (lowerSnapshot && *lowerSnapshot) {
+            Buf stats;
+            bufInit(&stats, arena);
+            const Buf *record = mirLowerCacheFinish(tt, &stats);
+            if (record && writeFile(lowerSnapshot, record->len ? record->data : "", record->len))
+                forgeEvent("lower_reuse", bufCstr(&stats));
+            lowerSnapshot = NULL;
+        }
+        unit.freestanding = rootsOnly;
         mirCheckpoint(arena, "lower");
+        if (timeOn()) fprintf(stderr, "[mir-size] bodies=%zu instructions=%zu type-instances=%zu\n",
+                              unit.bodies.len, unit.instructionCount, tt->instances.len);
         analyses = mirAnalyses(&unit, &origins);
+        if (mirSnapshot && *mirSnapshot && (!freestanding || rootsOnly) &&
+            (checkOnly || materialized || !tt->patterns || !planCtCount())) {
+            size_t length = 0;
+            const char *prior = noComptimeCache ? NULL : readWholeFile(arena, mirSnapshot, &length);
+            mirReuseBegin(analyses, prior, length);
+        }
         for (size_t j = 0; j < unit.bodies.len; j++) {
             MirBody *body = vecAt(&unit.bodies, j);
             const MirType *ret = mirType(&unit, body->decl->returnType);
@@ -2921,7 +3000,7 @@ validateProduct:
         Vec warnings;
         vecInit(&warnings, arena, sizeof(MirDiagnostic));
         MirBodyId failed = SIZE_MAX;
-        const char *violation = mirCheckProtocols(analyses, noWarn ? NULL : &warnings, &incomplete, &failed);
+        const char *violation = mirCheckProtocols(analyses, (noWarn || rootsOnly) ? NULL : &warnings, &incomplete, &failed);
         for (size_t k = 0; k < warnings.len; ++k)
             reportMir(&ctx, &moduleCtxs, &origins, *(MirDiagnostic *)vecAt(&warnings, k));
         mirCheckpoint(arena, "protocol");
@@ -2944,40 +3023,45 @@ validateProduct:
         }
         if (dumpPlan) return mirPrintGcPlan(stdout, analyses, incomplete) ? 0 : 1;
         mirCheckpoint(arena, "fold");
-        MirDiagnostic issue = mirValidateProgram(analyses);
+        MirDiagnostic issue = checkOnly && mirSnapshot && !observer && !freestanding && !noComptimeCache
+                             ? mirValidateCheck(analyses) : mirValidateProgram(analyses);
         mirCheckpoint(arena, "validate");
         if (issue.diag.msg) {
             labelForeignDeclaration(&m, &issue);
             reportMir(&ctx, &moduleCtxs, &origins, issue);
             return 1;
         }
-    }
-#endif
-#if EXTC_WITH_LEGACY
-    if (!ctx.hasError && !bodyDiag && dumpCBodies) { emitCBodiesDump(stdout, &ctx, arena, tt, &m); return 0; }
-#endif
-    if (!ctx.hasError && !bodyDiag && symbolsJson) { editorOutline(&m, &ctx); return 0; }
-    /* `--check-only` stops after the checker, but the task gates are decided during code
-     * generation (see `unitSpawnsTasks`). For a unit that starts a task, run the generator and
-     * throw its output away: the diagnostics then come from the same code path a real build uses,
-     * and nothing is written. A unit with build-time calls is left alone -- its values are not
-     * evaluated on this path, so the generator would have nothing to emit for the sites. */
-    if (!ctx.hasError && !bodyDiag && checkOnly) {
-#if EXTC_WITH_LEGACY
-        if (!useMir && planCtCount() == 0 && unitSpawnsTasks(&m)) {
-            Buf dry;
-            bufInit(&dry, arena);
-            generateC(&ctx, arena, tt, &m, sourceOptions, &dry);
-            if (ctx.hasError) {
-                Buf diag;
-                bufInit(&diag, arena);
-                ctxRenderDiag(&ctx, &diag);
-                fputs(bufCstr(&diag), stderr);
-                return 1;
-            }
+        /* Keep diagnostics for unused source functions. Only the second,
+         * exported closure determines the independent target's services. */
+        if (freestanding && !rootsOnly) {
+            rootsOnly = true;
+            goto validateProduct;
         }
-#endif
-        return 0;
+        if (tableOnly) {
+            if (!moduleTables(arena, &rootm, &unit)) return 0;
+            fprintf(stderr, "expected a module of closed integer array constants\n");
+            return 1;
+        }
+        if (moduleTokens) {
+            sealScalarSummaries(&unit,&origins,analyses,&moduleCtxs);
+            return moduleLexemes(arena, &moduleCtxs);
+        }
+        if (indexOnly) return moduleIndex(arena, &m, &ctx, &unit, analyses);
+        if (checkOnly) {
+            finishMirSnapshot(arena, analyses, mirSnapshot);
+            if (forgePlanning() && !editor && getenv("EXTC_FORGE_GRAPH"))
+                forgeTraceProgram(&unit, &origins, false);
+        }
+        if (observer) {
+            mirEditorReport(&ctx, &unit, &origins, analyses);
+            forgeEditorComplete();
+        }
+    }
+    if (!ctx.hasError && !bodyDiag && dumpCBodies) return emitCBodiesDump(stdout, arena, &m);
+    if (!ctx.hasError && !bodyDiag && symbolsJson) { editorOutline(&m, &ctx); return 0; }
+    if (!ctx.hasError && !bodyDiag) {
+        ctxDiagPhase(DIAG_COMPTIME);
+        if (checkOnly) return 0;
     }
 
     /* Value-level comptime: the checker recorded one site per call made from run-time
@@ -2992,32 +3076,33 @@ validateProduct:
          * the values inline in one self-contained file. */
         const char *ctSidecarDir = doBundle ? bundleDir
                                  : ((doRun || doBuild) ? ctRunDir : NULL);
-        if (!runComptimePass(&ctx, arena, tt, &m, &ccExtra, &modExtra, !noComptimeCache,
-                             comptimeAllow, ctSidecarDir, ctBase, &ctLink, doBundle)) {
+        Vec empty = {0};
+        if (!runComptimePass(&ctx, arena, tt, &m, tools.split ? &tools.hostFlags : &ccExtra,
+                             tools.split ? &empty : &modExtra, !noComptimeCache, comptimeAllow,
+                             ctSidecarDir, ctBase, freestanding || forgePlanning() ? NULL : &ctLink, doBundle, &moduleCtxs)) {
             Buf rd;
             bufInit(&rd, arena);
             ctxRenderDiag(&ctx, &rd);
             fputs(bufCstr(&rd), stderr);
             return 1;
         }
-#if EXTC_WITH_MIR
         /* Rebuild only when compile-time keys change the CFG. This keeps
          * the first pass conservative and check-only non-executing, and
          * never invokes the user's runner twice. */
-        if (useMir && tt->patterns) {
+        if (tt->patterns) {
             Ctx *err = checkFrozenPatterns(tt);
             if (err) { ctxFlushErrors(err); return 1; }
             materialized = true;
+            rootsOnly = false;
             goto validateProduct;
         }
-#endif
     }
 
     Buf c;
     bufInit(&c, arena);
     double t_cg0 = nowSec();
-#if EXTC_WITH_MIR
-    if (!ctx.hasError && !bodyDiag && useMir) {
+    if (!ctx.hasError && !bodyDiag) {
+        ctxDiagPhase(DIAG_EMIT);
         if (planCtCount()) {
             product.symbolCount = (size_t)planCtCount();
             product.symbols = arenaAllocZero(arena, product.symbolCount * sizeof *product.symbols);
@@ -3044,7 +3129,10 @@ validateProduct:
             bufInit(product.constantData, arena);
             product.constantThreshold = EXTC_CT_SIDE_FILE_MIN;
         }
-        const char *error = mirEmitC(&unit, &origins, analyses, &c, &product);
+        if (project) project->nativeLink = ccExtra.len || modExtra.len || nativeArgs.len;
+        bool canRename = readable && !nativePreprocessorInput(&ccExtra) && !nativePreprocessorInput(&modExtra);
+        const char *error = canRename ? mirEmitReadableC(&unit, &origins, analyses, &c, &product, project)
+                                   : mirEmitC(&unit, &origins, analyses, &c, &product);
         mirCheckpoint(arena, "emit");
         if (error) {
             ctxReport(&ctx, (Diag){.category="backend", .code="E0902",
@@ -3052,18 +3140,15 @@ validateProduct:
             ctxFlushErrors(&ctx);
             return 1;
         }
+        finishMirSnapshot(arena, analyses, mirSnapshot);
+        if (forgePlanning() && getenv("EXTC_FORGE_GRAPH")) forgeTraceProgram(&unit, &origins, false);
         appendLayoutChecks(&c, tt);
+        ctxDiagPhase(DIAG_DONE);
         if (emitMirC) {
-            fputs(bufCstr(&c), stdout);
+            fputs(bufCstr(dumpHost ? &hostReport : &c), stdout);
             return ferror(stdout) ? 1 : 0;
         }
     }
-#endif
-#if EXTC_WITH_LEGACY
-    if (!ctx.hasError && !bodyDiag && !useMir) {
-        generateC(&ctx, arena, tt, &m, sourceOptions, &c);
-    }
-#endif
     phase("codegen", t_cg0);
 
     if (ctx.hasError) {
@@ -3137,6 +3222,7 @@ validateProduct:
             }
             bufPuts(&head, " */\n");
         }
+        productPrefix = head.len;
         bufPutn(&head, bufCstr(&c), c.len);
         c = head;
     }
@@ -3145,7 +3231,7 @@ validateProduct:
      * `if (!doRun)` block below, which prints the C and returns, or the check would
      * only ever happen under `--run`. */
     if (doCheckC && !doRun) {
-        const char *ccx = productCompiler();
+        const char *ccx = tools.target;
         char tmp[4096];
         if (!hostTemp(tmp, sizeof tmp, "syntaxcheck")) return 1;
         int fd = mkstemp(tmp);
@@ -3170,16 +3256,9 @@ validateProduct:
         Vec checkArgv;
         vecInit(&checkArgv, arena, sizeof(char *));
         *(char **)vecPush(&checkArgv) = (char *)ccx;
-        *(char **)vecPush(&checkArgv) = (char *)"-std=c11";
+        appendArguments(&checkArgv, &tools.compileFlags);
         *(char **)vecPush(&checkArgv) = (char *)"-fsyntax-only";
         *(char **)vecPush(&checkArgv) = (char *)"-w";
-        /* The link/include flags go in here too: a header the program needs must be
-         * findable at syntax-check time, or the check would fail on code that compiles
-         * perfectly well under `--run`. */
-        for (size_t k = 0; k < vecLen(&ccExtra); k++)
-            *(char **)vecPush(&checkArgv) = *(char **)vecAt(&ccExtra, k);
-        for (size_t k = 0; k < vecLen(&modExtra); k++)
-            *(char **)vecPush(&checkArgv) = *(char **)vecAt(&modExtra, k);
         *(char **)vecPush(&checkArgv) = (char *)"-x";
         *(char **)vecPush(&checkArgv) = (char *)"c";
         *(char **)vecPush(&checkArgv) = tmp;
@@ -3200,7 +3279,17 @@ validateProduct:
             *(char **)vecPush(&bundleExtra) = *(char **)vecAt(&ccExtra, k);
         for (size_t k = 0; k < vecLen(&modExtra); k++)
             *(char **)vecPush(&bundleExtra) = *(char **)vecAt(&modExtra, k);
-        if (!writeBundle(&ctx, arena, bundleDir, &c, &ctLink, &bundleExtra, useMir ? &product : NULL)) {
+        if (project && project->length) {
+            Buf driver;
+            bufInit(&driver, arena);
+            bufPutn(&driver, c.data, productPrefix);
+            bufPutn(&driver, project->driver.data, project->driver.len);
+            size_t end = productPrefix + project->length;
+            bufPutn(&driver, c.data + end, c.len - end);
+            c = driver;
+        }
+        if (!writeBundle(&ctx, arena, bundleDir, &c, &ctLink, &bundleExtra,
+                         &tools.machineFlags, &product, project)) {
             Buf diag;
             bufInit(&diag, arena);
             ctxRenderDiag(&ctx, &diag);
@@ -3210,7 +3299,7 @@ validateProduct:
         return 0;
     }
 
-    if (sameDestination(arena, outPath, path)) {
+    if (overlapsInput(arena, outPath, path, &contracts)) {
         fprintf(stderr, "extc: output '%s' would overwrite the input file\n", outPath);
         return 2;
     }
@@ -3232,8 +3321,8 @@ validateProduct:
     /* `--run`: write <run dir>/<base>.c, compile it, then run the result.
      *
      * The run directory is `build` unless `EXTC_RUN_DIR` says otherwise. Two `extc --run`
-     * invocations that happen to share a source basename (`tests/ops/generic.extc` and
-     * `tests/ctor/generic.extc`, say) write the same two paths, so running them at the same
+     * invocations that happen to share a source basename (`a/generic.extc` and
+     * `b/generic.extc`, say) write the same two paths, so running them at the same
      * time truncates the generated C and replaces the binary under a running program -- the
      * caller gets a spurious failure. A caller that runs several programs at once gives each
      * one its own directory. Unset (the default, and what every existing caller gets) the
@@ -3250,18 +3339,22 @@ validateProduct:
     /* With `--build`, `-o` names the **binary** (with `--run` it still names the generated
      * C, because there is no other output to name). Without `-o`, both modes use
      * `build/<name>` the way `--run` always has. */
-    const char *cc = productCompiler();
+    const char *cc = tools.target;
     const char *object = hostPlatform.object;
-    if (useMir && doBuild && strcmp(cc, evaluatorCompiler(true))) {
-        object = targetObject(arena, cc);
+    if (!freestanding && tools.split) {
+        object = targetObject(arena, &tools, doRun);
+        if (doRun && (!object || strcmp(object, hostPlatform.object))) {
+            fprintf(stderr, "extc: --run requires a native target; use --build for cross-compilation\n");
+            return 2;
+        }
         if (!object) {
             fprintf(stderr, "extc: cannot identify the target from %s -dumpmachine\n", cc);
             return 1;
         }
     }
-    const char *suffix = !strcmp(object, "coff") ? ".exe" : "";
+    const char *suffix = freestanding ? ".o" : !strcmp(object, "coff") ? ".exe" : "";
     const char *binPath = (doBuild && outPath) ? outPath : arenaPrintf(arena, "%s/%s%s", runDir, base, suffix);
-    if (sameDestination(arena, cPath, path) || sameDestination(arena, binPath, path) ||
+    if (overlapsInput(arena, cPath, path, &contracts) || overlapsInput(arena, binPath, path, &contracts) ||
         sameDestination(arena, cPath, binPath) || (doRun && sameDestination(arena, outPath, binPath))) {
         fprintf(stderr, "extc: source, generated C and executable must use distinct paths\n");
         return 2;
@@ -3290,6 +3383,22 @@ validateProduct:
     Vec ccArgv;
     vecInit(&ccArgv, arena, sizeof(char *));
     *(char **)vecPush(&ccArgv) = (char *)cc;
+    if (freestanding) {
+        /* Leave startup, target helpers and any device providers to the
+         * consuming linker. Do not add hosted libraries or a second input. */
+        appendArguments(&ccArgv, &tools.compileFlags);
+        *(char **)vecPush(&ccArgv) = "-ffunction-sections";
+        *(char **)vecPush(&ccArgv) = "-fdata-sections";
+        *(char **)vecPush(&ccArgv) = "-c";
+        *(char **)vecPush(&ccArgv) = (char *)cPath;
+        *(char **)vecPush(&ccArgv) = "-o";
+        *(char **)vecPush(&ccArgv) = (char *)binPath;
+        *(char **)vecPush(&ccArgv) = NULL;
+        if (forgePlanning()) return forgeNative((char **)ccArgv.data, cPath, binPath);
+        if (!runCmd((char **)ccArgv.data)) return 0;
+        fprintf(stderr, "extc: target object compilation failed for `%s`\n", cPath);
+        return 1;
+    }
     *(char **)vecPush(&ccArgv) = (char *)"-std=c11";
     *(char **)vecPush(&ccArgv) = (char *)(optLevel ? optLevel : "-O2");
     *(char **)vecPush(&ccArgv) = (char *)"-fwrapv";
@@ -3319,9 +3428,12 @@ validateProduct:
         *(char **)vecPush(&ccArgv) = *(char **)vecAt(&ccExtra, k);
     for (size_t k = 0; k < vecLen(&modExtra); k++)
         *(char **)vecPush(&ccArgv) = *(char **)vecAt(&modExtra, k);
-    if (useMir) mirLinkLibs(&ccArgv, &product, object);
+    mirLinkLibs(&ccArgv, &product, object);
     *(char **)vecPush(&ccArgv) = NULL;
+    if (forgePlanning()) return forgeNative((char **)ccArgv.data, cPath, binPath);
+    double start = stageTime();
     int rc = runCmd((char *const *)vecAt(&ccArgv, 0));
+    stageElapsed("target-build", start);
     if (rc != 0) {
         fprintf(stderr, "extc: C compiler failed (exit %d) on `%s`\n", rc, cPath);
         return 1;
@@ -3338,6 +3450,8 @@ validateProduct:
     return runCmd(runArgv);
 }
 
+#include "forge_cli.inc"
+
 /**
  * @brief Run one compilation: parse the command line, load, check, generate, and compile
  *        and run the result as requested.
@@ -3349,12 +3463,70 @@ validateProduct:
  *              exit code.
  */
 int extcDriver(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--forge-protocol")) {
+        puts("{\"protocol\":1,\"tool\":\"extc\",\"capabilities\":[\"plan\",\"facts\"]}");
+        return 0;
+    }
+    if (argc == 2 && !strcmp(argv[1], "--forge-protocol=1")) return 0;
+    if (forgeCommand(argc, argv)) return forgeCommandRun(argc, argv);
+    if (argc > 1 && !strcmp(argv[1], "--forge-plan")) {
+        if (argc < 5 || (strcmp(argv[3], "--build") && strcmp(argv[3], "--check-only")) ||
+            !forgeBegin(argv[2])) {
+            fprintf(stderr, "extc: cannot start build plan\n");
+            return 2;
+        }
+        argv[2] = argv[0];
+        argv += 2;
+        argc -= 2;
+    }
     Arena arena, tokens;
     arenaInit(&arena, 64 * 1024);
     arenaInit(&tokens, 0);
-    int status = runDriver(argc, argv, &arena, &tokens);
+    int status = runDriver(argc, argv, &arena, &tokens, NULL);
+    forgeCollectFinish(status == 0);
+    const char *report = ctxFinishReport(status == 0);
+    if (report) {
+        if (forgePlanning()) forgeEvent("analysis", report);
+        else if (puts(report) < 0) status = 1;
+    }
     /* Early exits such as --dump-tokens still own their token blocks. */
     arenaReset(&tokens);
     arenaReset(&arena);
+    if (!forgeEnd(status == 0)) return 1;
     return status;
+}
+
+/** @brief Enter the normal driver without passing editor buffers through stdin. */
+int extcAnalyzeNative(const ExtcRequest *r, int count, char **contracts) {
+    if (!r || r->abi != EXTC_EDITOR_ABI || !r->emit || !r->entry || !*r->entry ||
+        !r->files || !r->count || r->includeCount > 4096 || (r->includeCount && !r->includes))
+        return 2;
+    for (size_t i = 0; i < r->includeCount; ++i)
+        if (!r->includes[i] || !*r->includes[i]) return 2;
+    Arena arena, tokens;
+    arenaInit(&arena, 64 * 1024);
+    arenaInit(&tokens, 0);
+    char **args = arenaAlloc(&arena, (7 + (size_t)count + r->includeCount * 2) * sizeof(char *));
+    int n = 0;
+    args[n++] = "extc";
+    args[n++] = "--backend=mir";
+    for (int j = 0; j < count; ++j) args[n++] = contracts[j];
+    args[n++] = "--workspace-stdin";
+    args[n++] = "--diagnostics-json";
+    args[n++] = "--check-only";
+    for (size_t i = 0; i < r->includeCount; ++i) {
+        args[n++] = "-I";
+        args[n++] = (char *)r->includes[i];
+    }
+    args[n++] = (char *)r->entry;
+    args[n] = NULL;
+    int status = runDriver(n, args, &arena, &tokens, r);
+    arenaReset(&tokens);
+    arenaReset(&arena);
+    return status;
+}
+
+/** @brief Editor sessions never grant permission to load a native package. */
+int extcAnalyzeCurrent(const ExtcRequest *r) {
+    return extcAnalyzeNative(r, 0, NULL);
 }

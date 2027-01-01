@@ -1,11 +1,13 @@
 #include "emit_internal.h"
 #include "platform_info.h"
 
-/* The MIR backend has no access to the AST, Plan or classic C emitter.
+/* The C backend consumes typed MIR and its analyses.
  * Numeric names isolate source identifiers from the target's namespace. */
 #include "console_import.h"
 #include "std_console.inc"
+#include "std_display.inc"
 #include "rt_exit.inc"
+#include "rt_storage.inc"
 #include "rt_owned.inc"
 #include "rt_plate_scope.inc"
 #include "rt_thread.inc"
@@ -47,13 +49,28 @@ void mcStaticData(Buf *out, MirModule *m, const char **types, MirTypeId id, cons
         bufPuts(out, record ? "{" : "{.data={");
         break;
     }
+    /* Exact, nonnegative constants fit the destination with no cast. Keep
+     * negative bit patterns, nominal types and address-bearing data explicit. */
+    uint64_t limit = 0;
+    if (v->kind == MC_ARRAY && v->childCount >= 512) {
+        const MirType *item = mirType(m, mirType(m, id)->element);
+        if (item && item->kind == MT_BUILTIN && !item->nominal && item->name) {
+            if (!strcmp(item->name, "u8")) limit = UINT8_MAX;
+            else if (!strcmp(item->name, "u16")) limit = UINT16_MAX;
+            else if (!strcmp(item->name, "i32")) limit = INT32_MAX;
+        }
+    }
     for (size_t k = 0; k < v->childCount; k++) {
         if (k) bufPuts(out, ",");
-        if (record) bufPrintf(out, ".m%zu=", k);
+        if (record) bufPrintf(out, ".%s=", MC_MEMBER(record, k));
         else if (en) bufPrintf(out, ".f%zu=", k);
         MirTypeId field = record ? record->fields[k].type :
                           en ? en->variants[v->tag].payloadTypes[k] : mirType(m, id)->element;
-        mcStaticData(out, m, types, field, &v->children[k]);
+        const MirConstant *child = &v->children[k];
+        if (limit && child->kind == MC_BITS && child->bits <= limit)
+            bufPrintf(out, "%llu", (unsigned long long)child->bits);
+        else
+            mcStaticData(out, m, types, field, child);
     }
     bufPuts(out, !record && v->childCount ? "}}" : "}");
 }
@@ -80,6 +97,7 @@ static const char *commandWrapper(Buf *out, MirModule *m, MirAnalyses *a, const 
     bool result = returns && strcmp(ret, "void") != 0;
     bufPrintf(out, "static int32_t command%zu(int argc, const char *const *argv, int skip) { "
                    "(void)argc; (void)argv; (void)skip; ", entry->id);
+    if (m->runnerSlots) bufPuts(out, "atexit(extc_ct_failure); ");
     if (buildValues && !m->runnerSlots) bufPuts(out, "build_values(); ");
     if (home) bufPuts(out, "Arena root = {0}; ");
     if (argvType) {
@@ -96,7 +114,7 @@ static const char *commandWrapper(Buf *out, MirModule *m, MirAnalyses *a, const 
         bufPuts(out, "}\n");
         return NULL;
     }
-    if (m->runnerSlots) bufPuts(out, "build_values(); ");
+    if (m->runnerSlots) bufPuts(out, "extc_ct_site = 0; build_values(); ");
     for (size_t k = m->globals.len; k; k--) {
         const MirGlobal *g = vecAt(&m->globals, k - 1);
         if (!g->cleanup) continue;
@@ -148,8 +166,12 @@ const char *mirEmitC(MirModule *m, MirOrigins *o, MirAnalyses *a, Buf *out, MirC
         platform |= c && (c->library || c->body);
         floatBits |= d->primitive == PRIM_FLOAT_BITS;
     }
-    if (platform) bufPuts(out, "#ifndef _GNU_SOURCE\n#define _GNU_SOURCE 1\n#endif\n");
-    bufPuts(out, "#include <stdint.h>\n#include <stdbool.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n");
+    if (m->freestanding) mcBarePreamble(out, m);
+    else {
+        if (platform) bufPuts(out, "#ifndef _GNU_SOURCE\n#define _GNU_SOURCE 1\n#endif\n");
+        bufPuts(out, "#include <stdint.h>\n#include <stdbool.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n");
+        bufPutn(out, (const char *)extc_rt_storage, extc_rt_storage_len);
+    }
     if (floatBits)
         bufPuts(out, "#include <float.h>\n"
                      "_Static_assert(FLT_RADIX == 2 && FLT_MANT_DIG == 24 && DBL_MANT_DIG == 53 && "
@@ -174,12 +196,16 @@ const char *mirEmitC(MirModule *m, MirOrigins *o, MirAnalyses *a, Buf *out, MirC
     }
     bool runtime = false, reuse = false;
     unsigned outputs = 0;
+    bool display = false, displayFloat = false;
     for (size_t j = 0; j < m->bodies.len; j++) {
         MirBody *fn = vecAt(&m->bodies, j);
         const MirStorage *storage = mirStorage(a, j);
         reuse |= mirFacts(a, j)->reusable != NULL;
         /* Include only calls that survive control-flow pruning. */
-        outputs |= mirControl(a, j)->outputMask;
+        const MirControl *control = mirControl(a, j);
+        outputs |= control->outputMask;
+        display |= control->scalarOutput;
+        displayFloat |= control->floatOutput;
         commands |= fn->decl->command != NULL;
         for (size_t k = 0; k < storage->scopeCount; k++)
             runtime |= storage->scopes[k] != MIR_STORAGE_OMIT;
@@ -189,6 +215,8 @@ const char *mirEmitC(MirModule *m, MirOrigins *o, MirAnalyses *a, Buf *out, MirC
     if (!entry && !library && !commands && !product->allowNoEntry)
         return "expected main() or main(args: slice<slice<u8>>)";
     const MirReclamation *gc = mirReclamation(a);
+    if (gc->planError) return gc->planError;
+    if (gc->tier == MIR_GC_PENDING) return "missing production reclamation protocol";
     bool viewRoots = gc->tier == MIR_GC_SWEEP && gc->views;
     if (gc->externalOption && mcGcModel()) return "external GC slots require the shared collector";
     if (gc->tier == MIR_GC_SWEEP && gc->repeats && !viewRoots && mcGcModel())
@@ -202,16 +230,26 @@ const char *mirEmitC(MirModule *m, MirOrigins *o, MirAnalyses *a, Buf *out, MirC
                   mcStampFields(tracked[mirType(m, j)->element]), viewRoots ? "void *gc_base; " : "");
         break;
     }
-    bool console = outputs & ((1u << MIR_IO_PRINT) | (1u << MIR_IO_LINE) |
-                              (1u << MIR_IO_BYTES) | (1u << MIR_IO_OUT));
-    bool flush = outputs & ((1u << MIR_IO_FLUSH) | (1u << MIR_IO_FLUSH_ALL) | (1u << MIR_IO_ERR));
+    bool console = outputs & ((1u << MIR_IO_PRINT) |
+                              (1u << MIR_IO_BYTES));
+    bool flush = outputs & ((1u << MIR_IO_FLUSH) | (1u << MIR_IO_FLUSH_ALL));
     bool consoleFloat = false;
     for (size_t j = 0; j < m->declarations.len; j++) {
         const MirBoundary *c = mirDecl(m, j)->boundary;
         if (!mcConsoleImport(c)) continue;
+        if (!strcmp(c->symbol, "extc_format_f64")) {
+            displayFloat = true;
+            continue; /* Formatting a value needs no stdout buffer. */
+        }
         if (!strcmp(c->symbol, "extc_cout_flush")) flush = true;
         else console = true;
         consoleFloat |= !strcmp(c->symbol, "extc_cout_f64");
+    }
+    displayFloat |= consoleFloat;
+    if (display || displayFloat) {
+        if (displayFloat) bufPuts(out, "#define EXTC_DISPLAY_FLOAT 1\n");
+        bufPutn(out, (const char *)extc_std_display, extc_std_display_len);
+        if (displayFloat) bufPuts(out, "#undef EXTC_DISPLAY_FLOAT\n");
     }
     if (console) {
         if (consoleFloat) bufPuts(out, "#define EXTC_COUT_F64 1\n");
@@ -227,28 +265,46 @@ const char *mirEmitC(MirModule *m, MirOrigins *o, MirAnalyses *a, Buf *out, MirC
         recursion |= !fn->decl->unchecked && mirInlineAdvice(a, k)->recursive;
         for (size_t n = 0; n < fn->groups.len; n++)
             threads |= ((MirGroup *)vecAt(&fn->groups, n))->kind == MIR_GROUP_NURSERY;
+        /* We also emit local helpers without a caller in this translation
+         * unit. A borrowed ticket can be waited on without a local group. */
+        for (size_t n = 0; !threads && n < fn->params.len; n++) {
+            const MirParam *p = vecAt(&fn->params, n);
+            threads = mirLeaseCount(m, p->typeId) != 0;
+        }
     }
-    bufPutn(out, (const char *)extc_rt_exit, extc_rt_exit_len);
+    if (!m->freestanding) bufPutn(out, (const char *)extc_rt_exit, extc_rt_exit_len);
+    if (mcReadable) mcReadable->attributes = out->len;
     bufPuts(out, "#if defined(__GNUC__) || defined(__clang__)\n"
                  "#define EXTC_MIR_LOCAL static __attribute__((unused))\n"
                  "#define EXTC_MIR_INLINE EXTC_MIR_LOCAL inline __attribute__((always_inline))\n"
                  "#define EXTC_MIR_SEPARATE EXTC_MIR_LOCAL __attribute__((noinline))\n"
                  "#else\n#define EXTC_MIR_LOCAL static\n#define EXTC_MIR_INLINE static inline\n"
                  "#define EXTC_MIR_SEPARATE static\n#endif\n");
+    if (mcReadable) mcReadable->attributesEnd = out->len;
     /* With no stdout writer the private buffer is always empty. Preserve
      * the callable provider and the independent flush-all and stderr effects. */
     if (flush && !console) bufPuts(out, "EXTC_MIR_LOCAL inline void extc_cout_flush(void) {}\n");
-    mcTrapRuntime(out, console, threads);
+    if (!m->freestanding) mcTrapRuntime(out, console, threads, m->runnerSlots != 0);
     MirRuntime rt = {.threads = threads, .stackProbe = recursion, .leases = mirValidity(a, entry ? entry->id : 0)->external};
-    mirEmitRuntime(m, out, &rt);
+    if (!m->freestanding) mirEmitRuntime(m, out, &rt);
+    rt.joint = gc->jointTypes != NULL;
+    rt.isolated = rt.joint && threads && !rt.leases && !gc->jointShared;
+    rt.mixed = rt.joint && threads && gc->jointShared && gc->jointPrivate;
+    rt.jointResults = rt.joint && threads && gc->jointShared && gc->jointResults;
+    if (rt.joint) bufPuts(out, "#define EXTC_MIR_JOINT 1\n");
+    if (rt.isolated) bufPuts(out, "#define EXTC_JOINT_ISOLATED 1\n");
+    if (rt.mixed) bufPuts(out, "#define EXTC_JOINT_MIXED 1\n");
     if (rt.leases) mirEmitLeases(out);
+    product->externalNative = threads && m->providers && m->providers->executorBody;
     bool slots = threads, frames = false, channels = false, shared = false;
     for (size_t j = 1; j < m->types.len; j++) {
         const MirType *view = mirType(m, j);
         if (mirIsView(view) && mirSlotPayload(m, view->element)) slots = true;
-        if (mirHandleElement(m, j, MIR_ROLE_CHANNEL)) slots = channels = true;
-        if (mirHandleElement(m, j, MIR_ROLE_SHARED) || mirHandleElement(m, j, MIR_ROLE_SNAPSHOT))
-            slots = shared = true;
+        const MirRecord *record = mirRecord(m, j);
+        const ProviderLayout *layout = record ? providerLayout(record->role) : NULL;
+        if (layout && layout->native) product->externalNative = true;
+        if (layout && layout->library == LIB_CHANNELS) slots = channels = true;
+        if (layout && layout->library == LIB_VERSIONS) slots = shared = true;
     }
     for (size_t j = 0; j < m->bodies.len; j++) {
         const MirDecl *decl = ((MirBody *)vecAt(&m->bodies, j))->decl;
@@ -265,8 +321,8 @@ const char *mirEmitC(MirModule *m, MirOrigins *o, MirAnalyses *a, Buf *out, MirC
             return arenaPrintf(m->arena, "%s: weak target must have a self-contained, non-resource layout", d->name);
         weakTypes[id] = weak = true;
     }
-    bool wake = false;
-    if (!weak || channels) {
+    bool wake = false, polling = false;
+    if (!weak || channels || (m->providers && m->providers->polling)) {
         for (size_t j = 0; j < m->bodies.len; j++) {
             MirBody *fn = vecAt(&m->bodies, j);
             for (size_t k = 0; k < fn->blocks.len; k++) {
@@ -274,7 +330,10 @@ const char *mirEmitC(MirModule *m, MirOrigins *o, MirAnalyses *a, Buf *out, MirC
                 for (size_t n = 0; n < b->code.len; n++) {
                     MirInst *i = *(MirInst **)vecAt(&b->code, n);
                     if (i->opcode == MIR_ALLOC && i->data.upgrade) weak = true;
-                    if (i->opcode == MIR_SYNC && i->data.sync == MIR_DESCRIPTOR) wake = true;
+                    if (mirIndependentCall(i)) {
+                        if (i->data.provider->wake) wake = true;
+                        if (mirPollsAccess(i)) polling = true;
+                    }
                 }
             }
         }
@@ -291,7 +350,18 @@ const char *mirEmitC(MirModule *m, MirOrigins *o, MirAnalyses *a, Buf *out, MirC
         MirBody *fn = vecAt(&m->bodies, j);
         owned = (fn == entry || fn->decl->command) && fn->params.len;
     }
+    rt.owned = owned;
+    rt.frames = frames;
+    if (m->freestanding || product->hostReport) {
+        const char *missing = mcHostPlan(m, a, o, product->hostReport, &rt, entry, commands,
+                                         runtime || slots || weak, weak, channels || shared, console || flush);
+        if (missing) return missing;
+    }
     if (owned) {
+        if (m->freestanding) {
+            bufPuts(out, "#define EXTC_CUSTOM_STORAGE 1\n");
+            bufPutn(out, (const char *)extc_rt_storage, extc_rt_storage_len);
+        }
         if (gc->tier == MIR_GC_SWEEP && gc->multi && !mcGcModel() && !threads && !rt.events)
             bufPuts(out, "#define EXTC_MIR_HANDLE_CACHE 1\n");
         if (gc->tier == MIR_GC_SWEEP && gc->retainRoots && !mcGcModel() && !threads && !rt.events)
@@ -315,31 +385,54 @@ const char *mirEmitC(MirModule *m, MirOrigins *o, MirAnalyses *a, Buf *out, MirC
         bufPutn(out, (const char *)extc_rt_events, extc_rt_events_len);
         bufPutn(out, (const char *)extc_rt_sockets, extc_rt_sockets_len);
     }
-    rt.owned = owned;
-    rt.frames = frames;
     if (rt.plate) bufPutn(out, (const char *)extc_rt_plate_scope, extc_rt_plate_scope_len);
     if (stats) bufPuts(out,
         "static _Atomic(int64_t) extc_library_payloads;\n"
         "#define extc_live_payloads (*(extc_storage ? &extc_storage->payloads : &extc_library_payloads))\n"
         "int64_t extc_dyn_liveSlots(void) { return extc_live_payloads; }\n");
+    if (gc->jointSlots) bufPuts(out, "#define EXTC_JOINT_TYPED 1\n");
     if (runtime || slots || weak) mcArenaRuntime(out, slots, weak, stats, frames, gc);
     if (reuse) mcReuseRuntime(out);
     const char **types = arenaAllocZero(m->arena, (m->types.len + 1) * sizeof *types);
     bool *seen = arenaAllocZero(m->arena, (m->types.len + 1) * sizeof *seen);
+    if (mcReadable) mcReadable->typeOffset = out->len;
     mirDeclareAggregates(out, m, false);
-    for (size_t id = 1; id < m->types.len; id++) mcEmitType(out, m, id, types, seen, tracked, viewRoots);
+    for (size_t id = 1; id < m->types.len; id++) mcEmitType(out, m, id, types, seen, tracked, viewRoots, gc->jointSlots);
+    if (mcReadable) mcReadable->layouts = out->len;
     if (gc->ops) mcEmitCollector(out, m, gc, types);
+    if (mcReadable) mcReadable->imports = out->len;
     const char *importError = mcCImports(out, m, types, rt.events, product->source);
     if (importError) return importError;
+    if (mcReadable) mcReadable->helpers = out->len;
     const char *jsonError = mirEmitJson(m, out, types);
     if (jsonError) return jsonError;
+    /* Foreign C text may change the preprocessor or symbol namespace. Keep
+     * opaque bodies and user-visible names in the original translation unit. */
+    bool partition = product->partitioned && !product->externalNative && !m->runnerSlots && !m->freestanding && !m->prologues.len;
+    for (size_t j = 0; partition && j < m->declarations.len; ++j) {
+        const MirBoundary *c = mirDecl(m, j)->boundary;
+        if (!c) continue;
+        const char *name = c->symbol;
+        if ((c->body && c->untrackedInput) || (name && (*name == 'f' || *name == 'g') &&
+                name[1] >= '0' && name[1] <= '9')) partition = false;
+    }
+    bool separate = partition;
+    for (size_t j = 0; separate && j < m->bodies.len; ++j)
+        if (mcInlineArray(m, a, vecAt(&m->bodies, j))) separate = false;
+    /* Whole-module compilation, including llvm-split, keeps static linkage.
+     * Only verified fragments need private, cross-unit references. */
+    if (separate) bufPuts(out,
+        "#ifdef __EXTC_UNIT_BODIES\n"
+        "#define EXTC_UNIT_LINK(local,attr) __attribute__((visibility(\"hidden\"))) attr\n"
+        "#else\n#define EXTC_UNIT_LINK(local,attr) local\n#endif\n");
     for (size_t j = 0; j < m->bodies.len; j++) {
         MirBody *fn = vecAt(&m->bodies, j);
         const MirInlineAdvice *advice = mirInlineAdvice(a, j);
         if (advice->recursive && fn->decl->inlinePolicy == MIR_INLINE_ALWAYS)
             return arenaPrintf(m->arena, "%s: recursive @inline body", fn->decl->name);
+        if (mcReadable) mcReadable->functions[j].prototype = out->len;
         if (!mcSignature(out, types, fn, mirAbiLayout(a, fn->decl->id), mirControl(a, j)->neverReturns,
-                         advice, gc->spareCall))
+                         advice, gc->spareCall, separate))
             return arenaPrintf(m->arena, "%s: unsupported signature", fn->decl->name);
         bufPuts(out, ";\n");
         if (mcInlineArray(m, a, fn)) {
@@ -347,14 +440,18 @@ const char *mirEmitC(MirModule *m, MirOrigins *o, MirAnalyses *a, Buf *out, MirC
             bufPuts(out, ";\n");
         }
     }
+    if (mcReadable) mcReadable->data = out->len;
     const char *adapterError = mcCAdapters(out, m, types, a, console);
     if (adapterError) return adapterError;
     bool state = false;
-    const char *dataError = mcProgramData(out, m, types, entry || commands, &state);
+    Vec tables;
+    vecInit(&tables, m->arena, sizeof(size_t));
+    const char *dataError = mcProgramData(out, m, types, entry || commands, &state, partition ? &tables : NULL);
     if (dataError) return dataError;
     bool buildValues = false;
     const char *problem = mirEmitBuildValues(m, out, types, state, &buildValues, product);
     if (problem) return problem;
+    if (rt.joint) mcJointLayouts(out, m, types, gc, &rt, state);
     for (size_t j = 0; j < m->bodies.len; j++) {
         const MirDecl *d = ((MirBody *)vecAt(&m->bodies, j))->decl;
         if (!d->completeRelease) continue;
@@ -402,7 +499,8 @@ const char *mirEmitC(MirModule *m, MirOrigins *o, MirAnalyses *a, Buf *out, MirC
         size_t n = d->bodyId;
         if (wrappers[n]) continue;
         wrappers[n] = true;
-        if (!pending) bufPuts(out, "struct Pending { struct Pending *next; void (*run)(struct Pending *); };\n");
+        if (!pending) bufPrintf(out, "struct Pending { struct Pending *next; void (*run)(struct Pending *); %s};\n",
+                                rt.joint ? "Arena roots; " : "");
         pending = true;
         const MirType *ref = mirType(m, *(MirTypeId *)d->parameterTypes.data);
         if (!ref || ref->kind != MT_REF || mirShape(m, ref->element) == MIR_OPAQUE) return "invalid deferred value";
@@ -422,7 +520,20 @@ const char *mirEmitC(MirModule *m, MirOrigins *o, MirAnalyses *a, Buf *out, MirC
         "#define EXTC_MIR_STACK_TOP(local) ((uintptr_t)&(local))\n"
         "#endif\n"
         "static _Thread_local uintptr_t task_top;\n"
+        /* Instrumentation keeps its own per-call state. With small native
+         * frames the TSan interceptors can fail before the normal 6 MiB
+         * budget is exhausted. Leave the production probe unchanged. */
+        "#if defined(__has_feature)\n"
+        "#if __has_feature(thread_sanitizer)\n"
+        "#define EXTC_MIR_TSAN 1\n"
+        "#endif\n"
+        "#endif\n"
+        "#if defined(__SANITIZE_THREAD__) || defined(EXTC_MIR_TSAN)\n"
+        "#define EXTC_MIR_STACK_CAP (1024u * 1024)\n"
+        "static _Thread_local uintptr_t stack_budget = EXTC_MIR_STACK_CAP;\n"
+        "#else\n"
         "static _Thread_local uintptr_t stack_budget = 6u * 1024 * 1024;\n"
+        "#endif\n"
         "static inline uintptr_t task_stack_used(const void *frame) {\n"
         "    uintptr_t here = (uintptr_t)frame;\n"
         "    return here > task_top ? here-task_top : task_top-here;\n"
@@ -453,31 +564,67 @@ const char *mirEmitC(MirModule *m, MirOrigins *o, MirAnalyses *a, Buf *out, MirC
         "#if defined(__unix__) || defined(__APPLE__)\n"
         "    struct rlimit limit;\n"
         "    if (!getrlimit(RLIMIT_STACK, &limit)) {\n"
+        "#ifdef EXTC_MIR_STACK_CAP\n"
+        "        if (limit.rlim_cur == RLIM_INFINITY || limit.rlim_cur >= EXTC_MIR_STACK_CAP + 65536u) return EXTC_MIR_STACK_CAP;\n"
+        "#endif\n"
         "        if (limit.rlim_cur == RLIM_INFINITY) return UINTPTR_MAX;\n"
         "        return limit.rlim_cur - (limit.rlim_cur < 262144 ? limit.rlim_cur/4 : 65536);\n"
         "    }\n"
         "#endif\n"
         "    return 768u * 1024;\n"
         "}\n");
-    if (threads) mcThreadRuntime(out, console, state, &rt);
+    if (threads) mcThreadRuntime(out, console, state, &rt, m->providers, polling);
     if (parallel) mcParallelRuntime(out);
     if (channels) mcChannelRuntime(out, threads, wake);
     if (shared) mcSharedRuntime(out);
+    if (m->providers && m->providers->nativeStates) {
+        bool *emitted = arenaAllocZero(m->arena, m->providers->families.len * sizeof(bool));
+        for (size_t j = 1; j < m->types.len; ++j) {
+            const MirRecord *r = mirRecord(m, j);
+            ProviderFamily f = r ? providerLayout(r->role) : NULL;
+            if (!f || !f->native || emitted[f->index]) continue;
+            emitted[f->index] = true;
+            bufPuts(out, f->native);
+        }
+    }
     const char *groupError = mcEmitGroups(out, m, types, a);
     if (groupError) return groupError;
     const char *frameError = mcEmitFrames(out, m, types, a, queues);
     if (frameError) return frameError;
+    Buf sizes;
+    bufInit(&sizes, m->arena);
+    if (separate) bufPrintf(&sizes, "/* extc-bodies-v1 %zu", out->len);
     for (size_t j = 0; j < m->bodies.len; j++) {
         MirBody *fn = vecAt(&m->bodies, j);
         const MirStorage *storage = mirStorage(a, j);
         reuse |= mirFacts(a, j)->reusable != NULL;
+        size_t begin = out->len;
+        /* Keep the placement of hot loops independent of surrounding cold
+         * helpers. Limit padding to speed builds of multi-loop bodies, and
+         * leave the target defaults on other compilers and architectures. */
+        const MirInlineAdvice *hint = mirInlineAdvice(a, j);
+        if (hint->multipleLoopTargets && !hint->preferInline && fn->decl->inlinePolicy != MIR_INLINE_ALWAYS)
+            bufPuts(out, "#if defined(__x86_64__) && defined(__GNUC__) && __GNUC__ >= 10 && "
+                         "defined(__OPTIMIZE__) && !defined(__OPTIMIZE_SIZE__) && !defined(__clang__) && "
+                         "!defined(__INTEL_COMPILER) && !defined(__TINYC__)\n"
+                         "__attribute__((optimize(\"align-loops=64\")))\n#endif\n");
+        if (mcReadable) mcReadable->functions[j].signature = out->len;
         mcSignature(out, types, fn, mirAbiLayout(a, fn->decl->id), mirControl(a, j)->neverReturns,
-                  mirInlineAdvice(a, j), gc->spareCall);
+                  hint, gc->spareCall, separate);
         const char *file = *(const char **)vecAt(&o->files, fn->id);
         const char *path = productSourcePath(m->arena, product->source.rules, file);
-        const char *error = mcBody(out, m, types, fn, o, storage, a, queues[j], slots, weakTypes, threads, path);
+        const char *error = mcBody(out, m, types, fn, o, storage, a, queues[j], slots, weakTypes, threads, path, product->partitioned);
         if (error) return error;
+        if (mcReadable) {
+            McFunction *part = &mcReadable->functions[j];
+            part->begin = begin;
+            part->end = out->len;
+            part->sourcePath = path;
+        }
+        if (separate) bufPrintf(&sizes, " %zu", out->len - begin);
     }
+    size_t adapters = out->len;
+    if (mcReadable) mcReadable->adapters = adapters;
     const char *exportError = mcCExports(out, m, types, a, console, state);
     if (exportError) return exportError;
     for (size_t j = 0; j < m->bodies.len; j++) {
@@ -487,9 +634,15 @@ const char *mirEmitC(MirModule *m, MirOrigins *o, MirAnalyses *a, Buf *out, MirC
         if (error) return error;
     }
     if (commands) dispatchCommands(out, m, entry);
-    if (entry || commands) {
+    if (m->freestanding && entry) mcBareEntry(out, entry, state, &rt);
+    else if (entry || commands) {
         bufPuts(out, targetPlatformC);
         mcProgramEntry(out, entry, commands, console, state, &rt, gc->tier == MIR_GC_EVENT || (gc->tier == MIR_GC_SWEEP && !mcGcModel()));
     }
+    if (separate) {
+        bufPrintf(&sizes, " %zu */\n", out->len - adapters);
+        bufPutn(out, sizes.data, sizes.len);
+    }
+    if (tables.len) mcProgramTables(out, m, types, &tables);
     return NULL;
 }

@@ -4,7 +4,7 @@ __attribute__((unused)) static void extc_rc_markPush(ExtcRcRegion *r, void *o) {
 #endif
         if (r->msp == r->mscap) {
             size_t want = r->mscap ? r->mscap * 2 : 1024;
-            void **grown = (void **)realloc(r->mstk, want * sizeof(void *));
+            void **grown = (void **)extc_rt_realloc(r->mstk, want * sizeof(void *));
             if (!grown) extc_rc_oops("mark stack allocation failed");
             r->mstk = grown;
             r->mscap = want;
@@ -40,7 +40,7 @@ __attribute__((unused, noinline)) static void extc_rc_saveScan(ExtcRcRegion *r) 
         size_t limit = (SIZE_MAX - sizeof(*b)) / sizeof(b->entries[0]);
         if (b && b->capacity > limit / 2) extc_rc_oops("scan stack overflow");
         size_t cap = b ? 2 * b->capacity : 8;
-        ExtcRcScanBlock *next = (ExtcRcScanBlock *)malloc(sizeof(*b) + cap * sizeof(b->entries[0]));
+        ExtcRcScanBlock *next = (ExtcRcScanBlock *)extc_rt_malloc(sizeof(*b) + cap * sizeof(b->entries[0]));
         if (!next) extc_rc_oops("scan stack allocation failed");
         next->prev = b;
         next->capacity = cap;
@@ -61,6 +61,6 @@ __attribute__((unused)) static void extc_rc_restoreScan(ExtcRcRegion *r) {
     r->scanDesc = c->desc;
     if (!b->used) {
         r->savedScans = b->prev;
-        free(b);
+        extc_rt_free(b);
     }
 }

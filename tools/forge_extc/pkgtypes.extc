@@ -1,0 +1,323 @@
+// Values shared by the package resolver, build driver and binding providers.
+// Source origins retain their manifest spelling. Only dir is a resolved path.
+use config
+use create
+use host
+use process
+use bindUtil as b
+use std::text::string
+use std::text::ops
+
+struct file {name:slice<u8> data:slice<u8>}
+struct dep {
+    name:slice<u8>
+    source:slice<u8>
+    version:slice<u8>
+    checksum:slice<u8>
+    dir:slice<u8>
+    kind:slice<u8>
+    spec:config::node
+}
+struct project {
+    root:slice<u8>
+    manifest:config::node
+    deps:slice<dep>
+
+    fn dependency(self:ref project,name:slice<u8>)->?dep {
+        for d in self.deps {if d.name==name {return some(d)}}
+        process::error(f"missing dependency {name}")
+        return none
+    }
+}
+struct compiler {
+    cc:slice<u8>
+    flags:slice<slice<u8>>
+    jobs:i64
+}
+struct native {
+    sources:slice<slice<u8>>
+    cflags:slice<slice<u8>>
+    ldflags:slice<slice<u8>>
+    headers:slice<slice<u8>>
+    libraries:slice<slice<u8>>
+    contracts:slice<slice<u8>>
+    hashes:slice<slice<u8>>
+    lock:slice<u8>
+}
+
+fn fail(msg:slice<u8>)->bool {process::error(msg) return false}
+fn plain(s:slice<u8>)->bool {
+    if s=="" {return false}
+    for b in s {if b==0 {return false}}
+    return true
+}
+fn digest(s:slice<u8>)->bool {
+    if s.len()!=64 {return false}
+    for b in s {if !(b>=48 && b<=57 || b>=97 && b<=102) {return false}}
+    return true
+}
+fn has(items:slice<slice<u8>>,s:slice<u8>)->bool {
+    for item in items {if item==s {return true}}
+    return false
+}
+fn distinct(items:slice<slice<u8>>)->bool {
+    for i in 0..items.len() {if has(items[..i],items[i]) {return false}}
+    return true
+}
+fn equal(a:slice<slice<u8>>,b:slice<slice<u8>>)->bool {
+    if a.len()!=b.len() {return false}
+    for i in 0..a.len() {if a[i]!=b[i] {return false}}
+    return true
+}
+fn unique(v:mut ref b::rows<slice<u8>>,s:slice<u8>) {
+    if !has(v.values(),s) {v.push(s)}
+}
+fn keys(row:config::node)->slice<slice<u8>> {
+    let fields=row.children()
+    var result:mut slice<slice<u8>> = new slice<u8>[fields.len()]
+    for i in 0..fields.len() {result[i]=fields[i].key}
+    return b::sorted(result)
+}
+fn array(values:slice<slice<u8>>)->slice<u8> {
+    var text=string::withCap(64)
+    text.push(91)
+    for s in values {
+        if text.len()>1 {text.append(", ")}
+        text.append(config::quote(s))
+    }
+    text.push(93)
+    return text.snapshot()
+}
+fn names(spec:config::node,field:slice<u8>)->?slice<slice<u8>> {
+    let row=spec.get(field)
+    var valid=row.kind==0 || row.kind==2
+    for item in row {
+        if item.kind!=3 || !plain(item.value) {valid=false}
+    }
+    if !valid {
+        process::error(f"{spec.key}.{field} needs an array of non-empty strings")
+        return none
+    }
+    return some(spec.names(field))
+}
+fn value(spec:config::node,key:slice<u8>,fallback:slice<u8>)->slice<u8> {
+    if spec.has(key) {return spec.str(key)}
+    return fallback
+}
+fn version(row:config::node,fallback:slice<u8>)->slice<u8> {
+    let v=row.get("version")
+    if v.kind==0 {return fallback}
+    if v.kind==3 || v.kind==4 {return v.value}
+    return ""
+}
+fn same(a:config::node,b:config::node)->bool {
+    if a.kind!=b.kind || a.value!=b.value {return false}
+    let left=a.children()
+    let right=b.children()
+    if left.len()!=right.len() {return false}
+    for i in 0..left.len() {
+        let item=left[i]
+        let peer=if a.kind==1 {b.get(item.key)} else {right[i]}
+        if !same(item,peer) {return false}
+    }
+    return true
+}
+fn parent(path:slice<u8>)->slice<u8> {
+    if let some(i)=path.rfind("/") {
+        if i==0 {return "/"}
+        return path[..i]
+    }
+    return "."
+}
+fn base(path:slice<u8>)->slice<u8> {
+    return path.afterLast("/") ?? path
+}
+fn stem(path:slice<u8>)->slice<u8> {
+    if let some(i)=path.rfind(".") {
+        if i!=0 {return path[..i]}
+    }
+    return path
+}
+fn below(root:slice<u8>,path:slice<u8>)->bool {
+    return root==path || root=="/" || (path.len()>root.len() && path[root.len()]==47 && path[..root.len()]==root)
+}
+fn rel(root:slice<u8>,path:slice<u8>)->slice<u8> {
+    if path==root {return "."}
+    if !below(root,path) {return path}
+    if root=="/" {return path[1..]}
+    return path[root.len()+1..]
+}
+// Validate each component with lstat, including still-absent output parents.
+fn local(root:slice<u8>,item:slice<u8>)->?slice<u8> {
+    let path=host::absolute(root,item)
+    var valid=plain(item) && below(root,path)
+    var current=root
+    if valid {
+        for part in rel(root,path).pieces("/") {
+            if part=="." {continue}
+            if part==".." {current=parent(current)}
+            else {current=host::absolute(current,part)}
+            if !below(root,current) || process::kind(current)<0 {valid=false break}
+        }
+    }
+    if !valid {
+        process::error(f"path outside the project or a symbolic link: {path}")
+        return none
+    }
+    return some(current)
+}
+fn pathPackage(root:slice<u8>,item:slice<u8>)->?slice<u8> {
+    let path=process::real(host::absolute(root,item))
+    if !plain(item) || process::kind(path)!=2 || below(path,root) {
+        process::error(f"expected a separate local package directory: {item}")
+        return none
+    }
+    return some(path)
+}
+fn sdk(spec:config::node)->bool {
+    return spec.kind==1 && !spec.has("pkg-config") && !spec.has("binding") && spec.names("headers").len()>0 &&
+        (spec.names("include").len()>0 || spec.names("libraries").len()>0 || spec.names("sources").len()>0)
+}
+fn uri(path:slice<u8>)->slice<u8> {
+    let hex="0123456789ABCDEF"
+    var result=string::withCap(path.len()+7)
+    result.append("file://")
+    for c in path {
+        if c>=48 && c<=57 || c>=65 && c<=90 || c>=97 && c<=122 || c==95 || c==45 || c==46 || c==47 || c==126 {
+            result.push(c)
+        } else {
+            result.push(37)
+            result.push(hex[c/16])
+            result.push(hex[c%16])
+        }
+    }
+    return result.snapshot()
+}
+fn parseDep(root:slice<u8>,manifest:config::node,name:slice<u8>)->?dep {
+    let spec=manifest.get("dependencies").get(name)
+    let nativeRows=manifest.get("native")
+    if !create::valid(name) || spec.kind!=1 {process::error(f"invalid dependency {name}") return none}
+    var key:slice<u8>=""
+    for k in ["path","source","url","system"] {
+        let field=spec.get(k)
+        if field.kind==0 || field.kind==5 && field.value=="false" {continue}
+        if key!="" {key="" break}
+        key=k
+    }
+    if key=="" {process::error(f"{name} needs exactly one of path, source or system = true") return none}
+    let ver=version(spec,"?")
+    if !plain(ver) {process::error(f"invalid version for {name}") return none}
+    let checksum=spec.str("sha256").lowerAscii().snapshot()
+    if spec.has("sha256") && (spec.get("sha256").kind!=3 || checksum!="" && (!digest(checksum) || key=="system")) {
+        process::error(f"expected a SHA-256 digest for {name}") return none
+    }
+    let src=spec.str(key)
+    if key!="system" && !plain(src) {process::error(f"invalid {key} for {name}") return none}
+    if spec.has("provider") && (key!="system" || !spec.has("only")) {
+        process::error(f"{name}: provider requires a system value import") return none
+    }
+    if spec.has("catalog") && (key!="system" || nativeRows.get(name).str("binding")!=name) {
+        process::error(f"{name} needs a selected binding to use a catalog") return none
+    }
+    var d:dep={name:name,spec:spec,version:ver,checksum:checksum,source:"",dir:"",kind:""}
+    if key=="path" {
+        d.kind="path"
+        d.source=f"path:{src}".snapshot()
+        d.dir=pathPackage(root,src)?
+    } else {
+        d.dir=local(root,f"vendor/{name}")?
+        if key=="system" {
+            let provider=value(spec,"provider",name)
+            if spec.get(key).kind!=5 || spec.get(key).value!="true" || !create::valid(provider) {
+                process::error(f"invalid system dependency {name}") return none
+            }
+            d.kind="system"
+            let native=nativeRows.get(provider)
+            let direct=(spec.has("only") || spec.has("contract")) && sdk(native)
+            // Multiple catalog modules can share one SDK. Record its true
+            // package identity while keeping distinct module tree digests.
+            let pkg=if native.has("binding") {native.str("pkg-config")} else {provider}
+            if !create::valid(pkg) {process::error(f"{name}: invalid binding SDK") return none}
+            d.source=if direct {f"system:local:{provider}".snapshot()} else {f"system:pkgconfig:{pkg}".snapshot()}
+        } else {
+            d.kind="archive"
+            if src.startsWith("https://") || src.startsWith("http://") || src.startsWith("file://") {d.source=src}
+            else if src.startsWith("/") {d.source=uri(src)}
+            else {d.source=f"archive:{src}".snapshot()}
+        }
+    }
+    return some(d)
+}
+fn describe(root:slice<u8>,manifest:config::node)->?project {
+    for key in ["project","build","native","dependencies","workspace"] {
+        if manifest.has(key) && manifest.get(key).kind!=1 {process::error(f"expected a [{key}] table") return none}
+    }
+    let names=keys(manifest.get("dependencies"))
+    var rows:mut slice<dep> = new dep[names.len()]
+    for i in 0..names.len() {rows[i]=parseDep(root,manifest,names[i])?}
+    let result:project={root:root,manifest:manifest,deps:rows}
+    return some(result)
+}
+fn members(root:slice<u8>,manifest:config::node)->?slice<project> {
+    if !manifest.has("workspace") {
+        var single:mut slice<project> = new project[1]
+        single[0]=describe(root,manifest)?
+        return some(single[..])
+    }
+    let items=names(manifest.get("workspace"),"members")?
+    if items.len()==0 || manifest.has("project") || manifest.has("build") || manifest.has("dependencies") || manifest.has("native") {
+        process::error("use a standalone [workspace] with a non-empty members list") return none
+    }
+    var rows:mut slice<project> = new project[items.len()]
+    for i in 0..items.len() {
+        let path=local(root,items[i])?
+        let spec=load(f"{path}/packages.toml")?
+        if spec.has("workspace") {process::error(f"nested workspace: {path}") return none}
+        for j in 0..i {if rows[j].root==path {process::error(f"duplicate member: {path}") return none}}
+        rows[i]=describe(path,spec)?
+    }
+    return some(rows[..])
+}
+
+// Only scan source lines when an entry is malformed or cannot be opened.
+// Parse the prefix before blaming a similarly named field in another table.
+fn entryLine(data:slice<u8>,path:slice<u8>,invalid:i64)->slice<u8> {
+    var n:i64=0
+    var offset:i64=0
+    for line in data.pieces("\n") {
+        n+=1
+        let begin=offset
+        offset+=line.len()+1
+        if invalid>=0 && (invalid<begin || invalid>=offset) {continue}
+        if invalid>=0 && line.trimStart().startsWith("[") {
+            let column=invalid-begin+1
+            return f"{path}:{n}:{column}: malformed table header".snapshot()
+        }
+        let lhs=line.before("=") ?? continue
+        let key=lhs.trim()
+        if key!="entry" && key!="\"entry\"" && key!="'entry'" && key!="build.entry" {continue}
+        if invalid<0 {
+            let parsed=config::parse(data[..offset-1]) ?? continue
+            if parsed.get("build").has("entry") {return f"{path}:{n}".snapshot()}
+        } else {
+            let previous=config::parse(data[..begin]) ?? continue
+            let column=lhs.len()-lhs.trimStart().len()+1
+            if previous.get("build").has("entry") {return f"{path}:{n}:{column}: duplicate entry".snapshot()}
+            return f"{path}:{n}:{column}: expected entry = \"path/to/file.extc\"".snapshot()
+        }
+    }
+    return path
+}
+fn load(path:slice<u8>)->?config::node {
+    if process::kind(path)==1 {
+        if let some(bytes)=host::load(path,0) {
+            var start:i64=0
+            if let some(data)=config::parseAt(bytes,ref start) {return some(data)}
+            if base(path)=="packages.toml" {
+                let reason=entryLine(bytes,path,start)
+                if reason!=path {process::error(reason) return none}
+            }
+        }
+    }
+    process::error(f"cannot read or parse {path}") return none
+}

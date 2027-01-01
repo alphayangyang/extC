@@ -38,7 +38,7 @@ static void extc_rc_fgArm(void) { static int _a; if (!_a) { _a = 1; atexit(extc_
  * so a shape that never crosses regions saves the whole table (2 B per slot). */
 static void extc_rc_rsAlloc(ExtcRcSlab *s) {
     if (s->rscnt) return;   /* skip:rscnt-have */
-    s->rscnt = (uint16_t *)calloc((size_t)s->nslots, sizeof(uint16_t));
+    s->rscnt = (uint16_t *)extc_rt_calloc((size_t)s->nslots, sizeof(uint16_t));
     if (!s->rscnt) extc_rc_oops("rscnt allocation failed");
 }
 __attribute__((unused)) static void extc_rc_rsInc(void *t) {

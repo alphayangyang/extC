@@ -36,7 +36,7 @@ static void witness(MirAnalyses *a, MirBody *fn, const MirFacts *f, MirBorrow *i
                     issue->argument = 1 + (mirHas(target->projectionSites, v->id)
                                            ? target->projections[v->id].parameter : v->id);
                     if (issue->argument <= i->inputs.len)
-                        issue->uid = (*(MirInst **)vecAt(&i->inputs, issue->argument-1))->uid;
+                        issue->uid = (i->inputs.data[issue->argument-1])->uid;
                     return;
                 }
             }
@@ -84,7 +84,7 @@ MirBorrow *mirCheckBorrow(MirAnalyses *a, MirBody *fn, const MirConstraints *sol
     if (ref || mirIsView(ret) || mirBorrowedAggregate(m, fn->decl->returnType)) {
         for (size_t k = 0; k < f->exitCount; k++) {
             for (MirSet s = r->exits[k].viaResult; s; s = s->rest) {
-                MirOp op = f->sites[s->id].producer;
+                MirCode op = f->sites[s->id].producer;
                 if (mirHas(f->program, s->id) || mirHas(f->params, s->id) ||
                     mirHas(f->projectionSites, s->id) || op == MIR_ALLOC || op == MIR_CALL ||
                     (!ref && op != MIR_ADDR)) continue;

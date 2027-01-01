@@ -1,0 +1,86 @@
+/* Read one optional positional argument. args includes argv[0].
+ * A present but empty string still belongs to the source that supplied it. */
+use std::env
+use std::text::ops as text
+use std::text::string
+
+type source = | argument | environment | fallback
+type optionError = | extraArguments(i64) | invalid(source)
+
+struct selection<T> {
+    value: T
+    origin: source
+}
+
+/** @brief Select once in priority order. Parse only the chosen value.
+ * A malformed argument does not fall through to an environment value or a default. */
+fn option<T, F>(args: slice<slice<u8>>, name: slice<u8>, fallback: T, parse: F) -> result<selection<T>, optionError> {
+    @comptime assert(T.caps.plainCopy, "cli.option needs a plain value independent of its input")
+    if args.len() > 2 { return failure(optionError.extraArguments(args.len() - 2)) }
+    if args.len() == 2 {
+        let value: T = parse(args[1]) ?? return failure(optionError.invalid(source.argument))
+        let item: selection<T> = {value, origin: source.argument}
+        return success(item)
+    }
+    if let some(text) = env::getenv(name) {
+        let value: T = parse(text.view()) ?? return failure(optionError.invalid(source.environment))
+        let item: selection<T> = {value, origin: source.environment}
+        return success(item)
+    }
+    let item: selection<T> = {value: fallback, origin: source.fallback}
+    return success(item)
+}
+
+/* The index in each error names the option (even with a separate value). */
+type scanError = | unknown(i64) | missingValue(i64) | unexpectedValue(i64) | invalidValue(i64)
+
+@private
+fn parseValue(comptime T: type, raw: slice<u8>, index: i64) -> result<T, scanError> {
+    comptime if T == type(slice<u8>) {
+        return success(raw)
+    } else {
+        comptime assert(T == u8 || T == u16 || T == u32 || T == u64, "option value must be slice<u8> or unsigned integer")
+        let n = text::digits(T, raw) ?? return failure(scanError.invalidValue(index))
+        return success(n)
+    }
+}
+
+/** @brief Visit long options in argv order, including repeats. Pass args without argv[0].
+ * Each enum variant names a flag or carries one typed argument. Stop at the first
+ * positional argument or after -- and return the index of the untouched tail. */
+fn scan<F>(comptime T: type, args: slice<slice<u8>>, visit: F) -> result<i64, scanError> {
+    comptime assert(T.kind == "enum", "cli.scan requires an enum")
+    var i: i64 = 0
+    while i < args.len() {
+        let index = i
+        let arg = args[i]
+        if arg == "--" { return success(i + 1) }
+        if !arg.startsWith("--") { break }
+        i += 1
+        let key = arg[2..]
+        let eq = key.findByte('=') ?? key.len()
+        match key[..eq] {
+            @comptime for a in T.variants : a.name => {
+                comptime assert(a.arity <= 1, "each option accepts at most one value")
+                var raw: slice<u8> = ""
+                comptime if a.arity == 0 {
+                    if eq < key.len() { return failure(scanError.unexpectedValue(index)) }
+                } else {
+                    if eq < key.len() {
+                        raw = key[eq + 1..]
+                    } else {
+                        if i >= args.len() || args[i].startsWith("--") {
+                            return failure(scanError.missingValue(index))
+                        }
+                        raw = args[i]
+                        i += 1
+                    }
+                }
+                let opt: T = a(@comptime for p in a.payloads => parseValue(p.type, raw, index)?)
+                visit(opt)
+            }
+            _ => { return failure(scanError.unknown(index)) }
+        }
+    }
+    return success(i)
+}

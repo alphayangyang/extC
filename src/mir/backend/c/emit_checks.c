@@ -28,7 +28,7 @@ static const char *limitIndex(MirModule *m, MirInst *v) {
 /** @brief Lower both representations of an occupied slot. The Arena links
  * option payloads. A storage provider supplies activity bits for raw cells. */
 static bool elementOperation(Buf *out, MirModule *m, const char *t, MirTypeId item, MirInst *i,
-                             Primitive op, const MirValidity *access, bool checked, const char *path, int line, bool pins) {
+                             Primitive op, const MirValidity *access, bool checked, const char *path, int line, bool pins, bool trace) {
     bool slots = mirSlotPayload(m, item) != 0;
     bool managed = mirManagedElement(m, item) && access->external;
     if (!slots && mirManagedElement(m, item) && !managed) return false;
@@ -39,8 +39,9 @@ static bool elementOperation(Buf *out, MirModule *m, const char *t, MirTypeId it
             bufPrintf(out, "    { uint64_t lo = %s, hi = %s; if (hi > (uint64_t)v%zu.len) hi = (uint64_t)v%zu.len;\n"
                            "      if (lo < hi) extc_rc_pinDropRange(v%zu.data + lo, v%zu.data + hi); }\n",
                       lo, hi, x, x, x, x);
-        if (managed)
-            bufPrintf(out, "    slot_clear(v%zu.slots, v%zu.data, %s, %s, (uint64_t)v%zu.len);\n", x, x, lo, hi, x);
+        if (managed || trace)
+            bufPrintf(out, "    %s(v%zu.slots, v%zu.data, %s, %s, (uint64_t)v%zu.len);\n",
+                      trace ? "j_slots_clear" : "slot_clear", x, x, lo, hi, x);
         if (slots) {
             bufPrintf(out, "    if (v%zu.owner) { uint64_t end = %s; if (end > (uint64_t)v%zu.len) end = (uint64_t)v%zu.len;\n",
                       x, hi, x, x);
@@ -57,6 +58,8 @@ static bool elementOperation(Buf *out, MirModule *m, const char *t, MirTypeId it
     const char *active = arenaPrintf(m->arena, "v%zu.active[v%zu]", x, y);
     const char *cell = arenaPrintf(m->arena, "v%zu.cells[v%zu]", x, y);
     if (op == PRIM_TAKE) {
+        if (trace)
+            bufPrintf(out, "    j_slots_clear(v%zu.slots, &%s, 0, 1, 1);\n", x, loc);
         if (managed) {
             if (slots) bufPrintf(out, "    if (!v%zu.owner) {\n", x);
             if (checked) {
@@ -75,6 +78,8 @@ static bool elementOperation(Buf *out, MirModule *m, const char *t, MirTypeId it
         return true;
     }
     size_t z = mcInput(i, 2)->uid;
+    if (trace)
+        bufPrintf(out, "    j_slots_set(v%zu.slots, &%s, 1);\n", x, loc);
     if (managed) {
         if (slots) bufPrintf(out, "    if (!v%zu.owner) {\n", x);
         if (checked) {
@@ -112,7 +117,7 @@ void mcCheckElement(Buf *out, MirModule *m, MirTypeId item, const char *loc,
         for (size_t k = 0; k < r->count; ++k) {
             const MirType *t = mirType(m, r->fields[k].type);
             if (t->kind != MT_REF || t->nullable) continue;
-            bufPrintf(out, "%s!(%s).m%zu", first ? "" : " || ", loc, k);
+            bufPrintf(out, "%s!(%s).%s", first ? "" : " || ", loc, MC_MEMBER(r, k));
             first = false;
         }
     }
@@ -129,6 +134,7 @@ bool mcMemoryOperation(Buf *out, MirModule *m, const char **types, MirInst *i, P
     const char *t = types[item];
     if (!t) return false;
     size_t r = i->uid;
+    bool trace = gc->jointSlots && gc->jointSlots[item];
     if (access->required[item] && op != PRIM_SIZE && op != PRIM_COPY) return false;
     if (op == PRIM_SIZE) {
         bufPrintf(out, "    int64_t v%zu = (int64_t)sizeof(%s); (void)v%zu;\n", r, t, r);
@@ -155,14 +161,16 @@ bool mcMemoryOperation(Buf *out, MirModule *m, const char **types, MirInst *i, P
         }
         bufPrintf(out, "    %s v%zu = {.data = (%s *)(uintptr_t)%s, .len = (int64_t)v%zu}; (void)v%zu;\n",
                   types[i->typeId], r, t, p, y, r);
-        if (mirManagedElement(m, item)) {
+        if (mirManagedElement(m, item) || trace) {
             if (!access->external || !bounded) return false;
             const char *drop = mirSlotPayload(m, item) ? arenaPrintf(m->arena, "drop_choice%zu", item) :
                                mirValueObligations(m, item).effective & MIR_VALUE_RELEASE ?
                                arenaPrintf(m->arena, "drop_element%zu", item) : "NULL";
             bufPrintf(out, "    v%zu.slots = lease_slots(v%zu.data, (size_t)v%zu.len, sizeof(%s), %zu, %s);\n",
                       r, r, r, t, item, drop);
-            if (checked) {
+            /* Plain typed views may also point into ordinary non-lease
+             * storage. They keep their existing initialization semantics. */
+            if (checked && !trace) {
                 bufPrintf(out, "    if (!v%zu.slots && v%zu.len", r, r);
                 mcEmitTrap(out, path, line, "resource view requires independent typed storage");
             }
@@ -177,8 +185,10 @@ bool mcMemoryOperation(Buf *out, MirModule *m, const char **types, MirInst *i, P
         }
         return true;
     }
+    if (op == PRIM_PUT && gc->jointTypes && gc->jointTypes[item])
+        bufPrintf(out, "    j_write(%zu, &v%zu);\n", item, mcInput(i, 2)->uid);
     if (op == PRIM_DROP || op == PRIM_TAKE || op == PRIM_PUT)
-        return elementOperation(out, m, t, item, i, op, access, checked, path, line, gc->externalOption != 0);
+        return elementOperation(out, m, t, item, i, op, access, checked, path, line, gc->externalOption != 0, trace);
     if (op == PRIM_COPY) {
         if (mirValueObligations(m, item).effective & MIR_VALUE_RESOURCE) return false;
         size_t n = mcInput(i, 2)->uid;
@@ -193,6 +203,7 @@ bool mcMemoryOperation(Buf *out, MirModule *m, const char **types, MirInst *i, P
                 mcCheckElement(out, m, item, arenaPrintf(m->arena, "v%zu.data[j]", y), path, line);
             }
         }
+        if (trace) bufPrintf(out, "    j_slots_set(v%zu.slots, v%zu.data, (size_t)v%zu);\n", x, x, n);
         if (access->external && mirManagedElement(m, item)) {
             if (checked) {
                 /* Check the whole input before changing even the first bit:
@@ -204,6 +215,9 @@ bool mcMemoryOperation(Buf *out, MirModule *m, const char **types, MirInst *i, P
             bufPrintf(out, "    if (v%zu.slots) for (size_t k=0; k<(size_t)v%zu; k++)"
                            " slot_activate(v%zu.slots, v%zu.data+k);\n", x, n, x, x);
         }
+        if (gc->jointTypes && gc->jointTypes[item])
+            bufPrintf(out, "    if (!j_busy(j_heap()) && j_heap()->marking) for (size_t k=0; k<(size_t)v%zu; ++k)"
+                           " j_write(%zu, v%zu.data + k);\n", n, item, y);
         if (gc->ops && gc->ops[i->uid] == MIR_GC_COPY)
             mcCopyBarriers(out, &gc->layouts[item], x, y, n);
         bufPrintf(out, "    int64_t v%zu = (int64_t)v%zu; if (v%zu) memmove(v%zu.data, v%zu.data,"
@@ -232,8 +246,7 @@ bool mcArithmeticChecks(Buf *out, MirModule *m, MirInst *i, MirOrigins *o, const
             return true;
         }
         if (!dst || !mcIntegerType(src)) return false;
-        /* The classic conversion helpers check the target signedness
-         * after conversion to its 64-bit carrier. */
+        /* Narrowing tests use the target signedness and its 64-bit carrier. */
         if (dst->bits == 64) return true;
         if (dst->isSigned)
             bufPrintf(out, "    if ((int64_t)v%zu < INT%d_MIN || (int64_t)v%zu > INT%d_MAX",

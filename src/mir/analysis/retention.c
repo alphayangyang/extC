@@ -6,7 +6,6 @@
 typedef struct Object {
     const char *name;
     bool parameter;
-    int level; /* placement relative to the function being reported */
 } Object;
 
 typedef struct Entry {
@@ -35,7 +34,7 @@ typedef struct {
     Entry *locals, *heap, *addresses;
     const char *unknown;
     bool stopped;
-    int line, home;
+    int line;
 } State;
 
 /* Persistent lists give an exact identity for a witness state. Only reuse
@@ -74,7 +73,7 @@ static void bindParams(Arena *a, State *s, MirBody *f, Object **args) {
         if (args) v = args[j];
         else if (p->kind == MIR_PARAM_REF || p->kind == MIR_PARAM_VIEW || p->kind == MIR_PARAM_FIELDS) {
             v = arenaAlloc(a, sizeof *v);
-            *v = (Object){p->name, true, 0};
+            *v = (Object){p->name, true};
         } else if (p->kind != MIR_PARAM_SCALAR)
             unknown(s, "aggregate-parameter", p->line);
         put(a, &s->locals, NULL, p->binding, v, p->line);
@@ -110,7 +109,7 @@ static Object *recordAddress(Analysis *a, State *s, MirInst *i, Object *base) {
         }
     } else {
         *copy = (Object){arenaPrintf(mem, "%s.%s", base->name, i->place.key),
-                         base->parameter, base->level};
+                         base->parameter};
     }
     put(mem, bindings, base, i->place.key, copy, line);
     return copy;
@@ -140,40 +139,24 @@ static Object *execute(Analysis *a, State *s, MirBody *fn, MirBlock *p, unsigned
                 put(mem, &s->locals, NULL, i->place.key, v, mirLine(a->origins, i->uid));
             continue;
         }
-        switch (i->opcode) {
-        case MIR_AWAIT:
+        switch (mirOperation(i->opcode)) {
         case MIR_VIEW:
-            values[k] = values[(*(MirInst **)vecAt(&i->inputs, 0))->id];
+            values[k] = values[(i->inputs.data[0])->id];
             break;
-        case MIR_SYNC: /* No references cross with a self-contained message. */
-        case MIR_FORMAT: /* verified immediate byte consumer */
-        case MIR_STRING:
-        case MIR_INT: case MIR_FLOAT: case MIR_BOOL:
-        case MIR_UNARY: case MIR_BINARY: case MIR_CAST:
-        case MIR_ARENA_ENTER: case MIR_ARENA_EXIT: case MIR_QUIESCE:
+        case MIR_CONST: case MIR_COMPUTE: case MIR_CAST:
+        case MIR_SCOPE_EVENT:
         case MIR_IS_VARIANT:
-        case MIR_SCALAR: case MIR_NULL: break;
-        case MIR_VARIANT: {
-            const char *const *keys = mirPayloadKeys(a->moduleIR, i);
-            if (!keys) break;
-            int line = mirLine(a->origins, i->uid);
-            values[k] = arenaAlloc(mem, sizeof(Object));
-            *values[k] = (Object){arenaPrintf(mem, "%s@%s:L%d", i->name, fn->decl->name, line), false, 0};
-            for (size_t n = 0; n < i->inputs.len; n++)
-                if (keys[n]) put(mem, &s->heap, values[k], keys[n],
-                                 values[(*(MirInst **)vecAt(&i->inputs, n))->id], line);
             break;
-        }
         case MIR_PAYLOAD: {
             const char *const *keys = mirPayloadKeys(a->moduleIR, i);
             const char *key = keys ? keys[i->data.payloadIndex] : NULL;
             if (!key) break;
-            Object *owner = values[(*(MirInst **)i->inputs.data)->id];
+            Object *owner = values[i->inputs.data[0]->id];
             Entry *entry = owner ? lookup(s->heap, owner, key) : NULL;
             if (entry) values[k] = entry->target;
             else if (owner && owner->parameter) {
                 values[k] = arenaAlloc(mem, sizeof(Object));
-                *values[k] = (Object){arenaPrintf(mem, "%s.%s", owner->name, key), true, 0};
+                *values[k] = (Object){arenaPrintf(mem, "%s.%s", owner->name, key), true};
             }
             break;
         }
@@ -201,11 +184,21 @@ static Object *execute(Analysis *a, State *s, MirBody *fn, MirBlock *p, unsigned
                 }
             }
             /* fall through */
-        case MIR_AGGREGATE: case MIR_ENV: case MIR_ALLOC:
+        case MIR_CONSTRUCT: case MIR_ALLOC:
+            if (i->opcode == MIR_VARIANT) {
+                const char *const *keys = mirPayloadKeys(a->moduleIR, i);
+                if (!keys) break;
+                int line = mirLine(a->origins, i->uid);
+                values[k] = arenaAlloc(mem, sizeof(Object));
+                *values[k] = (Object){arenaPrintf(mem, "%s@%s:L%d", i->name, fn->decl->name, line), false};
+                for (size_t n = 0; n < i->inputs.len; n++)
+                    if (keys[n]) put(mem, &s->heap, values[k], keys[n],
+                                     values[(i->inputs.data[n])->id], line);
+                break;
+            }
             values[k] = arenaAlloc(mem, sizeof(Object));
             *values[k] = (Object){arenaPrintf(mem, "%s@%s:L%d", i->place.key ? i->place.key : i->name ? i->name : "aggregate",
-                                              fn->decl->name, mirLine(a->origins, i->uid)), false,
-                                  mirLevel(a->origins, i->uid) == MIR_HOME ? s->home : mirLevel(a->origins, i->uid)};
+                                              fn->decl->name, mirLine(a->origins, i->uid)), false};
             if (i->opcode == MIR_ADDR)
                 put(mem, &s->addresses, NULL, i->place.key, values[k], mirLine(a->origins, i->uid));
             break;
@@ -224,7 +217,7 @@ static Object *execute(Analysis *a, State *s, MirBody *fn, MirBlock *p, unsigned
                         break;
                     }
                     values[k] = arenaAlloc(mem, sizeof(Object));
-                    *values[k] = (Object){arenaPrintf(mem, "%s.%s", base->name, i->place.key), true, 0};
+                    *values[k] = (Object){arenaPrintf(mem, "%s.%s", base->name, i->place.key), true};
                 }
             }
             break;
@@ -235,12 +228,17 @@ static Object *execute(Analysis *a, State *s, MirBody *fn, MirBlock *p, unsigned
             else put(mem, &s->heap, base, mirPlaceKey(&i->place), v, mirLine(a->origins, i->uid));
             break;
         case MIR_CALL:
+            if (mirCompletesAccess(i)) {
+                values[k] = values[(i->inputs.data[0])->id];
+                break;
+            }
+            if (mirIndependentCall(i)) break; /* Self-contained message. */
             if (!mirCallSite(a->moduleIR, i)->output && !mirForeign(a->moduleIR, i) && !mirMemoryOp(a->moduleIR, i))
                 values[k] = call(a, s, i, values, depth);
             if (s->stopped) return NULL;
             break;
         case MIR_RESERVE: case MIR_ACTIVE: case MIR_END: break;
-        case MIR_UNKNOWN: unknown(s, i->name, mirLine(a->origins, i->uid)); break;
+        case MIR_GAP: unknown(s, i->name, mirLine(a->origins, i->uid)); break;
         }
     }
     return p->value ? values[p->value->id] : NULL;
@@ -258,8 +256,8 @@ static Object *call(Analysis *a, State *s, MirInst *i, Object **values, unsigned
     Arena *mem = a->moduleIR->arena;
     Object **args = arenaAlloc(mem, (1 + i->inputs.len) * sizeof *args);
     for (size_t j = 0; j < i->inputs.len; j++)
-        args[j] = values[(*(MirInst **)vecAt(&i->inputs, j))->id];
-    State inner = {.heap = s->heap, .home = mirLevel(a->origins, i->uid) == MIR_HOME ? s->home : mirLevel(a->origins, i->uid)};
+        args[j] = values[(i->inputs.data[j])->id];
+    State inner = {.heap = s->heap};
     bindParams(mem, &inner, callee, args);
     MirBlock *p = *(MirBlock **)vecAt(&callee->blocks, 0);
     for (size_t steps = 0; steps < callee->blocks.len; steps++) {
@@ -268,11 +266,11 @@ static Object *call(Analysis *a, State *s, MirInst *i, Object **values, unsigned
             s->stopped = true;
             return NULL;
         }
-        if (inner.unknown || p->term == MIR_BRANCH || p->term == MIR_SUSPEND) {
+        if (inner.unknown || p->term == MIR_BRANCH || mirResumableReturn(p)) {
             unknown(s, inner.unknown ? inner.unknown : "branching-call", mirLine(a->origins, i->uid));
             return NULL;
         }
-        if (p->term == MIR_RETURN) {
+        if (mirFinalReturn(p)) {
             s->heap = inner.heap;
             return result;
         }
@@ -301,8 +299,6 @@ static void paths(Analysis *a, Entry *heap, Object *obj, const char *path, Seen 
         if (e->owner != obj || !e->target || lookup(heap, obj, e->key) != e) continue;
         const char *next = arenaPrintf(a->moduleIR->arena, "%s.%s -> %s", path, e->key, e->target->name);
         record(a, (MirEvent){PATH_EDGE, .line = e->line, .detail = next});
-        if (e->target->level > 0)
-            record(a, (MirEvent){PATH_REVIEW, .level = e->target->level, .detail = next});
         paths(a, heap, e->target, next, &here);
     }
 }
@@ -365,11 +361,10 @@ static void walk(Analysis *a, MirBody *fn, State initial) {
                 /* No normal successor. */
             } else if (s.unknown) {
                 record(a, (MirEvent){PATH_UNKNOWN, .blockId = p->id, .line = s.line, .detail = s.unknown});
-            } else if (p->term == MIR_RETURN) {
+            } else if (mirFinalReturn(p)) {
                 record(a, (MirEvent){PATH_EXIT, .blockId = p->id, .line = p->line});
                 if (v) {
                     record(a, (MirEvent){PATH_RETURN, .detail = v->name});
-                    if (v->level > 0) record(a, (MirEvent){PATH_LOCAL, .level = v->level});
                     paths(a, s.heap, v, v->name, NULL);
                 }
                 for (Entry *e = initial.locals; e; e = e->prev)
@@ -413,7 +408,7 @@ MirPaths *mirCollectPaths(MirModule *unit, MirOrigins *origins, MirBody *fn) {
     }
     a.visits = arenaAllocZero(&a.scratch, fn->blocks.len * sizeof *a.visits);
     vecInit(&a.events, unit->arena, sizeof(MirEvent));
-    State s = {.home = MIR_HOME};
+    State s = {0};
     bindParams(unit->arena, &s, fn, NULL);
     walk(&a, fn, s);
     arenaReset(&a.scratch);

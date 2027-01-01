@@ -1,0 +1,7 @@
+use std::forge
+
+fn bindings(b: mut ref forge::bindings) {
+    b.library("pangocairo", "pango/pangocairo.h")
+    b.call("createLayout", "pango_cairo_create_layout", "cr:context", result:"layout")
+    b.call("showLayout", "pango_cairo_show_layout", "cr:context line:layout")
+}

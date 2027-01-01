@@ -6,15 +6,56 @@
  * activation storage and the platform-specific startup convention. */
 #include "win_args.h"
 
+/** @brief Only closed integer arrays have a self-contained C definition.
+ * Never partition activation state, addresses, callbacks or resource hooks. */
+static bool tableCandidate(MirModule *m, const MirGlobal *g) {
+    const MirConstant *v = &g->initial;
+    const MirType *t = mirType(m, g->typeId);
+    if (mcInstanceGlobal(g) || v->kind != MC_ARRAY ||
+        v->childCount < 512 || !t || t->kind != MT_ARRAY ||
+        !mcIntegerType(mirType(m, t->element))) return false;
+    for (size_t i = 0; i < v->childCount; ++i)
+        if (v->children[i].kind != MC_BITS && v->children[i].kind != MC_ZERO) return false;
+    return true;
+}
+
+/** @brief Append a self-contained unit without copying the initializer bytes.
+ * Both the standalone and the combined file use the same array layout. */
+void mcProgramTables(Buf *out, MirModule *m, const char **types, Vec *tables) {
+    bool *declared = arenaAllocZero(m->arena, m->types.len * sizeof *declared);
+    bufPuts(out, "\n#define __EXTC_UNIT_TYPES 1\n");
+    size_t start = out->len;
+    bufPuts(out, "#ifndef __EXTC_UNIT_TYPES\n#include <stdint.h>\n#endif\n");
+    for (size_t i = 0; i < tables->len; ++i) {
+        size_t j = *(size_t *)vecAt(tables, i);
+        const MirGlobal *g = vecAt(&m->globals, j);
+        if (!declared[g->typeId]) {
+            bufPuts(out, "#ifndef __EXTC_UNIT_TYPES\n");
+            mcArrayLayout(out, g->typeId, mirType(m, g->typeId), types);
+            bufPuts(out, "#endif\n");
+            declared[g->typeId] = true;
+        }
+        bufPrintf(out, "const %s g%zu __attribute__((visibility(\"hidden\"))) = ", types[g->typeId], j);
+        mcStaticData(out, m, types, g->typeId, &g->initial);
+        bufPuts(out, ";\n");
+    }
+    bufPrintf(out, "/* extc-tables-v1 %zu */\n", out->len - start);
+}
+
 /** @brief Emit per-invocation data and determine whether startup needs state. */
-const char *mcProgramData(Buf *out, MirModule *m, const char **types, bool program, bool *state) {
+const char *mcProgramData(Buf *out, MirModule *m, const char **types, bool program, bool *state, Vec *tables) {
     for (size_t j = 0; j < m->globals.len; j++) {
         const MirGlobal *g = vecAt(&m->globals, j);
         const char *type = types[g->typeId];
         if (!type) return "unsupported static type";
         if (program && mcInstanceGlobal(g)) { *state = true; continue; }
         if (g->buildSlot) continue;
-        bufPrintf(out, "static %s%s g%zu = ", mcInstanceGlobal(g) ? "" : "const ", type, j);
+        if (tables && tableCandidate(m, g)) {
+            *(size_t *)vecPush(tables) = j;
+            bufPrintf(out, "extern const %s g%zu __attribute__((visibility(\"hidden\")));\n", type, j);
+            continue;
+        }
+        bufPrintf(out, "EXTC_MIR_LOCAL %s%s g%zu = ", mcInstanceGlobal(g) ? "" : "const ", type, j);
         mcStaticData(out, m, types, g->typeId, &g->initial);
         bufPuts(out, ";\n");
     }
@@ -24,7 +65,8 @@ const char *mcProgramData(Buf *out, MirModule *m, const char **types, bool progr
         const MirGlobal *g = vecAt(&m->globals, j);
         if (mcInstanceGlobal(g)) bufPrintf(out, "    %s slot%zu;\n", types[g->typeId], j);
     }
-    bufPuts(out, "} ExtcState;\nstatic _Thread_local ExtcState *extc_current;\n"
+    bufPrintf(out, "} ExtcState;\nstatic %sExtcState *extc_current;\n", m->freestanding ? "" : "_Thread_local ");
+    bufPuts(out,
                  "static void extc_initialize(ExtcState *s) {\n    (void)s;\n");
     for (size_t j = 0; j < m->globals.len; ++j) {
         const MirGlobal *g = vecAt(&m->globals, j);
@@ -56,7 +98,7 @@ void mcProgramEntry(Buf *out, MirBody *entry, bool commands, bool console, bool 
         "    for (int i = 0; i < args.argc; ++i) if (!args.argv[i]) return EXIT_FAILURE;\n");
     if (state) bufPuts(out,
         "    ExtcState *previous = extc_current;\n"
-        "    runtime->activation = calloc(1, sizeof(ExtcState));\n"
+        "    runtime->activation = extc_rt_calloc(1, sizeof(ExtcState));\n"
         "    if (!runtime->activation) return EXIT_FAILURE;\n"
         "    extc_current = runtime->activation;\n    extc_initialize(extc_current);\n");
     else bufPuts(out, "    runtime->activation = runtime;\n");
@@ -70,6 +112,10 @@ void mcProgramEntry(Buf *out, MirBody *entry, bool commands, bool console, bool 
     if (rt->owned) bufPuts(out,
         "    ExtcStorage storage = {.guard = ATOMIC_FLAG_INIT}, *saved_storage = extc_storage;\n"
         "    extc_storage = &storage;\n");
+    if (rt->joint) {
+        bufPuts(out, "    JHeap heap = {0}, *outer_heap = j_current; j_current = &heap; JFrame *prior = j_stack; j_stack = NULL;\n");
+        if (!rt->isolated && (rt->threads || rt->events)) bufPuts(out, "    atomic_flag_clear(&heap.guard); atomic_init(&heap.parallel, 0);\n");
+    }
     if (rt->threads) bufPuts(out,
         "    Task *saved_task = active_task; active_task = NULL;\n"
         "    Nursery *saved_group = active_nursery; active_nursery = NULL;\n");
@@ -88,12 +134,13 @@ void mcProgramEntry(Buf *out, MirBody *entry, bool commands, bool console, bool 
     if (rt->raw) bufPuts(out, "    extc_terminal_restore(); extc_terminal = saved_terminal;\n");
     if (rt->frames) bufPuts(out, "    extc_active_frames = saved_frames;\n");
     if (rt->threads) bufPuts(out, "    active_task = saved_task; active_nursery = saved_group;\n");
+    if (rt->joint) bufPuts(out, "    j_stack = prior; j_current = outer_heap;\n");
     if (rt->owned) bufPuts(out, "    extc_discard(&storage); extc_storage = saved_storage;\n");
     if (rt->stackProbe) bufPuts(out, "    task_top = old_top; stack_budget = old_budget;\n");
     if (sharedGc) bufPuts(out, "    gc_shutdown();\n");
     if (rt->leases) bufPuts(out, "    leases = outer_leases;\n    lease_destroy(&registry);\n");
     if (rt->pool) bufPuts(out, "    extc_pool = outer;\n    extc_pool_destroy(&instance);\n");
-    if (state) bufPuts(out, "    extc_current = previous;\n    free(runtime->activation);\n");
+    if (state) bufPuts(out, "    extc_current = previous;\n    extc_rt_free(runtime->activation);\n");
     bufPuts(out,
         "    runtime->activation = NULL;\n    return rc;\n}\n"
         "#ifndef EXTC_NO_MAIN\n"

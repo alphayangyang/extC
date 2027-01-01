@@ -1,0 +1,15 @@
+// Each dynamic iteration uses the caller's lexical fragment.
+fn repeat(n:i64, body:macro(i64)) {
+    for i in 0..n { body(i) }
+}
+
+// For short fixed ranges. Each index is available to native comptime calls.
+fn unroll(comptime n:i64, body:macro(i64)) {
+    comptime assert(n >= 0, "unroll requires a nonnegative count")
+    comptime for i in 0..n { body(i) }
+}
+
+// Discard an inactive fragment before type checking its expressions.
+fn when(comptime enabled:bool, body:macro()) {
+    comptime if enabled { body() }
+}

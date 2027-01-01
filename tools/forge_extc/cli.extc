@@ -1,0 +1,35 @@
+use host
+use process
+use std::io
+
+const VERSION = "0.1.5-alpha"
+
+fn usage()->i32 {
+    println(f"Forge {VERSION}   forge [--compiler PATH] COMMAND [OPTIONS]")
+    println("  new  add  pack  bind  abi  lock  fetch  vendor")
+    println("  check  build  run  test  bench  query  serve")
+    println("FORGE_EXTC selects the compiler. Project commands accept --help.")
+    return 0
+}
+
+fn compiler(requested:slice<u8>)->slice<u8> {
+    let cwd=host::location(0)
+    if requested!="" {return process::find(cwd,requested)}
+    let dev=process::find(cwd,"extc-dev")
+    if dev!="" {return dev}
+    return process::find(cwd,"extc")
+}
+
+fn needsCompiler(args:slice<slice<u8>>)->bool {
+    if args[0]=="new" || args[0]=="abi" {return false}
+    if args[0]=="lock" || args[0]=="fetch" || args[0]=="vendor" {return false}
+    if args[0]=="bind" && args.len()>1 && (args[1]=="--list" || (args.len()==3 && args[2]=="--list")) {return false}
+    if args[0]=="build" || args[0]=="run" || args[0]=="check" || args[0]=="test" || args[0]=="bench" {
+        for a in args[1..] {
+            if a=="--" {break}
+            if a=="--help" || a=="-h" {return false}
+            if (args[0]=="build" || args[0]=="run") && (a=="--manifest" || (a.len()>=11 && a[..11]=="--manifest=")) {return false}
+        }
+    }
+    return true
+}

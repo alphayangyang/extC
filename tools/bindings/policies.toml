@@ -1,0 +1,4 @@
+# These C constants request a synchronous copy for this one native symbol.
+# A matching function pointer type alone never grants the permission.
+[copy_blob]
+sqlite3_bind_blob = "SQLITE_TRANSIENT"

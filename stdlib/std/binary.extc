@@ -1,0 +1,77 @@
+/* Byte-oriented integer codecs. No native alignment or endianness assumptions. */
+@private
+@inline
+fn word(comptime T: type, data: slice<u8>, comptime big: bool) -> ?T {
+    comptime assert(T == u8 || T == u16 || T == u32 || T == u64, "binary requires an unsigned word")
+    if data.len() < T.size { return none }
+    var value: T = 0
+    comptime for i in 0..T.size {
+        comptime if big { value = value | (T(data[i]) << T(8 * (T.size - i - 1))) }
+        else { value = value | (T(data[i]) << T(8 * i)) }
+    }
+    return some(value)
+}
+
+/** @brief Decode the leading word of a network-order frame. */
+@inline
+fn big(comptime T: type, data: slice<u8>) -> ?T { return word(T, data, true) }
+
+/** @brief Decode the leading word of a little-endian frame. */
+@inline
+fn little(comptime T: type, data: slice<u8>) -> ?T { return word(T, data, false) }
+
+@private
+@inline
+fn put<T>(value: T, out: mut slice<u8>, comptime big: bool) -> bool {
+    comptime assert(T == u8 || T == u16 || T == u32 || T == u64, "binary requires an unsigned word")
+    if out.len() < T.size { return false }
+    comptime for i in 0..T.size {
+        comptime if big { out[i] = u8((value >> T(8 * (T.size - i - 1))) & T(255)) }
+        else { out[i] = u8((value >> T(8 * i)) & T(255)) }
+    }
+    return true
+}
+
+/** @brief Store one word. Short buffers are left untouched. */
+@inline
+fn putBig<T>(value: T, out: mut slice<u8>) -> bool { return put(value, out, true) }
+
+@inline
+fn putLittle<T>(value: T, out: mut slice<u8>) -> bool { return put(value, out, false) }
+
+type varintError = | truncated(i64) | overflow(i64) | nonCanonical(i64)
+struct decoded {
+    value: u64
+    width: i64
+}
+
+/** @brief Canonical unsigned LEB128. Return the number of bytes consumed with the value. */
+fn varint(data: slice<u8>) -> result<decoded, varintError> {
+    var value: u64 = 0
+    for i in 0..data.len() {
+        let b = data[i]
+        if i == 9 && b > 1 { return failure(varintError.overflow(i)) }
+        value = value | (u64(b & 127) << u64(7 * i))
+        if b < 128 {
+            if i > 0 && b == 0 { return failure(varintError.nonCanonical(i)) }
+            return success(decoded{value, width: i + 1})
+        }
+    }
+    return failure(varintError.truncated(data.len()))
+}
+
+/** @brief Write a minimal unsigned LEB128. No partial output on insufficient capacity. */
+fn putVarint(value: u64, out: mut slice<u8>) -> ?i64 {
+    if out.len() < 10 {
+        if out.len() == 0 || (value >> u64(7 * out.len())) != 0 { return none }
+    }
+    var left = value
+    var i: i64 = 0
+    while left >= 128 {
+        out[i] = u8(left & 127) | 128
+        left = left >> 7
+        i += 1
+    }
+    out[i] = u8(left)
+    return some(i + 1)
+}

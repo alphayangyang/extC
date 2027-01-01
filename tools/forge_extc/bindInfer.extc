@@ -1,0 +1,242 @@
+use bindProjection as projection
+use bindFactory as factory
+use bindArgs as args
+use bindComments as comments
+use bindGi
+use bindJson as j
+use bindOwners as owners
+use bindProbe as probe
+use bindReview as review
+use bindTree as tree
+use bindUtil as b
+use config
+use host
+use jobTrace
+use pkgtypes as t
+use process
+use std::text::ops
+use std::text::string
+
+const OBLIGATION="Each acquired handle carries one unconditional, non-throwing release obligation."
+const SYNC="Inputs are synchronous. Methods do not retain or consume the receiver. Check thread and state restrictions."
+const SAMPLES="Review the full argument domain, failure and null behavior. Sample traces cannot establish these promises."
+const CHILDREN="Close non-null outputs even on failure. A statement owns its connection exclusively. Check status branches and row/index guards."
+
+struct proposal {
+    fields:b::index<slice<u8>>
+    draft:slice<u8>
+    plan:?probe::witnesses
+}
+fn check(q:ref args::request)->bool {
+    if q.names.len()!=1 || q.others.len()>0 {return b::fail("--infer requires one package and no --with-contract")}
+    if (q.has("--sample") || q.keys.len()>0 || q.has("--chain")) && q.pkg=="sqlite3" {
+        return b::fail("cannot override the SQLite protocol with a query")
+    }
+    let apply=q.has("-o") || q.has("--probe")
+    if q.has("--check") && (q.has("--confirm") || q.has("--probe") || !q.has("-o")) {
+        return b::fail("--check requires -o and performs only static verification")
+    }
+    if !q.has("--check") && apply && !q.has("--confirm") {return b::fail("review --infer first, then pass --confirm ID with -o or --probe")}
+    if q.has("--confirm") && !apply {return b::fail("--confirm needs -o or --probe")}
+    let local=q.sources.len()>0 || q.libs.len()>0
+    if local && q.includes.len()==0 {return b::fail("local native inputs require --include")}
+    if q.has("--probe") && q.includes.len()>0 && !local {return b::fail("local --probe needs a --c-source or --library implementation")}
+    return true
+}
+fn heldJson(held:ref b::index<slice<u8>>)->slice<u8> {
+    var fields=b::table<slice<u8>>()
+    for name in held.keys.values() {fields.put(name,config::quote(held.get(name) ?? ""))}
+    return j::object(ref fields)
+}
+fn propose(q:ref args::request,input:args::inputs,selected:review::selection,table:ref tree::header,source:slice<u8>)->?proposal {
+    var fields=b::table<slice<u8>>()
+    fields.put("schema","1")
+    fields.put("package",config::quote(q.pkg))
+    fields.put("version",j::text(input.version))
+    fields.put("header",config::quote(input.header))
+    fields.put("module",config::quote(selected.module))
+    fields.put("target",config::quote(table.target))
+    fields.put("id","null")
+    fields.put("verified","null")
+    fields.put("state","\"withheld\"")
+    let only=selected.names
+    let questions=[OBLIGATION,SYNC,SAMPLES,CHILDREN]
+    if q.pkg=="sqlite3" && input.header=="sqlite3.h" {
+        if q.has("--chain") || q.has("--gi") || q.pairs.len()>0 {b::fail("cannot override the SQLite protocol with --gi or --pair") return none}
+        let symbols=b::sorted(jobTrace::symbols())
+        var held=b::table<slice<u8>>()
+        if input.version!="3.46.1" || host::digest(source,0)!=jobTrace::hash() || only.len()>0 && !t::equal(symbols,only) {
+            let names=if only.len()>0 {only} else {symbols}
+            for name in names {held.put(name,"needs the full reviewed SQLite 3.46.1 header, version and protocol")}
+            fields.put("profile","\"sqlite\"")
+            fields.put("held",heldJson(ref held))
+            return some(proposal{fields:fields,draft:"",plan:none})
+        }
+        let sql=jobTrace::sqlite(table,source) ?? {
+            b::fail("cannot validate SQLite ownership protocol")
+            return none
+        }
+        for row in sql.info {fields.put(row.key,j::canonical(row))}
+        if only.len()==0 {
+            for name in table.direct {
+                if !b::has(symbols,name) && table.item(name).kind=="function" {held.put(name,"outside the reviewed protocol")}
+            }
+        }
+        fields.put("held",heldJson(ref held))
+        fields.put("review",j::array(questions[..]))
+        return some(proposal{fields:fields,draft:sql.draft,plan:some(sql.plan)})
+    }
+    let gi=q.has("--gi")
+    let query=q.has("--chain") || q.has("--sample") || q.keys.len()>0
+    let result=if query {owners::discovery{owners:new owners::owner[0],symbols:new slice<u8>[0],withheld:b::table<slice<u8>>(),stamp:""}} else if gi {bindGi::discover(table,q.arg("--gi"),only,ref selected.pairs)?}
+               else {comments::discover(table,source,only,ref selected.pairs)}
+    if query || !gi && q.has("--only") && only.len()>=2 && (result.owners.len()==0 || result.withheld.keys.n>0) {
+        if let some(p)=projection::select(q,table,source,only,ref selected.pairs) {
+            projection::describe(fields,ref p)
+            let paths=projection::plan(q,input.header,selected.module,ref p)?
+            let draft=projection::contract(input.header,selected.module,ref p)
+            return some(proposal{fields:fields,draft:draft,plan:some(paths)})
+        }
+        if query {b::fail("cannot establish the requested sequence of borrows; check the documentation, selection or order with --chain") return none}
+    }
+    if gi {
+        fields.put("profile","\"gi\"")
+        fields.put("typelib",config::quote(q.arg("--gi")))
+        fields.put("typelib_sha256",config::quote(result.stamp))
+    } else {fields.put("profile","\"documented-handles\"")}
+    fields.put("owners",owners::json(result.owners))
+    fields.put("held",heldJson(ref result.withheld))
+    if result.owners.len()==0 || only.len()>0 && result.withheld.keys.n>0 {
+        if !gi && only.len()==0 {
+            var rows=b::words()
+            for f in factory::scan(table,source,ref selected.pairs) {rows.push(f.evidence)}
+            if rows.n>0 {
+                let data=b::join(rows.values(),",")
+                fields.put("candidates",f"[{data}]".snapshot())
+            }
+        }
+        return some(proposal{fields:fields,draft:"",plan:none})
+    }
+    fields.put("symbols",j::array(result.symbols))
+    fields.put("review",j::array(questions[..3]))
+    let draft=owners::contract(input.header,selected.module,result.owners)
+    let plan=probe::direct(input.header,selected.module,result.owners)?
+    return some(proposal{fields:fields,draft:draft,plan:some(plan)})
+}
+
+fn samples(node:config::node)->slice<u8> {
+    var values=b::words()
+    for sample in node {if sample.kind!=6 {values.push(sample.value)}}
+    if values.n==0 {return "()"}
+    let list=b::join(values.values(),", ")
+    return f"[{list}]".snapshot()
+}
+fn excerpt(text:slice<u8>)->slice<u8> {
+    if text.len()<=220 {return text}
+    var sentences=b::words()
+    var start:i64=0
+    for i in 0..text.len() {
+        let c=text[i]
+        if i+1<text.len() && ((c!=46 && c!=33 && c!=63) || text[i+1]!=32) {continue}
+        let s=text[start..i+1].trim()
+        if start==0 || comments::contains(s.lowerAscii().view(),"null|invalid|thread*|allocated|created|free*|destroy*|release*") {sentences.push(s)}
+        start=i+1
+    }
+    return b::join(sentences.values()," … ")
+}
+fn show(q:ref args::request,report:ref b::index<slice<u8>>)->i32 {
+    let data=j::object(report)
+    if q.has("--json") {println(data) return 0}
+    let doc=config::json(data) ?? return process::error("cannot render inference report")
+    let version=if doc.str("version")=="" {"local"} else {doc.str("version")}
+    println(q.pkg," ",version," | ",doc.str("header")," | ",doc.str("target"))
+    if doc.str("profile")=="scoped-query" {
+        let route=b::join(doc.names("symbols")," -> ")
+        println("  scoped query ",route," | ",doc.str("result"))
+        println("  Null owner or view returns none. The final scalar preserves native sentinel values.")
+        if doc.get("paths").value!="0" {println("  One real sample. Null paths simulate acquisition or borrow failure.")}
+        let ev=doc.get("factory")
+        for row in [ev.get("acquire"),ev.get("drop")] {
+            println("  L",row.get("line").value," ",row.str("symbol")," ",excerpt(row.str("comment")))
+        }
+        for row in doc.get("steps") {
+            println("  L",row.get("line").value," ",row.str("symbol")," ",excerpt(row.str("comment")))
+        }
+    }
+    for item in doc.get("candidates") {
+        println("  candidate ",item.get("acquire").str("symbol")," -> ",item.get("drop").str("symbol")," (requires review)")
+    }
+    for row in doc.get("owners") {
+        println("  ",row.str("acquire")," -> ",row.str("ctype")," -> ",row.str("drop"))
+        for item in row.get("evidence") {
+            let origin=if item.has("line") {host::join("L",item.get("line").value)} else {item.str("symbol")}
+            println("    ",origin,"  ",excerpt(item.str("text")))
+        }
+        if row.has("samples") {
+            println("    inputs ",samples(row.get("samples")))
+            for m in row.get("methods") {println("    ",m.str("symbol")," ",samples(m.get("samples")))}
+        }
+    }
+    for item in doc.get("evidence") {println("  L",item.get("line").value," ",item.str("symbol"),"  ",item.str("text"))}
+    let held=doc.get("held")
+    if held.count()>0 {
+        println("Withheld ",held.count()," (use --json for the full list)")
+        if q.has("--only") || held.count()<=10 {
+            for row in held {println("  ",row.key," — ",row.value)}
+        } else {
+            var counts=b::table<i64>()
+            for row in held {counts.put(row.value,(counts.get(row.value) ?? 0)+1)}
+            for _ in counts.keys.values() {
+                var best:i64=0
+                var reason:slice<u8>=""
+                for key in counts.keys.values() {
+                    let count=counts.get(key) ?? 0
+                    if count>best {best=count reason=key}
+                }
+                println("  ",best," × ",reason)
+                counts.put(reason,0)
+            }
+        }
+    }
+    if doc.str("id")=="" {println("No complete plan. Review the missing requirements or use a manual contract.") return 0}
+    println("Proposed module ",doc.str("module"))
+    for s in doc.names("api") {println("  ",s)}
+    println("Plan ",doc.str("id")," | ",doc.get("paths").value," paths | ",doc.get("events").value," expected calls")
+    if doc.get("verified").kind==1 {println("Matched native output and observed calls at -O0 and -O3.")}
+    else {println("Static checks only. No target program executed.")}
+    if doc.str("state")=="review" {
+        if doc.has("adjacent") {
+            println("  ",doc.get("transitions").value," reviewed transitions, ",doc.get("adjacent").value," adjacent pairs")
+            println("  Generated SQL uses :memory: and an isolated failed open. Inspect sources with --json.")
+        }
+        for question in doc.names("review") {println("  * ",question)}
+        println("After review, append ",doc.str("approve"))
+        if doc.get("paths").value=="0" {println("To generate probes, provide a known valid --sample and one --key per keyed read, as applicable.")}
+        else if doc.str("version")!="" || q.sources.len()>0 || q.libs.len()>0 {println("Add --probe to run generated tests against a trusted native Linux SDK.")}
+    } else if q.has("-o") {
+        println(doc.str("state")," ",q.arg("-o"))
+        if !q.has("--check") {println(doc.str("add"))}
+    }
+    return 0
+}
+
+fn run(q:ref args::request)->i32 {
+    if !check(q) {return 2}
+    let input=args::inspect(q) ?? return 2
+    let selected=review::choose(q,input) ?? return 2
+    let headers=review::headers(q,input) ?? return 2
+    let primary=headers.primary
+    let src=host::load(primary,0) ?? return process::error(f"cannot read {primary}")
+    let table=tree::open(q.root,b::base(primary),q.cc,input.flags,primary,!q.has("--gi")) ?? return 2
+    let proposalData=propose(q,input,selected,ref table,src) ?? return 2
+    var fields=proposalData.fields
+    if let some(plan)=proposalData.plan {
+        let sdk=review::linked(q,input,headers) ?? return 2
+        if (sdk.files.get(primary) ?? "")!=host::digest(src,0) {return process::error("SDK changed during inference, review again")}
+        let work=b::stage() ?? return 2
+        let ok=review::approve(work,q,input,selected,sdk,ref plan,proposalData.draft,ref fields)
+        b::discard(work)
+        if !ok {return 2}
+    } else if q.has("--confirm") || q.has("--check") {return process::error("no complete inference plan for this selection and SDK")}
+    return show(q,ref fields)
+}

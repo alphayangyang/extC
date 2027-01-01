@@ -89,6 +89,13 @@ typedef struct {
  * declaration identity, including ambiguity, until binding sees its scope. */
 typedef struct { TraitDef *first, *other; } TraitChoice;
 
+/* A dimension that needs the declaration namespace, or a concrete
+ * instantiation. Its source file is retained for delayed diagnostics. */
+typedef struct {
+    Expr *expr;
+    Ctx *ctx;
+} ArrayBound;
+
 struct Type {
     TypeKind    kind;
     int         applicationLine; /* unresolved type procedure call, zero for ordinary names */
@@ -106,18 +113,24 @@ struct Type {
     bool        mut;     /* TY_REF: may the target be written through it? Read-only is
                           * the default, and `mut ref T` is the writable form, so
                           * writability has to be asked for explicitly. */
+    bool        macroSignature; /* static fragment, never a runtime function pointer */
+    bool        optionalSyntax; /* ?T, distinguished from explicit option<T> until aliases resolve */
+    bool        spreadTypes; /* expand the last argument of a type application */
+    bool        tupleSyntax; /* positional product syntax or its private constructor */
     bool        boundsChecked;
     bool        forming; /* a selected declaration with unfinished members */
     int         tpIndex; /* TY_PARAM: which parameter it is, by position */
     StructDef  *sdef;    /* TY_STRUCT / TY_GENERIC */
     TypeDef    *edef;    /* type declaration for an enum or a nominal scalar */
-    Vec         targs;   /* TY_GENERIC: the type arguments (Type*) */
+    Vec         targs;   /* Type*. TY_ARRAY has one argument for an enum domain, zero otherwise. */
     union {
         const char *param;          /* TY_PARAM or symbolic array length */
+        const unsigned char *staticBytes; /* TY_VALUE only, number holds byte count */
         TraitChoice *traitChoice;   /* TY_UNRESOLVED, set atoms only */
     };
     union {
         const struct ValueDomain *valueDomain; /* TY_BUILTIN, normalized on the interned scalar */
+        ArrayBound *bound;    /* TY_ARRAY: expression awaiting static evaluation */
         TypeRecipe *recipe;   /* TY_UNRESOLVED in a type procedure return */
         FuncDef *projectionOwner; /* TY_UNRESOLVED generator signature projection */
         int64_t number;       /* TY_VALUE: scalar value */
@@ -201,33 +214,6 @@ Type *typeArray(Arena *a, int64_t n, Type *elem);
  */
 Type *typeArraySym(Arena *a, const char *lenParam, Type *elem);
 /**
- * @brief Build a fixed-array type whose length is a `const` imported from another module.
- *
- * The value lives in another file, which the parser has not loaded: the node records the
- * lookup key `<full import path>::<name>` and `asize = -2`, and `ttResolve` turns the key into
- * the number once the loader has registered every imported `const`.
- *
- * @param a    Arena that owns the node.
- * @param key  Full import path plus the name, e.g. `board::N`.
- * @param elem Element type.
- * @return     A TY_ARRAY type with an imported length.
- */
-Type *typeArrayImported(Arena *a, const char *key, Type *elem);
-/**
- * @brief Build a fixed-array type whose length is a `const` that only a plain name names.
- *
- * Used when several `use mod::*` imports could each supply the name: the node records the
- * name alone (`asize = -3`) and the type table finds the one imported `const` that matches,
- * reporting an ambiguity when more than one does.
- *
- * @param a     Arena that owns the node.
- * @param name  The name as written, e.g. `N`.
- * @param elem  Element type.
- * @return      A TY_ARRAY type with an imported length.
- */
-Type *typeArrayImportedName(Arena *a, const char *name, Type *elem);
-
-/**
  * @brief Build a function type `fn(params...) -> ret` (TY_FN) from the pieces the parser
  * has.
  *
@@ -275,12 +261,6 @@ int blkMaxLevel(Stmt *s);
  *               itself adds; 0 when there is no block.
  */
 int blkMaxOfBlock(Stmt *block);
-/* Sentinel for "the home zone". Parallel to ARENA_HOME:
- *   0         = this call site builds no pool (the default value of `zoneLevel`)
- *   ZONE_HOME = hand it to wherever the **caller** chose (the hidden parameter
- *               `__extc_home_zone` is passed down)
- *   k >= 1    = build it in the place at level k */
-#define ZONE_HOME (-1)
 
 typedef enum {
     EX_INT, EX_FLOAT, EX_BOOL, EX_STR, EX_IDENT,
@@ -374,12 +354,37 @@ typedef enum {
     FSTR_NONE, FSTR_FROM, FSTR_APPEND, FSTR_STREAM, FSTR_PAD, FSTR_RENDER
 } FormatPart;
 
+/* Resolve these constraints in the caller's checked scope. Looking up
+ * a binding for its type must not turn it into a runtime read or copy. */
+typedef struct MacroCheck {
+    Type *expected;
+    const char *sameAs;
+    const char *actualName;
+    struct MacroCheck *next;
+} MacroCheck;
+
 struct Expr {
     const char *originModule; /* lexical module, "" for the entry file; survives template/default cloning */
     SourceSpan span, focus; /* whole expression and its operator or member */
     ExprKind kind;
-    bool      projectedMember; /* checked field projection or guarded payload use */
-    bool      arenaArgPending;
+    const char *argLabel; /* optional name on this actual argument */
+    const size_t *argOrder; /* named call: written order -> formal index, excluding self and erased inputs */
+    MacroCheck *macroChecks; /* constraints on the expanded expression, no value transfer */
+    bool      flowChain : 1;
+    bool      macroFree : 1; /* definition-site name, ignore caller locals */
+    bool      macroLiteral : 1; /* scoped code argument, erased before checking */
+    bool      trailingLambda : 1; /* a trailing closure may follow named arguments */
+    bool      pipeStage : 1; /* EX_BLOCK binds its single input without an Arena */
+    bool      pipeUse : 1; /* lexical placeholder, distinct from user names */
+    bool      explicitSpread : 1; /* requires a product, unlike implicit pipelines */
+    bool      pipeSpread : 1; /* synthesized leading argument of an implicit call */
+    bool      generatedFields : 1; /* one descriptor splice supplies all fields */
+    bool      tupleLiteral : 1; /* positional product, checked field by field */
+    bool      tupleProjection : 1; /* compiler-generated static component access */
+    size_t    pipeSlot; /* zero denotes the whole input, projections are one-based */
+    bool      stageValue : 1; /* explicit comptime call or block */
+    bool      stageBody : 1;  /* its local return scope */
+    bool      projectedMember : 1; /* checked field projection or guarded payload use */
     bool      isSpawn;
     unsigned char formatPart; /* FormatPart */
     FuncDef *fromMethod;
@@ -408,7 +413,7 @@ struct Expr {
      * in value position while its type is `ref T`, so emit `*(...)`" (the checker treats a
      * `ref T` as the `T` itself and adds the dereference back once, where the value is
      * needed), and "this coroutine call is stored as a handle, so box it". Storage is the
-     * plan side table: `planDeref` / `planBoxedCoro` in plan.h. */
+     * plan side table: `planBoxedCoro` in plan.h. */
     /* For the escape check: how deep does the storage live that the references in
      * this expression point at?
      *   0  = a parameter, static data, or unknown; a reference returned by a callee is
@@ -562,7 +567,7 @@ struct Expr {
         struct { Expr *obj; Expr *lo; Expr *hi; } slice;   /* lo / hi may be NULL */
         struct { Vec elems; bool rest; } arraylit;         /* elems: Expr*; rest = a trailing
                                                             * `...` is present */
-        struct { Expr *operand; } ref;
+        struct { Expr *operand; bool implicit; } ref;
         struct { Expr *operand; } deref;
         struct { Expr *operand; bool vouched, grouped, literal; } sign;   /* `e!`: the author's signature */
         struct { Expr *main, *fallback; } coalesce;   /* `a ?? b` */
@@ -611,7 +616,12 @@ struct Expr {
      * turns a missing call into a valid-looking product, which is worse than invalid C. */
 };
 
-typedef struct { const char *name; Expr *value; } FieldInit;
+typedef struct {
+    const char *name;
+    Expr       *value;
+    SourceSpan  nameSpan;
+    bool        update; /* '..base' is the last initializer. Walk its expression exactly once. */
+} FieldInit;
 
 /**
  * @brief Build an expression node.
@@ -640,6 +650,15 @@ Expr *exprNew(Arena *a, ExprKind kind, int line);
  * @return      The zeroed identifier node with both names filled in.
  */
 Expr *exprIdent(Arena *a, const char *name, int line);
+
+/** @brief Build a borrow supplied by a call signature. */
+Expr *exprArgumentRef(Arena *a, Expr *value);
+/** @brief Build one implicit pipeline argument. */
+Expr *exprPipelineSlot(Arena *a, const Expr *marker, size_t ordinal);
+/** @brief Resolve a tuple projection on a specialized expression. */
+void exprProjectTuple(Arena *a, Expr *slot);
+/** @brief Build a typed constant for a host call without changing the runtime input. */
+Expr *exprHostScalar(Arena *a, const Expr *source, bool boolean, int64_t number);
 
 /**
  * @brief Build a binary operation node with `op` and both operands filled in at once.
@@ -937,8 +956,6 @@ Stmt *stmtIfNew(Arena *a, Expr *cond, Stmt *thenBody, Stmt *elseBody, int line);
  */
 Stmt *stmtRangeForNew(Arena *a, const char *var, Expr *hi, Stmt *body, int line);
 
-
-
 /* ------------------------------------------------------------ statements */
 
 typedef enum {
@@ -984,7 +1001,7 @@ struct CtControl {
     const char *binding; /* descriptor or index, scoped to the iteration body */
     Expr *sequence;
     Expr *end; /* if present, sequence..end is a half-open integer range */
-    const char *message;
+    Vec message; /* Expr* segments of a static assertion, discarded during selection */
 };
 
 /* One arm of a `match`: `circle => { ... }`.
@@ -1002,6 +1019,7 @@ typedef struct {
                             * It must be the last arm and binds no payload -- one name cannot
                             * have the type of every variant's payload. `if let` desugars to
                             * a match whose second arm is exactly this one. */
+    Vec         editorBinds; /* SourceSpan, only when observing */
     Vec         binds;     /* const char*: the names bound to the payload, that is, the
                             * `r` of `circle(r) => ...` */
     Stmt       *body;
@@ -1022,10 +1040,16 @@ typedef struct {
 Expr *matchArmValue(const MatchArm *arm);
 
 struct Stmt {
+    SourceSpan editorScope; /* lexical extent of block or local, for completion */
     SourceSpan span; /* binding or statement introducer */
     CtControl *control;
     StmtKind kind;
     int      line;
+    size_t   unpackArity; /* arity required by this destructuring pattern */
+    size_t   unpackSlot; /* one-based component selected by a pattern */
+    bool     unpackDiscard;
+    bool     pipeInput; /* ST_VAR in a pipeline stage */
+    bool     macroInput; /* non-consuming static argument, borrow existing resource places */
 
     /* Set on the block that a `for x in SUBJ { … }` was desugared into (the parser cannot decide
      * whether SUBJ is sliceable -- it does not consult the symbol table -- so this flag is how the
@@ -1120,7 +1144,7 @@ typedef struct {
      * **Only a compile-time constant is allowed**, and the checker copies it into every call
      * site that omits the argument: the value cannot read the callee's locals, so copying is
      * the only shape that works. A parameter without a default may not follow one that has
-     * one, which keeps "the arguments left out" a suffix of the parameter list. */
+     * one, so positional calls alone can still omit only a suffix. */
     Expr       *dflt;
     int         line;
     bool        receives; /* take parameter, distinct from a nonconsuming read */
@@ -1129,7 +1153,8 @@ typedef struct {
 
 /** @brief Erased source argument. Generic formals and parentheses share one instance key. */
 typedef struct {
-    enum { CT_TYPE, CT_I64, CT_BOOL } kind;
+    enum { CT_TYPE, CT_I64, CT_BOOL, CT_BYTES } kind;
+    bool pack; /* collect the remaining erased type inputs */
     size_t position; /* source position, SIZE_MAX for an angle-bracket argument */
     size_t formalIndex; /* position in the combined generic argument vector */
 } CtParam;
@@ -1178,6 +1203,7 @@ Param *paramWithType(Arena *a, const Param *src, Type *type);
 Param *paramNew(Arena *a, const char *name, Type *type, int line);
 
 struct FieldDef {
+    SourceSpan nameSpan;
     const char *name;
     Type       *type;
     int         line;
@@ -1237,7 +1263,8 @@ typedef struct TypeBound {
     struct TypeBound *next;
 } TypeBound;
 
-struct TypeDef {                 /* type status = | ok | warn | error */
+struct TypeDef {
+    SourceSpan nameSpan;          /* type status = | ok | warn | error */
     TypeSetExpr *members; /* type small = { u8 | u16 } */
     TypeBound *bounds;
     bool generated; /* a concrete sum returned by a type procedure */
@@ -1249,6 +1276,9 @@ struct TypeDef {                 /* type status = | ok | warn | error */
     bool         sealed;         /* only the declaring module may use the representation */
     const char  *scalarName;     /* physical builtin, mutually exclusive with variants */
     Type        *representation; /* parsed nominal parent, after namespace rewriting */
+    Type        *aliasTarget;    /* transparent spelling, never a nominal declaration */
+    Type        *aliasParent;    /* source to check after early scalar classification */
+    bool         resolvingAlias; /* active edge of the alias dependency graph */
     unsigned     derivationDepth; /* zero for sums, one for a primitive parent */
     Vec          variants;       /* Variant* */
     Type        *type;           /* the interned type, filled in by the checker */
@@ -1308,9 +1338,6 @@ struct StructDef {
     FuncDef    *displayMethod; /* optional borrowed byte representation */
     FuncDef    *copyMethod, *cloneMethod, *releaseMethod, *emptyMethod, *takeMethod, *swapMethod;
     Vec         conversions; /* FuncDef*, declared @from overloads */
-    /* Only Legacy implicitly clones an `@value` place. MIR always requires
-     * an explicit `@copy` method to authorize implicit copies. */
-    bool        legacyValueCopy;
     /* `@frozen`: the author signs -- **this type's layout is C's layout**: fields in
      * declaration order, with C's alignment and padding, and no hidden fields. It is the
      * **ticket** for crossing a C boundary by value (`ttCrossesC` accepts only structs
@@ -1392,9 +1419,10 @@ struct FuncDef {
     const char *invalidates; /* backing field renewed on entry */
     bool checkedInvalidation;
     const char *name;
-    /* The type parameters of a generic free function, `fn f<T, U>(...)`. A method
-     * keeps its type parameters in `owner->typeParams`, so this field is used by free
-     * functions only. An instance holds the instance's type arguments in `targs`, takes
+    /* Generic functions and methods store their own formal types here.
+     * A MIR method declaring its own parameters on a generic receiver
+     * appends the owner's formals at signature resolution. Other methods
+     * inherit the owner's parameters. An instance holds the arguments in `targs`, takes
      * its C name from `instName`, and points back at its template through the plan (see
      * `planTemplate` in plan.h) rather than through a field here. */
     Vec         typeParams;      /* const char* */
@@ -1402,7 +1430,11 @@ struct FuncDef {
     const char *fieldOwner; /* return fields(T) from an ordered selector */
     bool        typeProcedure; /* returns only validated type selections */
     bool        codeProcedure; /* first argument group produces a closed function */
+    const char *packName, *packShape;
+    size_t      packIndex;
+    bool        packBorrow;
     bool        stagedBody; /* compile selected statements per concrete function */
+    struct MacroPass *pendingMacros; /* expand lexical calls on the selected body only */
     Vec         buildParams;     /* CtParam */
     Vec         constParams;     /* const char* */
     Vec         targs;           /* Type*: only an instance has these */
@@ -1440,8 +1472,6 @@ struct FuncDef {
     /* Named from **outside** its instance: a `dyn` table's thunk calls it, so its body must survive
      * the "definitions nothing names" pass (which cannot see that reference). */
     bool        dynTable;
-    /* "a handle of it was made somewhere" (which makes it get a task even when it is never
-     * spawned) is a plan fact: see `planCoroBoxed` in plan.h. */
     /* The locals that live across a `yield`, laid out by the checker for codegen (slice B):
      * `pc`, the return slot and (when `makesPool`) the zone id come first, then these by value.
      *4. */
@@ -1549,6 +1579,8 @@ struct FuncDef {
      * frame arena belongs to the main thread, and two workers using it at once is a data race,
      * so it must be swapped. */
     const char *externLib;       /* the name in `extern!("libc")`, used in diagnostics */
+    const unsigned char *moduleProgram; /* validated straight-line imported MIR */
+    const char *nativeSymbol; /* verified spelling of an imported native scalar entry */
     bool        hasEffects;
     uint64_t    extAddrMask, extContMask;
     /* `effects Ret=0` on the declaration: "the reference/view I return does not point into the
@@ -1572,28 +1604,6 @@ struct FuncDef {
      * everything wholesale. */
     unsigned    extThreadMask;
     bool        reserved;        /* came from the prelude */
-    /* Does this function need a home arena?
-     *
-     * The rule: the body allocates and the return type contains a reference or a view.
-     * Such a function takes one extra hidden parameter, `extc_arena *__extc_home`, and
-     * every `new` in it allocates in the arena the caller picked. A call site therefore
-     * passes its own `__extc_home`, or `&__extc_a[its block level]`.
-     *
-     * A caller needs something to pass, so the property is transitive: it is computed
-     * as a fixed point over the call graph. */
-    /* Nodes in this body whose arena answer has to wait for the transitive `needsHome`
-     * closure, in the order they were checked (`Expr*`):
-     *   - an `EX_NEW` site: with a home arena, `arenaLevel` becomes ARENA_HOME, so every
-     *     allocation goes there
-     *   - a call site with `arenaArgPending`: with a home arena, `arenaArg` becomes
-     *     ARENA_HOME
-     * `checkModule` resolves them in its final pass, once the closure is known.
-     *
-     * The list exists because the closure is computed only after every function body has
-     * been checked, and walking the tree again at that point would mean writing another
-     * expression visitor: a switch over the shape of the AST is exactly the code that is
-     * forgotten when a node kind is added, and this compiler already has several.
-     * Recording the sites while the body is checked costs no extra traversal. */
     /* `@overwrite`: how many reuse sites this body has, and where their storage lives.
      * The storage has to outlive the whole period over which a site is reused:
      *   - the site is in `main`, or this function can reach itself, that is, it recurses:
@@ -1684,6 +1694,7 @@ struct FuncDef {
  * @return the base name, without the module prefix
  */
 static inline const char *cBodyBaseName(const FuncDef *f) {
+    if (f->isExtern && f->nativeSymbol) return f->nativeSymbol;
     const char *base = f->name;
     for (const char *p = f->name; *p; p++)
         if (*p == 36) base = p + 1;
@@ -1701,6 +1712,7 @@ typedef struct {
     Type       *ann;         /* the type annotation; optional, inferred from the initialiser */
     Expr       *init;        /* the initialiser; NULL means zero-initialised */
     bool        mut;         /* true for `var`, false for `let` */
+    const uint64_t *moduleBits; /* checked elements from a closed integer table */
     bool        isConst;     /* declared `const`: immutable, and -- when the initializer is an
                               * integer literal of an integer type -- usable as a fixed array's
                               * length. The parser has already used that promise; this flag only
@@ -1775,55 +1787,6 @@ typedef struct {
                             * table without threading the loader through every pass */
 } UseDecl;
 
-/* The two questions below are **plan** questions ("does one call to this function hand the
- * hidden home arena / zone down?"), and their answers, like the rest of the plan, live in
- * `plan.c` / `plan.h`. ast.h cannot include plan.h -- plan.h depends on ast.h -- so the two
- * accessors are declared here, for the two askers. */
-
-/**
- * @brief Tell whether this function **takes** the home arena -- that is, whether a call to
- * it has to hand one down.
- *
- * One spelling, two askers: the checker's precise question (which decides whether the call
- * site hands an arena down) and code generation's implicit-argument owner
- * (`cgImplicitArgs`, which emits the parameter in a signature and passes it at a call site).
- * The two must never disagree: a definition that declares `extc_arena *__extc_home` while
- * the call site passes nothing is exactly the shape this accessor exists to rule out.
- *
- * @param f  Function to query.
- * @return   `true` when a call to it has to hand the home arena down.
- */
-bool planUsesHome(const FuncDef *f);
-
-/**
- * @brief Tell whether this function **takes** the hidden home zone -- that is, whether a
- * call to it has to hand one down.
- *
- * Same shape as `funcTakesHomeArena`: one spelling, used by the checker's promotion decision
- * and by code generation's implicit-argument owner (`cgImplicitArgs`). It is a
- * **different** question: it decides whether a call hands one down, not whether the body
- * itself needs an arena.
- *
- * @param f  Function to query.
- * @return   `true` when a call to it has to hand the home zone down.
- */
-bool planMakesPool(const FuncDef *f);
-
-static inline bool funcTakesHomeArena(const FuncDef *f) { return f && planUsesHome(f); }
-
-/* Does this function **take** the hidden home zone -- i.e. does a call to it hand one down?
- *
- * One spelling, two askers, same shape as `funcTakesHomeArena`: the checker's promotion decision
- * and codegen's implicit-argument owner (`cgImplicitArgs`, which emits both the parameter in a
- * signature and the argument at a call site).
- *
- * **Known divergence, not yet fixed**: the checker promotes on the richer `calleeMakesPool`,
- * which is also true for `isAssoc` on an owner whose body builds a
- * place anywhere (`anMakesPoolAny`); this accessor reads the raw flag, which those do not set.
- * So a site can be promoted to the zone level and still have no argument emitted. Closing it
- * means teaching both sides the same question: do the two together. */
-static inline bool funcTakesHomeZone(const FuncDef *f) { return f && planMakesPool(f); }
-
 /* An `impl Type { fn ... }` block: methods attached to a type that is declared elsewhere
  * (or is a compiler builtin, which has no body to write them in).
  *
@@ -1894,6 +1857,7 @@ struct TraitDef {
  * it may not name a generated type -- the same rule the C bodies themselves follow.
  */
 typedef struct CBodyDecl {
+    SourceSpan  keyword;    /* file-level declaration site */
     const char *cText;      /* the C text, already dedented */
     const char *cPath;      /* the file that wrote it (diagnostics, `--dump-c-bodies`) */
     Ctx        *ctx;        /* that file context, so a diagnostic names the right file */
@@ -1903,7 +1867,19 @@ typedef struct CBodyDecl {
     bool        fromStdlib;
 } CBodyDecl;
 
+/** @brief Source ranges for a static procedure erased before checking.
+ * Recorded only when an editor requested observations. */
 typedef struct {
+    FuncDef *procedure;
+    Ctx *caller;                /* NULL for declarations */
+    SourceSpan invocation, token;
+    SourceSpan *actuals;        /* source ranges in formal order */
+} MacroFact;
+
+typedef struct {
+    bool hasMacros;
+    struct MacroPass *pendingBodies; /* definitions extracted before structural counts bind */
+    Vec macroFacts;             /* MacroFact */
     Vec structs;                 /* StructDef* */
     Vec types;                   /* TypeDef*: the `type` enums */
     Vec funcs;                   /* FuncDef* */
@@ -1940,20 +1916,6 @@ typedef struct {
     Vec cprologues;
 } Module;
 
-/**
- * @brief Give a module the `main` a build-time evaluation program needs, when it has none.
- *
- * A library unit may use `@comptime` and still have no entry point, yet the evaluator is a
- * program that has to run. The node appended here is private and bodiless; the code
- * generator supplies the body, because only it knows how a frame is opened. The caller
- * removes the node from `m->funcs` again once generation is done, so nothing outside the
- * build-time run ever sees it.
- *
- * @param m  Module to inspect and, when needed, extend.
- * @param a  Arena that owns the node and its vectors.
- * @return   The appended node, or NULL when the module already has a `main`.
- */
-FuncDef *astModuleAddRunnerMain(Module *m, Arena *a);
 /** @brief Create an unattached host entry for a separate build program. */
 FuncDef *astRunnerMain(Arena *a, const char *path);
 /** @brief Emit the selected field ordinal into the selector's private array. */
@@ -1989,12 +1951,16 @@ void moduleInit(Module *m, Arena *a);
  */
 bool funcIsMethod(const FuncDef *f);
 
+/** @brief Require checking per instance, optionally binding a combined method and owner parameter list. */
+void funcStageBody(FuncDef *f, const Vec *params);
+
 /** @brief Structural copy of an unchecked template. Replacements supplied by
  * the caller are already complete. NULL requests an ordinary recursive copy. */
 typedef struct {
     Arena *arena;
     void *ctx;
     Vec *bindings; /* optional stack of visible run-time names (const char *) */
+    bool deferFragments, fragment; /* preserve inner controls until the fragment is invoked */
     Type *(*mapType)(void *, Type *);
     Expr *(*expr)(void *, Expr *);
     Stmt *(*stmt)(void *, Stmt *);
@@ -2072,7 +2038,7 @@ bool astWalkStmtChildren(Stmt *s, const AstVisit *v);
 /* Materialization after namespace resolution. The input declarations stay
  * unchanged, including when the same recipe is requested by two callers. */
 /** @brief Copy a scalar declaration with a resolved physical base and a fresh type identity. */
-TypeDef *astScalarChild(Arena *, const TypeDef *, const TypeDef *);
+TypeDef *astScalarChild(Arena *, const TypeDef *, const TypeDef *, Type *);
 /** @brief Materialize one hidden field for a nominal type with a compound representation. */
 StructDef *astRepresentation(Arena *, TypeDef *);
 /** @brief Create a field with a resolved type, leaving its owner and position to the caller. */
@@ -2101,6 +2067,10 @@ Expr *exprAtUse(Expr *, const Expr *);
 const Expr *exprNumberToken(const Expr *e);
 /** @brief Bind a qualified name to its concrete type argument. */
 void exprBindOwner(Expr *, Type *);
+/** @brief Supply a contextual parameter type without overriding an explicit annotation. */
+void exprBindLambdaInput(Expr *, size_t, Type *);
+/** @brief Keep the source evaluation order alongside normalized call operands. */
+void exprBindArguments(Expr *call, Vec *args, Vec bound, const size_t *order);
 /** @brief Replace only the callee of an already assembled call. */
 void exprDirectCallee(Expr *, Expr *);
 /** @brief Turn a fully specialized function request into a reference to its declaration. */
@@ -2118,6 +2088,11 @@ void astForwardOperator(Arena *, FuncDef *, Type *, Type *, bool);
 
 /** @brief Bind a literal to the exact type already proved by the checker. */
 void exprLiteralAs(Expr *, Type *);
+
+/** @brief Complete a scalar expression after a validated procedure replay. */
+void astReplayScalar(Expr *, Type *, void *binding);
+/** @brief Complete a local declaration in the same procedure replay. */
+void astReplayLocal(Stmt *, Type *);
 
 /** @brief Construct an environment field with its lexical capture mode. */
 FieldDef *astCaptureField(Arena *, size_t, int, LamMode);

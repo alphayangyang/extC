@@ -126,7 +126,7 @@ static char *extc_rc_groupAllocMember(ExtcRcRegion *r, size_t ss, const ExtcRcTy
 #endif
     if (g->n == g->cap) {
         size_t want = g->cap ? g->cap * 2 : EXTC_RC_GROUP_CAP0;
-        void **grown = (void **)realloc(g->mem, want * sizeof(void *));
+        void **grown = (void **)extc_rt_realloc(g->mem, want * sizeof(void *));
         if (!grown) extc_rc_oops("container member list allocation failed");
         g->mem = grown;
         g->cap = want;

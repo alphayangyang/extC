@@ -47,44 +47,44 @@ void checkCBodyDecl(Checker *c, FuncDef *f) {
     if (f->ctx) c->ctx = f->ctx;
     const char *name = cBodyBaseName(f);
     if (!planIsStdlib(f) && !c->allowC)
-        ckError(c, f->line,
+        ckErrorAt(c, f->line, f->nameSpan,
                 "A C body is text the compiler cannot read, so it lives where it is reviewed"
                 " together with the runtime it serves. Anywhere else, write extC, or declare the"
                 " C function with `extern!` and call it.",
                 "a C body is only allowed in the standard library");
     if (f->owner)
-        ckError(c, f->line,
+        ckErrorAt(c, f->line, f->nameSpan,
                 "A method symbol carries its type, and a hand-written body cannot spell that"
                 " name. Write a free function and call it from the method.",
                 "a C body cannot be a method");
     if (f->typeParams.len > 0)
-        ckError(c, f->line,
+        ckErrorAt(c, f->line, f->nameSpan,
                 "One C text cannot serve every instantiation, and the body is written once."
                 " Write a non-generic function with a C body, and make the generic one a thin"
                 " extC wrapper around it.",
                 "a C body cannot be generic");
     if (planIsCoro(f))
-        ckError(c, f->line,
+        ckErrorAt(c, f->line, f->nameSpan,
                 "A coroutine is a frame the compiler lays out and resumes; a C body has no"
                 " frame to save.",
                 "a C body cannot be a coroutine");
     if (f->isExport)
-        ckError(c, f->line,
+        ckErrorAt(c, f->line, f->nameSpan,
                 "An exported function becomes the body itself in that case, and the export"
                 " surface is the extC signature; keep the two apart.",
                 "a C body cannot be @exported");
     if (!f->ret)
-        ckError(c, f->line,
+        ckErrorAt(c, f->line, f->nameSpan,
                 "A C body says everything about its result, so the declaration has to name the"
                 " type; write `-> void` when it returns nothing.",
                 "C body `%s` has no return type", name);
     else if (ttIsViewType(f->ret))
-        ckError(c, f->line,
+        ckErrorAt(c, f->line, f->nameSpan,
                 "Building a view is an arena operation, and a C body is handed no arena. Return"
                 " `ref T` and a length, or write the wrapper in extC.",
                 "a C body cannot use the caller arena");
     else if (!ttCBodySigType(f->ret, false))
-        ckError(c, f->line,
+        ckErrorAt(c, f->line, f->nameSpan,
                 "A C body signature may use the fixed-width scalars, `bool`, `ref T`, and in a"
                 " parameter `slice<T>`. An aggregate by value would have to name a generated"
                 " typedef that does not exist yet where the body sits.",
@@ -92,7 +92,7 @@ void checkCBodyDecl(Checker *c, FuncDef *f) {
     for (size_t i = 0; i < f->params.len; i++) {
         Param *p = *(Param **)vecAt(&f->params, i);
         if (ttCBodySigType(p->type, true)) continue;
-        ckError(c, p->line,
+        ckErrorAt(c, p->line, p->nameSpan,
                 "The generator writes one C parameter per scalar or reference, and two"
                 " parameters (data and length) for a view. A struct by value is refused because"
                 " the body declaration is read before the generated types exist.",
@@ -122,7 +122,7 @@ void checkCBodies(Checker *c, Module *m) {
             if (strcmp(cBodyBaseName(o), cBodyBaseName(f)) != 0) continue;
             Ctx *savedCtx = c->ctx;
             if (f->ctx) c->ctx = f->ctx;
-            ckError(c, f->line,
+            ckErrorAt(c, f->line, f->nameSpan,
                     "A C body is emitted under `extc_` plus the name as written; the module part"
                     " is not added, because the body cannot know it. Two bodies with the same"
                     " name therefore name one C function.",
@@ -136,7 +136,7 @@ void checkCBodies(Checker *c, Module *m) {
         if (d->fromStdlib || c->allowC) continue;
         Ctx *savedCtx = c->ctx;
         if (d->ctx) c->ctx = d->ctx;
-        ckError(c, d->line,
+        ckErrorAt(c, d->line, d->keyword,
                 "A file-level C block is text the compiler cannot read, so it lives where it is"
                 " reviewed together with the runtime it serves. Anywhere else, bind the C"
                 " function with `extern!` instead.",

@@ -5,7 +5,7 @@
 #ifndef EXTC_RC_BIG_DROP_BYTES
 #define EXTC_RC_BIG_DROP_BYTES (512 * 1024)   /* Default drain budget in bytes. */
 #endif
-#if defined(__linux__) || defined(__APPLE__)
+#if !defined(EXTC_CUSTOM_STORAGE) && (defined(__linux__) || defined(__APPLE__))
 #ifndef EXTC_RC_BIG_DROP_OK
 #define EXTC_RC_BIG_DROP_OK 1
 #endif
@@ -32,12 +32,12 @@ __attribute__((unused)) static char *extc_rc_bigPayloadAlloc(size_t n, size_t *r
         if (reserved) *reserved = max;
         return p;
     }
-    p = (char *)aligned_alloc(4096, m);   /* arena exhausted, or no mmap on this platform: a mapping of its own, dropped by the same chain */
+    p = (char *)extc_rt_aligned_alloc(4096, m);   /* arena exhausted, or no mmap on this platform: a mapping of its own, dropped by the same chain */
     if (!p) extc_rc_oops("oversized slot allocation failed");
     if (reserved) *reserved = m;   /* a mapping of its own has no reserve: growth refuses and the caller relocates */
     return p;
 #else
-    char *p = (char *)malloc(n);
+    char *p = (char *)extc_rt_malloc(n);
     if (!p) extc_rc_oops("oversized slot allocation failed");
     if (reserved) *reserved = n;
     return p;
@@ -54,7 +54,7 @@ __attribute__((unused)) static void extc_rc_bigPayloadRelease(char *p, size_t n)
     }
 #else
     (void)n;
-    free(p);
+    extc_rt_free(p);
 #endif
 }
 __attribute__((unused)) static long long extc_rc_bigTrimStep(size_t budget) {
@@ -69,7 +69,7 @@ __attribute__((unused)) static long long extc_rc_bigTrimStep(size_t budget) {
             extc_rc_bdBytes -= (long long)len;
             budget -= len;
             (void)madvise((void *)d, len, MADV_DONTNEED);
-            { int kept = extc_rc_extRelease((char *)d); if (!kept) free(d); }   /* [rt:extent] pages are gone: hand the range back to the arena, or free a mapping that was not carved from it */
+            { int kept = extc_rc_extRelease((char *)d); if (!kept) extc_rt_free(d); }   /* [rt:extent] pages are gone: hand the range back to the arena, or free a mapping that was not carved from it */
         } else {
             (void)madvise((char *)d + (len - c), c, MADV_DONTNEED);
             d->left = len - c;

@@ -155,6 +155,9 @@ bool isProtoType(Type *t, const char *name, size_t nargs);
  * @return   The struct definition; `NULL` when it is not one.
  */
 StructDef *structOf(Type *t);
+
+/** @brief Exact-instance methods considered before the generic declaration. */
+StructDef *methodHolder(Type *t);
 /** @brief Operator lookup includes explicit nominal scalar implementations. */
 StructDef *operatorOwner(Type *t);
 

@@ -24,4 +24,4 @@ Find `new node` in the [source](../examples/linked-list.extc). Each node links t
 | Proofs used by code generation | [analysis](../src/mir/analysis/), [optimization](../src/mir/opt/), [storage planning](../src/mir/gc/) |
 | Emission and runtime support | [C backend](../src/mir/backend/c/), [runtime](../runtime/) |
 
-The [Legacy backend](../src/legacy/) has its own analysis and C emitter. In a dual-backend build, set `EXTC_BACKEND=legacy` or pass `--backend=legacy` for older programs. The command-line option takes precedence. MIR compilation failures do not trigger a retry with Legacy. Generated C, dump formats and backend-specific options may change during alpha.
+MIR is the only backend. Generated C, dumps and serialized module formats may change between alpha releases.

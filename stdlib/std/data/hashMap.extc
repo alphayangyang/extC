@@ -105,6 +105,90 @@ fn probeStops(diff: u64) -> u64 {
     return (diff | (diff - low)) & (low * u64(128))
 }
 
+/* 只在探测期间借用表和查询键。Q 可与存储键 K 不同，普通查询和插入也使用同一条探测路径。 */
+@private
+struct lookup<K, V, Q> {
+    table: ref hashMap<K, V>
+    query: ref Q
+
+    /* 每次检查 8 个控制字节。只看 [lo, hi)，返回命中的桶号或 -1 允许绕回。
+     * 遇到空桶 p 就停止，插入返回 -2-p，普通查询返回 -2。 */
+    @inline
+    @private
+    fn probeRange(self: ref lookup<K, V, Q>, bc: u64, lo: i64, hi: i64, insert: bool) -> i64 {
+        let ones = u64(0) - u64(1)
+        var i = lo
+        while i < hi {
+            let off = i & 7
+            let base = i - off
+            let diff = self.table.tag[base >> 3] ^ bc
+            let stops = probeStops(diff) & (ones << u64(off * 8))
+            if stops != u64(0) {
+                let cp = base + (stops.ctz() >> 3)
+                if cp >= hi { return -1 }
+                /* 取最低置位，查看第一个停点在原 diff 中是否为空桶。 */
+                if (diff & stops & (u64(0) - stops)) != u64(0) {
+                    if insert { return -2 - cp }
+                    return -2
+                }
+                if self.table.keys.view(0, self.table.cap)[cp] == *self.query { return cp }
+                i = cp + 1
+            } else {
+                i = base + 8
+            }
+        }
+        return -1
+    }
+
+    @private
+    @inline
+    fn findSlotH(self: ref lookup<K, V, Q>, h: i64, insert: bool) -> i64 {
+        if self.table.cap == 0 { return -1 }
+        let t = ctrlOf(h)
+        let bc = u64(t) * ((u64(0) - u64(1)) / u64(255))
+        let start = bucketOf(h, self.table.cap)
+
+        /* 初始桶就能决定结果时省掉扫描和 ctz。沿用整字的候选判定，
+         * 确保即使有字节间借位，调用 == 的次序也与后续扫描一致。 */
+        let diff = self.table.tag[start >> 3] ^ bc
+        let lane = u64(128) << u64((start & 7) * 8)
+        if (probeStops(diff) & lane) != u64(0) {
+            if (diff & lane) != u64(0) {
+                if insert { return -2 - start }
+                return -2
+            }
+            if self.table.keys.view(0, self.table.cap)[start] == *self.query { return start }
+        }
+        var r = self.probeRange(bc, start + 1, self.table.cap, insert)
+        if r == -1 { r = self.probeRange(bc, 0, start, insert) }
+        return r
+    }
+}
+
+/** @brief 用借来的查询键读取副本。相等的 Q 与 K 必须返回相同的非负散列值。 */
+fn getBy<K, V, Q>(table: ref hashMap<K, V>, query: Q) -> ?V {
+    let h: i64 = query.hash()
+    let probe: lookup<K, V, Q> = {table, query: ref query}
+    let b: i64 = probe.findSlotH(h, false)
+    if b < 0 { return none }
+    return some(table.vals[b])
+}
+
+/** @brief 累加 i64 计数并返回新值。未命中时从零开始，命中时保留原键。
+ * 桶号仅在表内使用，定位之后不接受可能改变表结构的用户回调。 */
+fn add<K>(table: mut ref hashMap<K, i64>, take k: K, delta: i64) -> i64 {
+    let h: i64 = k.hash()
+    let probe: lookup<K, i64, K> = {table, query: ref k}
+    let b: i64 = probe.findSlotH(h, true)
+    if b >= 0 {
+        let next = table.vals[b] + delta
+        table.vals[b] = next
+        return next
+    }
+    table.insertMissing(k, delta, h, b)
+    return delta
+}
+
 /* 三列同长的一张表：键、值、控制字节。`var b = a` 是转移（@noCopy）；要独立副本用 `clone()`。 */
 @noCopy
 struct hashMap<K, V> {
@@ -154,63 +238,14 @@ struct hashMap<K, V> {
         return self.keys.bytesOf() + self.vals.bytesOf() + self.tag.bytesOf()
     }
 
-    /* 每次检查 8 个控制字节。只看 [lo, hi)，返回命中的桶号或 -1 允许绕回。
-     * 遇到空桶 p 就停止，插入返回 -2-p，普通查询返回 -2。 */
-    @inline
-    @private
-    fn probeRange(self: ref hashMap<K, V>, k: ref K, bc: u64, lo: i64, hi: i64, insert: bool) -> i64 {
-        let ones = u64(0) - u64(1)
-        var i = lo
-        while i < hi {
-            let off = i & 7
-            let base = i - off
-            let diff = self.tag[base >> 3] ^ bc
-            let stops = probeStops(diff) & (ones << u64(off * 8))
-            if stops != u64(0) {
-                let cp = base + (stops.ctz() >> 3)
-                if cp >= hi { return -1 }
-                /* 取最低置位，查看第一个停点在原 diff 中是否为空桶。 */
-                if (diff & stops & (u64(0) - stops)) != u64(0) {
-                    if insert { return -2 - cp }
-                    return -2
-                }
-                if self.keys.view(0, self.cap)[cp] == *k { return cp }
-                i = cp + 1
-            } else {
-                i = base + 8
-            }
-        }
-        return -1
-    }
-
-    @private
-    @inline
-    fn findSlotH(self: ref hashMap<K, V>, k: ref K, h: i64, insert: bool) -> i64 {
-        if self.cap == 0 { return -1 }
-        let t = ctrlOf(h)
-        let bc = u64(t) * ((u64(0) - u64(1)) / u64(255))
-        let start = bucketOf(h, self.cap)
-
-        /* 初始桶就能决定结果时省掉扫描和 ctz。沿用整字的候选判定，
-         * 确保即使有字节间借位，调用 == 的次序也与后续扫描一致。 */
-        let diff = self.tag[start >> 3] ^ bc
-        let lane = u64(128) << u64((start & 7) * 8)
-        if (probeStops(diff) & lane) != u64(0) {
-            if (diff & lane) != u64(0) {
-                if insert { return -2 - start }
-                return -2
-            }
-            if self.keys.view(0, self.cap)[start] == *k { return start }
-        }
-        var r = self.probeRange(k, bc, start + 1, self.cap, insert)
-        if r == -1 { r = self.probeRange(k, bc, 0, start, insert) }
-        return r
-    }
-
     /* 非负数表示命中的桶，负数表示未找到。 */
     @private
     @inline
-    fn findSlot(self: ref hashMap<K, V>, k: ref K) -> i64 { return self.findSlotH(k, k.hash(), false) }
+    fn findSlot(self: ref hashMap<K, V>, k: ref K) -> i64 {
+        let h: i64 = k.hash()
+        let probe: lookup<K, V, K> = {table: self, query: k}
+        return probe.findSlotH(h, false)
+    }
 
     fn contains(self: ref hashMap<K, V>, k: K) -> bool { return self.findSlot(ref k) >= 0 }
 
@@ -233,7 +268,8 @@ struct hashMap<K, V> {
      * 翻倍之后装载掉到 0.42 左右，所以下一次重哈希要再插 0.85 倍的量 —— 几何增长，摊还 O(1)。 */
     fn put(self: mut ref hashMap<K, V>, take k: K, take v: V) -> bool {
         let h: i64 = k.hash()
-        let b: i64 = self.findSlotH(ref k, h, true)
+        let probe: lookup<K, V, K> = {table: self, query: ref k}
+        let b: i64 = probe.findSlotH(h, true)
         if b >= 0 {
             self.keys.dropAt(b)
             self.vals.dropAt(b)
@@ -241,6 +277,13 @@ struct hashMap<K, V> {
             self.vals[b] = v
             return true
         }
+        self.insertMissing(k, v, h, b)
+        return false
+    }
+
+    @private
+    @inline
+    fn insertMissing(self: mut ref hashMap<K, V>, take k: K, take v: V, h: i64, b: i64) {
         /* 非空表的装载率至多 85%，未命中时一定遇到了空桶。
          * 只有首次分配或扩容需要按新容量重新探测。 */
         var i: i64 = -2 - b
@@ -254,7 +297,6 @@ struct hashMap<K, V> {
         self.vals[i] = v
         self.tag[w] = byteSet(self.tag[w], i & 7, ctrlOf(h))
         self.n = self.n + 1
-        return false
     }
 
     /* [lo, hi) 里第一个空桶；没有返回 -1。整字一次 `(~x) & 0x80..80`，头尾用位移掩码裁字节。 */

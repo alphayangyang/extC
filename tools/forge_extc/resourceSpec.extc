@@ -1,0 +1,250 @@
+// Portable resources, schemas 1/2. Only consume complete, unambiguous TOML
+// tables; decline before staging files if any syntax or obligation is unknown.
+use contract
+use host
+use config
+use bindUtil as util
+use process
+use scalars
+use std::text::ops as text
+use std::text::string
+use std::io
+
+struct operation {
+    name:slice<u8>
+    symbol:slice<u8>
+    result:slice<u8>
+    args:slice<slice<u8>>
+    params:slice<slice<u8>>
+    ok:slice<u8>
+    done:slice<u8>
+    bounds:slice<u8>
+    length:slice<u8>
+    emptyError:slice<u8>
+    emptyCode:slice<u8>
+    peer:slice<u8>
+}
+
+struct owner {
+    name:slice<u8>
+    ctype:slice<u8>
+    acquire:operation
+    release:operation
+    methods:slice<operation>
+}
+
+struct spec {
+    schema:slice<u8>
+    header:slice<u8>
+    owners:slice<owner>
+}
+
+fn label(s:slice<u8>)->bool {
+    return contract::identifier(s) && !match s {
+        "fn"|"let"|"var"|"if"|"else"|"while"|"for"|"return"|"match"|"break"|"continue"|"struct"|
+        "type"|"true"|"false"|"ref"|"mut"|"use"|"extern"|"inline_c"|"i8"|"i16"|"i32"|"i64"|
+        "u8"|"u16"|"u32"|"u64"|"f32"|"f64"|"bool"|"void"=>true,_=>false
+    }
+}
+
+fn method(s:slice<u8>)->bool {
+    return label(s) && s!="close" && s!="finish" && s!="isOpen" && s!="handle" && s!="dispose" && s!="open" && s!="parent"
+}
+
+fn approved(symbol:slice<u8>,flag:slice<u8>)->bool {
+    if !contract::identifier(flag) {return false}
+    let policy=config::read(host::join(process::library(),"/bindings/policies.toml")) ?? return false
+    return policy.get("copy_blob").str(symbol)==flag
+}
+
+// These types only fill a NULL slot. A callback value is never accepted.
+fn atom(t:slice<u8>,scalar:bool)->bool {
+    var n=t.len()
+    while n>0 && t[n-1]=='*' {n-=1}
+    if t.len()-n>2 || (!scalar && n==t.len()) {return false}
+    return match t[..n] {"int"|"void"|"char"|"unsigned char"=>true,_=>false}
+}
+
+fn nullType(t:slice<u8>,v2:bool)->bool {
+    if atom(t,false) || (v2 && t=="const char**") {return true}
+    let tail=t.stripPrefix("int(") ?? return false
+    let args=tail.stripSuffix(")") ?? return false
+    for part in args.pieces(",") {
+        if !atom(part,true) {return false}
+    }
+    return true
+}
+
+fn validArgs(op:ref operation,opening:bool,child:bool,v2:bool,named:bool)->bool {
+    var handles:i64=0
+    var parents:i64=0
+    var owned:i64=0
+    var visible:i64=0
+    var indexed=false
+    var texts:i64=0
+    for tag in op.args {
+        if tag=="borrow" {handles+=1}
+        else if tag=="parent" {parents+=1}
+        else if tag=="owned-out" {owned+=1}
+        else if let some(t)=tag.stripPrefix("null:") {
+            if !nullType(t,v2) {return fail(f"invalid typed NULL {t}")}
+        } else {
+            visible+=1
+            if tag=="int" || tag=="borrow-bytes" {continue}
+            if tag=="borrow-cstr" {texts+=1 continue}
+            if !v2 {return false}
+            if tag.startsWith("borrow:") {
+                if opening || tag.len()==7 || op.peer!=tag[7..] {return false}
+            } else if tag=="index" {indexed=true}
+            else if tag=="read-u32" || tag=="write-u32" {
+                if op.result!="count" {return false}
+            } else if let some(blob)=tag.stripPrefix("copy-blob:") {
+                if op.result!="status" || !approved(op.symbol,blob) {return fail(f"unsupported copy-blob sentinel {blob} for {op.symbol}")}
+            } else if tag!="borrow-text-int" {return false}
+        }
+    }
+    if texts>(if v2 {2} else {1}) {return false}
+    if handles!=(if opening {0} else {1}) || parents!=(if opening && child {1} else {0}) {return false}
+    if owned!=(if op.result=="owned" {1} else {0}) {return false}
+    if indexed!=(op.bounds!="") || (indexed && (op.args.len()!=2 || op.args[0]!="borrow")) {return fail("bounds requires a checked index")}
+    if op.result=="copy-bytes" && !indexed {return fail("copy-bytes requires a checked index")}
+    if op.result=="count" && (op.args.len()!=2 || op.args[0]!="borrow" ||
+        (op.args[1]!="write-u32" && op.args[1]!="read-u32")) {return fail("count requires borrow and read-u32 or write-u32")}
+    if op.result=="copy-cstr" || op.result=="copy-bytes" {visible+=1}
+    if named && visible!=op.params.len() {return fail(f"{op.name} needs {visible} public parameter labels")}
+    for i in 0..op.params.len() {
+        let p=op.params[i]
+        if !contract::identifier(p) {return fail("parameter must be an identifier")}
+        if !label(p) || p=="self" || p=="resourceFault" || p=="resourceError" || p.startsWith("extcAbi") {return fail(f"reserved parameter {p}")}
+        for j in 0..i {if p==op.params[j] {return false}}
+    }
+    return true
+}
+fn fail(reason:slice<u8>)->bool {
+    io::stderr.println(f"resource contract: {reason}")
+    return false
+}
+
+fn fields(r:config::node,kind:slice<u8>,name:slice<u8>,child:bool,v2:bool)->?operation {
+    let opening=kind=="acquire"
+    let closing=kind=="release"
+    if r.kind!=1 {fail(f"expected [{kind}]") return none}
+    let label=if opening && child {r.str("method")} else {name}
+    let args=r.names("args")
+    let names=r.names("params")
+    var op=operation{name:label,symbol:r.str("symbol"),result:r.str("returns"),args:args,params:names,
+        ok:r.get("success").value,done:r.get("done").value,bounds:r.str("bounds"),length:r.str("length"),
+        emptyError:"",emptyCode:"",peer:""}
+    if !contract::identifier(op.symbol) {fail(f"expected an identifier in {kind}.symbol") return none}
+    if opening && child && !method(label) {fail(f"reserved method {label}") return none}
+    for field in r {
+        let key=field.key
+        if key=="symbol" || key=="returns" {if field.kind!=3 || field.value=="" {return none}}
+        else if key=="success" || (v2 && kind=="method" && key=="done") {
+            if field.kind!=4 || !contract::code(field.value) {fail(f"expected an i32 {key} code") return none}
+        } else if !closing && (key=="args" || key=="params") {
+            if field.kind!=2 || field.count()!=r.names(key).len() {fail(f"{key} expects a list of strings") return none}
+        } else if opening && (key=="failure" || (child && key=="method")) {if field.kind!=3 {return none}}
+        else if closing && (key=="consumes" || key=="nothrow") {continue}
+        else if v2 && kind=="method" && (key=="length" || key=="bounds") {
+            if field.kind!=3 || !contract::identifier(field.value) {fail(f"expected an identifier in {key}") return none}
+        } else if v2 && kind=="method" && key=="null" {
+            if field.kind!=3 || field.value=="" {return none}
+        } else if v2 && kind=="method" && child && key=="null_error" {
+            op.emptyError=field.str("symbol")
+            op.emptyCode=field.get("code").value
+            if field.count()!=2 || !contract::identifier(op.emptyError) || field.get("code").kind!=4 || !contract::code(op.emptyCode) {return none}
+        } else {fail(f"{kind} unknown {key}") return none}
+    }
+    if !closing && !r.has("args") {fail(f"{kind} missing args") return none}
+    if opening {
+        if !r.has("returns") && r.str("failure")=="release-if-set" {op.result="owned"}
+        else if !v2 || op.result!="pointer" || r.str("failure")!="null" {fail("invalid acquire.failure, expected release-if-set or pointer whose failure must be null") return none}
+    } else if closing {
+        if r.str("consumes")!="always" {fail("release must always consume the handle") return none}
+        if r.get("nothrow").kind!=5 || r.get("nothrow").value!="true" {fail("release must declare nothrow = true") return none}
+        if op.result!="status" && op.result!="void" {fail("release.returns must be void or status") return none}
+    } else {
+        if op.result!="int" && op.result!="status" && op.result!="copy-cstr" && op.result!="void" &&
+           !(v2 && (op.result=="branch" || op.result=="copy-bytes" || op.result=="count")) {fail(f"unsupported return in {name}") return none}
+        if (op.done!="")!=(op.result=="branch") || (op.done!="" && op.done==op.ok) {fail("branch requires distinct success and done codes") return none}
+        let mode=r.str("null")
+        if op.result=="copy-bytes" && mode!="empty" && mode!="error" {fail("copy-bytes.null must be error or empty") return none}
+        if (op.length!="")!=(op.result=="copy-bytes") || (op.emptyError!="")!=(mode=="empty") {fail("expected checked length and parent null_error") return none}
+        if op.result!="copy-bytes" && mode!="" {return none}
+    }
+    if (op.ok!="")!=(op.result=="status" || op.result=="owned" || op.result=="branch") {fail("invalid success code") return none}
+    for arg in args {
+        if let some(peer)=arg.stripPrefix("borrow:") {
+            if !v2 || peer=="" || op.peer!="" || opening {fail("expected one synchronous borrow of a declared resource") return none}
+            op.peer=peer
+        }
+    }
+    if !closing && !validArgs(ref op,opening,child,v2,r.has("params")) {
+        fail(f"{label}: unsupported argument or invalid params, check borrow, parent, owned-out, index bounds and copy policy")
+        return none
+    }
+    if op.ok=="" {op.ok="0"}
+    if op.done=="" {op.done="0"}
+    return some(op)
+}
+
+fn resource(r:config::node,name:slice<u8>,v2:bool,child:bool)->?owner {
+    for item in r {
+        let key=item.key
+        if key=="ctype" || key=="ownership" || key=="acquire" || key=="release" || key=="methods" {continue}
+        if child && key=="parent" {continue}
+        if !child && (key=="name" || key=="schema" || key=="header" || (v2 && key=="children")) {continue}
+        fail(f"{name} unknown {key}")
+        return none
+    }
+    if r.str("ownership")!="unique" {fail("only unique ownership is supported") return none}
+    if child && r.str("parent")!="exclusive" {fail("child parent must be exclusive") return none}
+    let ctype=r.str("ctype")
+    let id=if v2 {ctype.stripPrefix("struct ") ?? ctype} else {ctype}
+    if !contract::identifier(id) || !contract::identifier(name) {fail("expected identifier in ctype or resource name") return none}
+    if !label(name) || name=="resourceError" {fail(f"reserved type {name}") return none}
+    let acquire=fields(r.get("acquire"),"acquire","open",child,v2)?
+    let release=fields(r.get("release"),"release","close",child,v2)?
+    let table=r.get("methods")
+    if table.kind!=1 || (table.count()==0 && r.get("children").count()==0) {fail("at least one method is required") return none}
+    var methods:mut slice<operation> = new operation[table.count()]
+    var n:i64=0
+    for entry in table {
+        if !method(entry.key) {fail(f"reserved method {entry.key}") return none}
+        let op=fields(entry,"method",entry.key,child,v2)?
+        var pos=n
+        while pos>0 && util::less(op.name,methods[pos-1].name) {methods[pos]=methods[pos-1] pos-=1}
+        methods[pos]=op
+        n+=1
+    }
+    return some(owner{name:name,ctype:ctype,acquire:acquire,release:release,methods:methods})
+}
+
+fn fromDoc(doc:config::node)->?spec {
+    let schema=doc.get("schema")
+    if schema.kind!=4 || (schema.value!="1" && schema.value!="2") {fail("expected schema = 1 or schema = 2") return none}
+    let header=doc.str("header")
+    if !scalars::header(header) {fail("invalid header name") return none}
+    let first=resource(doc,doc.str("name"),schema.value=="2",false)?
+    let children=doc.get("children")
+    if children.kind!=0 && children.kind!=1 {return none}
+    var owners:mut slice<owner> = new owner[children.count()+1]
+    owners[0]=first
+    var n:i64=1
+    for row in children {
+        if row.key==first.name {fail("duplicate resource type") return none}
+        let child=resource(row,row.key,true,true)?
+        for method in first.methods {if child.acquire.name==method.name {fail("duplicate method") return none}}
+        for i in 1..n {if child.acquire.name==owners[i].acquire.name {fail("duplicate method") return none}}
+        var j=n
+        while j>1 && util::less(row.key,owners[j-1].name) {owners[j]=owners[j-1] j-=1}
+        owners[j]=child
+        n+=1
+    }
+    return some(spec{schema:schema.value,header:header,owners:owners})
+}
+
+fn parse(data:slice<u8>)->?spec {
+    return fromDoc(config::parse(data)?)
+}

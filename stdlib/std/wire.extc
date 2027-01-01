@@ -1,0 +1,18 @@
+// Incremental devices and explicit byte order. Keep std::binary itself
+// usable on freestanding targets without a dependency on hosted I/O.
+use std::io
+use std::binary
+
+fn read<R: io::Reader>(src: mut ref R, T: type, comptime big: bool) -> result<T, io::ioError> {
+    var bytes: [8]u8
+    io::readExact(src, bytes[..T.size])?
+    comptime if big { return success(binary::big(T, bytes[..])!) }
+    else { return success(binary::little(T, bytes[..])!) }
+}
+
+fn write<W: io::Writer, T>(dst: mut ref W, value: T, comptime big: bool) -> result<i64, io::ioError> {
+    var bytes: [8]u8
+    comptime if big { assert(binary::putBig(value, bytes[..])) }
+    else { assert(binary::putLittle(value, bytes[..])) }
+    return io::writeAll(dst, bytes[..T.size])
+}

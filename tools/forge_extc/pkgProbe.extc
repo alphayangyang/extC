@@ -1,0 +1,64 @@
+// Independent compiler probes use separate child processes and private
+// inputs. Consume results and report failures strictly in declaration order.
+use bindRun
+use bindUtil as b
+use host
+use jobutil
+use process
+use std::text::string
+
+struct task {args:slice<slice<u8>> input:slice<u8>}
+fn launch(root:slice<u8>,job:task,base:slice<u8>)->i32 {
+    let source=host::join(base,".in")
+    let errors=host::join(base,".err")
+    let result=host::join(base,".out")
+    if !host::publish(source,job.input) {return -1}
+    for arg in job.args {if let some(_)=arg.findByte(0) {return -1}}
+    let packed=jobutil::packed(job.args)
+    let pid=jobutil::fork(errors)
+    if pid==0 {
+        if bindRun::fqRedirectInput(source.data,source.len())==0 {jobutil::finish(2)}
+        jobutil::finish(process::capture(root,packed,"","",result,1))
+    }
+    return pid
+}
+fn batch(root:slice<u8>,jobs:slice<task>,dir:slice<u8>,out:mut slice<slice<u8>>)->bool {
+    var pids:mut slice<i32> = new i32[jobs.len()]
+    for i in 0..jobs.len() {
+        pids[i]=launch(root,jobs[i],f"{dir}/{i}")
+        if pids[i]<0 {break}
+    }
+    var ok=true
+    for i in 0..jobs.len() {
+        let pid=pids[i]
+        if pid<0 {return b::fail("cannot start native compiler probe")}
+        let code=bindRun::fqTimedWait(pid,30)
+        if !ok {continue}
+        if code==0 {
+            if let some(data)=host::load(f"{dir}/{i}.out",0) {out[i]=data.trim()}
+            else {ok=b::fail("missing compiler probe output")}
+        } else if code<0 {ok=b::fail("native compiler probe timed out")}
+        else {
+            let err=host::load(f"{dir}/{i}.err",0) ?? ""
+            ok=b::fail(bindRun::describe(jobs[i].args,err,jobs[i].input))
+        }
+    }
+    return ok
+}
+fn run(root:slice<u8>,tasks:slice<task>,limit:i64)->?slice<slice<u8>> {
+    var result:mut slice<slice<u8>> = new slice<u8>[tasks.len()]
+    if limit<=1 || tasks.len()<=1 {
+        for i in 0..tasks.len() {result[i]=bindRun::run(root,tasks[i].args,tasks[i].input)?}
+        return some(result[..])
+    }
+    let temp=b::stage()?
+    var start:i64=0
+    while start<tasks.len() {
+        let count=if limit>tasks.len()-start {tasks.len()-start} else {limit}
+        let end=start+count
+        if !batch(root,tasks[start..end],temp,result[start..end]) {b::discard(temp) return none}
+        start=end
+    }
+    b::discard(temp)
+    return some(result[..])
+}

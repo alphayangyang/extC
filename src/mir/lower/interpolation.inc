@@ -1,12 +1,13 @@
-/* Checked interpolation consumed immediately by the standard output sink.
- * Build the whole plan before emitting a single instruction. A value use,
- * unknown overload, unstable borrow or owner cleanup keeps the normal
- * materializing path. No user operation may be reordered past a write. */
-/* The actual declarations, including parameter types, are authoritative.
- * Lookup is lazy and confined to programs using fields or numbers. */
+/* Checked interpolation for standard output, byte concatenation and append.
+ * Build the whole plan before emitting a single instruction. Unknown
+ * overloads, unstable borrows and owner cleanups keep the ordinary calls.
+ * No user operation may be reordered past a write. */
+/* Look up the standard declarations and their actual signatures lazily. */
 typedef struct OutputLibrary {
-    FuncDef *signedField, *unsignedField, *fixed, *text;
+    FuncDef *signedField, *unsignedField, *fixed, *general, *text;
     FuncDef *signedNumber, *unsignedNumber;
+    FuncDef *hex[4];
+    FuncDef *append32, *append64, *concatParts;
 } OutputLibrary;
 
 static OutputLibrary *outputLibrary(Builder *b) {
@@ -18,21 +19,40 @@ static OutputLibrary *outputLibrary(Builder *b) {
         if (!planIsStdlib(f)) continue;
         if (!strcmp(f->name, "string$pFieldI64")) lib->signedField = f;
         else if (!strcmp(f->name, "string$pFieldU64")) lib->unsignedField = f;
+        else if (!strcmp(f->name, "string$pFieldHexI64")) lib->hex[0] = f;
+        else if (!strcmp(f->name, "string$pFieldHexU64")) lib->hex[1] = f;
+        else if (!strcmp(f->name, "string$pFieldUpperHexI64")) lib->hex[2] = f;
+        else if (!strcmp(f->name, "string$pFieldUpperHexU64")) lib->hex[3] = f;
         else if (!strcmp(f->name, "string$pFieldFloat")) lib->fixed = f;
+        else if (!strcmp(f->name, "string$pGeneralFloat")) lib->general = f;
+        else if (!strcmp(f->name, "string$pInterpolate32")) lib->append32 = f;
+        else if (!strcmp(f->name, "string$pInterpolate64")) lib->append64 = f;
         else if (!strcmp(f->name, "io$padText")) lib->text = f;
         else if (!strcmp(f->name, "string$pWriteI64")) lib->signedNumber = f;
         else if (!strcmp(f->name, "string$pWriteU64")) lib->unsignedNumber = f;
+        else if (!strcmp(f->name, "string$concatParts")) lib->concatParts = f;
     }
     return b->dynamic->outputLibrary = lib;
+}
+
+/* Only parser-marked bare fields select general float display. Use the
+ * checked overload, including a deferred generic slot. */
+static FuncDef *interpolationAppend(Builder *b, FuncDef *f) {
+    if (planDeclaredOutput(f) != OUTPUT_STRING_APPEND || f->params.len != 2) return f;
+    Type *slot = (*(Param **)vecAt(&f->params, 1))->type;
+    if (!ttIsFloat(slot)) return f;
+    OutputLibrary *lib = outputLibrary(b);
+    FuncDef *format = ttIs(slot, "f32") ? lib->append32 : lib->append64;
+    return format ? format : f;
 }
 
 typedef struct {
     Expr *value;
     int64_t width, align, fill, precision;
-    FuncDef *field, *fixed;
+    FuncDef *field, *floating;
     FuncDef *project;
     MirInst *evaluated;
-    bool borrowed, scalarDisplay;
+    bool borrowed, scalarDisplay, hexadecimal;
 } OutputPart;
 
 /** @brief Check only ABI identities supplied by the standard module loader. */
@@ -75,7 +95,13 @@ static bool readFormatSpec(Builder *b, OutputPart *p, Expr *e) {
         p->field = lib->text;
     } else if (!strcmp(f->name, "string$padI64")) p->field = lib->signedField;
     else if (!strcmp(f->name, "string$padU64")) p->field = lib->unsignedField;
+    else if (!strcmp(f->name, "string$padHexI64")) p->field = lib->hex[0];
+    else if (!strcmp(f->name, "string$padHexU64")) p->field = lib->hex[1];
+    else if (!strcmp(f->name, "string$padUpperHexI64")) p->field = lib->hex[2];
+    else if (!strcmp(f->name, "string$padUpperHexU64")) p->field = lib->hex[3];
     else if (!strcmp(f->name, "string$padText")) p->field = lib->text;
+    p->hexadecimal = p->field && p->field != lib->signedField &&
+                     p->field != lib->unsignedField && p->field != lib->text;
     return p->field && p->field->params.len == 4;
 }
 
@@ -97,15 +123,17 @@ static bool collectOutputPart(Builder *b, Vec *parts, Expr *e, bool interpolate)
         t = t->scalarBase;
     }
     if (t->kind == TY_BUILTIN && !t->scalarBase) {
-        if (interpolate && ttIsInteger(t) && !p->width) {
+        if (interpolate && ttIsInteger(t) && !p->width && !p->hexadecimal) {
             OutputLibrary *lib = outputLibrary(b);
             p->field = ttIntSigned(t) ? lib->signedNumber : lib->unsignedNumber;
             if (!p->field || p->field->params.len != 1) return false;
         }
         if (interpolate && ttIsFloat(t)) {
-            p->fixed = outputLibrary(b)->fixed;
-            if (!p->fixed || p->fixed->params.len != 3) return false;
-            Type *dest = (*(Param **)vecAt(&p->fixed->params, 2))->type;
+            OutputLibrary *lib = outputLibrary(b);
+            p->floating = p->field ? lib->fixed : lib->general;
+            size_t count = p->field ? 3 : 2;
+            if (!p->floating || p->floating->params.len != count) return false;
+            Type *dest = (*(Param **)vecAt(&p->floating->params, count - 1))->type;
             if (dest->kind != TY_REF || !dest->mut || !dest->inner || dest->inner->kind != TY_ARRAY ||
                 !ttEquals(dest->inner->inner, ttFromName(b->instance->tt, "u8"))) return false;
         }
@@ -131,14 +159,63 @@ static bool collectOutputPart(Builder *b, Vec *parts, Expr *e, bool interpolate)
     return true;
 }
 
+/* Delaying copies is only valid across plain reads. Even a user-defined
+ * display that returns a byte view may modify an earlier slot's backing. */
+static bool plainPart(Expr *e) {
+    return e && !e->prefix && !e->fromTarget && !e->fromMethod && !planAnyTo(e) && !planAnyBox(e) &&
+           !e->pipeUse && !e->pipeStage && !e->isSpawn;
+}
+
+static bool stablePlace(Builder *b, Expr *e) {
+    while (plainPart(e) && !planCallee(e)) {
+        if (e->kind == EX_IDENT) {
+            /* Taking a view here instead of inside + can look like a
+             * retained reference to a resource parameter. Preserve the
+             * original read-only contract, including pattern aliases. */
+            const char *name = binding(e);
+            if (matchBorrow(b, name, false)) return false;
+            for (size_t n = 0; n < b->fn->params.len; ++n) {
+                MirParam *p = vecAt(&b->fn->params, n);
+                if (p->binding && !strcmp(name, p->binding))
+                    return !(mirValueObligations(b->moduleIR, p->typeId).effective & MIR_VALUE_RESOURCE);
+            }
+            return true;
+        }
+        if (e->kind != EX_FIELD) return false;
+        e = e->u.field.obj;
+    }
+    return false;
+}
+
+/** @brief Only byte concatenation always returns the exact capacity of
+ * forLength(total). Numeric and custom overloads keep their normal calls. */
+static bool collectBatchPart(Builder *b, Vec *parts, Expr *e) {
+    if (!plainPart(e) || (e->kind != EX_STR && !stablePlace(b, e))) return false;
+    Type *t = concrete(b->instance, e->type);
+    if (!t || t->kind == TY_REF || ttHasParam(t)) return false;
+    FuncDef *project = NULL;
+    if (ttIsViewType(t)) {
+        if (t->mut || !ttEquals(*(Type **)vecAt(&t->targs, 0), ttFromName(b->instance->tt, "u8"))) return false;
+    } else {
+        project = ttDisplayMethod(t);
+        if (planDeclaredOutput(project) != OUTPUT_STRING_VIEW) return false;
+    }
+    *(OutputPart *)vecPush(parts) = (OutputPart){.value = e, .project = project, .borrowed = e->kind != EX_STR};
+    return true;
+}
+
 /** @brief Unroll just the parser-marked left spine. A same-named method
  * supplied by a user, including an extension on string, keeps its call. */
-static bool collectOutputString(Builder *b, Vec *parts, Expr *s) {
+static bool collectOutputString(Builder *b, Vec *parts, Expr *s, bool batch) {
     size_t first = parts->len;
     while (s && s->formatPart == FSTR_APPEND) {
         if (s->kind != EX_BIN || s->prefix || s->fromTarget ||
             planDeclaredOutput(planCallee(s)) != OUTPUT_STRING_APPEND) return false;
-        if (!collectOutputPart(b, parts, s->u.bin.right, true)) return false;
+        if (batch) {
+            /* Bound the size of a temporary descriptor array. */
+            if (parts->len >= 63 || !plainPart(s) || planNeedOp(s) ||
+                !collectBatchPart(b, parts, s->u.bin.right)) return false;
+        } else if (!collectOutputPart(b, parts, s->u.bin.right, true)) return false;
         s = s->u.bin.left;
     }
     if (!s || s->formatPart != FSTR_FROM || s->prefix || s->fromTarget ||
@@ -147,7 +224,10 @@ static bool collectOutputString(Builder *b, Vec *parts, Expr *s) {
                 s->kind == EX_ASSOC ? &s->u.assoc.args : NULL;
     if (!args || args->len != 1) return false;
     Expr *start = *(Expr **)vecAt(args, 0);
-    if (start->kind != EX_STR || !collectOutputPart(b, parts, start, true)) return false;
+    if (start->kind != EX_STR) return false;
+    if (batch) {
+        if (!plainPart(s) || !collectBatchPart(b, parts, start)) return false;
+    } else if (!collectOutputPart(b, parts, start, true)) return false;
     size_t last = parts->len - 1;
     while (first < last) {
         OutputPart *a = vecAt(parts, first++), *z = vecAt(parts, last--);
@@ -173,8 +253,7 @@ static MirInst *fieldValue(Builder *b, const MirDecl *d, MirInst *v, int line) {
     if (want == v->typeId || mirIsView(mirType(b->moduleIR, want))) return v;
     MirInst *cast = emit(b, MIR_CAST, line, NULL);
     cast->typeId = want;
-    vecInit(&cast->inputs, b->arena, sizeof(MirInst *));
-    *(MirInst **)vecPush(&cast->inputs) = v;
+    mirAppendInput(b->arena, &cast->inputs, v);
     return cast;
 }
 
@@ -184,11 +263,12 @@ static MirInst *readPart(Builder *b, OutputPart *p) {
         MirInst *v = exprForUse(b, e, true);
         if (!v || !b->current) return NULL;
         if (p->scalarDisplay) v = scalarBits(b, v, e->line);
-        if (!p->fixed) return v;
-        const MirDecl *d = resolveDecl(b, p->fixed, NULL);
-        Type *array = (*(Param **)vecAt(&p->fixed->params, 2))->type->inner;
+        if (!p->floating) return v;
+        const MirDecl *d = resolveDecl(b, p->floating, NULL);
+        Vec *params = &p->floating->params;
+        Type *array = (*(Param **)vecAt(params, params->len - 1))->type->inner;
         MirInst *value = fieldValue(b, d, v, e->line);
-        MirInst *prec = fieldInteger(b, d, 1, p->precision, e->line);
+        MirInst *prec = p->field ? fieldInteger(b, d, 1, p->precision, e->line) : NULL;
         return writeBuffer(b, d, array, value, prec, e->line);
     }
     Type *t = concrete(b->instance, e->type);
@@ -198,7 +278,89 @@ static MirInst *readPart(Builder *b, OutputPart *p) {
     return renderBytes(b, t, p->project, self, e->line);
 }
 
+/** @brief Use ordinary checked v[0..] for a borrowed slice or local array. */
+static MirInst *partView(Builder *b, MirInst *v, MirTypeId type, int line) {
+    MirInst *zero = emit(b, MIR_INT, line, NULL);
+    zero->typeId = mirInternType(b->moduleIR, (MirType){.kind = MT_BUILTIN, .name = "i64"});
+    MirInst *view = emit(b, MIR_VIEW, line, NULL);
+    view->typeId = type;
+    mirAppendInput(b->arena, &view->inputs, v);
+    mirAppendInput(b->arena, &view->inputs, zero);
+    return view;
+}
+
+/** @brief Preserve the checked read of each borrowed slot before later
+ * operands, even though the library will only copy the data at the end. */
+static MirInst *readCheckedPart(Builder *b, OutputPart *part) {
+    MirInst *v = readPart(b, part);
+    if (!b->current || !v || !part->borrowed) return v;
+    return partView(b, v, v->typeId, part->value->line);
+}
+
+/** @brief One concatenation or one append, without intermediate owners.
+ * First evaluate the receiver and all fragments in source order. A local
+ * array carries just the descriptors. The library checks the combined
+ * length, reserves once and keeps aliased storage live until copying ends. */
+static bool batchInterpolation(Builder *b, Expr *s, Expr *call, MirInst **result) {
+    Expr *recv = call ? call->u.method.recv : NULL;
+    if (!s || b->fn->decl->unchecked || (recv && !stablePlace(b, recv))) return false;
+    for (MatchBorrow *borrow = b->matched; borrow; borrow = borrow->parent)
+        if (borrow->slotType) return false;
+    Vec parts;
+    vecInit(&parts, b->arena, sizeof(OutputPart));
+    if (!collectOutputString(b, &parts, s, true)) return false;
+    OutputPart *first = vecAt(&parts, 0);
+    /* The parser seeds a leading slot with from(""). */
+    size_t start = parts.len > 1 && !first->value->u.str.text[0];
+    bool single = parts.len - start == 1;
+    FuncDef *f;
+    if (single) {
+        /* One slice needs neither the descriptor array nor a length pass. */
+        f = call ? planCallee(call) : planCallee(s->u.bin.left);
+    } else if (recv) {
+        f = findMethod(ttBase(concrete(b->instance, recv->type)), "appendParts");
+        if (planDeclaredOutput(f) != OUTPUT_STRING_PARTS) return false;
+    } else f = outputLibrary(b)->concatParts;
+    if (!f || f->params.len != (recv ? 2 : 1)) return false;
+    const MirDecl *d = resolveDecl(b, f, NULL);
+    if (!d || d->parameterTypes.len != f->params.len) return false;
+    MirTypeId list = ((const MirTypeId *)d->parameterTypes.data)[recv ? 1 : 0];
+    const MirType *t = mirType(b->moduleIR, list);
+    if (!t || (!single && t->kind != MT_VIEW)) return false;
+    MirTypeId bytes = single ? list : t->element;
+    t = mirType(b->moduleIR, bytes);
+    if (!t || t->kind != MT_BYTES || t->writable) return false;
+    int line = s->line;
+    MirInst *owner = recv ? lowerArgument(b, recv, d, 0) : NULL;
+    if (recv && (!owner || !b->current)) return true;
+    Vec values;
+    vecInit(&values, b->arena, sizeof(MirInst *));
+    for (size_t j = start; j < parts.len; ++j) {
+        MirInst *value = readCheckedPart(b, vecAt(&parts, j));
+        if (!b->current || !value) return true;
+        if (single) {
+            *result = protocolCall(b, d, line, owner, value);
+            return true;
+        }
+        *(MirInst **)vecPush(&values) = value;
+    }
+    MirInst *array = emit(b, MIR_AGGREGATE, line, NULL);
+    array->inputs = mirFreezeInputs(values);
+    array->typeId = mirInternType(b->moduleIR, (MirType){.kind = MT_ARRAY, .element = bytes, .length = values.len});
+    MirPlace slot = snapshot(b, array, line);
+    MirInst *addr = placeAddress(b, slot, array->typeId, line, false);
+    MirInst *view = partView(b, addr, list, line);
+    *result = protocolCall(b, d, line, owner, view);
+    return true;
+}
+
 static bool streamInterpolation(Builder *b, Expr *call, Vec *args, PlanOutput role, MirInst **result) {
+    if (role == OUTPUT_STRING_WRITE && call->kind == EX_METHOD && args->len == 1 && plainPart(call)) {
+        Expr *arg = *(Expr **)vecAt(args, 0);
+        if (!plainPart(arg)) return false;
+        if (call->dynTrait || planDynCall(call) || planParWorker(call)) return false;
+        return batchInterpolation(b, outputString(arg, true), call, result);
+    }
     bool stream = role == OUTPUT_STDOUT_PRINT || role == OUTPUT_STDOUT_LINE;
     if (stream) {
         Expr *recv = call->u.method.recv;
@@ -216,7 +378,7 @@ static bool streamInterpolation(Builder *b, Expr *call, Vec *args, PlanOutput ro
     for (size_t j = 0; j < args->len; ++j) {
         Expr *arg = *(Expr **)vecAt(args, j);
         Expr *s = outputString(arg, stream);
-        if (s ? !collectOutputString(b, &parts, s) : !collectOutputPart(b, &parts, arg, false)) return false;
+        if (s ? !collectOutputString(b, &parts, s, false) : !collectOutputPart(b, &parts, arg, false)) return false;
     }
     bool live = false;
     for (size_t j = 0; j < parts.len; ++j) {
@@ -230,21 +392,8 @@ static bool streamInterpolation(Builder *b, Expr *call, Vec *args, PlanOutput ro
      * Carry values across block boundaries just as for ordinary actuals. */
     for (size_t j = 0; j < parts.len; ++j) {
         OutputPart *part = vecAt(&parts, j);
-        part->evaluated = readPart(b, part);
+        part->evaluated = readCheckedPart(b, part);
         if (!b->current || !part->evaluated) return true;
-        if (part->borrowed) {
-            /* Materializing a string would first read this view now. Keep
-             * the validity check before any later slot or output effect. */
-            MirInst *v = part->evaluated;
-            MirInst *zero = emit(b, MIR_INT, part->value->line, NULL);
-            zero->typeId = mirInternType(b->moduleIR, (MirType){.kind = MT_BUILTIN, .name = "i64"});
-            MirInst *view = emit(b, MIR_VIEW, part->value->line, NULL);
-            view->typeId = v->typeId;
-            vecInit(&view->inputs, b->arena, sizeof(MirInst *));
-            *(MirInst **)vecPush(&view->inputs) = v;
-            *(MirInst **)vecPush(&view->inputs) = zero;
-            part->evaluated = view;
-        }
     }
     for (size_t j = 0; j < parts.len; ++j) {
         OutputPart *p = vecAt(&parts, j);
@@ -253,7 +402,7 @@ static bool streamInterpolation(Builder *b, Expr *call, Vec *args, PlanOutput ro
         if (p->field && p->field->params.len == 1) {
             const MirDecl *d = resolveDecl(b, p->field, NULL);
             *result = protocolCall(b, d, line, fieldValue(b, d, value, line), NULL);
-        } else if (p->field && p->width) {
+        } else if (p->field && (p->width || p->hexadecimal)) {
             const MirDecl *d = resolveDecl(b, p->field, NULL);
             MirInst *params[4];
             params[0] = fieldValue(b, d, value, line);
@@ -264,6 +413,6 @@ static bool streamInterpolation(Builder *b, Expr *call, Vec *args, PlanOutput ro
         } else *result = displayWrite(b, line, "$write", value, MIR_IO_PRINT);
     }
     if (role == OUTPUT_STDOUT_LINE || role == OUTPUT_LINE)
-        *result = displayWrite(b, call->line, "$write", displayLiteral(b, call->line, "\\n"), MIR_IO_LINE);
+        *result = displayWrite(b, call->line, "$write", displayLiteral(b, call->line, "\\n"), MIR_IO_PRINT);
     return true;
 }

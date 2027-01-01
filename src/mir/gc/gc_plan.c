@@ -17,7 +17,7 @@ static void layouts(GcPlan *p, MirModule *m) {
             const MirType *t = mirType(m,id);
             GcRule op = GP_SCALAR;
             switch (t->kind) {
-            case MT_VOID: case MT_NEVER: case MT_BUILTIN: case MT_FUNCTION: case MT_STREAM: break;
+            case MT_VOID: case MT_NEVER: case MT_BUILTIN: case MT_FUNCTION: break;
             case MT_REF: op = GP_SLOT; break;
             case MT_BYTES: case MT_VIEW: op = GP_BACKING; break;
             case MT_ENUM: {
@@ -33,7 +33,7 @@ static void layouts(GcPlan *p, MirModule *m) {
             case MT_RECORD: {
                 const MirRecord *r = mirRecord(m,id);
                 if (!r) op = GP_NO_TYPE;
-                else if (r->activation || r->role != MIR_ROLE_DATA) op = GP_HANDOFF;
+                else if (r->activation || r->role != PROVIDER_DATA) op = GP_HANDOFF;
                 else if (r->ownsStorage) op = GP_EXTERNAL;
                 else for (size_t n = 0; n < r->count; ++n)
                     if (gcRootType(p,r->fields[n].type)) op = GP_COMPOSE;
@@ -46,6 +46,17 @@ static void layouts(GcPlan *p, MirModule *m) {
             changed |= op != GP_SCALAR;
         }
     } while (changed);
+}
+
+/** @brief A sum is scalar only if every alternative, including nested payloads, is scalar. */
+const bool *mirGcScalarSums(MirModule *m) {
+    GcPlan view = {0};
+    layouts(&view, m);
+    bool *plain = arenaAllocZero(m->arena, m->types.len * sizeof *plain);
+    for (size_t n = 1; n < m->types.len; n++)
+        plain[n] = mirEnum(m, n) && !gcRootType(&view, n) &&
+                   !(mirValueObligations(m, n).effective & MIR_VALUE_RESOURCE);
+    return plain;
 }
 
 /** @brief Return the slot index for a local place or lifetime instruction, or SIZE_MAX when
@@ -63,8 +74,9 @@ size_t gcBinding(const GcBodyPlan *p, const MirInst *i) {
  * required. */
 static GcRule origin(GcPlan *p, MirInst *i, GcInstruction *row) {
     if (i->opcode == MIR_STORE || i->opcode == MIR_RESERVE || !gcRootType(p, i->typeId)) return GP_SKIP;
+    if (mirOperation(i->opcode) == MIR_CONSTRUCT) return GP_COMPOSE;
     switch (i->opcode) {
-    case MIR_NULL: case MIR_STRING: case MIR_FORMAT: return GP_LITERAL;
+    case MIR_NULL: case MIR_STRING: return GP_LITERAL;
     case MIR_ALLOC: return GP_SLOT;
     case MIR_ADDR:
         if (i->place.kind == MP_LOCAL) return GP_STACK;
@@ -73,12 +85,12 @@ static GcRule origin(GcPlan *p, MirInst *i, GcInstruction *row) {
         return row->base ? GP_PROJECT : GP_UNKNOWN;
     case MIR_VIEW: case MIR_CAST:
         if (!i->inputs.len) return GP_UNKNOWN;
-        row->base = *(MirInst **)vecAt(&i->inputs, 0);
+        row->base = i->inputs.data[0];
         return gcRootType(p, row->base->typeId) ? GP_BACKING : GP_UNKNOWN;
     case MIR_LOAD:
         return i->data.join ? GP_PICK : GP_READ;
-    case MIR_CALL: case MIR_SYNC: case MIR_AWAIT: return GP_RETURN;
-    case MIR_VARIANT: case MIR_ENV: case MIR_AGGREGATE: case MIR_PAYLOAD: return GP_COMPOSE;
+    case MIR_CALL: return GP_RETURN;
+    case MIR_PAYLOAD: return GP_COMPOSE;
     default: return GP_UNKNOWN;
     }
 }
@@ -92,6 +104,7 @@ static GcRule callEffect(MirModule *m, const MirInst *i, const MirCallContract *
     case MIR_TARGET_FOREIGN: return GP_FOREIGN;
     case MIR_TARGET_POINTER: case MIR_TARGET_VIRTUAL: return GP_DISPATCH;
     case MIR_TARGET_PRIMITIVE:
+        if (mirProviderCall(i)) return GP_HANDOFF;
         switch (mirMemoryOp(m, i)) {
         case PRIM_COPY: return GP_BULK;
         case PRIM_PUT: case PRIM_DROP: case PRIM_TAKE: return GP_EXTERNAL;
@@ -120,7 +133,7 @@ static void classify(GcPlan *p, GcBodyPlan *body, MirInst *i) {
         r->home = s->operands[i->uid].args[0];
         r->allocation = i->data.upgrade ? GP_WEAK : GP_SLOT;
         if (i->inputs.len && !i->data.upgrade) {
-            MirInst *n = *(MirInst **)vecAt(&i->inputs, 0);
+            MirInst *n = i->inputs.data[0];
             if (n->opcode != MIR_INT) r->allocation = GP_REPEAT;
         }
         break;
@@ -137,14 +150,16 @@ static void classify(GcPlan *p, GcBodyPlan *body, MirInst *i) {
         r->call = mirCallContract(a, i);
         r->effect = callEffect(m, i, r->call);
         break;
-    case MIR_SYNC: case MIR_AWAIT: case MIR_QUIESCE:
-        r->poll = true;
-        r->effect = GP_HANDOFF;
+    case MIR_SCOPE_EVENT:
+        if (mirScopeDrain(i)) {
+            r->poll = true;
+            r->effect = GP_HANDOFF;
+        } else if (mirScopeExit(i)) r->effect = GP_RETIRE;
         break;
-    case MIR_ARENA_EXIT: case MIR_END:
+    case MIR_END:
         r->effect = GP_RETIRE;
         break;
-    case MIR_UNKNOWN: r->effect = GP_UNKNOWN; break;
+    case MIR_GAP: r->effect = GP_UNKNOWN; break;
     default: break;
     }
 }
@@ -152,8 +167,32 @@ static void classify(GcPlan *p, GcBodyPlan *body, MirInst *i) {
 /** @brief Add a reference-carrying temporary to the current live set when it has a plan slot. */
 static void useTemp(GcPlan *p, GcBodyPlan *body, MirSet *live, MirInst *v) {
     if (v && gcRootType(p, v->typeId) &&
-        v->opcode != MIR_NULL && v->opcode != MIR_STRING && v->opcode != MIR_FORMAT)
+        v->opcode != MIR_NULL && v->opcode != MIR_STRING)
         mirInclude(live, mirOne(p->pool, body->bindings.len + v->uid));
+}
+
+/** @brief Traverse pinned, entry, exit and temporary sets in canonical order.
+ * The current verifier independently checks all of these equations. */
+static void rootRows(GcPlan *p, MirBody *fn, MirSet *sets, bool restore) {
+    GcBodyPlan *body = &p->bodies[fn->id];
+    if (restore) body->pinned = *sets++;
+    else *sets++ = body->pinned;
+    for (size_t j = 0; j < fn->blocks.len; ++j) {
+        MirBlock *b = *(MirBlock **)vecAt(&fn->blocks, j);
+        GcBlockPlan *bp = &body->blocks[j];
+        if (restore) {
+            bp->entry = *sets++;
+            bp->exit = *sets++;
+        } else {
+            *sets++ = bp->entry;
+            *sets++ = bp->exit;
+        }
+        for (size_t k = 0; k < b->code.len; ++k) {
+            MirInst *i = *(MirInst **)vecAt(&b->code, k);
+            if (restore) p->instructions[i->uid].roots = *sets++;
+            else *sets++ = p->instructions[i->uid].roots;
+        }
+    }
 }
 
 /** @brief Compute root sets at collection sites, accounting for pinned locals and block-local
@@ -186,6 +225,29 @@ static void solve(GcPlan *p, MirBody *fn) {
             classify(p, body, i);
         }
     }
+    /* Keep all placement, call and transfer facts from today's analyses.
+     * Only liveness depends solely on the local CFG and traceability. */
+    Buf signature;
+    MirSet *entries = NULL;
+    size_t count = 0;
+    if (p->analysis->reuse) {
+        bufInit(&signature, m->arena);
+        for (size_t k = 0; k < body->bindings.len; ++k)
+            bufPutc(&signature, gcRootType(p, ((MirField *)vecAt(&body->bindings, k))->type));
+        count = 1 + fn->blocks.len * 2;
+        for (size_t j = 0; j < fn->blocks.len; ++j) {
+            MirBlock *b = *(MirBlock **)vecAt(&fn->blocks, j);
+            count += b->code.len;
+            for (size_t k = 0; k < b->code.len; ++k)
+                bufPutc(&signature, gcRootType(p, (*(MirInst **)vecAt(&b->code, k))->typeId));
+        }
+        entries = arenaAlloc(m->arena, count * sizeof *entries);
+        if (mirReplayRoots(p->analysis, fn, true, p->pool, body->bindings.len,
+                           &signature, entries, count)) {
+            rootRows(p, fn, entries, true);
+            return;
+        }
+    }
     bool changed;
     do {
         changed = false;
@@ -213,12 +275,16 @@ static void solve(GcPlan *p, MirBody *fn) {
                 useTemp(p, body, &live, i->place.subscript);
                 useTemp(p, body, &live, i->calleeValue);
                 for (size_t u = 0; u < i->inputs.len; ++u)
-                    useTemp(p, body, &live, *(MirInst **)vecAt(&i->inputs, u));
+                    useTemp(p, body, &live, i->inputs.data[u]);
                 p->instructions[i->uid].roots = live;
             }
             changed |= mirInclude(&bp->entry, live);
         }
     } while (changed);
+    if (entries) {
+        rootRows(p, fn, entries, false);
+        mirRecordRoots(p->analysis, fn, true, body->bindings.len, &signature, entries, count);
+    }
 }
 
 /** @brief Build a GC plan tied to the analysis instance and the module's current revision. */

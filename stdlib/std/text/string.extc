@@ -39,9 +39,11 @@
  */
 use std::data::vector
 use std::io
+use std::sys::io as sysio
 use std::sys::heap as sysheap
 use std::sys::bufrt as bufrt
 use std::mem as sysmem
+use std::num::real
 
 /* 16 B..64 KiB 的尺寸类：与 buf 基质同一套（向上取到 2 的幂，下限 16）。 */
 @private fn classBytes(want: i64) -> i64 {
@@ -61,8 +63,8 @@ struct byteAccess {
     fn retire(self: mut ref byteAccess) {}
 
     fn dispose(self: ref byteAccess) {
-        if self.data.len > 0 {
-            let _r: i32 = bufrt::extc_buf_release(self.data.data, u64(self.data.len))
+        if self.data.len() > 0 {
+            let _r: i32 = bufrt::extc_buf_release(self.data.data, u64(self.data.len()))
         }
     }
 }
@@ -96,7 +98,7 @@ struct string {
     /* 向基质要一片存储并把 `big` / `cap` 设好。
      *
      * 两个数分得清：`cap` 是**答应给调用者的容量**（`capacity()` 就返回它，等于请求的字节数），
-     * `big.len` 是基质实际给的片长（尺寸类或 2 MiB 量子的粒度，总是 >= `cap`）。归还按 `big.len`
+     * `big.len()` 是基质实际给的片长（尺寸类或 2 MiB 量子的粒度，总是 >= `cap`）。归还按 `big.len()`
      * 整片还，抬容量时只要还装得下就一个字节都不搬 —— 这就是尺寸类白送的原地增长。 */
     @private fn alloc(self: mut ref string, want: i64) {
         var bytes: i64 = want
@@ -178,14 +180,14 @@ struct string {
     @private
     @inline
     fn initBytes(self: mut ref string, b: slice<u8>) {
-        if b.len <= 16 {
-            copyInto<u8>(self.small[..], b, b.len)
+        if b.len() <= 16 {
+            copyInto<u8>(self.small[..], b, b.len())
         } else {
-            self.alloc(b.len)
+            self.alloc(b.len())
             var dst: mut slice<u8> = self.big!
-            copyInto<u8>(dst, b, b.len)
+            copyInto<u8>(dst, b, b.len())
         }
-        self.n = b.len
+        self.n = b.len()
     }
 
     /* ---------------------------------------------------------------- 比较与哈希
@@ -213,16 +215,16 @@ struct string {
     /* 逐字节比较的两条循环都**跳过边界检查**（`@unchecked`，手册 12.5）。
      *
      * 范围由哪一行保证，一个用点一行 —— 这正是这个注解的规矩：指不出那一行就不许标。
-     *   · `bytesEq`：上一句 `if a.len != b.len { return false }` 之后 `a.len == b.len`，
-     *     循环条件又是 `i < a.len` ⇒ 两个下标同时在范围内；
-     *   · `bytesLt`：循环条件自己就是 `i < a.len && i < b.len`，一人管一半。
+     *   · `bytesEq`：上一句 `if a.len() != b.len() { return false }` 之后 `a.len() == b.len()`，
+     *     循环条件又是 `i < a.len()` ⇒ 两个下标同时在范围内；
+     *   · `bytesLt`：循环条件自己就是 `i < a.len() && i < b.len()`，一人管一半。
      * 代价写在手册里：越界从此是未定义行为，不再有带位置的 trap。所以只对"长度已经对上"的
      * 字节循环成立；它们是 `string` 的 `==` / `<` 的内层，每次比较都要走一遍。 */
     @unchecked
     fn bytesEq(a: slice<u8>, b: slice<u8>) -> bool {
-        if a.len != b.len { return false }
+        if a.len() != b.len() { return false }
         var i: i64 = 0
-        while i < a.len {
+        while i < a.len() {
             if a[i] != b[i] { return false }
             i = i + 1
         }
@@ -232,27 +234,18 @@ struct string {
     @unchecked
     fn bytesLt(a: slice<u8>, b: slice<u8>) -> bool {
         var i: i64 = 0
-        while i < a.len && i < b.len {
+        while i < a.len() && i < b.len() {
             if a[i] != b[i] { return a[i] < b[i] }
             i = i + 1
         }
-        return a.len < b.len
+        return a.len() < b.len()
     }
 
     /* FNV-1a over the bytes, folded to a non-negative i64 -- good enough for a hash table and
      * cheap: `hashMap<string, V>` needs exactly this plus `==`. */
-    /* `@unchecked`：范围由循环条件 `i < v.len` 那一行保证（`v` 是本函数自己取的视图，之后不再变）。 */
-    @unchecked
+    @inline
     fn hash(self: ref string) -> i64 {
-        let v = self.subView(0, self.n)
-        var h: i64 = 1469598103934665603
-        var i: i64 = 0
-        while i < v.len {
-            h = h ^ i64(v[i])
-            h = h * 1099511628211
-            i = i + 1
-        }
-        return h & 9223372036854775807
+        return self.subView(0, self.n).hash()
     }
 
     /* ---------------------------------------------------------------- 拼接
@@ -268,8 +261,8 @@ struct string {
      * The result starts as a **zero value** (inline, no pool) and reaches for the pool only if the
      * concatenation does not fit in the 16 inline bytes -- a short join allocates nothing at all. */
     fn concat(self: ref string, other: slice<u8>) -> string {
-        if other.len > io::I64_MAX - self.n { trap("string: length overflow") }
-        var out = forLength(self.n + other.len)
+        if other.len() > io::I64_MAX - self.n { trap("string: length overflow") }
+        var out = forLength(self.n + other.len())
         out.append(self.subView(0, self.n))
         out.append(other)
         return out
@@ -328,8 +321,8 @@ struct string {
     /** @brief Copy the clamped byte range into caller-owned storage. */
     fn sub(self: ref string, lo: i64, hi: i64) -> slice<u8> {
         let bytes = self.subView(lo, hi)
-        var out: mut slice<u8> = new u8[bytes.len]
-        copyInto<u8>(out, bytes, bytes.len)
+        var out: mut slice<u8> = new u8[bytes.len()]
+        copyInto<u8>(out, bytes, bytes.len())
         return out
     }
 
@@ -361,18 +354,13 @@ struct string {
     }
 
     /** @brief Return the byte offset of the leftmost match. The empty pattern matches at zero. */
-    fn find(self: ref string, needle: slice<u8>) -> ?i64 {
-        let m = self.n
-        let n = needle.len
-        if n == 0 { return some(0) }
-        if n > m { return none }
-        let hay = self.subView(0, m)
-        /* `hay.data` is the first byte, `needle.data` the first pattern byte; `m` is the whole
-         * string and `n <= m` holds from the line above, so the runtime sees a range it can use. */
-        let r = std::mem::extc_memFind(hay.data, m, needle.data, n)
-        if r < 0 { return none }
-        return some(r)
-    }
+    fn find(self: ref string, needle: slice<u8>) -> ?i64 { return self.view().find(needle) }
+
+    fn findByte(self: ref string, byte: u8) -> ?i64 { return self.view().findByte(byte) }
+
+    fn toI64(self: ref string) -> ?i64 { return self.view().toI64() }
+    fn toU64(self: ref string) -> ?u64 { return self.view().toU64() }
+    fn toF64(self: ref string) -> ?f64 { return self.view().toF64() }
 
     fn contains(self: ref string, needle: slice<u8>) -> bool {
         let at = self.find(needle) ?? -1      /* a found offset is never negative */
@@ -385,21 +373,21 @@ struct string {
      * which the generated C includes).
      *
      * Both take a prefix/suffix view first, so the lengths on the two sides of the compare are
-     * equal by construction: `subView(0, p.len)` clamps to `self.n`, and the `p.len > self.n`
+     * equal by construction: `subView(0, p.len())` clamps to `self.n`, and the `p.len() > self.n`
      * guard above means no clamping happens. The empty pattern compares nothing and is true. */
     fn startsWith(self: ref string, p: slice<u8>) -> bool {
-        if p.len > self.n { return false }
-        if p.len == 0 { return true }
-        let v = self.subView(0, p.len)
-        return std::mem::extc_memEq(v.data, p.data, p.len) == 1
+        if p.len() > self.n { return false }
+        if p.len() == 0 { return true }
+        let v = self.subView(0, p.len())
+        return std::mem::extc_memEq(v.data, p.data, p.len()) == 1
     }
 
     fn endsWith(self: ref string, p: slice<u8>) -> bool {
-        if p.len > self.n { return false }
-        if p.len == 0 { return true }
-        let off = self.n - p.len
+        if p.len() > self.n { return false }
+        if p.len() == 0 { return true }
+        let off = self.n - p.len()
         let v = self.subView(off, self.n)
-        return std::mem::extc_memEq(v.data, p.data, p.len) == 1
+        return std::mem::extc_memEq(v.data, p.data, p.len()) == 1
     }
 
     /* 冻结位：有活着的借用时改存储身份是**确定性错误**，不是未定义行为。 */
@@ -414,54 +402,10 @@ struct string {
         return { s: self, p: ref self.pins }
     }
 
-    /* Compute the same sequence of promised capacities as repeated growth,
-     * but acquire at most one new block. Read both inputs before retiring
-     * the old storage, so s.append(s.view()) needs no temporary snapshot. */
-    @private
-    fn expand(self: mut ref string, need: i64, suffix: slice<u8>) {
-        var want = self.cap
-        if want == 0 { want = 32 }
-        while want < need {
-            let step = want / 2
-            if step > io::I64_MAX - want { want = need  break }
-            want += step
-        }
-        let keep = self.n
-        let old = self.big
-        if let some(b) = old {
-            if need <= b.len {
-                if want > b.len { want = b.len }
-                var target: mut slice<u8> = b
-                if suffix.len > 0 { copyInto<u8>(target[keep..], suffix, suffix.len) }
-                self.cap = want
-                self.n = keep + suffix.len
-                return
-            }
-        }
-        if self.pins > 0 { self.frozen() }
-        self.alloc(want)
-        var dst: mut slice<u8> = self.big!
-        if keep > 0 {
-            match old {
-                some(b) => { copyInto<u8>(dst, b, keep) }
-                none => { copyInto<u8>(dst, self.small[..], keep) }
-            }
-        }
-        if suffix.len > 0 { copyInto<u8>(dst[keep..], suffix, suffix.len) }
-        self.n = keep + suffix.len
-        match old {
-            some(b) => {
-                let owner = byteAccess { data: b }
-                owner.dispose()
-            }
-            none => { self.retireInline() }
-        }
-    }
-
     /** @brief Grow the capacity by one step without changing the contents. */
     fn grow(self: mut ref string) {
         if self.cap == io::I64_MAX { trap("string: capacity overflow") }
-        self.expand(self.cap + 1, "")
+        expand(self, self.cap + 1, "")
     }
 
     /* 两处调用都保证 0 <= n < cap，且 cap > 0 时 big 指向有效的外部存储。
@@ -507,19 +451,33 @@ struct string {
     fn +=(self: mut ref string, other: u64) { self.appendU64(other) }
     fn +=(self: mut ref string, other: f64) { self.appendF64(other, 6) }
     fn append(self: mut ref string, s: slice<u8>) {
-        if s.len == 0 { return }
-        if s.len > io::I64_MAX - self.n { trap("string: length overflow") }
-        let need = self.n + s.len
+        if s.len() == 0 { return }
+        if s.len() > io::I64_MAX - self.n { trap("string: length overflow") }
+        let need = self.n + s.len()
         if self.cap == 0 && need <= 16 {
-            copyInto<u8>(self.small[self.n..need], s, s.len)
+            copyInto<u8>(self.small[self.n..need], s, s.len())
         } else if need <= self.cap {
             var dst: mut slice<u8> = self.big!
-            copyInto<u8>(dst[self.n..need], s, s.len)
+            copyInto<u8>(dst[self.n..need], s, s.len())
         } else {
-            self.expand(need, s)
+            expand(self, need, s)
             return
         }
         self.n = need
+    }
+
+    /** @brief Append a single batch. Existing views into this string stay
+     * readable through the last copy, even when the first part forces growth. */
+    fn appendParts(self: mut ref string, pieces: slice<slice<u8>>) {
+        let need = partsLength(pieces, "", self.n, false)
+        if need == self.n { return }
+        if need > self.cap && (self.cap != 0 || need > 16) {
+            expand(self, need, pieces)
+            return
+        }
+        var dst: mut slice<u8> = self.storage()
+        let added = copyParts(dst[self.n..need], pieces, "", false)
+        self.n += added
     }
 
     /* Only borrow the writable backing after capacity and invalidation
@@ -557,12 +515,12 @@ struct string {
     @private
     fn splice(self: mut ref string, lo: i64, hi: i64, bytes: slice<u8>) {
         let keep = self.n - hi
-        if bytes.len > io::I64_MAX - keep - lo { trap("string: length overflow") }
-        let end = lo + bytes.len
+        if bytes.len() > io::I64_MAX - keep - lo { trap("string: length overflow") }
+        let end = lo + bytes.len()
         let need = end + keep
         let saved = from(bytes)
         self.endAccess()
-        if need > self.cap && (self.cap != 0 || need > 16) { self.expand(need, "") }
+        if need > self.cap && (self.cap != 0 || need > 16) { expand(self, need, "") }
         var w = self.storage()
         if keep > 0 && end != hi { copyInto<u8>(w[end..], w[hi..self.n], keep) }
         copyInto<u8>(w[lo..], saved.view(), saved.len())
@@ -571,7 +529,7 @@ struct string {
 
     /** @brief Insert at a clamped byte offset. Insertion at the end is append. */
     fn insert(self: mut ref string, at: i64, s: slice<u8>) {
-        if s.len == 0 { return }
+        if s.len() == 0 { return }
         var p = at
         if p < 0 { p = 0 }
         if p >= self.n { self.append(s)  return }
@@ -581,12 +539,12 @@ struct string {
     /** @brief Replace non-overlapping occurrences, using the original values
      * of both operands. Empty needles and unsuccessful searches do nothing. */
     fn replace(self: mut ref string, needle: slice<u8>, with: slice<u8>) -> i64 {
-        let nl = needle.len
+        let nl = needle.len()
         if nl == 0 { return 0 }
         var at = self.find(needle) ?? -1
         if at < 0 { return 0 }
         var count: i64 = 0
-        if nl == with.len {
+        if nl == with.len() {
             /* Overwriting bytes preserves the storage identity. Both inputs
              * may overlap the first match or an earlier replacement. */
             let pattern = from(needle)
@@ -619,59 +577,32 @@ struct string {
 
     /** @brief Replace the first match, retiring views only on success. */
     fn replaceFirst(self: mut ref string, needle: slice<u8>, with: slice<u8>) -> bool {
-        if needle.len == 0 { return false }
+        if needle.len() == 0 { return false }
         let at = self.find(needle) ?? -1
         if at < 0 { return false }
-        self.splice(at, at + needle.len, with)
+        self.splice(at, at + needle.len(), with)
         return true
+    }
+
+    /** @brief Return an independent owner, leaving existing views intact. */
+    @inline
+    fn replaced(self: ref string, needle: slice<u8>, with: slice<u8>) -> string {
+        return self.view().replaced(needle, with)
+    }
+
+    @inline
+    fn replacedFirst(self: ref string, needle: slice<u8>, with: slice<u8>) -> string {
+        return self.view().replacedFirst(needle, with)
     }
 
     /* Search for a byte pattern at or after start. */
     fn findFrom(self: ref string, start: i64, needle: slice<u8>) -> ?i64 {
-        var f: i64 = start
-        if f < 0 { f = 0 }
-        if f > self.n { return none }
-        let n: i64 = needle.len
-        if n == 0 { return some(f) }
-        let hay = self.subView(f, self.n)
-        if n > hay.len { return none }
-        let r = std::mem::extc_memFind(hay.data, hay.len, needle.data, n)
-        if r < 0 { return none }
-        return some(f + r)
+        return self.view().findFrom(start, needle)
     }
 
-    /* 最后一次出现的位置。朴素地从右往左滑（字节串没有反向跳表）。 */
-    fn rfind(self: ref string, needle: slice<u8>) -> ?i64 {
-        let nl: i64 = needle.len
-        if nl == 0 { return some(self.n) }
-        if nl > self.n { return none }
-        var i: i64 = self.n - nl
-        while i >= 0 {
-            if std::mem::extc_memEq(self.subView(i, i + nl).data, needle.data, nl) == 1 {
-                return some(i)
-            }
-            i = i - 1
-        }
-        return none
-    }
+    fn rfind(self: ref string, needle: slice<u8>) -> ?i64 { return self.view().rfind(needle) }
 
-    /* `needle` 不重叠出现的次数。 */
-    fn count(self: ref string, needle: slice<u8>) -> i64 {
-        let nl: i64 = needle.len
-        if nl == 0 { return 0 }
-        var found: i64 = 0
-        var start: i64 = 0
-        while true {
-            match self.findFrom(start, needle) {
-                some(at) => {
-                    found = found + 1
-                    start = at + nl
-                }
-                none => { break }
-            }
-        }
-        return found
-    }
+    fn count(self: ref string, needle: slice<u8>) -> i64 { return self.view().count(needle) }
 
     /* ASCII 大小写（原地）：只动 `a`–`z` / `A`–`Z`。`string` 是字节串，Unicode 折叠需要表，
      * 那是别的模块的事。 */
@@ -742,7 +673,7 @@ struct string {
         match self.big {
             some(bk) => {
                 var m: mut slice<u8> = bk
-                have = m.len
+                have = m.len()
             }
             none => { }
         }
@@ -755,7 +686,7 @@ struct string {
         if self.pins > 0 { self.frozen() }
         let keep: i64 = self.n
         var oldSlice: mut slice<u8> = self.big!
-        let old: i64 = oldSlice.len
+        let old: i64 = oldSlice.len()
         self.big = none
         self.cap = 0
         self.alloc(want)
@@ -800,84 +731,10 @@ fn withCap(c: i64) -> string { return string::withCapacity(c) }
 fn new() -> string { var s: string  return s }
 fn empty() -> string { var s: string  return s }
 
-/**
- * @brief 把十进制文本解析成 `f64`：`[+-]digits[.digits][(e|E)[+-]digits]`。
- *
- * 与 `toI64` 同一条路：先在这里判定形状，不合形状一律 `none`（调用者用 `??` 兜底）。
- * 不做 `inf`/`nan`/十六进制浮点，也不接受单独的小数点开头（`.5`）—— 要那样写就补个 `0`。
- * 尾数逐位累进 `f64`，指数逐次乘/除 10（不调 `pow`）：常见输入上与 printf 解析一致，
- * 极端位数会有末位差别，文档里写明。
- *
- * @param b  待解析的字节视图。
- * @return   `some(v)`；形状不对或溢出时 `none`。
- */
-fn toF64(b: slice<u8>) -> ?f64 {
-  if b.len == 0 { return none }
-  var i: i64 = 0
-  var neg: bool = false
-  if b[0] == u8(45) || b[0] == u8(43) {
-    neg = b[0] == u8(45)
-    i = 1
-    if i == b.len { return none }
-  }
-  var mant: f64 = 0.0
-  var scale: f64 = 1.0
-  var digits: i64 = 0
-  var seenDot: bool = false
-  while i < b.len {
-    let c: u8 = b[i]
-    if c == u8(46) {
-      if seenDot { return none }
-      seenDot = true
-      i = i + 1
-      continue
-    }
-    if c < u8(48) || c > u8(57) { break }
-    digits = digits + 1
-    if seenDot { scale = scale * 10.0 }
-    mant = mant * 10.0 + f64(c - u8(48))
-    i = i + 1
-  }
-  if digits == 0 { return none }
-  if scale != 1.0 { mant = mant / scale }
-  var exp: i64 = 0
-  if i < b.len && (b[i] == u8(101) || b[i] == u8(69)) {
-    i = i + 1
-    var eneg: bool = false
-    if i < b.len && (b[i] == u8(45) || b[i] == u8(43)) {
-      eneg = b[i] == u8(45)
-      i = i + 1
-    }
-    var ed: i64 = 0
-    var edigits: i64 = 0
-    while i < b.len {
-      let c: u8 = b[i]
-      if c < u8(48) || c > u8(57) { return none }
-      ed = ed * 10 + (i64(c) - u8(48))
-      if ed > 400 { return none }
-      edigits = edigits + 1
-      i = i + 1
-    }
-    if edigits == 0 { return none }
-    exp = ed
-    if eneg { exp = 0 - ed }
-  }
-  if i != b.len { return none }
-  var v: f64 = mant
-  if exp != 0 {
-    var e: i64 = exp
-    if e < 0 { e = 0 - e }
-    var k: i64 = 0
-    var p: f64 = 1.0
-    while k < e {
-      p = p * 10.0
-      k = k + 1
-    }
-    if exp < 0 { v = v / p } else { v = v * p }
-  }
-  if neg { v = 0.0 - v }
-  return some(v)
-}
+/** @brief 解析完整十进制文本，正中取偶。允许 +.25、5.、前导零和十进制指数。
+ * 无效或溢出到无穷时返回 none，保留负零和可表示的次正规数。 */
+@inline
+fn toF64(b: slice<u8>) -> ?f64 { return real::parseText64(b) }
 
 /* Only explicit capacity requests force external storage for short data. */
 @private
@@ -885,6 +742,36 @@ fn toF64(b: slice<u8>) -> ?f64 {
 fn forLength(n: i64) -> string {
     var out: string
     if n > 16 { out.alloc(n) }
+    return out
+}
+
+// Source and both operands can alias. Read only the original bytes, and
+// allocate just the final length, even for large deletions or expansions.
+@private
+fn replaceCopy(data: slice<u8>, needle: slice<u8>, with: slice<u8>, comptime first: bool) -> string {
+    if needle.isEmpty() { return from(data) }
+    var at = data.find(needle) ?? return from(data)
+    let delta = with.len() - needle.len()
+    var size = data.len()
+    if delta != 0 {
+        var matches: i64 = 1
+        if !first { matches += data[at + needle.len()..].count(needle) }
+        if delta > 0 && matches > (io::I64_MAX - size) / delta {
+            trap("string: length overflow")
+        }
+        // Non-overlap bounds the total number of bytes removed by size.
+        size += matches * delta
+    }
+    var out = forLength(size)
+    var start: i64 = 0
+    while true {
+        out.append(data[start..at])
+        out.append(with)
+        start = at + needle.len()
+        if first { break }
+        at = data.findFrom(start, needle) ?? break
+    }
+    out.append(data[start..])
     return out
 }
 
@@ -920,6 +807,18 @@ fn pSignedStart(v: i64, buf: mut ref [20]u8) -> i64 {
     let first = pDigits(u64(0) - u64(v), buf) - 1
     buf[first] = 45
     return first
+}
+
+/** @brief 写入调用方的 20 字节存储，借出含符号的十进制文本。 */
+@inline
+fn decimalI64(value: i64, buf: mut ref [20]u8) -> slice<u8> {
+    return buf[pSignedStart(value, buf)..]
+}
+
+/** @brief 无符号整数也在 20 字节以内。 */
+@inline
+fn decimalU64(value: u64, buf: mut ref [20]u8) -> slice<u8> {
+    return buf[pDigits(value, buf)..]
 }
 
 @private
@@ -963,6 +862,27 @@ fn pFieldFloat(v: f64, prec: i64, out: mut ref [117]u8) -> i64 {
     return io::fmtF(v, prec, out[..])
 }
 
+/* Render before evaluating the next slot, for both stored and streamed strings. */
+@private
+@inline
+fn pGeneralFloat(v: f64, out: mut ref [64]u8) -> i64 {
+    let n = sysio::extc_format_f64(out[..].data, out.len(), v)
+    if n < 0 { trap("cannot format floating-point value") }
+    return n
+}
+
+/* Only the default f-string slot uses general format. Manual + and
+ * explicit fixed-point fields keep their decimal-place contract. */
+@private fn pInterpolate64(prefix: ref string, other: f64) -> string {
+    var buf: [64]u8
+    let n = pGeneralFloat(other, ref buf)
+    return prefix.concat(buf[..n])
+}
+
+@private fn pInterpolate32(prefix: ref string, other: f32) -> string {
+    return pInterpolate64(prefix, f64(other))
+}
+
 /** @brief Format a signed integer using the same digits as appendI64. */
 fn fromI64(n: i64) -> string {
     var out: string
@@ -981,37 +901,50 @@ fn fromU64(n: u64) -> string {
  * 空分隔符没有可切的边界 ⇒ 返回空数组（不把每个字节切出来）。
  * 末尾那一段总是入列（可以为空视图）⇒ 段数 = 出现次数 + 1，`"a,b,"` 切出 3 段。
  *
- * 比较走 `string::bytesEq`：字节比较是它的专长（长度对上后循环跳过边界检查）；
- * `slice<T>::==` 现在按实例发射，写 `==` 也不会牵连别的 `T`，这里留在 bytesEq 只是为了少一层调用。 */
+ * 用同一个字节查找入口跳到下一段，保留空段。 */
 fn split(s: slice<u8>, sep: slice<u8>) -> vector<slice<u8>> {
     var out: vector<slice<u8>> = vector<slice<u8>>::withCap(4)
-    if sep.len == 0 { return out }
+    if sep.len() == 0 { return out }
     var start: i64 = 0
-    var i: i64 = 0
-    while i + sep.len <= s.len {
-        if string::bytesEq(s[i..i + sep.len], sep) {
-            out.push(s[start..i])
-            i = i + sep.len
-            start = i
-        } else {
-            i = i + 1
-        }
+    while start <= s.len() - sep.len() {
+        let i = s.findFrom(start, sep) ?? break
+        out.push(s[start..i])
+        start = i + sep.len()
     }
-    out.push(s[start..s.len])
+    out.push(s[start..s.len()])
     return out
+}
+
+/** @brief Unsigned decimal, optional leading +, no whitespace or minus.
+ * Check the quotient and remainder of U64_MAX before multiplying. */
+fn toU64(b: slice<u8>) -> ?u64 {
+    if b.len() == 0 { return none }
+    var i: i64 = 0
+    if b[0] == u8(43) { i = 1 }
+    if i == b.len() { return none }
+    var acc: u64 = 0
+    while i < b.len() {
+        let d = i64(b[i]) - 48
+        if d < 0 || d > 9 { return none }
+        if acc > u64(1844674407370955161) ||
+            (acc == u64(1844674407370955161) && d > 5) { return none }
+        acc = acc * u64(10) + u64(d)
+        i += 1
+    }
+    return some(acc)
 }
 
 /** @brief Parse an entire signed decimal byte sequence, optionally prefixed
  * by + or -. Reject empty input, a lone sign, trailing bytes and overflow.
  * Accumulating negative values keeps the minimum i64 representable. */
 fn toI64(b: slice<u8>) -> ?i64 {
-    if b.len == 0 { return none }
+    if b.len() == 0 { return none }
     let neg = b[0] == u8(45)
     var i: i64 = 0
     if neg || b[0] == u8(43) { i = 1 }
-    if i == b.len { return none }
+    if i == b.len() { return none }
     var acc: i64 = 0
-    while i < b.len {
+    while i < b.len() {
         let d = i64(b[i]) - 48
         if d < 0 || d > 9 { return none }
         if acc < -922337203685477580 ||
@@ -1026,7 +959,7 @@ fn toI64(b: slice<u8>) -> ?i64 {
 /* ---------------------------------------------------------------- 裁剪与拼接
  *
  * 这两件事每天都要写：`trim` 把协议行两端的空白去掉，`join` 把 `split` 的段拼回去。它们放
- * 在这里而不是让调用者手写，是因为手写版本每次都有人写错边界（`s.len - 1`、空串、全空白）。
+ * 在这里而不是让调用者手写，是因为手写版本每次都有人写错边界（`s.len() - 1`、空串、全空白）。
  *
  * `trim` 系列返回的是**原缓冲的视图**（零拷贝）：裁剪只挪起点和长度，不复制字节。
  */
@@ -1037,13 +970,13 @@ fn toI64(b: slice<u8>) -> ?i64 {
 /* 去掉开头的空白。 */
 fn trimStart(s: slice<u8>) -> slice<u8> {
     var lo: i64 = 0
-    while lo < s.len && (s[lo] == u8(32) || s[lo] == u8(9) || s[lo] == u8(10) || s[lo] == u8(13) || s[lo] == u8(11) || s[lo] == u8(12)) { lo = lo + 1 }
-    return s[lo..s.len]
+    while lo < s.len() && (s[lo] == u8(32) || s[lo] == u8(9) || s[lo] == u8(10) || s[lo] == u8(13) || s[lo] == u8(11) || s[lo] == u8(12)) { lo = lo + 1 }
+    return s[lo..s.len()]
 }
 
 /* 去掉结尾的空白。 */
 fn trimEnd(s: slice<u8>) -> slice<u8> {
-    var hi: i64 = s.len
+    var hi: i64 = s.len()
     while hi > 0 && (s[hi - 1] == u8(32) || s[hi - 1] == u8(9) || s[hi - 1] == u8(10) || s[hi - 1] == u8(13) || s[hi - 1] == u8(11) || s[hi - 1] == u8(12)) { hi = hi - 1 }
     return s[0..hi]
 }
@@ -1054,30 +987,122 @@ fn trim(s: slice<u8>) -> slice<u8> {
     return trimEnd(lo)
 }
 
-/* 把 `parts` 用 `sep` 连起来。空数组给空串；`sep` 可以是空视图（纯拼接）。
- *
- * 先算总长一次分配：`append` 自己会增长，但一次给够省掉中间几次搬家（`forLength(total)` 之后
- * 的 append 不再扩容）。 */
-fn join(parts: slice<slice<u8>>, sep: slice<u8>) -> string {
-    var total: i64 = 0
-    var i: i64 = 0
-    while i < parts.len {
-        if parts[i].len > io::I64_MAX - total { trap("string: length overflow") }
-        total += parts[i].len
-        if i + 1 < parts.len {
-            if sep.len > io::I64_MAX - total { trap("string: length overflow") }
-            total += sep.len
+@private
+@inline
+fn checkedLength(total: i64, extra: i64) -> i64 {
+    if extra > io::I64_MAX - total { trap("string: length overflow") }
+    return total + extra
+}
+
+/* Accumulate before allocating or publishing a new length. */
+@private
+fn partsLength(parts: slice<slice<u8>>, sep: slice<u8>, initial: i64, comptime separated: bool) -> i64 {
+    var total = initial
+    for i in 0..parts.len() {
+        comptime if separated { if i != 0 { total = checkedLength(total, sep.len()) } }
+        total = checkedLength(total, parts[i].len())
+    }
+    return total
+}
+
+@private
+fn copyParts(dst: mut slice<u8>, parts: slice<slice<u8>>, sep: slice<u8>, comptime separated: bool) -> i64 {
+    var pos: i64 = 0
+    for i in 0..parts.len() {
+        comptime if separated {
+            if i != 0 && sep.len() != 0 {
+                copyInto<u8>(dst[pos..], sep, sep.len())
+                pos += sep.len()
+            }
         }
-        i = i + 1
+        let part = parts[i]
+        if part.len() != 0 {
+            copyInto<u8>(dst[pos..], part, part.len())
+            pos += part.len()
+        }
     }
+    return pos
+}
+
+/* Compute the same sequence of promised capacities as repeated growth,
+ * but acquire at most one new block. Read both inputs before retiring
+ * the old storage, so s.append(s.view()) needs no temporary snapshot. */
+@private
+fn expand<T>(out: mut ref string, need: i64, suffix: T) {
+    var want = out.cap
+    if want == 0 { want = 32 }
+    while want < need {
+        let step = want / 2
+        if step > io::I64_MAX - want { want = need  break }
+        want += step
+    }
+    let keep = out.n
+    let old = out.big
+    if let some(b) = old {
+        if need <= b.len() {
+            if want > b.len() { want = b.len() }
+            var target: mut slice<u8> = b
+            let added = writeTail(target[keep..], suffix)
+            out.cap = want
+            out.n = keep + added
+            return
+        }
+    }
+    if out.pins > 0 { out.frozen() }
+    out.alloc(want)
+    var dst: mut slice<u8> = out.big!
+    if keep > 0 {
+        match old {
+            some(b) => { copyInto<u8>(dst, b, keep) }
+            none => { copyInto<u8>(dst, out.small[..], keep) }
+        }
+    }
+    let added = writeTail(dst[keep..], suffix)
+    out.n = keep + added
+    match old {
+        some(b) => {
+            let owner = byteAccess { data: b }
+            owner.dispose()
+        }
+        none => { out.retireInline() }
+    }
+}
+
+@private alias onePart = slice<u8>
+/* Specialize the cold grow path, retaining the single-slice fast path. */
+@private
+@inline
+fn writeTail<T>(dst: mut slice<u8>, suffix: T) -> i64 {
+    comptime if T != onePart {
+        return copyParts(dst, suffix, "", false)
+    } else {
+        if suffix.len() != 0 { copyInto<u8>(dst, suffix, suffix.len()) }
+        return suffix.len()
+    }
+}
+
+/** @brief Join directly into an owning value. Up to 16 bytes stay inline. */
+fn join(parts: slice<slice<u8>>, sep: slice<u8>) -> string {
+    let total = partsLength(parts, sep, 0, true)
     var out = forLength(total)
-    i = 0
-    while i < parts.len {
-        if i > 0 { out.append(sep) }
-        out.append(parts[i])
-        i = i + 1
-    }
+    if total != 0 { out.n = copyParts(out.storage(), parts, sep, true) }
     return out
+}
+
+fn concatParts(pieces: slice<slice<u8>>) -> string {
+    let total = partsLength(pieces, "", 0, false)
+    var out = forLength(total)
+    if total != 0 { out.n = copyParts(out.storage(), pieces, "", false) }
+    return out
+}
+
+/** @brief Independent bytes in caller storage, without an intermediate owner. */
+fn joinBytes(parts: slice<slice<u8>>, sep: slice<u8>) -> slice<u8> {
+    let total = partsLength(parts, sep, 0, true)
+    if total == 0 { return "" }
+    var dst: mut slice<u8> = new u8[total]
+    let n = copyParts(dst, parts, sep, true)
+    return dst
 }
 
 /* `io::cout << s`：把 `string` 直接交给输出流，打印它的字节。挂在 `string` 自己这里，所以
@@ -1105,7 +1130,7 @@ use std::fs
 
 impl string {
     /* Avoid a memmove call for very short lines and tokens. Larger runs
-     * use one copy. See the line-size sweep in bench/stdlib. */
+     * use one copy. */
     @private
     @inline
     fn appendInput(self: mut ref string, chunk: slice<u8>, start: i64, stop: i64) {
@@ -1265,7 +1290,7 @@ impl fs::ifstream {
 
 /* `io::cout << s` 的形状 = `impl ostream { fn <<(self: ref ostream, v: string) -> ostream }`：
  * 现在挂在 `std::text::string` 里（`use std::text::string` 就够），`impl` 方法需要的 home 实参由运算符/
- * 方法的 home 记账补齐。回归：`tests/stl/string_print.extc`（只 import `std::text::string`，
+ * 方法的 home 记账补齐。回归：`string print case`（只 import `std::text::string`，
  * `io::cout << s` 逐字节正确）。
  */
 
@@ -1297,8 +1322,8 @@ fn fromF64(x: f64, prec: i64) -> string {
  * front of the padding, matching the corresponding stream operation. */
 @private
 fn fillField(out: mut ref string, v: slice<u8>, width: i64, fill: u8, align: i64, signed: bool) {
-    if width <= v.len { out.append(v)  return }
-    let n = width - v.len
+    if width <= v.len() { out.append(v)  return }
+    let n = width - v.len()
     var left = n
     if align == io::CENTER { left = n / 2 }
     else if align == io::LEFT { left = 0 }
@@ -1321,7 +1346,7 @@ fn forField(bytes: i64, width: i64) -> string {
 
 /** @brief Pad a byte view to the requested width without truncation. */
 fn padText(v: slice<u8>, width: i64, fill: u8, align: i64) -> string {
-    var out = forField(v.len, width)
+    var out = forField(v.len(), width)
     fillField(ref out, v, width, fill, align, false)
     return out
 }
@@ -1342,6 +1367,58 @@ fn padU64(v: u64, width: i64, fill: u8, align: i64) -> string {
     return out
 }
 
+@private @inline
+fn pFieldHexI64(v: i64, width: i64, fill: u8, align: i64) {
+    io::writeHex(if v < 0 { u64(0) - u64(v) } else { u64(v) }, v < 0, false, width, fill, align)
+}
+
+fn padHexI64(v: i64, width: i64, fill: u8, align: i64) -> string {
+    var buf: [17]u8
+    let start = io::hexDigits(if v < 0 { u64(0) - u64(v) } else { u64(v) }, v < 0, false, ref buf)
+    var out = forField(17 - start, width)
+    fillField(ref out, buf[start..], width, fill, align, v < 0)
+    return out
+}
+
+@private @inline
+fn pFieldHexU64(v: u64, width: i64, fill: u8, align: i64) {
+    io::writeHex(v, false, false, width, fill, align)
+}
+
+fn padHexU64(v: u64, width: i64, fill: u8, align: i64) -> string {
+    var buf: [17]u8
+    let start = io::hexDigits(v, false, false, ref buf)
+    var out = forField(17 - start, width)
+    fillField(ref out, buf[start..], width, fill, align, false)
+    return out
+}
+
+@private @inline
+fn pFieldUpperHexI64(v: i64, width: i64, fill: u8, align: i64) {
+    io::writeHex(if v < 0 { u64(0) - u64(v) } else { u64(v) }, v < 0, true, width, fill, align)
+}
+
+fn padUpperHexI64(v: i64, width: i64, fill: u8, align: i64) -> string {
+    var buf: [17]u8
+    let start = io::hexDigits(if v < 0 { u64(0) - u64(v) } else { u64(v) }, v < 0, true, ref buf)
+    var out = forField(17 - start, width)
+    fillField(ref out, buf[start..], width, fill, align, v < 0)
+    return out
+}
+
+@private @inline
+fn pFieldUpperHexU64(v: u64, width: i64, fill: u8, align: i64) {
+    io::writeHex(v, false, true, width, fill, align)
+}
+
+fn padUpperHexU64(v: u64, width: i64, fill: u8, align: i64) -> string {
+    var buf: [17]u8
+    let start = io::hexDigits(v, false, true, ref buf)
+    var out = forField(17 - start, width)
+    fillField(ref out, buf[start..], width, fill, align, false)
+    return out
+}
+
 fn padF64(x: f64, width: i64, prec: i64, fill: u8, align: i64) -> string {
     var buf: [117]u8
     let n = io::fmtF(x, prec, buf[..])
@@ -1357,8 +1434,8 @@ fn padF64(x: f64, width: i64, prec: i64, fill: u8, align: i64) -> string {
  * （`inPos` 等），不 save 回去，下一次 `inSync()` 就会重读同一段。这两个函数把"同步取还"
  * 收进来，调用点只剩一句。
  *
- * 返回 `none` 只表示 **EOF 且什么都没读到**（空行是 `some("")`，与 EOF 区分开）；读取错误也
- * 用 `none` 表示（控制台读失败基本只意味着 fd 坏了，不值得为它加一条分支）。
+ * readLine 和 readToken 将 EOF 与读取错误都折为 none，readAll 在 EOF 返回空字符串。
+ * 需要区分读取错误时，可导入 std::text::input 使用同名函数。
  */
 
 /** @brief Read a line from stdin. An empty line returns some(empty)
@@ -1392,24 +1469,11 @@ fn readAll() -> ?string {
  * the next read. Leading ASCII whitespace is skipped. EOF returns none. */
 fn readToken() -> ?string {
     var r: io::reader = io::inSync()
-    if let failure(_) = r.skipSpace() { r.save()  return none }
-    if !r.buffered() { r.save()  return none }
     var s: string
-    while true {
-        let start = r.pos
-        while r.pos < r.len {
-            let b = i64(r.chunk[r.pos])
-            if b == 32 || (b >= 9 && b <= 13) { break }
-            r.pos += 1
-        }
-        s.appendInput(r.chunk, start, r.pos)
-        if r.pos < r.len { break }
-        match r.fill() {
-            failure(_) => { r.save()  return none }
-            success(n) => { if n == 0 { break } }
-        }
-    }
+    let done = s.readTokenFrom(ref r)
     r.save()
+    if let failure(_) = done { return none }
+    if s.len() == 0 { return none }
     return some(s)
 }
 
@@ -1490,6 +1554,7 @@ fn pDec6(c: u8, url: bool) -> i64 {
 /* `n` 字节编码后要多长（含填充）。调用方用它算缓冲大小。 */
 fn encodedLen(n: i64) -> i64 {
     if n <= 0 { return 0 }
+    if n > (io::I64_MAX / 4) * 3 { trap("base64: length overflow") }
     return ((n + 2) / 3) * 4
 }
 
@@ -1501,11 +1566,11 @@ fn decodedMax(n: i64) -> i64 {
 
 @private
 fn pEnc(src: slice<u8>, out: mut slice<u8>, url: bool) -> i64 {
-    let need: i64 = encodedLen(src.len)
-    if out.len < need { return -1 }
+    let need: i64 = encodedLen(src.len())
+    if out.len() < need { return -1 }
     var i: i64 = 0
     var o: i64 = 0
-    while i + 3 <= src.len {
+    while i + 3 <= src.len() {
         let n: i64 = i64(src[i]) * 65536 + i64(src[i + 1]) * 256 + i64(src[i + 2])
         out[o] = pEnc6(n / 262144, url)
         out[o + 1] = pEnc6((n / 4096) % 64, url)
@@ -1514,7 +1579,7 @@ fn pEnc(src: slice<u8>, out: mut slice<u8>, url: bool) -> i64 {
         i = i + 3
         o = o + 4
     }
-    let rem: i64 = src.len - i
+    let rem: i64 = src.len() - i
     if rem == 1 {
         let n: i64 = i64(src[i]) * 65536
         out[o] = pEnc6(n / 262144, url)
@@ -1533,7 +1598,7 @@ fn pEnc(src: slice<u8>, out: mut slice<u8>, url: bool) -> i64 {
 
 @private
 fn pDec(src: slice<u8>, out: mut slice<u8>, url: bool) -> i64 {
-    let n: i64 = src.len
+    let n: i64 = src.len()
     if n == 0 { return 0 }
     if n % 4 != 0 { return -1 }        /* 长度必须是 4 的倍数 */
     var pad: i64 = 0
@@ -1541,7 +1606,7 @@ fn pDec(src: slice<u8>, out: mut slice<u8>, url: bool) -> i64 {
     if n >= 2 && src[n - 2] == PAD { pad = pad + 1 }
     if pad > 2 { return -1 }
     let total: i64 = (n / 4) * 3 - pad
-    if out.len < total { return -1 }
+    if out.len() < total { return -1 }
     var o: i64 = 0
     var g: i64 = 0
     while g < n {
@@ -1609,9 +1674,20 @@ struct stringGuard {
  * 编译错误），要更短的视图就切一刀 `s[lo..hi]`。
  */
 impl slice<u8> {
-    fn len(self: ref slice<u8>) -> i64 { return self.len }
-
-    fn isEmpty(self: ref slice<u8>) -> bool { return self.len == 0 }
+    /** @brief 与 string 共用散列，借用键和拥有键落到同一桶。 */
+    @inline
+    fn hash(self: ref slice<u8>) -> i64 {
+        let v = self[..]
+        var h: u64 = 1469598103934665603
+        var i: i64 = 0
+        while i < v.len() {
+            h = h ^ u64(v[i])
+            h = h * 1099511628211
+            i = i + 1
+        }
+        return i64(h & u64(9223372036854775807))
+    }
+    fn isEmpty(self: ref slice<u8>) -> bool { return self.len() == 0 }
 
     fn trim(self: ref slice<u8>) -> slice<u8> { return trim(self[..]) }
 
@@ -1627,15 +1703,57 @@ impl slice<u8> {
 
     fn toF64(self: ref slice<u8>) -> ?f64 { return toF64(self[..]) }
 
-    fn find(self: ref slice<u8>, needle: slice<u8>) -> ?i64 {
-        let m = self.len
-        let n = needle.len
-        if n == 0 { return some(0) }
-        if n > m { return none }
-        let hay = self[..]
-        let r = std::mem::extc_memFind(hay.data, m, needle.data, n)
-        if r < 0 { return none }
-        return some(r)
+    fn toU64(self: ref slice<u8>) -> ?u64 { return toU64(self[..]) }
+
+    /** @brief Search one byte, including NUL, without building a string. */
+    fn findByte(self: ref slice<u8>, byte: u8) -> ?i64 {
+        let key: [1]u8 = [byte]
+        return self.find(key[..])
+    }
+
+    /** @brief A negative start means zero. A start past the end never matches. */
+    fn findFrom(self: ref slice<u8>, start: i64, needle: slice<u8>) -> ?i64 {
+        var first = start
+        if first < 0 { first = 0 }
+        if first > self.len() { return none }
+        let at = self[first..].find(needle)?
+        return some(first + at)
+    }
+
+    /** @brief The last match may overlap earlier matches. Empty matches at the end. */
+    fn rfind(self: ref slice<u8>, needle: slice<u8>) -> ?i64 {
+        if needle.len() == 0 { return some(self.len()) }
+        var i = self.len() - needle.len()
+        while i >= 0 {
+            if self[i] == needle[0] && (needle.len() == 1 ||
+                    std::mem::eq(self[i..i + needle.len()], needle)) { return some(i) }
+            i -= 1
+        }
+        return none
+    }
+
+    /** @brief Count non-overlapping occurrences. Empty patterns count as zero. */
+    fn count(self: ref slice<u8>, needle: slice<u8>) -> i64 {
+        if needle.len() == 0 { return 0 }
+        var n: i64 = 0
+        var start: i64 = 0
+        while start <= self.len() - needle.len() {
+            let at = self.findFrom(start, needle) ?? break
+            start = at + needle.len()
+            n += 1
+        }
+        return n
+    }
+
+    /** @brief Replace non-overlapping matches. Empty needles match nothing. */
+    @inline
+    fn replaced(self: ref slice<u8>, needle: slice<u8>, with: slice<u8>) -> string {
+        return replaceCopy(self[..], needle, with, false)
+    }
+
+    @inline
+    fn replacedFirst(self: ref slice<u8>, needle: slice<u8>, with: slice<u8>) -> string {
+        return replaceCopy(self[..], needle, with, true)
     }
 
     fn contains(self: ref slice<u8>, needle: slice<u8>) -> bool {
@@ -1644,9 +1762,9 @@ impl slice<u8> {
 
     fn startsWith(self: ref slice<u8>, p: slice<u8>) -> bool {
         let s = self[..]
-        if p.len > s.len { return false }
+        if p.len() > s.len() { return false }
         var i: i64 = 0
-        while i < p.len {
+        while i < p.len() {
             if s[i] != p[i] { return false }
             i = i + 1
         }
@@ -1655,13 +1773,42 @@ impl slice<u8> {
 
     fn endsWith(self: ref slice<u8>, p: slice<u8>) -> bool {
         let s = self[..]
-        if p.len > s.len { return false }
-        let off = s.len - p.len
+        if p.len() > s.len() { return false }
+        let off = s.len() - p.len()
         var i: i64 = 0
-        while i < p.len {
+        while i < p.len() {
             if s[off + i] != p[i] { return false }
             i = i + 1
         }
         return true
+    }
+}
+
+impl string {
+    /** @brief Append one ASCII whitespace-separated token. Leave the
+     * delimiter unread. Return zero for EOF following leading whitespace. */
+    fn readTokenFrom(self: mut ref string, r: mut ref io::reader) -> result<i64, io::ioError> {
+        r.skipSpace()?
+        if !r.buffered() { return success(0) }
+        let initial = self.n
+        while true {
+            let start = r.pos
+            while r.pos < r.len {
+                let b = i64(r.chunk[r.pos])
+                if b == 32 || (b >= 9 && b <= 13) { break }
+                r.pos += 1
+            }
+            self.appendInput(r.chunk, start, r.pos)
+            if r.pos < r.len { break }
+            if r.fill()? == 0 { break }
+        }
+        return success(self.n - initial)
+    }
+}
+
+impl io::Writer for string {
+    fn writeSome(self: mut ref string, data: slice<u8>) -> result<i64, io::ioError> {
+        self.append(data)
+        return success(data.len())
     }
 }

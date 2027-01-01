@@ -1,0 +1,33 @@
+schema = 2
+name = "stream"
+ctype = "struct gzFile_s"
+header = "zlib.h"
+ownership = "unique"
+
+[acquire]
+symbol = "gzopen"
+args = ["borrow-cstr", "borrow-cstr"]
+returns = "pointer"
+failure = "null"
+
+[release]
+symbol = "gzclose"
+consumes = "always"
+nothrow = true
+returns = "status"
+success = 0
+
+[methods.read]
+symbol = "gzread"
+args = ["borrow", "read-u32"]
+returns = "count"
+
+[methods.write]
+symbol = "gzwrite"
+args = ["borrow", "write-u32"]
+returns = "count"
+
+[methods.message]
+symbol = "gzerror"
+args = ["borrow", "null:int*"]
+returns = "copy-cstr"

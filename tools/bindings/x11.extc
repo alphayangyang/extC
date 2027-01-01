@@ -1,0 +1,74 @@
+// Generated Xlib bindings. The display must have a single event consumer.
+@private extern!("resource") fn extcX11Open() -> ?mut ref void effects Addr=0 Cont=0 Ret=0
+@private extern!("resource") fn extcX11Close(d: mut ref void) -> void effects Addr=0 Cont=0 Trap=0
+@private extern!("resource") fn extcX11Screen(d: mut ref void) -> i32 effects Addr=0 Cont=0
+@private extern!("resource") fn extcX11Connection(d: mut ref void) -> i32 effects Addr=0 Cont=0
+@private extern!("resource") fn extcX11Pending(d: mut ref void) -> i32 effects Addr=0 Cont=0
+@private extern!("resource") fn extcX11Poll(d: mut ref void, window: mut ref u64, x: mut ref i32, y: mut ref i32, detail: mut ref u32, state: mut ref u32, atom: mut ref u64) -> i32 effects Addr=0 Cont=0
+
+// Each known event starts with the Window ID. Key events carry raw keycodes.
+// clientMessage32 carries the message atom and its first 32-bit word only.
+type event =
+    | expose(u64, i32)
+    | configure(u64, i32, i32)
+    | motion(u64, i32, i32, u32)
+    | leave(u64)
+    | buttonDown(u64, i32, i32, u32, u32)
+    | buttonUp(u64, i32, i32, u32, u32)
+    | keyDown(u64, u32, u32)
+    | keyUp(u64, u32, u32)
+    | destroyed(u64)
+    | clientMessage32(u64, u64, u32)
+    | unknown(i32)
+
+@noCopy
+struct display {
+    @private handle: mut ref void
+
+    @private @release(now)
+    fn dispose(self: mut ref display) {
+        extcX11Close(self.handle)
+    }
+
+    fn defaultScreen(self: mut ref display) -> i32 {
+        return extcX11Screen(self.handle)
+    }
+
+    fn connectionNumber(self: mut ref display) -> i32 {
+        return extcX11Connection(self.handle)
+    }
+
+    // XPending can flush output and import events from the connection.
+    fn pending(self: mut ref display) -> i32 {
+        return extcX11Pending(self.handle)
+    }
+
+    // Only drain events already queued by Xlib. Never wait for input.
+    fn pollEvent(self: mut ref display) -> ?event {
+        var window: u64 = 0
+        var x: i32 = 0
+        var y: i32 = 0
+        var detail: u32 = 0
+        var state: u32 = 0
+        var atom: u64 = 0
+        let tag = extcX11Poll(self.handle, ref window, ref x, ref y, ref detail, ref state, ref atom)
+        if tag == 0 { return none }
+        if tag == 1 { return some(event.expose(window, x)) }
+        if tag == 2 { return some(event.configure(window, x, y)) }
+        if tag == 3 { return some(event.motion(window, x, y, state)) }
+        if tag == 4 { return some(event.leave(window)) }
+        if tag == 5 { return some(event.buttonDown(window, x, y, detail, state)) }
+        if tag == 6 { return some(event.buttonUp(window, x, y, detail, state)) }
+        if tag == 7 { return some(event.keyDown(window, detail, state)) }
+        if tag == 8 { return some(event.keyUp(window, detail, state)) }
+        if tag == 9 { return some(event.destroyed(window)) }
+        if tag == 10 { return some(event.clientMessage32(window, atom, detail)) }
+        return some(event.unknown(x))
+    }
+}
+
+fn openDisplay() -> ?display {
+    var h = extcX11Open()
+    if h == null { return none }
+    return some(display {handle: h})
+}

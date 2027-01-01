@@ -1,0 +1,318 @@
+// Dynamically bind LLVM's C API. An absent symbol or unsupported module
+// leaves the original bitcode untouched and selects whole-module splitting.
+use std::dl
+use std::text::ops
+use std::text::string
+use config
+use options
+use host
+use process
+use jobutil as u
+
+@frozen struct handle { p:?ref void }
+@frozen struct message { p:?ref u8 }
+
+struct api {
+    ContextCreate: fn() -> ?ref void effects Addr=0 Cont=0
+    ContextDispose: fn(?ref void) -> void effects Addr=0 Cont=0
+    DisposeModule: fn(?ref void) -> void effects Addr=0 Cont=0
+    DisposeMemoryBuffer: fn(?ref void) -> void effects Addr=0 Cont=0
+    DisposeMessage: fn(?ref u8) -> void effects Addr=0 Cont=0
+    CreateMemoryBufferWithContentsOfFile: fn(ref u8,mut ref handle,mut ref message) -> i32 effects Addr=0 Cont=0
+    ParseBitcodeInContext2: fn(?ref void,?ref void,mut ref handle) -> i32 effects Addr=0 Cont=0
+    WriteBitcodeToFile: fn(?ref void,ref u8) -> i32 effects Addr=0 Cont=0
+    VerifyModule: fn(?ref void,i32,mut ref message) -> i32 effects Addr=0 Cont=0
+    GetFirstFunction: fn(?ref void) -> ?ref void effects Addr=0 Cont=0
+    GetNextFunction: fn(?ref void) -> ?ref void effects Addr=0 Cont=0
+    GetFirstGlobal: fn(?ref void) -> ?ref void effects Addr=0 Cont=0
+    GetNextGlobal: fn(?ref void) -> ?ref void effects Addr=0 Cont=0
+    GetFirstGlobalAlias: fn(?ref void) -> ?ref void effects Addr=0 Cont=0
+    GetFirstGlobalIFunc: fn(?ref void) -> ?ref void effects Addr=0 Cont=0
+    GetModuleInlineAsm: fn(?ref void,mut ref i64) -> ?ref u8 effects Addr=0 Cont=0
+    GetValueName2: fn(?ref void,mut ref i64) -> ?ref u8 effects Addr=0 Cont=0
+    GlobalGetValueType: fn(?ref void) -> ?ref void effects Addr=0 Cont=0
+    PrintTypeToString: fn(?ref void) -> ?ref u8 effects Addr=0 Cont=0
+    GetLinkage: fn(?ref void) -> i32 effects Addr=0 Cont=0
+    GetVisibility: fn(?ref void) -> i32 effects Addr=0 Cont=0
+    SetLinkage: fn(?ref void,i32) -> void effects Addr=0 Cont=0
+    SetVisibility: fn(?ref void,i32) -> void effects Addr=0 Cont=0
+    IsDeclaration: fn(?ref void) -> i32 effects Addr=0 Cont=0
+    IsGlobalConstant: fn(?ref void) -> i32 effects Addr=0 Cont=0
+    GetUnnamedAddress: fn(?ref void) -> i32 effects Addr=0 Cont=0
+    GetThreadLocalMode: fn(?ref void) -> i32 effects Addr=0 Cont=0
+    GetFunctionCallConv: fn(?ref void) -> i32 effects Addr=0 Cont=0
+    GetFirstUse: fn(?ref void) -> ?ref void effects Addr=0 Cont=0
+    GetNextUse: fn(?ref void) -> ?ref void effects Addr=0 Cont=0
+    GetUser: fn(?ref void) -> ?ref void effects Addr=0 Cont=0
+    IsAMemCpyInst: fn(?ref void) -> ?ref void effects Addr=0 Cont=0
+    SetInitializer: fn(?ref void,?ref void) -> void effects Addr=0 Cont=0
+    CreatePassBuilderOptions: fn() -> ?ref void effects Addr=0 Cont=0
+    DisposePassBuilderOptions: fn(?ref void) -> void effects Addr=0 Cont=0
+    RunPasses: fn(?ref void,ref u8,?ref void,?ref void) -> ?ref void effects Addr=0 Cont=0
+    ConsumeError: fn(?ref void) -> void effects Addr=0 Cont=0
+}
+
+fn bind(h:ref void)->?api {
+    let p0=dl::sym(h,"LLVMContextCreate")?
+    let p1=dl::sym(h,"LLVMContextDispose")?
+    let p2=dl::sym(h,"LLVMDisposeModule")?
+    let p3=dl::sym(h,"LLVMDisposeMemoryBuffer")?
+    let p4=dl::sym(h,"LLVMDisposeMessage")?
+    let p5=dl::sym(h,"LLVMCreateMemoryBufferWithContentsOfFile")?
+    let p6=dl::sym(h,"LLVMParseBitcodeInContext2")?
+    let p7=dl::sym(h,"LLVMWriteBitcodeToFile")?
+    let p8=dl::sym(h,"LLVMVerifyModule")?
+    let p9=dl::sym(h,"LLVMGetFirstFunction")?
+    let p10=dl::sym(h,"LLVMGetNextFunction")?
+    let p11=dl::sym(h,"LLVMGetFirstGlobal")?
+    let p12=dl::sym(h,"LLVMGetNextGlobal")?
+    let p13=dl::sym(h,"LLVMGetFirstGlobalAlias")?
+    let p14=dl::sym(h,"LLVMGetFirstGlobalIFunc")?
+    let p15=dl::sym(h,"LLVMGetModuleInlineAsm")?
+    let p16=dl::sym(h,"LLVMGetValueName2")?
+    let p17=dl::sym(h,"LLVMGlobalGetValueType")?
+    let p18=dl::sym(h,"LLVMPrintTypeToString")?
+    let p19=dl::sym(h,"LLVMGetLinkage")?
+    let p20=dl::sym(h,"LLVMGetVisibility")?
+    let p21=dl::sym(h,"LLVMSetLinkage")?
+    let p22=dl::sym(h,"LLVMSetVisibility")?
+    let p23=dl::sym(h,"LLVMIsDeclaration")?
+    let p24=dl::sym(h,"LLVMIsGlobalConstant")?
+    let p25=dl::sym(h,"LLVMGetUnnamedAddress")?
+    let p26=dl::sym(h,"LLVMGetThreadLocalMode")?
+    let p27=dl::sym(h,"LLVMGetFunctionCallConv")?
+    let p28=dl::sym(h,"LLVMGetFirstUse")?
+    let p29=dl::sym(h,"LLVMGetNextUse")?
+    let p30=dl::sym(h,"LLVMGetUser")?
+    let p31=dl::sym(h,"LLVMIsAMemCpyInst")?
+    let p32=dl::sym(h,"LLVMSetInitializer")?
+    let p33=dl::sym(h,"LLVMCreatePassBuilderOptions")?
+    let p34=dl::sym(h,"LLVMDisposePassBuilderOptions")?
+    let p35=dl::sym(h,"LLVMRunPasses")?
+    let p36=dl::sym(h,"LLVMConsumeError")?
+    return some(api{
+        ContextCreate:fn() -> ?ref void(p0),
+        ContextDispose:fn(?ref void) -> void(p1),
+        DisposeModule:fn(?ref void) -> void(p2),
+        DisposeMemoryBuffer:fn(?ref void) -> void(p3),
+        DisposeMessage:fn(?ref u8) -> void(p4),
+        CreateMemoryBufferWithContentsOfFile:fn(ref u8,mut ref handle,mut ref message) -> i32(p5),
+        ParseBitcodeInContext2:fn(?ref void,?ref void,mut ref handle) -> i32(p6),
+        WriteBitcodeToFile:fn(?ref void,ref u8) -> i32(p7),
+        VerifyModule:fn(?ref void,i32,mut ref message) -> i32(p8),
+        GetFirstFunction:fn(?ref void) -> ?ref void(p9),
+        GetNextFunction:fn(?ref void) -> ?ref void(p10),
+        GetFirstGlobal:fn(?ref void) -> ?ref void(p11),
+        GetNextGlobal:fn(?ref void) -> ?ref void(p12),
+        GetFirstGlobalAlias:fn(?ref void) -> ?ref void(p13),
+        GetFirstGlobalIFunc:fn(?ref void) -> ?ref void(p14),
+        GetModuleInlineAsm:fn(?ref void,mut ref i64) -> ?ref u8(p15),
+        GetValueName2:fn(?ref void,mut ref i64) -> ?ref u8(p16),
+        GlobalGetValueType:fn(?ref void) -> ?ref void(p17),
+        PrintTypeToString:fn(?ref void) -> ?ref u8(p18),
+        GetLinkage:fn(?ref void) -> i32(p19),
+        GetVisibility:fn(?ref void) -> i32(p20),
+        SetLinkage:fn(?ref void,i32) -> void(p21),
+        SetVisibility:fn(?ref void,i32) -> void(p22),
+        IsDeclaration:fn(?ref void) -> i32(p23),
+        IsGlobalConstant:fn(?ref void) -> i32(p24),
+        GetUnnamedAddress:fn(?ref void) -> i32(p25),
+        GetThreadLocalMode:fn(?ref void) -> i32(p26),
+        GetFunctionCallConv:fn(?ref void) -> i32(p27),
+        GetFirstUse:fn(?ref void) -> ?ref void(p28),
+        GetNextUse:fn(?ref void) -> ?ref void(p29),
+        GetUser:fn(?ref void) -> ?ref void(p30),
+        IsAMemCpyInst:fn(?ref void) -> ?ref void(p31),
+        SetInitializer:fn(?ref void,?ref void) -> void(p32),
+        CreatePassBuilderOptions:fn() -> ?ref void(p33),
+        DisposePassBuilderOptions:fn(?ref void) -> void(p34),
+        RunPasses:fn(?ref void,ref u8,?ref void,?ref void) -> ?ref void(p35),
+        ConsumeError:fn(?ref void) -> void(p36)
+    })
+}
+
+
+const EXTERNAL=0
+const AVAILABLE=1
+const INTERNAL=8
+const PRIVATE=9
+const HIDDEN=1
+const GLOBAL_UNNAMED=2
+
+struct library {
+    path:slice<u8>
+    token:slice<u8>
+}
+
+fn probe(j:ref u::job,argv:slice<u8>)->slice<u8> {
+    let output=host::join(j.work,"/llvm-version")
+    if !process::clear(output) || process::capture(j.root,argv,j.env,"/dev/null",output,0)!=0 {return ""}
+    return (host::load(output,0) ?? "").trim()
+}
+
+fn systemLibrary(path:slice<u8>)->bool {
+    return path.startsWith("/usr/lib/") && u::file(path).startsWith("libLLVM") &&
+           host::exists(path,1) && process::real(path)==path
+}
+
+fn locate(j:ref u::job)->?library {
+    let tool=process::find(j.root,"llvm-config")
+    if !tool.startsWith("/usr/") {return none}
+    let configTool=u::tool(j.root,tool)
+    if configTool=="" {return none}
+    let id=host::digest(f"llvm-abi-1\0{j.context}\0{configTool}",0)
+    if !j.opts.fresh {
+        let old=u::load(j.base,id)
+        let path=old.str("path")
+        let version=old.str("version")
+        let stamp=old.str("stamp")
+        if stamp!="" && systemLibrary(path) && u::stamp(path)==stamp {
+            let token=host::digest(f"{path}\0{version}\0{stamp}\0{configTool}",0)
+            return some(library{path:path,token:token})
+        }
+    }
+    let clang=probe(j,process::command(j.opts.cc,"-dumpversion\0"))
+    let data=probe(j,process::command(tool,"--version\0--libfiles\0"))
+    let version=data.before("\n")?
+    let major=version.before(".")?
+    let path=process::real(data.after("\n")?)
+    if options::number(major)<18 || major!=clang.before(".")? || !systemLibrary(path) {return none}
+    let stamp=u::stamp(path)
+    if stamp=="" {return none}
+    let p=config::quote(path)
+    let v=config::quote(version)
+    if !u::save(j.base,id,f"{{\"path\":{p},\"version\":{v},\"stamp\":\"{stamp}\"}}") {return none}
+    let token=host::digest(f"{path}\0{version}\0{stamp}\0{configTool}",0)
+    return some(library{path:path,token:token})
+}
+
+fn copyOnly(a:ref api,item:ref void)->bool {
+    var part=a.GetFirstUse(item)
+    while part!=null {
+        if a.IsAMemCpyInst(a.GetUser(part))==null {return false}
+        part=a.GetNextUse(part)
+    }
+    return true
+}
+
+fn signature(a:ref api,item:ref void,function:bool,link:i32)->slice<u8> {
+    let text=a.PrintTypeToString(a.GlobalGetValueType(item))
+    if text==null {return ""}
+    let kind=if function {a.GetFunctionCallConv(item)} else {a.GetThreadLocalMode(item)}
+    let raw=dl::viewCStr(text)
+    let result=if raw.len()==0 {""} else {f"{function}:{link}:{kind}:{raw}".snapshot()}
+    a.DisposeMessage(text)
+    return result
+}
+
+fn inRange(name:slice<u8>,first:i64,end:i64)->bool {
+    if !name.startsWith("f") || name.len()<2 || name.len()>2 && name[1]==48 {return false}
+    let n=options::number(name[1..])
+    return n>=first && n<end
+}
+
+fn matches(shared:slice<slice<u8>>,name:slice<u8>,sig:slice<u8>)->bool {
+    var i:i64=0
+    while i+1<shared.len() {
+        if shared[i]==name {return shared[i+1]==sig}
+        i+=2
+    }
+    return false
+}
+
+// The owner promotes internal preamble definitions to hidden externals.
+// Clients consume only those definitions with an identical ABI signature.
+// Local templates whose only uses are memcpy sources may remain private.
+fn promote(a:ref api,module:ref void,owner:bool,first:i64,end:i64,shared:slice<u8>,out:mut ref string)->slice<u8> {
+    var size:i64=0
+    a.GetModuleInlineAsm(module,ref size)
+    if size!=0 || a.GetFirstGlobalAlias(module)!=null || a.GetFirstGlobalIFunc(module)!=null {
+        return "module assembly, alias or resolver"
+    }
+    let signatures=process::unpack(shared)
+    var defined:i64=0
+    for k in 0..2 {
+        let function=k==0
+        var next=if function {a.GetFirstFunction(module)} else {a.GetFirstGlobal(module)}
+        while next!=null {
+            let item=next!
+            next=if function {a.GetNextFunction(item)} else {a.GetNextGlobal(item)}
+            let link=a.GetLinkage(item)
+            if a.IsDeclaration(item)!=0 || link==AVAILABLE {continue}
+            if link==PRIVATE && !function && a.IsGlobalConstant(item)!=0 &&
+               (a.GetUnnamedAddress(item)==GLOBAL_UNNAMED || copyOnly(a,item)) {continue}
+            let bytes=a.GetValueName2(item,ref size)
+            if bytes==null {return "unnamed preamble symbol"}
+            let name=dl::viewCStr(bytes)
+            if name.len()==0 || name.len()!=size {return "unsupported symbol name"}
+            if link!=INTERNAL && link!=EXTERNAL {return host::join("unsupported linkage for ",name)}
+            if !owner && function && link==EXTERNAL && inRange(name,first,end) {
+                if a.GetVisibility(item)!=HIDDEN {return "body escaped private visibility"}
+                defined+=1
+                continue
+            }
+            if !owner && !function && link==INTERNAL && inRange(name.before(".") ?? name,first,end) {continue}
+            let sig=signature(a,item,function,link)
+            if sig=="" {return "unsupported preamble type"}
+            if owner {
+                options::push(out,name)
+                options::push(out,sig)
+                if link==INTERNAL {
+                    a.SetLinkage(item,EXTERNAL)
+                    a.SetVisibility(item,HIDDEN)
+                }
+            } else {
+                if !matches(signatures,name,sig) {return host::join("inconsistent preamble symbol ",name)}
+                if function {a.SetLinkage(item,AVAILABLE)}
+                else {a.SetInitializer(item,null) a.SetLinkage(item,EXTERNAL)}
+                if link==INTERNAL {a.SetVisibility(item,HIDDEN)}
+            }
+        }
+    }
+    if !owner {
+        if defined!=end-first {return "body ownership mismatch"}
+        let opts=a.CreatePassBuilderOptions()
+        if opts==null {return "no LLVM pass builder"}
+        let error=a.RunPasses(module,"elim-avail-extern".data,null,opts)
+        a.DisposePassBuilderOptions(opts)
+        if error!=null {
+            a.ConsumeError(error)
+            return "could not remove shared definitions"
+        }
+    }
+    return ""
+}
+
+fn rewriteModule(a:ref api,path:slice<u8>,output:slice<u8>,owner:bool,first:i64,end:i64,
+                 shared:slice<u8>,out:mut ref string)->slice<u8> {
+    let ctx=a.ContextCreate()
+    if ctx==null {return "LLVM context unavailable"}
+    var buffer:handle={p:null}
+    var module:handle={p:null}
+    var msg:message={p:null}
+    var issue:slice<u8>=""
+    let src=dl::cstr(path)
+    let dst=dl::cstr(output)
+    if a.CreateMemoryBufferWithContentsOfFile(src.data,ref buffer,ref msg)!=0 {issue="missing compiler output"}
+    else if a.ParseBitcodeInContext2(ctx,buffer.p,ref module)!=0 || module.p==null {issue="incompatible LLVM bitcode"}
+    else {
+        issue=promote(a,module.p!,owner,first,end,shared,out)
+        if issue=="" && a.VerifyModule(module.p,2,ref msg)!=0 {issue="LLVM rejected a partition"}
+        if issue=="" && a.WriteBitcodeToFile(module.p,dst.data)!=0 {issue="cannot write LLVM partition"}
+    }
+    if msg.p!=null {a.DisposeMessage(msg.p)}
+    if module.p!=null {a.DisposeModule(module.p)}
+    if buffer.p!=null {a.DisposeMemoryBuffer(buffer.p)}
+    a.ContextDispose(ctx)
+    return issue
+}
+
+fn rewrite(lib:slice<u8>,path:slice<u8>,output:slice<u8>,owner:bool,first:i64,end:i64,
+           shared:slice<u8>,out:mut ref string)->slice<u8> {
+    let cpath=dl::cstr(lib)
+    let h=dl::open(cpath) ?? return "LLVM C API unavailable"
+    var issue:slice<u8>="LLVM C API unavailable"
+    if let some(a)=bind(h) {issue=rewriteModule(ref a,path,output,owner,first,end,shared,out)}
+    dl::close(h)
+    return issue
+}

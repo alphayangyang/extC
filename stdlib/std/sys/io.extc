@@ -36,8 +36,8 @@ extern!("libc") fn write(fd: i32, buf: ref u8, n: i64) -> i64
  * decide how to report or retain the remaining bytes. */
 fn writeSpan(fd: i32, data: slice<u8>) -> i64 {
     var sent: i64 = 0
-    while sent < data.len {
-        let n = write(fd, data[sent..].data, data.len - sent)
+    while sent < data.len() {
+        let n = write(fd, data[sent..].data, data.len() - sent)
         if n <= 0 { break }
         sent += n
     }
@@ -74,6 +74,10 @@ extern!("extc-runtime") fn extc_cout_flush() -> void
  * 有了它，库自己就不再借内建 ✓（`io.extc` 的 `<<(f64)` 曾是最后一处 ✗） */
 extern!("extc-runtime") fn extc_cout_f64(v: f64) -> void
     effects Addr=0 Cont=0
+/* Unadorned interpolation uses the same %g provider even when the result
+ * is a string. The destination includes space for snprintf's terminator. */
+extern!("extc-runtime") fn extc_format_f64(dst: mut ref u8, capacity: i64, v: f64) -> i64
+    effects Addr=0 Cont=0 Trap=0
 
 
 /* `open` flags -- the POSIX numbers (on Linux O_CREAT=64, O_TRUNC=512).

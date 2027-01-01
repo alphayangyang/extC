@@ -1,0 +1,215 @@
+/** @file address.extc
+ * @brief Numeric addresses, prefixes and ports. No resolver or socket access.
+ * The most significant octet comes first in each word. IPv4 occupies the
+ * low 32 bits and stays distinct from IPv4-mapped IPv6.
+ */
+
+struct ip {
+    @private hi: u64
+    @private lo: u64
+    @private v6: bool
+
+    fn isV4(self: ref ip) -> bool { return !self.v6 }
+    fn isV6(self: ref ip) -> bool { return self.v6 }
+    fn upper(self: ref ip) -> u64 { return self.hi }
+    fn lower(self: ref ip) -> u64 { return self.lo }
+
+    @inline
+    fn ==(self: ref ip, other: ref ip) -> bool {
+        return self.v6 == other.v6 && self.hi == other.hi && self.lo == other.lo
+    }
+}
+
+/* Decimal fields are bounded before multiplying the next digit. */
+@private
+fn decimal(s: slice<u8>, limit: i64) -> ?i64 {
+    if s.len() == 0 || s.len() > 1 && s[0] == '0' { return none }
+    var n: i64 = 0
+    for c in s {
+        if c < '0' || c > '9' { return none }
+        n = n * 10 + i64(c) - 48
+        if n > limit { return none }
+    }
+    return some(n)
+}
+
+@private
+fn v4Word(s: slice<u8>) -> ?u64 {
+    if s.len() < 7 || s.len() > 15 { return none }
+    var start: i64 = 0
+    var word: u64 = 0
+    for i in 0..4 {
+        var end = start
+        while end < s.len() && s[end] != '.' { end += 1 }
+        let byte = decimal(s[start..end], 255)?
+        word = (word << 8) | u64(byte)
+        if i == 3 {
+            if end != s.len() { return none }
+        } else {
+            if end == s.len() { return none }
+            start = end + 1
+        }
+    }
+    return some(word)
+}
+
+@private
+fn hexGroup(s: slice<u8>) -> ?u16 {
+    if s.len() == 0 || s.len() > 4 { return none }
+    var n: u16 = 0
+    for c in s {
+        n = n << 4
+        if c >= '0' && c <= '9' { n = n | (u16(c) - 48) }
+        else if c >= 'a' && c <= 'f' { n = n | (u16(c) - 87) }
+        else if c >= 'A' && c <= 'F' { n = n | (u16(c) - 55) }
+        else { return none }
+    }
+    return some(n)
+}
+
+@private
+fn parseV6(s: slice<u8>) -> ?ip {
+    if s.len() < 2 || s.len() > 45 { return none }
+    var group: [8]u16
+    var used: i64 = 0
+    var gap: i64 = -1
+    var i: i64 = 0
+    if s[0] == ':' {
+        if s[1] != ':' { return none }
+        i = 2
+        gap = 0
+    }
+    while i < s.len() {
+        if used >= 8 { return none }
+        let start = i
+        while i < s.len() && s[i] != ':' && s[i] != '.' { i += 1 }
+        if i < s.len() && s[i] == '.' {
+            // A terminal dotted quad takes two 16-bit slots.
+            if used > 6 { return none }
+            let v = v4Word(s[start..])?
+            group[used] = u16(v >> 16)
+            group[used+1] = u16(v & 65535)
+            used += 2
+            break
+        }
+        group[used] = hexGroup(s[start..i])?
+        used += 1
+        if i == s.len() { break }
+        i += 1
+        if i == s.len() { return none }
+        if s[i] == ':' {
+            if gap >= 0 { return none }
+            gap = used
+            i += 1
+        }
+    }
+    if gap < 0 {
+        if used != 8 { return none }
+        gap = used
+    } else if used == 8 { return none }
+
+    let omitted = 8 - used
+    var hi: u64 = 0
+    var lo: u64 = 0
+    for slot in 0..8 {
+        var value: u64 = 0
+        if slot < gap { value = u64(group[slot]) }
+        else if slot >= gap + omitted { value = u64(group[slot-omitted]) }
+        if slot < 4 { hi = (hi << 16) | value }
+        else { lo = (lo << 16) | value }
+    }
+    return some(ip{hi:hi, lo:lo, v6:true})
+}
+
+/** @brief Parse a complete IPv4 or IPv6 literal. No surrounding whitespace,
+ * brackets, zone suffixes or DNS names. */
+fn parse(s: slice<u8>) -> ?ip {
+    if s.len() > 45 { return none }
+    for c in s {
+        if c == ':' { return parseV6(s) }
+    }
+    let word = v4Word(s)?
+    return some(ip{hi:0, lo:word, v6:false})
+}
+
+@private
+fn firstBits(n: i64) -> u64 {
+    if n <= 0 { return 0 }
+    let full: u64 = 18446744073709551615
+    if n >= 64 { return full }
+    return full << u64(64-n)
+}
+
+/** @brief Addresses are canonicalized once when a prefix is constructed.
+ * contains tests the family and compares masked words without parsing. */
+struct prefix {
+    @private base: ip
+    @private hiMask: u64
+    @private loMask: u64
+    @private width: i64
+
+    fn from(value: ip, bits: i64) -> ?prefix {
+        if bits < 0 || bits > 128 || !value.v6 && bits > 32 { return none }
+        var hi: u64 = 0
+        var lo: u64 = 0
+        if value.v6 {
+            hi = firstBits(bits)
+            lo = firstBits(bits - 64)
+        } else {
+            lo = firstBits(bits) >> 32
+        }
+        let base = ip{hi:value.hi & hi, lo:value.lo & lo, v6:value.v6}
+        return some(prefix{base:base, hiMask:hi, loMask:lo, width:bits})
+    }
+
+    fn parse(s: slice<u8>) -> ?prefix {
+        if s.len() > 49 { return none }
+        for i in 0..s.len() {
+            if s[i] == '/' {
+                let value = parse(s[..i])?
+                let bits = decimal(s[i+1..], 128)?
+                return prefix::from(value, bits)
+            }
+        }
+        return none
+    }
+
+    fn network(self: ref prefix) -> ip { return self.base }
+    fn bits(self: ref prefix) -> i64 { return self.width }
+
+    @inline
+    fn contains(self: ref prefix, value: ip) -> bool {
+        return value.v6 == self.base.v6 && (value.lo & self.loMask) == self.base.lo &&
+               (value.hi & self.hiMask) == self.base.hi
+    }
+}
+
+/** @brief Borrow the original host spelling without brackets. address and
+ * port are ordinary fixed-width values independent of the input. */
+struct endpoint {
+    host: slice<u8>
+    ip: ip
+    port: u16
+
+    fn parse(s: slice<u8>) -> ?endpoint {
+        if s.len() < 6 || s.len() > 53 { return none }
+        let brackets = s[0] == '['
+        var start: i64 = 0
+        var split: i64 = 0
+        while split < s.len() && (brackets && s[split] != ']' || !brackets && s[split] != ':') {
+            split += 1
+        }
+        if split == s.len() { return none }
+        var colon = split
+        if brackets {
+            start = 1
+            colon += 1
+            if colon == s.len() || s[colon] != ':' { return none }
+        }
+        let host = s[start..split]
+        let value = parse(host)?
+        if value.v6 != brackets { return none }
+        let port = decimal(s[colon+1..], 65535)?
+        return some(endpoint{host:host, ip:value, port:u16(port)})
+    }
+}

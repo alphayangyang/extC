@@ -31,7 +31,7 @@
 #if EXTC_RC_SLAB_BITS > 19
 #error "capacity pass: a block above 512 KiB needs a wider live-page summary (livepg[] is two 64-bit words)"
 #endif
-#if defined(__linux__) || defined(__unix__) || defined(__APPLE__)
+#if !defined(EXTC_CUSTOM_STORAGE) && (defined(__linux__) || defined(__unix__) || defined(__APPLE__))
 #ifndef MADV_DONTNEED
 #define MADV_DONTNEED 4   /* Linux and Darwin both number it 4; <sys/mman.h> is not included on purpose: it declares mmap(void *),
                             * and the language stdlib declares its own mmap for plates, so including the header conflicts with it. */

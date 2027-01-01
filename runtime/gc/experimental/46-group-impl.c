@@ -375,7 +375,7 @@ __attribute__((unused)) static void extc_rc_groupAlloc(void *p) {
         if (fresh) {
             if (g->n == g->cap) {
                 size_t want = g->cap ? g->cap * 2 : EXTC_RC_GROUP_CAP0;
-                void **grown = (void **)realloc(g->mem, want * sizeof(void *));
+                void **grown = (void **)extc_rt_realloc(g->mem, want * sizeof(void *));
                 if (!grown) extc_rc_groupOom();
                 g->mem = grown;
                 g->cap = want;

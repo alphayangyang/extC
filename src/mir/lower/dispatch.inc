@@ -166,13 +166,11 @@ static MirInst *snapshotView(Builder *b, MirInst *value, int line) {
     MirTypeId dest = mirInternType(m, view);
     MirTypeId i64 = mirInternType(m, (MirType){.kind = MT_BUILTIN, .name = "i64"});
     if (!mirArrayAllocation(m, dest, i64))
-        return emit(b, MIR_UNKNOWN, line, "snapshot-element");
+        return emit(b, MIR_GAP, line, "snapshot-element");
     MirInst *n = accessPlace(b, MIR_LOAD, line, (MirPlace){.kind = MP_FIELD, .key = "len", .base = value}, i64);
     MirInst *copy = emit(b, MIR_ALLOC, line, "snapshot");
     copy->typeId = dest;
-    observeHome(b, copy);
-    vecInit(&copy->inputs, b->arena, sizeof(MirInst *));
-    *(MirInst **)vecPush(&copy->inputs) = n;
+    mirAppendInput(b->arena, &copy->inputs, n);
     if (needsSnapshot(b, view.element, false)) {
         snapshotElements(b, value, copy, view, n, line);
         return carry(b, copy, line);
@@ -184,7 +182,7 @@ static MirInst *snapshotView(Builder *b, MirInst *value, int line) {
     *(MirInst **)vecPush(&args) = n;
     const MirDecl *d = primitiveInstance(b, PRIM_COPY, view.element, i64, &args);
     MirInst *call = emit(b, MIR_CALL, line, d->name);
-    call->inputs = args;
+    call->inputs = mirFreezeInputs(args);
     call->typeId = i64;
     call->callId = m->calls.len;
     *(MirCallSite *)vecPush(&m->calls) = (MirCallSite){.uid = call->uid, .caller = b->fn->id,
@@ -260,15 +258,14 @@ static MirInst *boxDynamic(Builder *b, MirTypeId family, Type *type, MirInst *va
         value->isRef = borrowedField(m, value->typeId);
     }
     if (!type || mirValueObligations(m, value->typeId).effective & MIR_VALUE_RESOURCE)
-        return emit(b, MIR_UNKNOWN, line, "dynamic-resource-payload");
+        return emit(b, MIR_GAP, line, "dynamic-resource-payload");
     Alternative *a = registerAlternative(b, family, type, value->typeId);
-    if (!a) return emit(b, MIR_UNKNOWN, line, "dynamic-payload-type");
+    if (!a) return emit(b, MIR_GAP, line, "dynamic-payload-type");
     if (mirType(m, family)->kind == MT_ANY) value = snapshotAny(b, value, line);
     const MirVariant *v = &mirEnum(m, family)->variants[a->tag];
     MirInst *storage = emit(b, MIR_ALLOC, line, "payload");
     storage->typeId = v->payloadTypes[0];
     storage->data.payload = family;
-    observeHome(b, storage);
     MirPlace place = {.kind = MP_DEREF, .base = storage};
     MirInst *store = accessPlace(b, MIR_STORE, line, place, a->concrete);
     store->value = value;
@@ -343,7 +340,7 @@ static const MirDecl *dispatchDecl(Builder *b, Expr *e, MirTypeId family) {
 static MirInst *anyOperation(Builder *b, DynamicOp op, MirInst *x, MirInst *y, Type *target, int line) {
     MirModule *m = b->moduleIR;
     if (op != ANY_EQUAL && op != ANY_SNAPSHOT && mirType(m, x->typeId)->kind != MT_ANY)
-        return emit(b, MIR_UNKNOWN, line, "dynamic-source");
+        return emit(b, MIR_GAP, line, "dynamic-source");
     if (op != ANY_UNBOX) {
         for (size_t j = 0; j < b->dynamic->methods.len; j++) {
             DispatchMethod *old = *(DispatchMethod **)vecAt(&b->dynamic->methods, j);
@@ -435,7 +432,7 @@ static void lowerAnyShow(Builder *b, DispatchMethod *method) {
         MirInst *handle = accessPlace(b, MIR_LOAD, line, local("receiver"), id);
         MirInst *ptr = variantRead(b, handle, v, 0, line);
         if (a) displayMember(b, a->type, (MirPlace){.kind = MP_DEREF, .base = ptr}, line);
-        else emit(b, MIR_UNKNOWN, line, "display-alternative");
+        else emit(b, MIR_GAP, line, "display-alternative");
         end(b, MIR_RETURN, line, NULL, NULL, NULL);
         b->current = next;
     }
@@ -520,7 +517,7 @@ static void lowerAnyEqual(Builder *b, DispatchMethod *method) {
             MirInst *y = accessPlace(b, MIR_LOAD, line, (MirPlace){MP_FIELD, {.key = f->name}, c, NULL}, f->type);
             comparePayload(b, x, y, no, line);
         }
-    } else emit(b, MIR_UNKNOWN, line, "dynamic-comparison");
+    } else emit(b, MIR_GAP, line, "dynamic-comparison");
     for (int match = 1; match >= 0; match--) {
         if (!match) b->current = no;
         MirInst *v = emit(b, MIR_BOOL, line, NULL);
@@ -611,7 +608,7 @@ static void lowerDispatch(Builder *b, DispatchMethod *method) {
         MirBlock *next = variantArm(b, local("receiver"), method->family, v, line);
         if (!target) {
             Alternative *a = alternativeAt(b, method->family, k);
-            if (!any) emit(b, MIR_UNKNOWN, line, "dynamic-method-target");
+            if (!any) emit(b, MIR_GAP, line, "dynamic-method-target");
             projectionTrap(b, line, arenaPrintf(b->arena, "no `%s` for a `%s`", method->name,
                            payloadName(a ? a->type : NULL)));
             b->current = next;
@@ -628,13 +625,12 @@ static void lowerDispatch(Builder *b, DispatchMethod *method) {
             *(MirInst **)vecPush(&args) = arg;
         }
         MirInst *call = emit(b, MIR_CALL, line, target->name);
-        call->inputs = args;
+        call->inputs = mirFreezeInputs(args);
         call->typeId = target->returnType;
         call->callId = m->calls.len;
         *(MirCallSite *)vecPush(&m->calls) = (MirCallSite){
             .uid = call->uid, .caller = b->fn->id, .declId = target->id, .abi = target->abi,
             .kind = MIR_CALL_DIRECT};
-        observeHome(b, call);
         const MirType *result = mirType(m, target->returnType);
         if (result && result->kind == MT_NEVER) terminate(b, MIR_DIVERGE, line, NULL);
         else if (any && result && result->kind != MT_ANY) {

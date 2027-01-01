@@ -10,6 +10,7 @@
  */
 
 #include <stdlib.h>
+#include "semantic.h"
 #include "host_path.h"
 #include "check_internal.h"
 #include "constfold.h"
@@ -17,6 +18,19 @@
 /* stdlib directory, handed to the checker by the loader through `hintIndexSetStdDir`; NULL means the
  * INDEX hint is unavailable. */
 static const char *stdDirSeen = NULL;
+
+typedef struct LoopMove {
+    Expr *move;
+    struct LoopMove *next;
+} LoopMove;
+
+/** @brief A borrow after a move in source order can precede that move
+ * on the next iteration. Only keep moves of bindings which span the loop. */
+static void checkEarlierMoves(Sym *s) {
+    for (LoopMove *p = s->loopMoves; p; p = p->next)
+        planRequireMoveBorrowCheck(p->move);
+    s->loopMoves = NULL;
+}
 
 /** @brief Allow context to supply generic arguments only after resolving the
  * name of the literal. Matching the last path segment alone can choose a
@@ -31,17 +45,26 @@ static bool literalOwner(TypeTable *tt, Type *expected, const char *name) {
     return resolved && !strcmp(resolved, sd->name);
 }
 
+/** @brief A template and a supplied fragment keep distinct lexical modules.
+ * Module tables use NULL for the entry file, source expressions use "". */
+static const char *sourceModule(Checker *c, const Expr *e) {
+    const char *name = ttExpressionModule(e, c->curFunc ? c->curFunc->modName : c->tt->curModName);
+    return name && *name ? name : NULL;
+}
+
 /** @brief A dependency cannot see a declaration in the importing root file.
  * Local bindings, the prelude and names resolved by the loader remain visible.
  * A cloned default or staged expression keeps the scope in which it was written. */
 static bool outsideRoot(Checker *c, const Expr *e) {
-    const char *home = ttExpressionModule(e, c->curFunc ? c->curFunc->modName : c->tt->curModName);
-    return home && *home;
+    return sourceModule(c, e) != NULL;
 }
 
 /** @brief Find the function visible to this source expression before considering a primitive. */
 static FuncDef *sourceFunction(Checker *c, const Expr *e, const char *name) {
     FuncDef *f = findFunc(c, name);
+    /* The loader merges the prelude into the entry module. Its private
+     * helpers still belong to their original source, including in clones. */
+    if (f && f->reserved && f->isPrivate && (!c->curFunc || f->ctx != c->curFunc->ctx)) return NULL;
     if (f && !f->modName && !f->reserved && outsideRoot(c, e)) return NULL;
     return f;
 }
@@ -49,8 +72,40 @@ static FuncDef *sourceFunction(Checker *c, const Expr *e, const char *name) {
 /** @brief Apply the same lexical rule to shadows that are values. */
 static Sym *sourceBinding(Checker *c, const Expr *e, const char *name) {
     Sym *s = lookup(c, name);
+    if (e && e->macroFree && s && !s->moduleSlot) {
+        s = NULL;
+        for (size_t i = 0; i < c->globals.len; ++i) {
+            Sym *g = *(Sym **)vecAt(&c->globals,i);
+            if (!strcmp(g->name,name)) { s = g; break; }
+        }
+    }
     if (s && s->moduleSlot && !s->modName && !s->moduleSlot->reserved && outsideRoot(c, e)) return NULL;
     return s;
+}
+
+/** @brief Read-only variant recognition for ordinary checking and generic
+ * inference. An expression that names a visible binding or function must
+ * keep its lexical meaning, including effects of a local closure call.
+ * With no evidence for T yet, only postpone the four built-in spellings.
+ * They still need a matching concrete enum before any AST rewrite. */
+static const char *constructorCandidate(Checker *c, Expr *e, Type *want) {
+    if (!e || (want && want->kind != TY_ENUM)) return NULL;
+    Expr *id = e->kind == EX_CALL ? e->u.call.callee : e;
+    if (!id || id->kind != EX_IDENT) return NULL;
+    const char *name = id->u.ident.name;
+    if (want && want->edef && want->edef->generated) {
+        if (!findVariant(want->edef, name)) return NULL;
+    } else if (!strcmp(name, "none") || !strcmp(name, "some")) {
+        if ((want && !isProtoType(want, "option", 1)) || (id == e && strcmp(name, "none"))) return NULL;
+    } else if (!strcmp(name, "success") || !strcmp(name, "failure")) {
+        if (id == e || (want && !isProtoType(want, "result", 2))) return NULL;
+    } else return NULL;
+    return sourceBinding(c, id, name) || sourceFunction(c, id, name) ? NULL : name;
+}
+
+/** @brief Recognize a constructor only after resolving its target and visible bindings. */
+const char *ckBareCtorName(Checker *c, Expr *e, Type *want) {
+    return want ? constructorCandidate(c, e, want) : NULL;
 }
 
 /** @brief Staged indices retain their i64 conversion. Only fold built-in
@@ -191,19 +246,7 @@ static bool intLitRange(Type *t, long long *lo, unsigned long long *hi) {
 
 /* ---------------------------------------------------------------- parallel::run
  *
- * `parallel::run(worker, out, n, threads)` is a builtin declared with `@builtin` in
- * stdlib/std/parallel.extc: the language has no first-class function values, so "run the worker on a
- * thread" has to be turned into a compiler-generated trampoline that calls it.
- *
- * Semantics (matching the library header): the interval [0,n) is split into chunks and each worker gets
- * its own [lo,hi); **`out` is split along [lo,hi) into non-overlapping pieces**, one per worker => reads
- * are shared and writes are necessarily partitioned => no new sendability analysis is needed.
- *
- * Syntactic whitelist for a worker body (conservative but sound): operators, literals, subscripts, its
- * own parameters and locals only; any call (user functions and stdlib alike), `new`, and any name that
- * is neither a parameter nor a local (module-level `var` falls in that class) are rejected. Transitivity
- * (a worker calling a user helper) and thread-local arena routing are both decided by
- * `parBodyProblem`. */
+ * The checker validates the signature, disjoint outputs and the worker call graph. MIR selects storage. */
 
 /**
  * @brief Tell whether a function declaration is the `parallel::run` builtin.
@@ -251,7 +294,7 @@ static bool isWordOperation(Checker *c, FuncDef *f) {
                f->ret && f->ret->kind == TY_BUILTIN && !f->ret->scalarBase &&
                primitiveFloatPair(arg->name, f->ret->name);
     }
-    if (!c->ctx->mirTransfers || planPrimitive(f) != PRIM_MUL_FULL64 ||
+    if (planPrimitive(f) != PRIM_MUL_FULL64 ||
         f->params.len != 2 || !f->ret || f->ret->kind != TY_STRUCT || !f->ret->sdef ||
         !f->ret->sdef->frozen || f->ret->sdef->fields.len != 2) return false;
     Type *word = ttFromName(c->tt, "u64");
@@ -294,11 +337,8 @@ static bool parSignature(Checker *c, FuncDef *wf, int line) {
     return false;
 }
 
-/* The walk context of the worker-body gate. `markTls` is what separates the two callers of the
- * same walk: `par` marks every function on the chain as needing a thread-local arena, while a
- * `spawn` target runs on a thread of its own (M2 gives it an arena per task) and must not be
- * marked -- the marks are a plan fact about `parallel::run` workers only. */
-typedef struct { Vec names; const char *why; int depth; Checker *c; bool markTls; } ParQ;
+/* Context for checking the transitive worker call graph. */
+typedef struct { Vec names; const char *why; int depth; Checker *c; } ParQ;
 static bool parQHas(ParQ *q, const char *n);
 /**
  * @brief May this declaration be called from a thread other than the one that owns the runtime?
@@ -318,15 +358,13 @@ static bool ckThreadSafeDecl(FuncDef *g) {
      * clause of their own, so without this line they would look like Thread=1. The coroutine
      * handle protocol (`next`/`value`/`send`) belongs here too: the frame table and the task
      * registry behind a coroutine are thread-local, so driving one is the thread's own business. */
-    if (planTaskProto(g) || planChanProto(g) || planCoroProto(g) || planCellProto(g) || planSnapProto(g))
+    if (planProvider(g) || planCoroProto(g))
         return true;
     if (g->extThreadMask != 0) return false;
     if (g->isExtern || g->isBuiltin || !g->body) return g->hasEffects;
     return true;
 }
-static const char *parBodyProblemEx(Checker *c, FuncDef *f, int depth, bool markTls);
 static const char *parBodyProblem(Checker *c, FuncDef *f, int depth);
-const char *ckThreadSafeProblem(Checker *c, FuncDef *f, int depth);
 static bool parLocalStmt(void *ctx, Stmt *s);
 static bool parBodyExpr(void *ctx, Expr *e);
 static bool parBodyStmt(void *ctx, Stmt *s);
@@ -397,10 +435,6 @@ static bool parBodyExpr(void *ctx, Expr *e) {
         AstVisit v = { parBodyExpr, parBodyStmt, ctx };
         return astWalkExprChildren(e, &v);
     }
-    /* `new` is allowed: every function on a worker chain carries parTlsArena => arenaRefAt yields
-     * `(*extc_tls_arena)`; an allocation in the worker body gives it one more hidden home tail
-     * parameter, and the trampoline passes the same thread-local arena. Safety comes from the
-     * signature: it can only write `out` and only return i64 => an allocation cannot escape. */
     if (exprIsCallKind(e)) {
         Expr *ce = e->u.call.callee;
         FuncDef *g = planCallee(e);
@@ -429,10 +463,7 @@ static bool parBodyExpr(void *ctx, Expr *e) {
                 return false;
             }
             if (!g->isExtern) {
-                /* A coroutine created on a task is fine: the frame table, the task registry and the
-                 * place table behind them are thread-local, so the task's coroutines are its own.
-                 * (A `par` worker cannot get here at all -- it may not call a function.) */
-                const char *sub = parBodyProblemEx(q->c, g, q->depth + 1, q->markTls);
+                const char *sub = parBodyProblem(q->c, g, q->depth + 1);
                 if (sub) { if (!q->why) q->why = sub; return false; }
             }
         }
@@ -474,8 +505,7 @@ static bool parQHas(ParQ *q, const char *n) {
  * signed `Thread=0`, or another top-level function that passes this same gate. Re-entering a function
  * that is already on this walk is a cycle, and a cycle answers "safe": its body is being checked right
  * now under this same rule, so refusing there would make every recursive target unusable. What remains
- * is depth-limited, and past the limit the answer is "unsafe" (the conservative direction). On success
- * every function on the chain is marked as having a thread-local arena.
+ * is depth-limited. Beyond the limit the worker is rejected.
  *
  * @param c      Checker; allocates the name table.
  * @param f      Function being checked; a body-less function (extern/builtin) passes directly.
@@ -483,7 +513,7 @@ static bool parQHas(ParQ *q, const char *n) {
  * @return       NULL on success; otherwise one rejection reason (English, spliced into the diagnostic
  *               as is).
  */
-static const char *parBodyProblemEx(Checker *c, FuncDef *f, int depth, bool markTls) {
+static const char *parBodyProblem(Checker *c, FuncDef *f, int depth) {
     ParQ q;
     const char *why;
     if (!f->body) return NULL;                       /* extern/builtin: governed by the rules at the call site */
@@ -492,7 +522,7 @@ static const char *parBodyProblemEx(Checker *c, FuncDef *f, int depth, bool mark
         if (*(FuncDef **)vecAt(&c->parChain, i) == f) return NULL;  /* cycle: the same body is being checked right now */
     if (depth > PAR_DEPTH_LIMIT) return "the call chain is too deep to check (conservative refusal)";
     vecInit(&q.names, c->arena, sizeof(const char *));
-    q.why = NULL; q.depth = depth; q.c = c; q.markTls = markTls;
+    q.why = NULL; q.depth = depth; q.c = c;
     {
         AstVisit v = { NULL, parLocalStmt, &q };
         astWalkStmtChildren(f->body, &v);
@@ -505,41 +535,8 @@ static const char *parBodyProblemEx(Checker *c, FuncDef *f, int depth, bool mark
         why = astWalkStmtChildren(f->body, &v) ? NULL : (q.why ? q.why : "an unsupported construct");
     }
     c->parChain.len--;                   /* the walk is over: f may appear again in a sibling chain */
-    if (why) return why;
-    if (markTls)
-        planSetParTlsArena(f, true);    /* every function on this chain: `new` goes to the thread-local arena */
-    return NULL;
+    return why;
 }
-
-/**
- * @brief The `par` entry point: same walk, and the chain is marked as using the thread-local arena.
- */
-static const char *parBodyProblem(Checker *c, FuncDef *f, int depth) {
-    return parBodyProblemEx(c, f, depth, true);
-}
-
-/**
- * @brief Ask whether a function body may run on another thread at all (R1/R4).
- *
- * This is the `par` rule read by the other caller: `spawn` hands a function to a thread of its own,
- * so the body may touch only its own parameters and locals and may call only `Thread=0` externs or
- * functions that pass the same gate. The walk is the same one `par` uses -- one rule, two callers --
- * but it does **not** mark the chain for the thread-local arena: a spawned task (M2) gets an arena
- * of its own, which is a different mechanism with a different lifetime.
- *
- * @param c      Checker.
- * @param f      Function about to be spawned.
- * @param depth  Recursion depth; 0 at the `spawn` site.
- * @return       NULL when the body is safe to run elsewhere; otherwise the reason, in English.
- */
-const char *ckThreadSafeProblem(Checker *c, FuncDef *f, int depth) {
-    return parBodyProblemEx(c, f, depth, false);
-}
-
-/** @brief Check a statement subtree using the same semantic or syntactic call question. */
-static bool noNestedCalls(void *ctx, Stmt *s);
-static bool exprHasCall(Checker *c, Expr *e);   /* defined at the end of this file */
-static bool exprHasAnyCall(Expr *e);            /* the syntactic question; see its comment */
 
 /**
  * @brief Record that an operator applied to a type parameter must be re-checked per instance.
@@ -566,74 +563,6 @@ static void deferOp(Checker *c, Expr *e, const char *op) {
     oc->func  = c->curFunc;
     oc->owner = c->curFunc->owner;   /* NULL for a free function */
     *(OpCheck **)vecPush(&c->opChecks) = oc;
-}
-
-/**
- * @brief Supply the same two hidden arguments `EX_METHOD` gets, for an overloadable operator.
- *
- * An operator **is** a method call: the left operand is the receiver, the right operand the single
- * argument, and the callee may allocate (`usesHome`) or build a pool (`makesPool`), so the call site
- * owes the same hidden arguments through the same two functions the method path uses.
- *
- * The ZONE half cannot be skipped: `push`/`append` on an SSO string build a pool when the payload leaves
- * the inline buffer, so operators that read a string (`io >> string`, `ifstream >> string`) are
- * pool-building callees too; without this step the declaration carries `int64_t __extc_home_zone` while
- * the call site passes two arguments -- the generated C would not compile.
- *
- * `setCallZoneArg` fixes the tier first, then `callHomeDepth` records an escape point from both
- * operands; the recording is unconditional (`makesPool` is a closure, still false here), and a final
- * pass filters by the flag and lowers the tier.
- *
- * @param c  Checker.
- * @param e  The `EX_BIN` node carrying the operator.
- * @param m  The operator method the checker resolved for this node; NULL performs only the zone half.
- */
-static void setOpCallArgs(Checker *c, Expr *e, FuncDef *m) {
-    setCallZoneArg(c, e);
-    if (!m) return;
-    ckOperatorAccess(c, c->curFunc, m, e);
-    /* The right operand fills the operator's second parameter, which is by value for the operators an
-     * `@value` type defines (`fn ==(self: ref string, other: string)`). Every other by-value position
-     * builds the copy with `ckValueCopyNeedsClone`, but an operator is desugared to its method here
-     * rather than in the method-call path, so this is the only place that can decide it. Without the
-     * decision the call hands the operand's bytes over: the callee's parameter drop on the way out
-     * frees storage the caller still points at. */
-    if (m->params.len >= 2) {
-        Param *rp = *(Param **)vecAt(&m->params, 1);
-        if (rp && rp->type && ckValueCopyNeedsClone(c, rp->type, e->u.bin.right))
-            planSetArgClone(e->u.bin.right, true);
-    }
-    /* Both operands were allowed through the value-position copy rule unchecked (`opOperandL/R`),
-     * because an operator is a method call and its parameter may borrow. A parameter that takes the
-     * value, on the other hand, would give the callee a second name for one state, so the copy rule
-     * applies here -- the first point where the parameter types are known. No move is recorded:
-     * codegen passes the callee a copy, it does not hand over the place. */
-    for (size_t i = 0; i < 2 && i < m->params.len; i++) {
-        Param *p = *(Param **)vecAt(&m->params, i);
-        Expr *arg = (i == 0) ? e->u.bin.left : e->u.bin.right;
-        if (!p || !p->type || p->type->kind == TY_REF) continue;
-        bool savedMove = c->moveOkHere;
-        c->moveOkHere = false;
-        (void)ckRejectNoCopyCopy(c, arg, arg->type);
-        c->moveOkHere = savedMove;
-    }
-    if (!c->eSites.arena) return;
-    /* Only a `mut ref` operand can be written to, so only then is there an escape point to record:
-     * `==` / `<` pass both operands as `ref` and record nothing. */
-    bool anyMut = false;
-    for (size_t i = 0; i < m->params.len && i < 2; i++) {
-        Param *p = *(Param **)vecAt(&m->params, i);
-        if (p->type && p->type->kind == TY_REF && p->type->mut) anyMut = true;
-    }
-    if (!anyMut) return;
-    /* The operator has exactly two parameters for two operands, in the same order (`checkOperatorSig`
-     * guarantees it), so it can go straight to the method path's own recorder instead of duplicating
-     * the depth/escape rules. */
-    Vec args;
-    vecInit(&args, c->arena, sizeof(Expr *));
-    *(Expr **)vecPush(&args) = e->u.bin.left;
-    *(Expr **)vecPush(&args) = e->u.bin.right;
-    (void)callHomeDepth(c, &args, &m->params, e);
 }
 
 /**
@@ -675,140 +604,6 @@ static FuncDef *findOpLiteral(Checker *c, Type *st, const char *op, const char *
 }
 
 /**
- * @brief Reject handing an owning value to a position that would copy it.
- *
- * A `@noCopy` value carries storage. A by-value parameter, an enum payload and a struct-literal
- * field all own what they are given, so the value has to arrive by transfer. A plain name is
- * transferred (the destination owns it from then on); a field, an element or a dereference is not,
- * and copying one would leave two owners of one storage -- both would free it.
- *
- * The transfer bookkeeping lives here rather than at each call site so that every value position
- * reaches the same answer: `f(s)` moves `s`, `f(s[0])` is rejected, `f(make())` binds a temporary.
- *
- * @param c     The checker.
- * @param dst   The type the value is handed to.
- * @param a     The expression handed over.
- * @param what  A short name for the destination, used in transfer bookkeeping.
- */
-/**
- * @brief Does this type own storage that a transfer has to carry along?
- *
- * An enum payload is stored **inside** the value being constructed, so an operand that is a plain
- * name is transferred into it rather than copied: the name is dead afterwards and the payload owns
- * what the name held. The question is the one the generator asks with `typeNeedsDrop` -- an enum
- * recurses into its payloads, a struct into its fields -- and it is kept in step here because the
- * checker has to record exactly the move the generator marks, or one side would free storage the
- * other side still owns.
- *
- * @param c      The checker (for the instantiation context).
- * @param t      The type; may be NULL.
- * @param depth  Nesting already walked, capped so a pathological type cannot loop.
- * @return       True when moving the value hands storage to the destination.
- */
-static bool payloadOwnsStorage(Checker *c, Type *t, int depth) {
-    if (!t || depth > 8) return false;
-    Type *st = tsub(c, t);
-    if (st && (st->kind == TY_REF || ttIsViewType(st))) return false;
-    Type *b = ttBase(st);
-    if (b && b->kind == TY_ENUM && b->edef) {
-        for (size_t i = 0; i < b->edef->variants.len; i++) {
-            Variant *v = *(Variant **)vecAt(&b->edef->variants, i);
-            for (size_t k = 0; k < v->types.len; k++) {
-                Type *pt = *(Type **)vecAt(&v->types, k);
-                if (b->edef->typeParams.len > 0 && b->targs.len == b->edef->typeParams.len)
-                    pt = ttSubstitute(c->tt, pt, &b->edef->typeParams, &b->targs);
-                if (payloadOwnsStorage(c, pt, depth + 1)) return true;
-            }
-        }
-        return false;
-    }
-    /* Everything that is not an enum is the question `typeHasDrop` already answers: the hook of a
-     * struct, or a field that owns storage, recursion included. */
-    return typeHasDrop(c, b, depth);
-}
-
-/**
- * @brief An argument that gives its storage away may only be moved in, never copied.
- *
- * See the declaration in `check_internal.h` for the rule; this definition exists so the check is
- * available to the expression walker without a second pass.
- *
- * @param c     The checker.
- * @param dst   The parameter type the argument is matched against.
- * @param a     The argument expression.
- * @param what  What the argument is, for the diagnostic.
- */
-void ckOwningArgMoveOnly(Checker *c, Type *dst, Expr *a, const char *what) {
-    (void)what;   /* the transfer is recorded where the code generator marks moves */
-    if (!c || !dst || !a || ttIsError(dst) || c->ctx->mirTransfers) return;
-    Type *dt = tsub(c, dst);
-    if (!dt || dt->kind == TY_REF) return;
-    if (ttHasParam(dt)) { ckDeferOwningRead(c, dst, a, what); return; }  /* opaque inside a template */   /* a reference borrows: nothing is owned */
-    Type *b = ttBase(dt);
-    /* Not only the annotation on the type itself: an aggregate holding a `@noCopy` field (or an
-     * `@value` one, whose copy runs `clone`) has no implicit copy either -- the copy would give
-     * that field storage two owners. */
-    if (!typeCopyBlocker(c->tt, b)) return;
-    if (a->kind == EX_IDENT) return;         /* a plain name is transferred, not copied */
-    /* A value the callee just produced (a call, a literal, a `new`) is a temporary and moves in
-     * place. Reading an element, a pointee or a field hands over a **copy**: that storage belongs
-     * to the aggregate, which still frees it. */
-    if (a->kind != EX_INDEX && a->kind != EX_DEREF && a->kind != EX_FIELD) return;
-    (void)ckRejectOwningRead(c, a, b);
-}
-
-/**
- * @brief Would copying this expression into a place of type `dst` share storage?
- *
- * An `@value` type owns its storage, so every by-value copy has to be built by the type's
- * `clone`. The declaration case is handled where the binding is created; the other three copy
- * points are a by-value argument, a struct-literal field initializer and a `return`. A temporary is
- * **moved**, not copied, and needs nothing.
- *
- * Asking the question here is also what keeps the hook reachable: code generation emits the call,
- * and reachability pruning deletes any method instance nobody planned to use -- the generated C
- * would then call a function that has no definition.
- *
- * @param c    The checker.
- * @param dst  The type the value is copied into.
- * @param src  The expression that is copied.
- * @return     true when the copy must go through `clone`.
- */
-bool ckValueCopyNeedsClone(Checker *c, Type *dst, Expr *src) {
-    if (!c || !dst || !src || ttIsError(dst)) return false;
-    /* A reference parameter borrows instead of owning, so there is no copy to build. The question also
-     * arrives for an operator's right operand, whose parameter may be `ref T`: answering "clone" there
-     * would hand a temporary to `&(...)`, which is not a C lvalue. */
-    Type *dt = tsub(c, dst);
-    if (!dt || dt->kind == TY_REF) return false;
-    /* Inside a template the parameter type is still a type parameter: neither the clone hook nor
-     * "is this a place" can be decided here, so record the question for the instance replay. The
-     * code generator decides the same question per instance with the substituted type. */
-    if (ttHasParam(dt)) {
-        ckDeferArgClone(c, dst, src);
-        return false;
-    }
-    Type *b = ttBase(dt);
-    StructDef *sd = b ? structOf(b) : NULL;
-    if (!sd || !sd->legacyValueCopy || !sd->cloneMethod) return false;
-    /* A malformed hook is reported on the declaration path, where the message can name the type;
-     * copying through it is simply not planned. */
-    if (sd->cloneMethod->params.len != 1) return false;
-    /* A place has storage of its own: a binding, a field / index / slice of one, and `*p` (the
-     * pointee of a reference -- `isPlace` stops at the dereference, but the storage it names is the
-     * caller's and a copy must be built from it). */
-    /* `ttBase` unwraps a reference, so the operand's type is read as it is: TY_REF means the
-     * dereference names the caller's storage. */
-    bool place = isPlace(src) ||
-                 (src->kind == EX_DEREF && src->u.deref.operand && src->u.deref.operand->type &&
-                  src->u.deref.operand->type->kind == TY_REF);
-    if (!place) return false;
-    planSetUsed(sd->cloneMethod, true);
-    ckNoteInstUse(sd->cloneMethod, b);
-    return true;
-}
-
-/**
  * @brief Record that a method/operator `m` was used on this receiver type.
  *
  * Only recorded when the receiver is a **concrete instance** of that generic struct: template method
@@ -825,25 +620,14 @@ void ckNoteInstUse(FuncDef *m, Type *t) {
     planSetInstUsed(m, b->name);
 }
 
-/**
- * @brief Bookkeeping for a `new T[n]` that becomes a `@buffer` constructor call.
- *
- * `let b: buf<T> = new T[n]` is not written as `buf<T>::withCap(n)`, so the associated-call case
- * never runs for it; this does the two things that case does and codegen depends on: mark the callee
- * (and its **instance**, since a generic method body is per instance) as used, and compute the hidden
- * arena/zone arguments the constructor receives.
- *
- * @param c     The checker.
- * @param e     The `new` expression standing for the call.
- * @param ctor  The associated function taking the element count.
- * @param owner The type instance the call is made on.
- * @param args  A one-element vector holding the element-count expression.
- */
-void ckNewAsBufferCall(Checker *c, Expr *e, FuncDef *ctor, Type *owner, Vec *args) {
-    planSetUsed(ctor, true);
-    ckNoteInstUse(ctor, owner);
-    setCallZoneArg(c, e);
-    if (args) (void)callHomeDepth(c, args, &ctor->params, e);
+/** @brief Pure numeric join shared by checking and contextual inference.
+ * The caller has already selected a built-in numeric operator. */
+Type *ckNumericResult(Expr *e, Type *lt, Type *rt) {
+    if (isNumericLit(e->u.bin.left)) return literalFits(e->u.bin.left, rt) ? rt : NULL;
+    if (isNumericLit(e->u.bin.right)) return literalFits(e->u.bin.right, lt) ? lt : NULL;
+    if (ttEquals(lt, rt)) return lt;
+    if (ttCanWiden(lt, rt)) return rt;
+    return ttCanWiden(rt, lt) ? lt : NULL;
 }
 
 /**
@@ -892,7 +676,7 @@ static Type *checkArith(Checker *c, Expr *e, Type *lt, Type *rt) {
             planSetCallee(e, m);
             planSetUsed(m, true);
             ckNoteInstUse(m, lt);
-            setOpCallArgs(c, e, m);
+            if (m) ckOperatorAccess(c, c->curFunc, m, e);
             return lt;
         }
         /* **Either** operand being a type parameter has to be deferred, not just the left one:
@@ -967,24 +751,13 @@ static Type *checkArith(Checker *c, Expr *e, Type *lt, Type *rt) {
     }
 
     /* A literal adapts by value to the other side: the `1` in `u32 + 1` is a u32. */
-    if (isNumericLit(e->u.bin.left) && ttIsNumeric(rt)) {
-        if (!literalFits(e->u.bin.left, rt)) {
-            ckError(c, e->line, NULL, "literal does not fit in `%s`", typeStr(c, rt));
-            return err;
-        }
-        return rt;
+    Type *result = ckNumericResult(e, lt, rt);
+    if (result) return result;
+    if (isNumericLit(e->u.bin.left) || isNumericLit(e->u.bin.right)) {
+        Type *want = isNumericLit(e->u.bin.left) ? rt : lt;
+        ckError(c, e->line, NULL, "literal does not fit in `%s`", typeStr(c, want));
+        return err;
     }
-    if (isNumericLit(e->u.bin.right) && ttIsNumeric(lt)) {
-        if (!literalFits(e->u.bin.right, lt)) {
-            ckError(c, e->line, NULL, "literal does not fit in `%s`", typeStr(c, lt));
-            return err;
-        }
-        return lt;
-    }
-
-    if (ttEquals(lt, rt)) return lt;
-    if (ttCanWiden(lt, rt)) return rt;
-    if (ttCanWiden(rt, lt)) return lt;
 
     ckError(c, e->line, "these two types have no lossless conversion; convert explicitly first",
             "`%s` and `%s` have no common type for `%s`",
@@ -1020,15 +793,6 @@ Type *checkCompoundOp(Checker *c, const char *op, Expr *target, Expr *value,
     Type *rt = checkArith(c, bin, tgt, val);
     if (out) *out = bin;
     if (ttIsError(rt)) return rt;
-    /* MIR keeps the evaluated base and subscript for the final write. */
-    if (!c->ctx->mirTransfers && planCallee(bin) && exprHasAnyCall(target)) {
-        ckError(c, target->line,
-                "the statement is rewritten as `x = add(&x, y)`, so the target has to be a"
-                " place that can be named twice without side effects",
-                "the target has a call in it -- split it into two lines: `var t = ...`"
-                " then `t %s ...`", op);
-        return ttError(c->tt);
-    }
     return rt;
 }
 
@@ -1158,17 +922,6 @@ static Type *checkBufPrim(Checker *c, Expr *e, Type *elem) {
         Type *ta = ttIsError(et) ? ttError(tt) : checkInto(c, et, val);
         if (!ttIsError(et) && !ttIsError(ta))
             checkAssignable(c, et, ta, val, "stored value");
-        if (!ttIsError(et)) {
-            ckOwningArgMoveOnly(c, et, val, "stored value");
-            /* The slot owns it now: the name it came from is dead (see the enum-payload case). */
-            if (!c->ctx->mirTransfers && val->kind == EX_IDENT && payloadOwnsStorage(c, et, 0)) {
-                Sym *srcSym = lookup(c, val->u.ident.name);
-                if (srcSym && srcSym->movedLine == 0) {
-                    srcSym->movedLine = e->line;
-                    srcSym->movedInto = "a slot";
-                }
-            }
-        }
         return c->tBool;
     }
 
@@ -1236,7 +989,7 @@ static Type *checkBufPrim(Checker *c, Expr *e, Type *elem) {
     if (!ttIsError(tn) && !ttIsInteger(tn))
         ckError(c, an->line, NULL,
                 "`extc_viewOfT` wants an integer element count, found `%s`", typeStr(c, tn));
-    if (c->ctx->mirTransfers && !ttIsError(tp) && !(c->curFunc && c->curFunc->isUnchecked)) {
+    if (!ttIsError(tp) && !(c->curFunc && c->curFunc->isUnchecked)) {
         Type *base = ap->kind == EX_FIELD ? ap->u.field.obj->type : NULL;
         if (!base || !ttIsViewType(base) || !base->mut || !tp->mut ||
             !ttIs(*(Type **)vecAt(&base->targs, 0), "u8"))
@@ -1386,6 +1139,46 @@ static FuncDef *lambdaCallMethod(Type *pt) {
     return NULL;
 }
 
+/** @brief Observe a closure's signature while inferring a generic fn parameter.
+ * Leave the expression typed as its environment. Only lambdaBecomesFnPtr
+ * may authorize the conversion, after checking captures and exact types. */
+static Type *callbackWitness(Checker *c, Type *want, Type *got) {
+    if (!want || want->kind != TY_FN || !ttHasParam(want) || !got ||
+        got->kind != TY_STRUCT || !got->sdef || !anLamSig(got->sdef)) return got;
+    FuncDef *call = lambdaCallMethod(got);
+    if (!call || !call->params.len) return got;
+    Vec types;
+    vecInit(&types, c->arena, sizeof(Type *));
+    for (size_t i = 1; i < call->params.len; i++) {
+        Param *param = *(Param **)vecAt(&call->params, i);
+        *(Type **)vecPush(&types) = tsub(c, param->type);
+    }
+    return ttFn(c->tt, &types, tsub(c, call->ret));
+}
+
+/** @brief Infer omitted lambda parameters after ordinary and literal
+ * operands, then unify the real closure type using the ordinary rules. */
+static bool inferLambdaArgs(Checker *c, FuncDef *fn, Expr *call, size_t first, Vec *types) {
+    Vec *args = first ? &call->u.method.args : &call->u.call.args;
+    for (size_t step = 0; step < args->len && first + step < fn->params.len; step++) {
+        size_t i = call->argOrder ? call->argOrder[step] : step;
+        Expr *arg = *(Expr **)vecAt(args, i);
+        if (!ckImplicitLambda(arg)) continue;
+        if (!ckInferCallback(c, arg, fn, first + i, types)) return false;
+        Type *got = checkExpr(c, arg);
+        if (ttIsError(got)) return false;
+        Param *p = *(Param **)vecAt(&fn->params, first + i);
+        Type *actual = callbackWitness(c, p->type, got);
+        if (!unifyTParams(c->tt, &fn->typeParams, types, p->type, actual)) {
+            ckErrorAt(c, arg->line, arg->span, NULL,
+                      "callback `%s` does not match parameter `%s` of `%s`",
+                      typeStr(c, actual), p->name, fn->name);
+            return false;
+        }
+    }
+    return true;
+}
+
 /**
  * @brief Whether a value of this type is a self-contained copy -- no pointer into anyone's storage.
  *
@@ -1451,7 +1244,7 @@ static bool lambdaCallMatches(Checker *c, TraitDef *tr, Type *pt, int line) {
                     "this closure captures a value whose type depends on a type parameter");
             return false;
         }
-        if (c->ctx->mirTransfers && (fd->captureMode == LAM_REF || fd->captureMode == LAM_MUT_REF) &&
+        if ((fd->captureMode == LAM_REF || fd->captureMode == LAM_MUT_REF) &&
             fd->type->kind == TY_REF && captureOwnsItsBytes(fd->type->inner, 0)) {
             planRetainCapture(fd);
             continue;
@@ -1495,9 +1288,9 @@ static bool lambdaCallMatches(Checker *c, TraitDef *tr, Type *pt, int line) {
             return false;
         }
     }
-    Type *wr = want->ret ? ttBase(want->ret) : NULL;
-    Type *hr = have->ret ? ttBase(have->ret) : NULL;
-    if (wr && hr && !ttEquals(wr, hr)) {
+    Type *wr = want->ret ? want->ret : ttVoid(c->tt);
+    Type *hr = have->ret ? have->ret : ttVoid(c->tt);
+    if (!ttEquals(wr, hr)) {
         ckError(c, line, NULL,
                 "the closure is kept in `dyn %s`, so its `call` has to return the type the trait"
                 " writes", tr->name);
@@ -1531,12 +1324,8 @@ static TraitDef *dynTraitOf(Checker *c, const char *traitName, Type *payT, int l
                 " one that exists.", "`dyn` on unknown trait `%s`", traitName);
         return NULL;
     }
-    /* The uniform table is emitted only for traits that really were dispatched on -- which is also why
-     * object-unsafe methods (no receiver, generic, returning `Self`) need not appear in it. */
-    planSetUsedDyn(tr, true);
-    planSetUsesDyn(c->m, true);
     Type *pt = ttBase(payT);
-    if (c->ctx->mirTransfers && pt && typeHoldsNoCopy(c->tt, pt)) {
+    if (pt && typeHoldsNoCopy(c->tt, pt)) {
         ckError(c, line, "Keep the exclusive value outside the dynamic payload.",
                 "`%s` is `@noCopy`, so it cannot be boxed into `dyn %s`", typeStr(c, pt), DN(tr));
         return tr;
@@ -1586,7 +1375,7 @@ static TraitDef *dynTraitOf(Checker *c, const char *traitName, Type *payT, int l
         *(ImplDef **)vecPush(&c->m->impls) = im;
         impl = true;
     }
-    if (pt && (pt->sdef || (c->ctx->mirTransfers && !ttHasParam(pt))) && !impl)
+    if (pt && (pt->sdef || !ttHasParam(pt)) && !impl)
         ckError(c, line, "A `dyn` value names a trait its payload implements, because the"
                 " implementation is what the table points at.",
                 "`%s` does not implement `%s`", typeStr(c, pt), DN(tr));
@@ -1597,7 +1386,7 @@ static TraitDef *dynTraitOf(Checker *c, const char *traitName, Type *payT, int l
 /* ---------------------------------------------------------------- lambda literals --------------
  *
  * Captures default to a snapshot. Explicit entries can borrow a place (`ref` or `mut ref`)
- * or construct an owned field (`take` or `clone`). The classic path only accepts `mut ref`.
+ * or construct an owned field (`take` or `clone`).
  *
  * The order below is the whole design:
  *
@@ -1618,8 +1407,7 @@ typedef struct {
     size_t   nOuter;      /* scopes below this index belong to the enclosing functions */
     Vec      caps;        /* Sym*: the capture set, in declaration order */
     Vec      written;     /* Sym*: the captured variables the body writes */
-    bool     usedNew;
-    bool     sawReturn;
+    Stmt    *firstReturn; /* first non-diverging exit, including a bare return */
 } LamWalk;
 
 /**
@@ -1652,19 +1440,6 @@ static bool lamIsOuter(LamWalk *w, Sym *s) {
         for (size_t j = 0; j < sc->syms.len; j++)
             if (*(Sym **)vecAt(&sc->syms, j) == s) return true;
     }
-    return false;
-}
-
-/**
- * @brief Tell whether a capture is written in the body.
- *
- * @param w  Walk state.
- * @param s  Binding to check.
- * @return   True when it is in the write set.
- */
-static bool lamWritten(LamWalk *w, Sym *s) {
-    for (size_t i = 0; i < w->written.len; i++)
-        if (*(Sym **)vecAt(&w->written, i) == s) return true;
     return false;
 }
 
@@ -1723,24 +1498,20 @@ static bool lamWalkStmt(void *ctx, Stmt *s);
 static bool lamWalkExpr(void *ctx, Expr *e) {
     LamWalk *w = (LamWalk *)ctx;
     if (!e) return true;
-    if (w->c->ctx->mirTransfers) {
-        if (e->kind == EX_LAMBDA) {
-            for (size_t j = 0; j < e->u.lambda.inits.len; j++) {
-                Expr *v = (*(FieldInit **)vecAt(&e->u.lambda.inits, j))->value;
-                if (v->kind == EX_REF && v->type && v->type->mut) captureWrite(w, v->u.ref.operand);
-                if (!lamWalkExpr(w, v)) return false;
-            }
-            return true;
+    if (e->kind == EX_LAMBDA) {
+        for (size_t j = 0; j < e->u.lambda.inits.len; j++) {
+            Expr *v = (*(FieldInit **)vecAt(&e->u.lambda.inits, j))->value;
+            if (v->kind == EX_REF && v->type && v->type->mut) captureWrite(w, v->u.ref.operand);
+            if (!lamWalkExpr(w, v)) return false;
         }
-        captureCall(w, e);
-        if (e->kind == EX_UN && e->prefix != PREFIX_NONE && e->prefix != PREFIX_CLONE)
-            captureWrite(w, e->u.un.operand);
+        return true;
     }
+    captureCall(w, e);
+    if (e->kind == EX_UN && e->prefix != PREFIX_NONE && e->prefix != PREFIX_CLONE)
+        captureWrite(w, e->u.un.operand);
     if (e->kind == EX_IDENT) {
         Sym *sy = identBindOf(e);
         if (sy && lamIsOuter(w, sy)) lamAddUnique(&w->caps, sy);
-    } else if (e->kind == EX_NEW) {
-        w->usedNew = true;
     }
     AstVisit v = { lamWalkExpr, lamWalkStmt, w };
     return astWalkExprChildren(e, &v);
@@ -1757,7 +1528,10 @@ static bool lamWalkExpr(void *ctx, Expr *e) {
 static bool lamWalkStmt(void *ctx, Stmt *s) {
     LamWalk *w = (LamWalk *)ctx;
     if (!s) return true;
-    if (s->kind == ST_RETURN) w->sawReturn = true;
+    if (s->kind == ST_RETURN && !w->firstReturn) {
+        Expr *value = s->u.ret.value;
+        if (!value || !value->type || value->type->kind != TY_NEVER) w->firstReturn = s;
+    }
     if (s->kind == ST_ASSIGN) {
         Sym *sy = identBindOf(lamRootOf(s->u.assign.target));
         if (sy && lamIsOuter(w, sy)) lamAddUnique(&w->written, sy);
@@ -1783,7 +1557,7 @@ static LamMode captureMode(Expr *lam, const char *name) {
 
 /** @brief Test whether a binding belongs to a lexical scope outside the active MIR lambda. */
 bool ckLambdaOuter(Checker *c, Sym *sy) {
-    if (!sy || !c->activeLambda || !c->ctx->mirTransfers) return false;
+    if (!sy || !c->activeLambda) return false;
     LamWalk w = {.c = c, .nOuter = c->lambdaBoundary};
     return lamIsOuter(&w, sy);
 }
@@ -1830,7 +1604,7 @@ static bool lamRwExpr(void *ctx, Expr *e) {
             if (*(Sym **)vecAt(&r->w->caps, i) != sy) continue;
             const char *fn = *(const char **)vecAt(r->fields, i);
             LamMode mode = captureMode(r->literal, sy->name);
-            bool byRef = r->c->ctx->mirTransfers ? mode == LAM_MUT_REF || mode == LAM_REF : lamWritten(r->w, sy);
+            bool byRef = mode == LAM_MUT_REF || mode == LAM_REF;
             planSetCaptureField(e, fn, byRef);
             /* A writable capture stores a reference: `(*self->c0)` is an lvalue, so reading and writing
              * are both correct, and the node's type never changes. */
@@ -1854,6 +1628,14 @@ static bool lamRwStmt(void *ctx, Stmt *s) {
     if (!s) return true;
     AstVisit v = { lamRwExpr, lamRwStmt, r };
     return astWalkStmtChildren(s, &v);
+}
+
+/** @brief Recursive checks may consume the type before checkExpr publishes its
+ * final result (e.g. an enclosing macro can still coerce it). Keep those
+ * early results coupled to the returned type. */
+static Type *typedResult(Expr *e, Type *type) {
+    e->type = type;
+    return type;
 }
 
 static Type *checkExprInner(Checker *c, Expr *e);   /* the struct-literal path is re-entered below */
@@ -1885,12 +1667,13 @@ static Type *checkLambda(Checker *c, Expr *e) {
     if (e->type && e->u.lambda.sdef && !ttIsError(e->type))
         return e->type;
 
-    if (c->activeLambda && !c->ctx->mirTransfers) {
-        ckError(c, e->line,
-                "A lambda inside a lambda would have to lay its environment out inside the outer"
-                " one; version 1 refuses that instead of laying it out wrongly.",
-                "a lambda inside a lambda is not supported yet");
-        return ttError(tt);
+    for (size_t i = 0; i < e->u.lambda.params.len; ++i) {
+        Param *p = *(Param **)vecAt(&e->u.lambda.params, i);
+        if (p->type) continue;
+        ckErrorAt(c, p->line, p->nameSpan,
+                  "Write `name: Type` or pass the lambda directly to a function with a known callback signature.",
+                  "cannot infer the type of lambda parameter `%s`", p->name);
+        return ckReportedError(c);
     }
 
     /* The environment's type exists before the body is checked, because the body is checked as the
@@ -1903,7 +1686,8 @@ static Type *checkLambda(Checker *c, Expr *e) {
     sd->name = lname;
     sd->srcName = lname;
     sd->ctx = c->ctx;
-    sd->modName = c->curFunc ? c->curFunc->modName : NULL;
+    /* Global build expressions still have their declaring module's scope. */
+    sd->modName = c->curFunc ? c->curFunc->modName : c->tt->curModName;
     sd->line = e->line;
     planSetLamScope(sd, c->curFunc);
     vecInit(&sd->typeParams, c->arena, sizeof(const char *));
@@ -1915,10 +1699,8 @@ static Type *checkLambda(Checker *c, Expr *e) {
     lt->sdef = sd;
     vecInit(&lt->targs, c->arena, sizeof(Type *));
 
-    /* The `call` method exists **before** the body is checked: a `return` inside the lambda belongs to
-     * this lambda, and the checker reads the return type from `curFunc`. With no `->` written, `ret`
-     * stays NULL while the body is checked and is filled in by the first `return` afterwards -- the same
-     * freedom a named function has in the grammar. */
+    /* The synthesized method owns the lambda's returns. Only an omitted
+     * result type may be inferred from the first value-returning exit. */
     FuncDef *cf = arenaAllocZero(c->arena, sizeof *cf);
     cf->name = "call";
     cf->modName = sd->modName;
@@ -1946,17 +1728,6 @@ static Type *checkLambda(Checker *c, Expr *e) {
      * goes through the same step, so its parameter types are resolved rather than left as the
      * parser's raw nodes. */
     resolveSignature(c, cf);
-    {   /* the signature the user wrote, for diagnostics: `fn(i64) -> i64` */
-        Buf sig;
-        bufInit(&sig, c->arena);
-        bufPuts(&sig, "fn(");
-        for (size_t i = 0; i < e->u.lambda.params.len; i++) {
-            Param *p = *(Param **)vecAt(&e->u.lambda.params, i);
-            bufPrintf(&sig, "%s%s", i ? ", " : "", typeStr(c, p->type));
-        }
-        bufPrintf(&sig, ") -> %s", cf->ret ? typeStr(c, cf->ret) : "?");
-        anSetLamSig(sd, bufCstr(&sig));
-    }
 
     /* (1) the parameters in scope, so the body's names resolve by the ordinary rules -- shadowing
      * included, which a name-only pre-pass would get wrong. */
@@ -1965,6 +1736,7 @@ static Type *checkLambda(Checker *c, Expr *e) {
     for (size_t i = 0; i < e->u.lambda.params.len; i++) {
         Param *p = *(Param **)vecAt(&e->u.lambda.params, i);
         Sym *sy = declare(c, p->name, p->type, true, false, p->line, 0);
+        if (c->ctx->editor) editorBinding(c->ctx,sy,p->nameSpan,EC_PARAM,NULL,e->u.lambda.body);
         p->cname = sy->cname;
     }
     FuncDef *saveCur = c->curFunc;
@@ -1972,56 +1744,58 @@ static Type *checkLambda(Checker *c, Expr *e) {
     size_t outerBoundary = c->lambdaBoundary;
     c->activeLambda = e;
     c->lambdaBoundary = nOuter;
-    Vec outerSites = c->curArenaSites;
-    if (c->ctx->mirTransfers) vecInit(&c->curArenaSites, c->arena, sizeof(Expr *));
     c->curFunc = cf;
     resultsEnterOwner(cf);   /* a lambda body is its own scope */
     /* With no `->` written the result type is decided by the body's first `return <value>`, filled in by
      * the ST_RETURN branch. */
-    anSetLamInferRet(cf, (cf->ret == NULL));
+    anSetLamInferRet(cf, !e->u.lambda.ret);
     checkStmt(c, e->u.lambda.body);
     anSetLamInferRet(cf, false);
     c->activeLambda = outerLambda;
     c->lambdaBoundary = outerBoundary;
-    if (c->ctx->mirTransfers) {
-        anSetArenaSites(cf, c->curArenaSites);
-        c->curArenaSites = outerSites;
-    }
     c->curFunc = saveCur;
     resultsEnterOwner(saveCur);
     popScope(c);
 
-    if (!cf->ret) {
-        ckError(c, e->line,
-                "A lambda's result type has to be inferable: either write `-> T`, or give the body a"
-                " `return <value>`.",
-                "cannot infer the result type of this lambda");
-        cf->ret = ttError(tt);
+    if (!cf->ret && e->stageBody) {
+        ckErrorAt(c, e->line, e->span,
+                  "End the block with a value without a semicolon or use return with a value.",
+                  "a comptime block must produce a value");
+        cf->ret = ckReportedError(c);
+    } else if (!cf->ret) cf->ret = ttVoid(tt);
+
+    /* Diagnostic signatures include the inferred result, even for fn() {}. */
+    Buf sig;
+    bufInit(&sig, c->arena);
+    bufPuts(&sig, "fn(");
+    for (size_t i = 0; i < e->u.lambda.params.len; i++) {
+        Param *p = *(Param **)vecAt(&e->u.lambda.params, i);
+        bufPrintf(&sig, "%s%s", i ? ", " : "", typeStr(c, p->type));
     }
+    bufPrintf(&sig, ") -> %s", typeStr(c, cf->ret));
+    anSetLamSig(sd, bufCstr(&sig));
 
     /* (2) the capture set, read off the resolved bindings (not guessed from the text) */
-    LamWalk w;
-    w.c = c; w.nOuter = nOuter; w.usedNew = false; w.sawReturn = false;
+    LamWalk w = {.c = c, .nOuter = nOuter};
     vecInit(&w.caps, c->arena, sizeof(Sym *));
     vecInit(&w.written, c->arena, sizeof(Sym *));
     {
         AstVisit v = { lamWalkExpr, lamWalkStmt, &w };
         astWalkStmtChildren(e->u.lambda.body, &v);
     }
-    /* The `call` method is skipped by `checkFunc` (its body was already checked above), so the
-     * "does a value-returning function return?" check that a named function gets from there has to
-     * happen here -- otherwise the generated C falls off the end of a non-void function. */
-    if (cf->ret && !ttIs(cf->ret, "void") && !w.sawReturn)
-        ckError(c, e->line,
-                "The lambda declares a result type, so its body has to return one.",
-                "this lambda returns no value, but its type says `%s`", typeStr(c, cf->ret));
-
-    if (w.usedNew && !c->ctx->mirTransfers) {
-        ckError(c, e->line,
-                "A lambda runs wherever the value is called from, so which arena a `new` inside it"
-                " would belong to is not decided yet. Take the place as a parameter instead.",
-                "a lambda body may not allocate yet");
+    if (!ttIsError(cf->ret) && cf->ret->kind != TY_VOID) {
+        /* A bare return seen before the inferred type was known escaped
+         * the statement check. Later bare returns are checked in place. */
+        if (!e->u.lambda.ret && w.firstReturn && !w.firstReturn->u.ret.value)
+            ckErrorAt(c, w.firstReturn->line, w.firstReturn->span, NULL,
+                      "this lambda must return a value of type `%s`", typeStr(c, cf->ret));
+        else if (ckFallsThrough(e->u.lambda.body))
+            ckErrorAt(c, e->line, e->span, "Return a value on every path that can reach the end.",
+                      w.firstReturn ? "a path through this lambda returns no value of type `%s`" :
+                                      "this lambda returns no value, but its type says `%s`",
+                      typeStr(c, cf->ret));
     }
+
 
     /* Every writable capture is written in the source -- the escape and arena walks read this too: every
      * writable alias appears in the program text (so the reader's pass can see every writable alias). */
@@ -2031,8 +1805,7 @@ static Type *checkLambda(Checker *c, Expr *e) {
         if (mode != LAM_MUT_REF && !mutableSnapshot(mode))
             ckError(c, e->line,
                     arenaPrintf(c->arena, "Use `[mut ref %s]` after the parameter list.", sy->name),
-                    c->ctx->mirTransfers ? "writing `%s` requires a mutable reference capture or a mutable snapshot" :
-                    "the body writes `%s`, but the capture list does not name it", sy->name);
+                    "writing `%s` requires a mutable reference capture or a mutable snapshot", sy->name);
     }
     /* Explicit captures evaluate in list order. Subsequent implicit snapshots
      * preserve the order of first use, even if the list is a permutation. */
@@ -2043,7 +1816,7 @@ static Type *checkLambda(Checker *c, Expr *e) {
         for (size_t j = 0; j < w.caps.len && !found; j++) {
             Sym *sy = *(Sym **)vecAt(&w.caps, j);
             found = !strcmp(sy->name, cap->name);
-            if (found && c->ctx->mirTransfers && j >= explicit) {
+            if (found && j >= explicit) {
                 Sym **slots = (Sym **)w.caps.data;
                 memmove(slots + explicit + 1, slots + explicit, (j - explicit) * sizeof *slots);
                 slots[explicit++] = sy;
@@ -2063,8 +1836,8 @@ static Type *checkLambda(Checker *c, Expr *e) {
     for (size_t i = 0; i < w.caps.len; i++) {
         Sym *sy = *(Sym **)vecAt(&w.caps, i);
         LamMode mode = captureMode(e, sy->name);
-        bool byRef = c->ctx->mirTransfers ? mode == LAM_MUT_REF || mode == LAM_REF : lamWritten(&w, sy);
-        if (c->ctx->mirTransfers && mode == LAM_MUT_REF && !sy->mut)
+        bool byRef = mode == LAM_MUT_REF || mode == LAM_REF;
+        if (mode == LAM_MUT_REF && !sy->mut)
             ckError(c, e->line, NULL, "a mutable capture requires a writable variable `%s`", sy->name);
         FieldDef *fd = astCaptureField(c->arena, i, e->line, mode);
         if (byRef) {
@@ -2085,11 +1858,9 @@ static Type *checkLambda(Checker *c, Expr *e) {
         Expr *id = exprNew(c->arena, EX_IDENT, e->line);
         id->u.ident.name = sy->name;
         planSetBinding(id, sy->cname, sy->moduleSlot, sy->blockSlot);
-        if (c->ctx->mirTransfers) {
-            IdentBinding *origin = arenaAlloc(c->arena, sizeof *origin);
-            origin->sym = sy;
-            id->u.ident.sym = origin;
-        }
+        IdentBinding *origin = arenaAlloc(c->arena, sizeof *origin);
+        origin->sym = sy;
+        id->u.ident.sym = origin;
         id->type = sy->type;
         Expr *val = id;
         if (byRef) {
@@ -2128,8 +1899,7 @@ static Type *checkLambda(Checker *c, Expr *e) {
     e->u.lambda.sdef = sd;
     e->u.lambda.tname = lname;
     e->u.lambda.inits = inits;
-    e->type = lt;
-    return lt;
+    return typedResult(e, lt);
 }
 
 /** @brief Both immediate calls and first-class code use the same instance.
@@ -2322,13 +2092,15 @@ static bool refArg (Checker *c, Expr **pslot, bool knownOnly) {
     if (!at && a->kind == EX_IDENT && a->u.ident.name) {
         Sym *sy = lookup(c, a->u.ident.name);
         if (sy) at = sy->type;
+        /* Auto-borrow examines the argument before ordinary checking turns
+         * a positional placeholder into its typed field expression. */
+        if (a->pipeUse && a->pipeSlot && ttIsTuple(at))
+            at = a->pipeSlot <= at->targs.len ? *(Type **)vecAt(&at->targs, a->pipeSlot - 1) : NULL;
     }
     if (at && (ttIsError(at) || at->kind == TY_REF)) return false;
     if (!at && knownOnly) return false;
     if (!isLvalue(c, a)) return false;
-    Expr *rf = exprNew(c->arena, EX_REF, a->line);
-    rf->u.ref.operand = a;
-    *pslot = rf;
+    *pslot = exprArgumentRef(c->arena, a);
     return true;
 }
 
@@ -2389,32 +2161,16 @@ static Type *checkBorrowArg(Checker *c, Expr **slot, Type *want) {
      * print/println are desugared). */
     return checkInto(c, want, *slot);
 }
-/**
- * @brief Check one call argument, treating a **by-value** parameter as the new owner of a
- *        `@noCopy` name.
- *
- * A by-value parameter owns what it is given and runs its `@drop` hook on the way out, exactly
- * like `var w = v` does for a local. Passing a `@noCopy` value by value is therefore a transfer,
- * not a copy: the state gets a single name, which is the whole point of the annotation. The
- * permission is granted only for a by-value parameter -- a `ref` / `mut ref` argument lends the
- * object and keeps the old rule.
- *
- * @param c     Checker.
- * @param slot  Argument slot; may be rewritten in place by the view-lending step.
- * @param want  The parameter's declared type.
- * @return      The argument's type.
- */
-static Type *checkArgBorrow(Checker *c, Expr **slot, Type *want) {
-    bool savedMove = c->moveOkHere;
-    const char *savedInto = c->moveIntoName;
-    if (want && want->kind != TY_REF) {
-        c->moveOkHere = true;
-        c->moveIntoName = "the callee";
-    }
-    Type *at = checkBorrowArg(c, slot, want);
-    c->moveOkHere = savedMove;
-    c->moveIntoName = savedInto;
-    return at;
+
+/** @brief Preserve ordinary argument checking, including the expected type, while
+ * making a value match part of its enclosing build request. */
+static Type *checkCallArgument(Checker *c, FuncDef *f, Expr **slot, Type *want) {
+    if (!f->isComptime || c->inComptime || c->ctArgument)
+        return checkBorrowArg(c, slot, want);
+    c->ctArgument = true;
+    Type *type = checkBorrowArg(c, slot, want);
+    c->ctArgument = false;
+    return type;
 }
 
 /**
@@ -2428,9 +2184,9 @@ static Type *checkArgBorrow(Checker *c, Expr **slot, Type *want) {
 static const char *feeldLendName(Type *base, bool wantMut) {
     if (!base || !structOf(base)) return NULL;
     const char *primary = wantMut ? "viewMut" : "view";
-    const char *legacy = wantMut ? "asMutSlice" : "asSlice";
+    const char *alternate = wantMut ? "asMutSlice" : "asSlice";
     if (findMethod(base, primary)) return primary;
-    if (findMethod(base, legacy)) return legacy;
+    if (findMethod(base, alternate)) return alternate;
     return NULL;
 }
 
@@ -2582,7 +2338,7 @@ static Type *checkCallThroughFn(Checker *c, Expr *e, Type *ft) {
     for (size_t i = 0; i < ps.len; i++) {
         Param *p = *(Param **)vecAt(&ps, i);
         Expr **slot = (Expr **)vecAt(&e->u.call.args, i);
-        Type *at = checkArgBorrow(c, slot, p->type);
+        Type *at = checkBorrowArg(c, slot, p->type);
         Expr  *a = *slot;
 
         /* The argument is borrowed at the call site (`lendArg` wraps a place in `ref`), so this branch
@@ -2641,7 +2397,7 @@ static Type *checkCallThroughFn(Checker *c, Expr *e, Type *ft) {
  * projection. Its fixed scratch parameter is supplied only by MIR. */
 static Type *resolveRender(Checker *c, Expr *call, Type *type) {
     FuncDef *f = ttDisplayMethod(type);
-    if (!f || !c->ctx->mirTransfers) {
+    if (!f) {
         ckError(c, call->line, NULL, "missing display method for `%s`", typeStr(c, type));
         return ttError(c->tt);
     }
@@ -2654,7 +2410,7 @@ static Type *resolveRender(Checker *c, Expr *call, Type *type) {
 
 /** @brief Select the renderer or authorized scalar representation before resolving a format slot. */
 static Type *formatOperand(Checker *c, Expr **slot, Type *type) {
-    if (!type || !c->ctx->mirTransfers || (*slot)->prefix != PREFIX_NONE) return type;
+    if (!type || (*slot)->prefix != PREFIX_NONE) return type;
     FuncDef *hook = ttDisplayMethod(type);
     if (!hook) {
         if (!type->scalarBase || !ckDerivedUse(c, type, *slot, (*slot)->line, DERIVE_DISPLAY)) return type;
@@ -2663,6 +2419,36 @@ static Type *formatOperand(Checker *c, Expr **slot, Type *type) {
     }
     *slot = exprRenderNew(c->arena, *slot, hook->name);
     return resolveRender(c, *slot, type);
+}
+
+/** @brief Check type codes for value interpolation and streaming. Hexadecimal
+ * callees have the same layout arguments as their decimal counterparts. */
+static bool formatCode(Checker *c, Expr *e, Type *vt, PlanPadKind kind,
+                       long long code, long long prec, const char **name) {
+    int want = kind == PLAN_PAD_FLOAT ? 1 : kind == PLAN_PAD_TEXT ? 2 : 0;
+    if (code < -1 || code > 4) {
+        ckError(c, e->line, "Use d, f, s, x or X.", "invalid format specifier");
+        return false;
+    }
+    bool hex = code == 3 || code == 4;
+    if (code >= 0 && (hex ? 0 : code) != want) {
+        static const char *const category[] = {"an integer", "a float", "text"};
+        ckError(c, e->line, "The format type code must match the value.",
+                "`%c` says the value is %s, but it is %s", "dfsxX"[code],
+                category[hex ? 0 : code], category[want]);
+        return false;
+    }
+    if (prec >= 0 && kind != PLAN_PAD_FLOAT) {
+        ckError(c, e->line,
+                "Precision (`.N`) applies to floats, and this value is not one.",
+                "a precision (`.N`) applies to floats, and `%s` is not one", typeStr(c, vt));
+        return false;
+    }
+    if (hex) {
+        if (kind == PLAN_PAD_UINT) *name = code == 3 ? "padHexU64" : "padUpperHexU64";
+        else *name = code == 3 ? "padHexI64" : "padUpperHexI64";
+    }
+    return true;
 }
 
 /**
@@ -2719,27 +2505,7 @@ static Type *checkPadCall(Checker *c, Expr *e) {
      * really be one */
     const long long code = (*(Expr **)vecAt(&e->u.method.args, 5))->u.ival;
     const long long prec = (*(Expr **)vecAt(&e->u.method.args, 4))->u.ival;
-    if (code >= 0) {
-        /* The type code only has to agree: @B@d@B@ for any integer (signed or not), @B@f@B@ for a
-         * float, @B@s@B@ for text. */
-        const long long want = kind == PLAN_PAD_FLOAT ? 1 : kind == PLAN_PAD_TEXT ? 2 : 0;
-        if (code != want) {
-            const char wc = code == 0 ? 'd' : code == 1 ? 'f' : 's';
-            ckError(c, e->line,
-                    "The type code says how the value is written, so it has to match what the"
-                    " value is.",
-                    "`%c` says the value is %s, but it is %s", (int)wc,
-                    code == 0 ? "an integer" : code == 1 ? "a float" : "text",
-                    kind == PLAN_PAD_FLOAT ? "a float" : kind == PLAN_PAD_TEXT ? "text" : "an integer");
-            return ttError(c->tt);
-        }
-    }
-    if (prec >= 0 && kind != PLAN_PAD_FLOAT) {
-        ckError(c, e->line,
-                "Precision (`.N`) applies to floats, and this value is not one.",
-                "a precision (`.N`) applies to floats, and `%s` is not one", typeStr(c, vt));
-        return ttError(c->tt);
-    }
+    if (!formatCode(c, e, vt, kind, code, prec, &padName)) return ttError(c->tt);
     /* Width/fill/alignment/precision are literals built by the parser, and they have to go through here too
      * (later passes read their types) */
     for (size_t i = 1; i < e->u.method.args.len; i++)
@@ -2750,8 +2516,8 @@ static Type *checkPadCall(Checker *c, Expr *e) {
      * (the pad primitives are utility methods, so without collecting it the definition would be missing) */
     planSetUsed(f, true);
     planSetPadKind(e, kind);
-    e->type = f->ret;
-    return f->ret;
+    planSetCallee(e, f);
+    return typedResult(e, f->ret);
 }
 
 /**
@@ -2804,27 +2570,7 @@ static Type *checkFstrPadCall(Checker *c, Expr *e) {
     }
     const long long code = (*(Expr **)vecAt(&e->u.call.args, 5))->u.ival;
     const long long prec = (*(Expr **)vecAt(&e->u.call.args, 4))->u.ival;
-    if (code >= 0) {
-        /* The type code only has to agree: @B@d@B@ for any integer (signed or not), @B@f@B@ for a
-         * float, @B@s@B@ for text. */
-        const long long want = kind == PLAN_PAD_FLOAT ? 1 : kind == PLAN_PAD_TEXT ? 2 : 0;
-        if (code != want) {
-            const char wc = code == 0 ? 'd' : code == 1 ? 'f' : 's';
-            ckError(c, e->line,
-                    "The type code says how the value is written, so it has to match what the"
-                    " value is.",
-                    "`%c` says the value is %s, but it is %s", (int)wc,
-                    code == 0 ? "an integer" : code == 1 ? "a float" : "text",
-                    kind == PLAN_PAD_FLOAT ? "a float" : kind == PLAN_PAD_TEXT ? "text" : "an integer");
-            return ttError(c->tt);
-        }
-    }
-    if (prec >= 0 && kind != PLAN_PAD_FLOAT) {
-        ckError(c, e->line,
-                "Precision (`.N`) applies to floats, and this value is not one.",
-                "a precision (`.N`) applies to floats, and `%s` is not one", typeStr(c, vt));
-        return ttError(c->tt);
-    }
+    if (!formatCode(c, e, vt, kind, code, prec, &name)) return ttError(c->tt);
     for (size_t i = 1; i < e->u.call.args.len; i++)
         (void)checkExpr(c, *(Expr **)vecAt(&e->u.call.args, i));
     Vec args;
@@ -2903,7 +2649,7 @@ static void sugarNdViewArg(Checker *c, Expr *e) {
 /**
  * @brief How many arguments a call has to supply: the parameters ahead of the first default.
  *
- * A call may leave out a suffix of the parameter list, and only a suffix: the declaration check
+ * Positional calls may leave out only a suffix of the parameter list. The declaration check
  * rejects a parameter without a default that follows one with a default, so the count below is
  * both the minimum and the boundary between "written" and "filled in".
  *
@@ -2939,27 +2685,107 @@ static void fillDefaultArgs(Checker *c, Vec *args, FuncDef *f, size_t first) {
     }
 }
 
-/** @brief Recognize possible print names before resolution decides whether built-in formatting applies. */
-static bool isPrintBuiltinName(const char *name) {
-    if (!name) return false;
-    const char *shortName = name;
-    const char *sep = strstr(name, "::");
-    if (sep && sep[2]) {
-        shortName = sep + 2;
-    } else {
-        const char *dollar = strrchr(name, '$');
-        if (dollar && dollar[1]) shortName = dollar + 1;
+/** @brief Capture a label before checking so a rewrite into a conversion,
+ * variant or indirect call cannot silently discard it. Synthetic operands
+ * and trailing closures may follow the last written label. */
+static Expr *pendingLabel(Expr *e) {
+    if (!e || e->argOrder) return NULL;
+    Vec *args = e->kind == EX_CALL ? &e->u.call.args :
+                e->kind == EX_METHOD ? &e->u.method.args :
+                e->kind == EX_ASSOC ? &e->u.assoc.args :
+                e->kind == EX_GENCALL ? &e->u.gencall.args :
+                e->kind == EX_ENUMVAL ? &e->u.enumval.args : NULL;
+    for (size_t i = args ? args->len : 0; i; i--) {
+        Expr *arg = *(Expr **)vecAt(args, i - 1);
+        if (arg && arg->argLabel) return arg;
     }
-    return strcmp(shortName, "print") == 0 || strcmp(shortName, "println") == 0;
+    return NULL;
+}
+
+/** @brief Resolve source labels once against a direct declaration. Ordinary
+ * analyses and the ABI keep formal order. Only evaluation and temporary
+ * cleanup use the permutation, which omits the receiver and erased inputs.
+ * A generator's first parameter group contains only erased inputs. */
+static bool bindNamedArgs(Checker *c, Expr *e, FuncDef *f, Vec *args, size_t first, bool generator) {
+    if (!pendingLabel(e)) return true;
+    if (f->params.len < first) {
+        ckError(c, e->line, NULL, "named arguments require a direct declaration");
+        return false;
+    }
+    size_t runtime = generator ? 0 : f->params.len - first - (f->packName ? 1 : 0);
+    size_t total = runtime;
+    size_t erased = generator || !f->codeProcedure ? f->buildParams.len : 0;
+    if (erased && ((CtParam *)vecAt(&f->buildParams, erased - 1))->pack) --erased;
+    for (size_t j = 0; j < erased; j++)
+        total += ((CtParam *)vecAt(&f->buildParams, j))->position != SIZE_MAX;
+
+    typedef struct { const char *name; Expr *dflt; size_t index; } Formal;
+    Formal *formals = arenaAllocZero(c->arena, (total + 1) * sizeof *formals);
+    for (size_t j = 0; j < erased; j++) {
+        CtParam *p = vecAt(&f->buildParams, j);
+        if (p->position == SIZE_MAX) continue;
+        if (p->position >= total || p->formalIndex >= f->typeParams.len || formals[p->position].name) {
+            ckError(c, e->line, NULL, "invalid build-time parameter layout in `%s`", FN(f));
+            return false;
+        }
+        const char *name = *(const char **)vecAt(&f->typeParams, p->formalIndex);
+        formals[p->position] = (Formal){name, NULL, SIZE_MAX};
+    }
+    Vec bound;
+    vecInit(&bound, c->arena, sizeof(Expr *));
+    for (size_t j = 0, k = 0; j < total; j++) {
+        if (!formals[j].name) {
+            Param *p = *(Param **)vecAt(&f->params, first + k);
+            formals[j] = (Formal){p->name, p->dflt, k++};
+        }
+        *(Expr **)vecPush(&bound) = NULL;
+    }
+    size_t *order = arenaAlloc(c->arena, (runtime + 1) * sizeof *order);
+    size_t count = 0;
+    for (size_t i = 0; i < args->len; i++) {
+        Expr *arg = *(Expr **)vecAt(args, i);
+        size_t j = i;
+        if (arg->argLabel) {
+            for (j = 0; j < total; j++)
+                if (!strcmp(formals[j].name, arg->argLabel)) break;
+            if (j == total) {
+                ckErrorAt(c, arg->line, arg->span, NULL, "unknown argument `%s` for `%s`",
+                          arg->argLabel, FN(f));
+                return false;
+            }
+        } else if (arg->trailingLambda && total) {
+            j = total - 1;
+        }
+        if (j >= total) {
+            ckErrorAt(c, arg->line, arg->span, NULL, "too many arguments for `%s`", FN(f));
+            return false;
+        }
+        Expr **slot = vecAt(&bound, j);
+        if (*slot) {
+            ckErrorAt(c, arg->line, arg->span, NULL, "argument `%s` supplied twice to `%s`",
+                      formals[j].name, FN(f));
+            return false;
+        }
+        *slot = arg;
+        if (formals[j].index != SIZE_MAX) order[count++] = formals[j].index;
+    }
+    for (size_t j = 0; j < total; j++) {
+        Expr **slot = vecAt(&bound, j);
+        if (*slot) continue;
+        if (!formals[j].dflt) {
+            ckErrorAt(c, e->line, e->focus, NULL, "missing required argument `%s` for `%s`",
+                      formals[j].name, FN(f));
+            return false;
+        }
+        *slot = exprClone(c->arena, formals[j].dflt);
+        order[count++] = formals[j].index;
+    }
+    exprBindArguments(e, args, bound, order);
+    return true;
 }
 
 /**
  * @brief Check the fallback of `??`, a position that may not be evaluated at all.
- *
- * The fallback runs only when the left side has no value. A construct that needs a statement
- * prefix -- an impure `??` subject, a value `match` -- would then run unconditionally, so
- * `skipEval` is set while the fallback is checked and those constructs report an error instead
- * of being silently reordered.
  *
  * @param c     Checker.
  * @param want  Type the context expects; NULL means any value will do.
@@ -2968,10 +2794,7 @@ static bool isPrintBuiltinName(const char *name) {
  */
 static Type *checkFallback(Checker *c, Type *want, Expr *fb) {
     NarrowFork before = ckNarrowFork(c);
-    c->skipEval++;
-    Type *ft = c->ctx->mirTransfers ? checkTerminalExpr(c, fb, want) :
-               want ? checkInto(c, want, fb) : checkExpr(c, fb);
-    c->skipEval--;
+    Type *ft = checkTerminalExpr(c, fb, want);
     ckNarrowJoin(c, before, ft->kind != TY_NEVER);
     return ft;
 }
@@ -2995,7 +2818,7 @@ static bool ckSharedHandle(Checker *c, Type *t) {
     if (t->kind == TY_REF) t = t->inner;
     if (!t) return false;
     if (t->kind != TY_STRUCT && t->kind != TY_GENERIC) return false;
-    return t->sdef == c->chanDef || t->sdef == c->cellDef;
+    return providerHas(ckProviderRole(c, t->sdef), PF_STATE);
 }
 
 /**
@@ -3009,7 +2832,6 @@ static bool ckSharedHandle(Checker *c, Type *t) {
  *       every task in it, so the two lifetimes are the same one;
  *   R1  the target is signed `effects Thread=0` (a declaration without an effects clause is
  *       assumed to touch state shared with other threads, so it is refused);
- *   The classic path checks the call chain and freezes read-only loans here.
  *   MIR checks transitive effects and overlapping permissions after lowering,
  *   with concrete targets and backing storage available. A snapshot may be
  *   handed off through a receiving parameter or a task result.
@@ -3080,28 +2902,6 @@ static Type *ckSpawnCall(Checker *c, Expr *e) {
                 "cannot spawn a coroutine");
         return ttError(c->tt);
     }
-    /* Classic dynamic payloads use a process-wide registry. MIR allocates
-     * payloads in the selected arena and checks all dispatch targets. */
-    if (!c->ctx->mirTransfers && planMakesPool(f)) {
-        ckError(c, e->line,
-                "A place (a pool) is one process-wide runtime object in v1: building one on a task"
-                " would let two threads touch it with no rule between them. Build the place in the"
-                " parent and hand values to the tasks -- through a channel when the parent keeps"
-                " using it.",
-                "a task cannot make a place of its own yet");
-        return ttError(c->tt);
-    }
-    /* A `spawn { ... }` block became a private function whose parameters are the block's
-     * captures; this walk reads types inside the body, and those types are settled by the body
-     * check that runs once that function is reached. The second pass below walks it there. */
-    const char *why = (f->isNurseryBlock || c->ctx->mirTransfers) ? NULL : ckThreadSafeProblem(c, f, 0);
-    if (why) {
-        ckError(c, e->line,
-                "A task body may touch only its own parameters and locals -- not a module-level"
-                " variable, and not a call that is not itself signed `Thread=0`.",
-                "this function cannot run on a task: %s", why);
-        return ttError(c->tt);
-    }
     for (size_t i = 0; i < e->u.call.args.len; i++) {
         Expr *a = *(Expr **)vecAt(&e->u.call.args, i);
         if (!a || !a->type) continue;
@@ -3118,21 +2918,13 @@ static Type *ckSpawnCall(Checker *c, Expr *e) {
         bool mutArg = ((ttIsViewType(at) && at->mut) || (at->kind == TY_REF && at->mut)) &&
                        !ckSharedHandle(c, at);
         bool mutView = pt ? mutParam : mutArg;
-        if (mutView && !c->ctx->mirTransfers) {
-            ckError(c, a->line,
-                    "The task would write through a view into the caller's storage while the caller"
-                    " keeps using it, and two writers are what the model forbids. Lend a readonly"
-                    " view, or send the value through a channel.",
-                    "cannot lend a mutable view to a task");
-            return ttError(c->tt);
-        }
         /* R8 by value. R2 judges the parameter's top level, but a **value** type can hide a view
          * inside it (a struct with a `slice` field), which would carry a read window into the
          * caller's storage across the boundary. The transferability rule already refuses every
          * type that points at something it does not own, so ask it about the parameter type. */
         bool readonlyParam = pt && ((ttIsViewType(pt) && !pt->mut) ||
                                     (pt->kind == TY_REF && !pt->mut));
-        bool version = pt && c->ctx->mirTransfers && pt->kind == TY_GENERIC && pt->sdef == c->snapDef &&
+        bool version = pt && pt->kind == TY_GENERIC && providerHas(ckProviderRole(c, pt->sdef), PF_RELEASE) &&
                        (*(Param **)vecAt(&f->params, i))->receives;
         if (pt && !readonlyParam && !mutView && !version && !ckSharedHandle(c, pt) && !ckTransferable(c, pt)) {
             ckError(c, a->line,
@@ -3144,11 +2936,10 @@ static Type *ckSpawnCall(Checker *c, Expr *e) {
         }
         /* R3: from here to the end of the nursery the parent may read `a`'s storage but not
          * write, grow, move or drop it -- the task on the other thread reads the same bytes. */
-        if (!c->ctx->mirTransfers) ckLendArg(c, a, pt, e->line);
     }
     /* The result comes back across the thread boundary, so the same ownership rule applies to it
      * (a view would name storage that lives in the task's arena). */
-    bool versionResult = rt && c->ctx->mirTransfers && rt->kind == TY_GENERIC && rt->sdef == c->snapDef;
+    bool versionResult = rt && rt->kind == TY_GENERIC && providerHas(ckProviderRole(c, rt->sdef), PF_RELEASE);
     if (rt && rt->kind != TY_VOID && !versionResult && !ckTaskResult(c, rt)) {
         ckError(c, e->line,
                 "The result crosses back to the parent thread. A view is fine (the storage is"
@@ -3158,15 +2949,19 @@ static Type *ckSpawnCall(Checker *c, Expr *e) {
                 "`%s` cannot come back from a task", typeStr(c, rt));
         return ttError(c->tt);
     }
-    /* The unit now starts a task: the emission-time task gates have to run for it even under
-     * --check-only, and this is the fact that says so (see planFuncSpawns). */
-    planSetFuncSpawns(c->curFunc, true);
     return ckTaskType(c, (rt && rt->kind != TY_VOID) ? rt : NULL);
 }
 
 static Type *checkExprCore(Checker *c, Expr *e);
 
-/** @brief Check argument expressions without an expected type after callee resolution fails. */
+/** @brief Keep fixed arity diagnostics identical during checking and deferred replay. */
+void ckMethodArityError(Checker *c, Expr *e, size_t want) {
+    size_t got = e->u.method.args.len;
+    ckErrorAt(c, e->line, e->focus, NULL, "`%s` takes %zu argument%s, but %zu %s written",
+              e->u.method.name, want, want == 1 ? "" : "s", got, got == 1 ? "was" : "were");
+}
+
+/** @brief Check and retain argument types when the callee signature is unavailable. */
 static void checkIndependentArgs(Checker *c, Vec *args) {
     for (size_t i = 0; i < args->len; i++)
         checkExpr(c, *(Expr **)vecAt(args, i));
@@ -3182,13 +2977,77 @@ static void checkArgumentType(Checker *c, Type *want, Type *got, Expr *arg,
     }
 }
 
+/** @brief Use the same checked projection as indexing and for-in. Keep the
+ * already checked receiver exactly once, including any observable effects.
+ * The length of a fixed array is the extent of its full borrowed view. */
+static Type *checkLength(Checker *c, Expr *e, Expr *recv, Type *base) {
+    if (base->kind == TY_ARRAY) {
+        if (base->asize < 0) {
+            ckError(c, e->line, "Use the const parameter itself until the array is instantiated.",
+                    "length of `%s` is not known here", typeStr(c, base));
+            return ttError(c->tt);
+        }
+        if (!isPlace(recv)) {
+            ckError(c, e->line, "Bind the array to a local before borrowing it.",
+                    "cannot slice a temporary value of type `%s`", typeStr(c, base));
+            return ttError(c->tt);
+        }
+        Expr *full = exprSliceNew(c->arena, recv, intLit(c, 0, e->line),
+                                  intLit(c, base->asize, e->line), e->line);
+        bool mut = isWritablePlace(c, recv) && lambdaWritable(c, recv);
+        full->type = ttViewMut(c->tt, sliceOf(c, base->inner), mut);
+        base = full->type;
+        recv = full;
+    }
+    e->kind = EX_FIELD;
+    memset(&e->u, 0, sizeof e->u);
+    e->u.field.obj = recv;
+    e->u.field.name = "len";
+    planSetField(e, findField(base->sdef, "len"));
+    return c->tI64;
+}
+
 /** @brief Check the use before generic inference can put never in a value layout. */
 static Type *checkExprInner(Checker *c, Expr *e) {
     CheckOrigin saved = c->origin;
     if (e && e->span.end)
         c->origin = (CheckOrigin){c->ctx, e->line, e->focus.end ? e->focus : e->span};
     int before = c->ctx->diagCount;
+    Expr *label = pendingLabel(e);
+    // The context describes the extracted payload or comparison result,
+    // never the container or operands. A lexical call can be a value block
+    // that would otherwise inherit and enforce the wrong return type.
+    Type *outer = c->expectRet;
+    bool isolate = e && (e->kind == EX_SIGN || e->kind == EX_TRY ||
+                         e->kind == EX_COALESCE || (e->kind == EX_BIN && isCmpOp(e->u.bin.op)));
+    if (isolate) c->expectRet = NULL;
     Type *t = checkExprCore(c, e);
+    if (isolate) c->expectRet = outer;
+    for (MacroCheck *m = e ? e->macroChecks : NULL; m && t && !ttIsError(t); m = m->next) {
+        Sym *anchor = m->sameAs ? lookup(c,m->sameAs) : NULL;
+        Sym *actual = m->actualName ? lookup(c,m->actualName) : NULL;
+        if ((m->sameAs && !anchor) || (m->actualName && !actual)) {
+            ckError(c,e->line,NULL,"macro signature requires a visible local binding");
+            t = ttError(c->tt);
+            break;
+        }
+        Type *want = anchor ? anchor->type : ttResolve(c->tt,c->ctx,m->expected,e->line,c->curParams);
+        if (actual) {
+            if (!ttEquals(want,actual->type)) {
+                ckError(c,e->line,NULL,"macro signature expects `%s`, found `%s`",
+                        typeStr(c,want),typeStr(c,actual->type));
+                t = ttError(c->tt);
+            }
+            continue;
+        }
+        if (ttIsError(want) || !checkAssignable(c, want, t, e, "macro signature"))
+            t = ttError(c->tt);
+        else if (e->type) t = e->type;
+    }
+    if (label && !e->argOrder && !c->ctx->hasError) {
+        ckErrorAt(c, label->line, label->span, NULL, "named arguments require a direct declaration");
+        t = ttError(c->tt);
+    }
     if (t && t->kind == TY_ERROR && !t->cause && c->ctx->diagCount > before)
         t = ckReportedError(c);
     if (t && t->kind == TY_NEVER && e != c->terminalExpr) {
@@ -3198,6 +3057,136 @@ static Type *checkExprInner(Checker *c, Expr *e) {
     }
     c->origin = saved;
     return t;
+}
+
+/** @brief An update borrows the base and copies only the remaining fields.
+ * An enclosing copy or release protocol cannot be reproduced field by field.
+ * Generic fields are checked again on the concrete layout during lowering. */
+static void checkRecordUpdate(Checker *c, Type *st, Expr *base, const bool *given, const char *home) {
+    StructDef *sd = st->sdef;
+    adoptContextType(base, st);
+    Type *src = checkExpr(c, base);
+    if (ttIsError(src) || rejectNullableDeref(c, src, base, "record update")) return;
+    if (!ttEquals(src->kind == TY_REF ? src->inner : src, st)) {
+        ckErrorAt(c, base->line, base->span, NULL,
+                  "record update requires `%s` or a reference to it, found `%s`",
+                  typeStr(c, st), typeStr(c, src));
+        return;
+    }
+    if (sd->noCopy || sd->copyMethod || sd->releaseMethod || sd->cloneMethod ||
+        sd->owning || sd->buffer || sd->sharesStorage || ttIsViewType(st)) {
+        ckErrorAt(c, base->line, base->span, NULL,
+                  "record update cannot bypass @noCopy or a custom ownership protocol of `%s`", DN(sd));
+        return;
+    }
+    void *queries = NULL;
+    for (size_t j = 0; j < sd->fields.len; j++) {
+        if (given[j]) continue;
+        FieldDef *fd = *(FieldDef **)vecAt(&sd->fields, j);
+        if (fd->isPrivate && sd->modName != home) {
+            ckErrorAt(c, base->line, base->span, NULL,
+                      "field `%s` of `%s` is private to module `%s`", fd->name, DN(sd),
+                      sd->modName ? sd->modName : "this file");
+            return;
+        }
+        Type *ft = st->kind == TY_GENERIC ?
+                   ttSubstitute(c->tt, fd->type, &sd->typeParams, &st->targs) : fd->type;
+        if (ckTypeCapability(c->tt, c->ctx, &queries, ft, "copy") == CAP_NO) {
+            ckErrorAt(c, base->line, base->span, "Provide this field explicitly.",
+                      "record update cannot copy field `%s` of type `%s`", fd->name, typeStr(c, ft));
+            return;
+        }
+    }
+}
+
+/** @brief Collect lengths from complete literals, including nested rows.
+ * [x,...] can use a later [y,z] as its length witness. No expression is
+ * evaluated here. Ordinary argument checks still validate every row. */
+static void literalLengths(Checker *c, FuncDef *f, Vec *args, Type *t, Expr *arg) {
+    if (!arg || arg->kind != EX_ARRAYLIT || !t || t->kind != TY_ARRAY) return;
+    if (t->param && t->asize < 0 && !arg->u.arraylit.rest) {
+        for (size_t j = 0; j < args->len; ++j) {
+            Type **bound = vecAt(args, j);
+            if (*bound || strcmp(*(const char **)vecAt(&f->typeParams, j), t->param)) continue;
+            *bound = ttValueArg(c->tt, c->tI64, (int64_t)arg->u.arraylit.elems.len);
+            break;
+        }
+    }
+    if (t->inner->kind == TY_ARRAY)
+        for (size_t j = 0; j < arg->u.arraylit.elems.len; ++j)
+            literalLengths(c, f, args, t->inner, *(Expr **)vecAt(&arg->u.arraylit.elems, j));
+}
+
+/** @brief Seed the same inference slots for calls and methods. */
+static void argumentLengths(Checker *c, FuncDef *f, Vec *operands, size_t offset, Vec *args) {
+    if (!f->constParams.len) return;
+    for (size_t i = 0; i < operands->len && i + offset < f->params.len; ++i) {
+        Param *p = *(Param **)vecAt(&f->params, i + offset);
+        literalLengths(c, f, args, ttBase(p->type), *(Expr **)vecAt(operands, i));
+    }
+}
+
+/** @brief Keep known element types and any lengths already inferred from
+ * earlier arguments. Unresolved elements are inferred from the literal,
+ * never used as the type of their own witness. */
+static Type *arrayContext(Checker *c, Type *formal, FuncDef *f, Vec *args) {
+    Type *t = ttBase(formal);
+    if (!t || t->kind != TY_ARRAY || !ttHasParam(t)) return formal;
+    Vec names, known;
+    vecInit(&names, c->arena, sizeof(const char *));
+    vecInit(&known, c->arena, sizeof(Type *));
+    for (size_t i = 0; i < args->len; i++) {
+        Type *value = *(Type **)vecAt(args, i);
+        if (!value) continue;
+        *(const char **)vecPush(&names) = *(const char **)vecAt(&f->typeParams, i);
+        *(Type **)vecPush(&known) = value;
+    }
+    t = ttSubstitute(c->tt, t, &names, &known);
+    return ttHasParam(t) ? NULL : t;
+}
+
+/** @brief The same signature positions from which unification can read a
+ * witness. Do not walk fields or instantiate a procedure to answer this. */
+static bool signatureUses(Type *t, const char *name) {
+    if (!t) return false;
+    if (ttIsParam(t, name)) return true;
+    if (t->kind == TY_ARRAY && t->param && !strcmp(t->param, name)) return true;
+    if (t->kind == TY_REF || t->kind == TY_ARRAY) return signatureUses(t->inner, name);
+    if (t->kind == TY_FN) {
+        if (signatureUses(t->ret, name)) return true;
+        for (size_t i = 0; i < t->params.len; ++i)
+            if (signatureUses(*(Type **)vecAt(&t->params, i), name)) return true;
+    }
+    for (size_t i = 0; i < t->targs.len; ++i)
+        if (signatureUses(*(Type **)vecAt(&t->targs, i), name)) return true;
+    return false;
+}
+
+/** @brief Only inputs that can supply a witness need a preliminary check.
+ * Concrete formals, bare variants and calls whose generic parameters occur
+ * only in the result are checked once in source order by checkBorrowArg,
+ * after specialization supplies their destination (possibly from a later
+ * argument). Never try a call without context and then replay its effects. */
+static bool contextualInput(Checker *c, Expr *arg, Type *want, FuncDef *f, Vec *args) {
+    if (!ttHasParam(want)) return true;
+    if (arg->kind != EX_CALL && arg->kind != EX_IDENT) return false;
+    Type *target = want->kind == TY_PARAM ? ckKnownType(c, want, &f->typeParams, args) : want;
+    if (constructorCandidate(c, arg, target)) return true;
+    if (arg->kind != EX_CALL || arg->u.call.callee->kind != EX_IDENT) return false;
+    Expr *callee = arg->u.call.callee;
+    const char *name = callee->u.ident.name;
+    FuncDef *inner = sourceFunction(c, callee, name);
+    if (!inner || !inner->typeParams.len || !ttHasParam(inner->ret) ||
+        sourceBinding(c, callee, name)) return false;
+    for (size_t i = 0; i < inner->typeParams.len; ++i) {
+        const char *key = *(const char **)vecAt(&inner->typeParams, i);
+        if (!signatureUses(inner->ret, key)) continue;
+        size_t j = 0;
+        while (j < inner->params.len && !signatureUses((*(Param **)vecAt(&inner->params, j))->type, key))
+            ++j;
+        if (j == inner->params.len) return true;
+    }
+    return false;
 }
 
 /**
@@ -3262,8 +3251,22 @@ static Type *checkExprCore(Checker *c, Expr *e) {
                 return ttError(tt);
             }
             Sym *s = sourceBinding(c, e, e->u.ident.name);
+            if (e->pipeUse && e->pipeSlot && s && !ttIsError(s->type)) {
+                bool tuple = ttIsTuple(s->type);
+                size_t arity = tuple ? s->type->targs.len : 1;
+                if (e->pipeSlot > arity) {
+                    ckError(c, e->line, "Use `$` for the whole input.",
+                            "pipeline input has %zu slot%s, cannot select $%zu",
+                            arity, arity == 1 ? "" : "s", e->pipeSlot);
+                    return ttError(tt);
+                }
+                if (tuple) {
+                    exprProjectTuple(c->arena, e);
+                    return checkExprCore(c, e);
+                }
+            }
             if (s && s->modName && !anQualified(e))
-                requireQualified(c, e->u.ident.name, s->modName, false, e->line);
+                requireQualified(c, e->u.ident.name, s->modName, sourceModule(c, e), e->line);
             if (!s) {
                 /* A **function name used as a value**: `var f: fn(i64) -> i64 = double_it`.
                  *
@@ -3316,12 +3319,12 @@ static Type *checkExprCore(Checker *c, Expr *e) {
                             if (strcmp(*(const char **)vecAt(&c->curFunc->typeParams, pi),
                                        e->u.ident.name) != 0) continue;
                             planSetLenParam(e, (int)pi);
-                            e->type = c->tI64;
+                            Type *lengthType = c->tI64;
                             for (size_t k = 0; k < c->curFunc->buildParams.len; k++) {
                                 CtParam *p = vecAt(&c->curFunc->buildParams, k);
-                                if (p->formalIndex == pi && p->kind == CT_BOOL) e->type = c->tBool;
+                                if (p->formalIndex == pi && p->kind == CT_BOOL) lengthType = c->tBool;
                             }
-                            return e->type;
+                            return typedResult(e, lengthType);
                         }
                     }
                 }
@@ -3335,7 +3338,6 @@ static Type *checkExprCore(Checker *c, Expr *e) {
             /* Name resolution is frozen here: codegen prints `cname` directly. This is
              * what tells shadowed names apart (`a` from `a__2`). */
             planSetBinding(e, s->cname, s->moduleSlot, s->blockSlot);
-            if (s->outputGlobal) planSetOutput(e, (PlanOutput)s->outputGlobal);
             /* A moved `@noCopy` binding has given its value away; reading it here would read the
              * bits the destination now owns. Copyable values are copied instead of moved, so this
              * only ever fires for `@noCopy`. */
@@ -3405,16 +3407,13 @@ static Type *checkExprCore(Checker *c, Expr *e) {
                     pushNarrow(c, tg);
                 }
 
-                /* Reaching the right side is not guaranteed, and an expression that may
-                 * not run cannot take a statement prefix: see `skipEval`. */
+                /* Facts on the right side hold only if this branch is evaluated. */
                 Expr *left = e->u.bin.left;
                 bool skip = left->kind == EX_BOOL && left->u.bval != !strcmp(op0, "&&");
                 bool savedDead = c->narrowDead;
                 NarrowFork untaken = skip ? ckNarrowFork(c) : (NarrowFork){0};
                 c->narrowDead |= skip;
-                c->skipEval++;
                 Type *rt = checkValue(c, e->u.bin.right);
-                c->skipEval--;
                 c->narrowDead = savedDead;
                 if (skip) ckNarrowJoin(c, untaken, false);
                 expectBool(c, rt, e->u.bin.right);
@@ -3467,13 +3466,6 @@ static Type *checkExprCore(Checker *c, Expr *e) {
              * value-position rule "a reference is not a value, write `*p`" must not fire on this operand.
              * Other operators behave as before. */
             bool shiftRecv = op0[0] == '<' || op0[0] == '>';
-            /* An operator is a method call, so an operand may be a `@noCopy` place: whether that
-             * copy the receiver or borrow it is decided by the parameter type, which is known only
-             * after the operator resolves. The allowance is scoped to the two checks below, and
-             * `setOpCallArgs` re-applies the copy rule to a by-value parameter. */
-            Expr *savedOpL = c->opOperandL, *savedOpR = c->opOperandR;
-            c->opOperandL = e->u.bin.left;
-            c->opOperandR = e->u.bin.right;
             /* A source token has no run-time effects. Use the other operand
              * as context for a same-type operator in either position. Keep
              * the AST order (and thus receiver and evaluation order) intact. */
@@ -3505,18 +3497,16 @@ static Type *checkExprCore(Checker *c, Expr *e) {
             if ((e->formatPart == FSTR_APPEND || e->formatPart == FSTR_STREAM) &&
                 rt && (rt->scalarBase || ttDisplayMethod(rt)) && !findOp(tt, ttBase(lt), op0, rt, NULL))
                 rt = formatOperand(c, &e->u.bin.right, rt);
-            c->opOperandL = savedOpL;
-            c->opOperandR = savedOpR;
             const char *op = e->u.bin.op;
 
             /* A standard interpolation has one result type for every
              * slot. Use the byte signature as the template contract and
              * select the scalar overload or projection per instance. */
-            if (c->ctx->mirTransfers && rt && rt->kind == TY_PARAM &&
+            if (rt && rt->kind == TY_PARAM &&
                 (e->formatPart == FSTR_APPEND || e->formatPart == FSTR_STREAM)) {
                 FuncDef *bytes = findOp(tt, ttBase(lt), op, c->tSliceU8, NULL);
                 PlanOutput role = planDeclaredOutput(bytes);
-                if (role == OUTPUT_STRING_APPEND || role == OUTPUT_COUT || role == OUTPUT_CERR) {
+                if (role == OUTPUT_STRING_APPEND || (bytes && e->formatPart == FSTR_STREAM && ttEquals(bytes->ret, ttBase(lt)))) {
                     deferOp(c, e, op);
                     planSetCallee(e, bytes);
                     return bytes->ret;
@@ -3557,7 +3547,7 @@ static Type *checkExprCore(Checker *c, Expr *e) {
                     StructDef *sd = operatorOwner(b);
 
                     if (same && (cmpIsNative(lt) ||
-                        (c->ctx->mirTransfers && typeSupportsDerivedEquality(tt, lt)))) return c->tBool;
+                        typeSupportsDerivedEquality(tt, lt))) return c->tBool;
 
                     /* Two `any` values compare by walking the descriptor at run time: the contents'
                      * type is not known here, so the comparison is the generic one and no method is
@@ -3622,7 +3612,7 @@ static Type *checkExprCore(Checker *c, Expr *e) {
 
                     planSetCallee(e, m);  planSetUsed(m, true);
                     ckNoteInstUse(m, lt);
-                    setOpCallArgs(c, e, m);
+                    if (m) ckOperatorAccess(c, c->curFunc, m, e);
                     return c->tBool;
                 }
             notEq:
@@ -3657,7 +3647,7 @@ static Type *checkExprCore(Checker *c, Expr *e) {
                     }
                     planSetCallee(e, m);
                     planSetUsed(m, true);
-                    setOpCallArgs(c, e, m);
+                    if (m) ckOperatorAccess(c, c->curFunc, m, e);
                     return c->tBool;
                 }
 
@@ -3708,7 +3698,7 @@ static Type *checkExprCore(Checker *c, Expr *e) {
                     planSetCallee(e, m);
                     planSetUsed(m, true);
                     ckNoteInstUse(m, lt);
-                    setOpCallArgs(c, e, m);
+                    if (m) ckOperatorAccess(c, c->curFunc, m, e);
                     return m->ret ? ttSubstitute(tt, m->ret, sp, sa) : ttVoid(tt);
                 }
                 if (!ttIsInteger(lt) || !ttIsInteger(rt)) {
@@ -3751,6 +3741,11 @@ static Type *checkExprCore(Checker *c, Expr *e) {
             if (e->prefix != PREFIX_NONE) {
                 bool clone = e->prefix == PREFIX_CLONE;
                 Expr *src = e->u.un.operand;
+                if (src->pipeUse && !clone) {
+                    ckError(c, src->line, "Apply the transfer to the input before `|>`.",
+                            "a pipeline placeholder cannot be moved or replaced");
+                    return ttError(tt);
+                }
                 Type *t = checkExpr(c, src);
                 if (ttIsError(t)) return t;
                 if (e->prefix != PREFIX_CLONE) {
@@ -3766,7 +3761,17 @@ static Type *checkExprCore(Checker *c, Expr *e) {
                         if (!s || (s->depth < 1 && !s->ownedInput) || s->moduleSlot || s->blockSlot ||
                             (s->patternBinding && !s->ownedPayload))
                             ckError(c, e->line, NULL, "move requires a whole local owner");
-                        else if (s->addressed || s->projectedBorrow)
+                        else if (t->sdef && t->sdef->releaseMethod &&
+                                 (t->sdef->noCopy || t->sdef->owning)) {
+                            /* An owning value can also return an independent copy.
+                             * Require MIR to prove every borrow temporary before moving. */
+                            if (s->addressed || s->projectedBorrow) planRequireMoveBorrowCheck(e);
+                            else if (s->depth < c->loopBodyDepth) {
+                                LoopMove *p = arenaAlloc(c->arena, sizeof *p);
+                                *p = (LoopMove){e, s->loopMoves};
+                                s->loopMoves = p;
+                            }
+                        } else if (s->addressed || s->projectedBorrow)
                             ckError(c, e->line, "A previous reference may still name this location.",
                                     "cannot move `%s` after its address was taken", s->name);
                     } else if (src->kind != EX_CALL && src->kind != EX_GENCALL &&
@@ -3796,11 +3801,11 @@ static Type *checkExprCore(Checker *c, Expr *e) {
                 }
                 /* A snapshot owns one counted read of immutable storage.
                  * The MIR provider implements the same protocol as .clone(). */
-                if (clone && c->ctx->mirTransfers && t->kind == TY_GENERIC && t->sdef == c->snapDef)
+                if (clone && t->kind == TY_GENERIC && providerHas(ckProviderRole(c, t->sdef), PF_CLONE))
                     return t;
                 /* The generated record has no source-level hooks. Its concrete
                  * fields determine which transfers MIR can construct. */
-                if (c->ctx->mirTransfers && t->kind == TY_STRUCT && t->sdef && anLamSig(t->sdef))
+                if (t->kind == TY_STRUCT && t->sdef && anLamSig(t->sdef))
                     return t;
                 if (clone && typeContainsRef(tt, t)) {
                     ckError(c, e->line, NULL, "clone of reference-bearing data requires a clone hook");
@@ -3819,11 +3824,11 @@ static Type *checkExprCore(Checker *c, Expr *e) {
             }
             Type *ot = checkValue(c, e->u.un.operand);
             if (ttIsError(ot)) return ot;
-            if (c->ctx->mirTransfers && ot->kind == TY_PARAM && c->curFunc) {
+            if (ot->kind == TY_PARAM && c->curFunc) {
                 deferOp(c, e, op);
                 return ot;
             }
-            if (ot->scalarBase || !strcmp(op, "+") || (c->ctx->mirTransfers && ot->kind == TY_REF)) {
+            if (ot->scalarBase || !strcmp(op, "+") || ot->kind == TY_REF) {
                 if (ckUnarySupported(ot, op)) return ot;
                 ckError(c, e->line, NULL, "cannot apply unary %s to %s", op, typeStr(c, ot));
                 return ttError(tt);
@@ -3891,9 +3896,14 @@ static Type *checkExprCore(Checker *c, Expr *e) {
             }
 
             Type *rawT = checkExpr(c, e->u.field.obj);
-            if (ttIsError(rawT) && rawT->cause) return rawT;
+            if (ttIsError(rawT) && (rawT->cause || e->tupleProjection)) return rawT;
             if (rejectNullableDeref(c, rawT, e->u.field.obj, "field access")) return ttError(tt);
             Type *bt = ttBase(rawT);
+            if (ttIsTuple(bt) && !e->tupleProjection && !e->projectedMember) {
+                ckError(c, e->line, "Use a pattern or a pipeline projection such as `pair |> $1`.",
+                        "tuple elements are positional");
+                return ttError(tt);
+            }
             if (e->u.field.representationOf && !ttEquals(e->u.field.representationOf, bt)) {
                 ckError(c, e->line, NULL, "representation belongs to '%s', found '%s'",
                         typeStr(c, e->u.field.representationOf), typeStr(c, bt));
@@ -3907,25 +3917,8 @@ static Type *checkExprCore(Checker *c, Expr *e) {
                 ckError(c, e->line, NULL, "reflected field belongs to a different type instance");
                 return ttError(tt);
             }
-            /* `a.len` on a fixed array is the length of its **full view**: the value the type
-             * already carries, spelled through the node codegen and the borrow checker already
-             * understand (`a[..]` then the view's own `len`). Rewriting once here means no second
-             * rule for "how long is an array" and no new AST node; slicing a whole `[N]T` needs
-             * no bounds, so the view is exact. */
-            if (bt && bt->kind == TY_ARRAY && strcmp(e->u.field.name, "len") == 0) {
-                if (bt->asize < 0) {
-                    ckError(c, e->line,
-                            "A fixed array whose length is a `const` parameter has a length only"
-                            " once the function is instantiated: the array's C type does not exist"
-                            " before that, so `.len` cannot be folded here. Pass the number in, or"
-                            " use the parameter itself where you need it.",
-                            "`.len` of `%s`, whose length is the `const` parameter `%s`, is"
-                            " not known here", typeStr(c, bt), bt->param ? bt->param : "?");
-                    return ttError(tt);
-                }
-                e->u.field.obj = exprSliceNew(c->arena, e->u.field.obj, NULL, NULL, e->line);
-                return checkExpr(c, e);
-            }
+            if (bt && bt->kind == TY_ARRAY && !strcmp(e->u.field.name, "len"))
+                return checkLength(c, e, e->u.field.obj, bt);
             StructDef *sd = structOf(bt);
             if (!sd) {
                 ckError(c, e->line, NULL, "`%s` is not a struct, so it has no field `%s`",
@@ -3940,7 +3933,7 @@ static Type *checkExprCore(Checker *c, Expr *e) {
                 size_t visible = 0;
                 for (size_t i = 0; i < sd->fields.len; i++) {
                     FieldDef *field = *(FieldDef **)vecAt(&sd->fields, i);
-                    if (field->isPrivate && sd->modName != (c->curFunc ? c->curFunc->modName : NULL)) continue;
+                    if (field->isPrivate && sd->modName != sourceModule(c, e)) continue;
                     if (++visible <= 8) bufPrintf(&note, " %s", field->name);
                 }
                 if (!visible) bufPuts(&note, " (none visible)");
@@ -3956,7 +3949,7 @@ static Type *checkExprCore(Checker *c, Expr *e) {
              * would be a view into pool storage, and a view that can be stored is the hole the
              * pool tier closes by never handing one out. */
             {
-                const char *home = c->curFunc ? c->curFunc->modName : NULL;
+                const char *home = sourceModule(c, e);
                 if (fd->isPrivate && sd->modName != home) {
                     ckError(c, e->line,
                             "Storage is private to the module that declares it; use the type's"
@@ -4047,6 +4040,14 @@ static Type *checkExprCore(Checker *c, Expr *e) {
              * poison every later use of the element, and a poisoned operand makes later checks return early
              * -- their deferred records would never be written, so codegen would emit the wrong operator. */
             if (ttIsError(it)) return elem;
+            Type *domain = ttArrayDomain(ob);
+            if (domain) {
+                if (ttEquals(domain, it)) return elem;
+                ckErrorAt(c, e->line, e->u.index.index->span,
+                          "Use a variant of the array's declared enum, or take a numeric view with [..].",
+                          "array index expects `%s`, found `%s`", typeStr(c, domain), typeStr(c, it));
+                return ttError(tt);
+            }
             if (!ttIsInteger(it)) {
                 ckErrorAt(c, e->line, e->u.index.index->span, "An index must be an integer.",
                         "index must be an integer, found `%s`", typeStr(c, it));
@@ -4234,8 +4235,8 @@ static Type *checkExprCore(Checker *c, Expr *e) {
                     return ttError(tt);
                 }
                 if (n < want->asize) {
-                    ckDerivedUse(c, elemT, e, e->line, c->ctx->mirTransfers ? DERIVE_ZERO : DERIVE_STORAGE);
-                    if (c->ctx->mirTransfers && typeLacksDefaultValue(tt, elemT))
+                    ckDerivedUse(c, elemT, e, e->line, DERIVE_ZERO);
+                    if (typeLacksDefaultValue(tt, elemT))
                         ckErrorAt(c, e->line, e->span, "Give every element explicitly or define an empty constructor.",
                                   "array elements of type `%s` have no default value", typeStr(c, elemT));
                 }
@@ -4253,7 +4254,7 @@ static Type *checkExprCore(Checker *c, Expr *e) {
                 return ttError(tt);
             }
 
-            Type *arr = ttArray(tt, n, elemT);
+            Type *arr = ttDomainArray(tt, n, elemT, ttArrayDomain(want));
             if (want && !ttEquals(want, arr))
                 ckError(c, e->line, NULL, "array literal does not match `%s`", typeStr(c, want));
             return arr;
@@ -4261,13 +4262,23 @@ static Type *checkExprCore(Checker *c, Expr *e) {
 
         case EX_REF: {
             Expr *op = e->u.ref.operand;
+            if (op->pipeUse && !e->u.ref.implicit) {
+                ckError(c, op->line, "Pass `ref x` as the pipeline input.",
+                        "cannot take the address of a pipeline placeholder");
+                return ttError(tt);
+            }
             Type *ot = checkExpr(c, op);
             /* Taking an address records that this binding's address has gone out. An alias
              * may exist, so a write through the binding is not necessarily the only write to
              * that storage.
              * The narrowing facts recorded for paths through it are dropped at the same
              * time: with an alias possible, `h.p` being non-null cannot be relied on. */
-            { Sym *rs = placeRoot(c, op); if (rs) { unNarrow(c, rs->cname); rs->addressed = true; } }
+            Sym *rs = placeRoot(c, op);
+            if (rs) {
+                unNarrow(c, rs->cname);
+                rs->addressed = true;
+                checkEarlierMoves(rs);
+            }
             if (ttIsError(ot)) return ot;
 
             if (ot->kind == TY_REF) {
@@ -4306,21 +4317,7 @@ static Type *checkExprCore(Checker *c, Expr *e) {
         }
 
         case EX_TRY:
-            if (c->ctx->mirTransfers) return checkTryInner(c, e);
-            /* `?` expands into "evaluate once, test, return". A nested use such as
-             * `f(g()? + 1)` is fine: the statement pass hoists it into `var __extc_tqN = e?`
-             * in front of the statement (see checkHoistStatementTrys), which keeps the number
-             * and the order of evaluations unchanged. The node only reaches this walker where
-             * that hoist would change them -- a short-circuit right side, a `??` fallback, a
-             * loop condition, a lambda body -- so those are the positions reported here. */
-            ckError(c, e->line,
-                    "`?` expands into statements (evaluate once, test, return), so it needs a "
-                    "position that is evaluated exactly once and unconditionally; an arm of a "
-                    "value `match` runs only when its variant matches.",
-                    "`?` cannot appear here: this position may be skipped (the right side of "
-                    "`&&` / `||` / `??`, a loop condition, a lambda body, an arm of a "
-                    "value `match`). Bind it first: `let v = e?`");
-            return ttError(tt);
+            return checkTryInner(c, e);
 
         case EX_ASSOC: {            /* `option<i64>::some(x)`. An associated function is a
                                      * function written inside a `struct` without `self`.
@@ -4425,9 +4422,7 @@ static Type *checkExprCore(Checker *c, Expr *e) {
             if (f->isBuiltin && !isWordOperation(c, f)) {
                 planSetBuiltinDecl(e, f);
                 if (isDomSingleDecl(f)) {
-                    planSetDomNew(e, true);          /* code generation keys off this flag, not e->func (NULL here) */
-                    e->type = f->ret;
-                    return f->ret;
+                    return typedResult(e, f->ret);
                 }
                 if (!isParRunDecl(f)) {
                     ckError(c, e->line,
@@ -4500,7 +4495,6 @@ static Type *checkExprCore(Checker *c, Expr *e) {
                 }
                 planSetParWorker(e, wf);
                 planSetIsParWorker(wf, true);   /* code generation emits the trampoline based on this flag */
-                planSetParTlsArena(wf, true);   /* `new` inside the worker goes to the thread-local arena */
                 planSetUsed(wf, true);          /* the trampoline names it, so it has to be emitted */
                 {
                     /* The first argument is not an expression but a function name: it is replaced by an i64
@@ -4509,15 +4503,13 @@ static Type *checkExprCore(Checker *c, Expr *e) {
                     lit->u.ival = 0;
                     *(Expr **)vecAt(&e->u.call.args, 0) = lit;
                 }
-                e->type = c->tI32;
-                return c->tI32;
+                return typedResult(e, c->tI32);
             }
             planSetCallee(e, f);
             /* A `@comptime` callee, and any call made inside build-time code, does not put the
              * callee into the product: only the runner pass, which runs the build-time code,
              * needs its body. */
-            if (c->inComptime) planCtAddCallee(f);
-            else if (!f->isComptime) planSetUsed(f, true);
+            if (!c->inComptime && !f->isComptime) planSetUsed(f, true);
             /* Methods and associated functions are recorded per instance: a generic struct's method bodies
              * are shared by all instances, but they should be re-checked and emitted only for the instances
              * that really use them (`slice<u8> ==` must not force `slice<map::bnode<...>>` to define `!=`). */
@@ -4527,12 +4519,8 @@ static Type *checkExprCore(Checker *c, Expr *e) {
             Vec *sp = NULL, *sa = NULL;
             if (t->kind == TY_GENERIC && sd) { sp = &sd->typeParams; sa = &t->targs; }
 
-            /* An associated function has to compute its arena arguments too: it may allocate, and it may
-             * return a reference; without this step it is a call with too few arguments and the generated C
-             * does not compile. */
-            anSetHomeDepth(e, callHomeDepth(c, &e->u.assoc.args, &f->params, e));
-            setCallArenaArg(c, e);      /* fix the arena this call ends up passing */
-            setCallZoneArg(c, e);       /* pool-creating call: the layer the pool is allocated in */
+            if (!bindNamedArgs(c, e, f, &e->u.assoc.args, 0, false)) return ttError(tt);
+            anSetHomeDepth(e, callHomeDepth(c, &e->u.assoc.args, &f->params));
             /* The reference check is moved to the end of this case, so it runs after all arguments are
              * checked. */
 
@@ -4557,11 +4545,12 @@ static Type *checkExprCore(Checker *c, Expr *e) {
                 }
                 fillDefaultArgs(c, &e->u.assoc.args, f, 0);
             }
-            for (size_t i = 0; i < f->params.len; i++) {
+            for (size_t step = 0; step < f->params.len; step++) {
+                size_t i = e->argOrder ? e->argOrder[step] : step;
                 Param *p = *(Param **)vecAt(&f->params, i);
                 Expr **slot = (Expr **)vecAt(&e->u.assoc.args, i);
                 Type *pt = ttSubstitute(tt, p->type, sp, sa);
-                Type *at = checkArgBorrow(c, slot, pt);
+                Type *at = checkCallArgument(c, f, slot, pt);
                 Expr  *a = *slot;
                 if (pt->kind == TY_REF && at->kind != TY_REF && !ttIsError(at)) {
             ckError(c, a->line,
@@ -4576,8 +4565,6 @@ static Type *checkExprCore(Checker *c, Expr *e) {
                 checkAssignable(c, pt, at, a, "argument");
                 /* The same `@value` copy rule as an ordinary call: an associated function is a
                  * call too, so a place handed to a by-value parameter is cloned. */
-                if (ckValueCopyNeedsClone(c, pt, a)) planSetArgClone(a, true);
-                ckOwningArgMoveOnly(c, pt, a, "argument");
             }
             /* The reference check applies to an associated function as well, once its
              * arguments have been checked. */
@@ -4734,14 +4721,13 @@ static Type *checkExprCore(Checker *c, Expr *e) {
              *   a fixed `[N]T`  ->  `mut ref [N]T`
              *   `T[n]`          ->  `mut slice<T>`, which is how a buffer is built
              * MIR constructs the active default of each visible value after
-             * reserving cleared storage. Raw allocation primitives and Legacy
-             * still require a legal zero independently of user hooks. */
+             * reserving cleared storage. Raw allocation primitives still require a legal zero. */
             Type *w = ttResolve(tt, c->ctx, e->u.new_.type, e->line, c->curParams);
             if (ttIsError(w)) return ttError(tt);
             e->u.new_.type = w;
             Expr *count = e->u.new_.count;
             if (!count || count->kind != EX_INT || count->u.ival != 0)
-                ckDerivedUse(c, w, e, e->line, c->ctx->mirTransfers ? DERIVE_ZERO : DERIVE_STORAGE);
+                ckDerivedUse(c, w, e, e->line, DERIVE_ZERO);
 
             if (w->kind == TY_PARAM || ttHasParam(w)) {
                 /* `T` has no size while a template is being checked, so the size check is
@@ -4757,23 +4743,7 @@ static Type *checkExprCore(Checker *c, Expr *e) {
                 return ttError(tt);
             }
 
-            /* The level is the current block's depth: the same number the generated C uses to pick
-             * `__extc_a[k]`. The exception is a function with a home arena (which hands its own allocations to
-             * the caller): the site is recorded as `ARENA_HOME`, which reads as 0 under the `refDepth` measure,
-             * that is, "the tier outside this frame" -- and that is exactly the tier the escape check lets
-             * through, so `return h` in `fn build() -> mut ref node` is legal.
-             *
-             * This is only a starting point: when the escape check finds the new object stored somewhere that
-             * lives longer, it raises `arenaLevel` to that tier, and `refDepth` follows `arenaLevel`, so the two
-             * numbers must always agree. The same node may be checked twice, so the assignment happens only
-             * the first time and only moves toward the longer-lived direction.
-             *
-             * The checker decides the level and codegen only translates it. Except for the home arena it
-             * follows the block, but a store marked `@overwrite` has to live through every iteration of the
-             * loop, so it lives in this frame at level 1. What is read here is the current `needsHome`, which
-             * covers direct evidence only; a function that gains a home arena because of some call has it
-             * decided later, once the closure is complete, by the check-module pass using
-             * `FuncDef.arenaSites`. */
+            /* Preserve the source depth used by reference checks. MIR selects physical storage. */
             if (planArenaLevel(e) == 0)
                 planSetArenaLevel(e, (c->curFunc && anNeedsHome(c->curFunc)) ? ARENA_HOME
                               : (anReuse(e) ? 1 : (int)c->scopes.len));
@@ -4783,10 +4753,6 @@ static Type *checkExprCore(Checker *c, Expr *e) {
              * know which block the site started in. */
             if (anLexicalLevel(e) == 0)
                 anSetLexicalLevel(e, anReuse(e) ? 1 : (int)c->scopes.len);
-            /* Initial value: no constraint has touched this site yet. Relying on the 0 from
-             * `arenaAllocZero` would be wrong, because 0 means "must outlive the frame". */
-            anSetMinAt(e, -1);
-        recordArenaSite(c, e);
             /* `refDepth` follows `arenaLevel`: the two must always be the same number. The
              * only exception is `ARENA_HOME`, whose sentinel is -1 while `refDepth` speaks of
              * 0 as "the level outside this frame", so it maps back to 0 -- the home arena is
@@ -4802,15 +4768,13 @@ static Type *checkExprCore(Checker *c, Expr *e) {
                 return r;
             }
 
-            /* `T[n]`: the count must be an integer. An impure count needs a temporary so
-             * that it is not evaluated twice. */
+            /* MIR evaluates the checked element count once. */
             Type *nt = checkValue(c, e->u.new_.count);
             if (!ttIsError(nt) && !ttIsInteger(nt)) {
                 ckError(c, e->u.new_.count->line, NULL,
                         "the element count must be an integer, found `%s`", typeStr(c, nt));
                 return ttError(tt);
             }
-            if (!repeatablePure(e->u.new_.count)) planSetNeedTemp(e, true);
             /* Freshly allocated memory is writable, so the view is a `mut slice<T>`: the
              * same rule that gives `a[..]` a `mut slice<T>` when `a` is writable. */
             return ttViewMut(tt, sliceOf(c, w), true);
@@ -4896,9 +4860,10 @@ static Type *checkExprCore(Checker *c, Expr *e) {
                  * them -- nothing is inferred -- and the node becomes the associated call
                  * for the rest of the pipeline. */
                 if (!sourceBinding(c, e, e->u.gencall.name)) {
-                    Type *base = ttFromName(tt, e->u.gencall.name);
+                    TypeDef *alias = ttAliasDefinition(tt, e->u.gencall.name);
+                    Type *base = alias ? alias->type : ttFromName(tt, e->u.gencall.name);
                     StructDef *gsd = structOf(base);
-                    if (gsd && gsd->typeParams.len == e->u.gencall.targs.len) {
+                    if (gsd && (alias || gsd->typeParams.len == e->u.gencall.targs.len)) {
                         FuncDef *ctor = NULL;
                         for (size_t i = 0; i < gsd->methods.len && !ctor; i++) {
                             FuncDef *m = *(FuncDef **)vecAt(&gsd->methods, i);
@@ -4994,15 +4959,6 @@ static Type *checkExprCore(Checker *c, Expr *e) {
             }
             c->allocSites++;
             if (anLexicalLevel(e) == 0) anSetLexicalLevel(e, (int)c->scopes.len);   /* lexical level */
-            /* The initial value is "no constraint has touched this site yet". The 0 that `arenaAllocZero`
-             * gives cannot be relied on, because 0 means "must outlive this frame"; `alloc` is an allocation
-             * site too and, like `new`, needs this initialization. */
-            anSetMinAt(e, -1);
-            /* `alloc` has to be registered in `c->curArenaSites` like the `new` in EX_NEW: unregistered, the
-             * rewrite traversal that runs after closure never sees it, a home-arena `alloc` stays at the block
-             * level and is freed with the block, and a family of false rejections results -- the same program
-             * written with `new` passes while the one written with `alloc` is rejected. */
-            recordArenaSite(c, e);
             Type *r = ttRef(tt, elem);
             r->mut = true;                       /* freshly allocated storage is writable */
             return r;
@@ -5056,10 +5012,6 @@ static Type *checkExprCore(Checker *c, Expr *e) {
             /* `a ?? b`: use the fallback when there is no value. The meaning is
              * `match a { some(v) => v  _ => b }`, but only one side is ever evaluated: when `a` has a value,
              * `b` is never computed -- another short circuit, like `&&` / `||`. */
-            /* The flag must be read **before** the subject is checked: when the subject is itself a call,
-             * checking it raises the flag, and reading afterwards would misreport a form like
-             * `var a = h() ?? 0` appearing as the first statement. */
-            bool priorFx = c->stmtFx != 0;
             Type *mt = checkExpr(c, e->u.coalesce.main);
             if (ttIsError(mt)) { checkFallback(c, NULL, e->u.coalesce.fallback); return mt; }
 
@@ -5080,93 +5032,14 @@ static Type *checkExprCore(Checker *c, Expr *e) {
                         "left of `??` is `%s`, which always has a value", typeStr(c, mt));
                 return ttError(tt);
             }
-
-            /* When the subject is not pure (`f() ?? -1`), an ordinary conditional expression cannot be used:
-             * the subject would appear twice in the C, so `f()` would run twice. It has to be evaluated into a
-             * temporary first, and a temporary's prefix can only be emitted before the whole statement -- so it
-             * jumps ahead of earlier side effects in the same statement:
-             *     `g() + (h() ?? 0)`   reads as g then h, but h runs first
-             * Silently reordering is worse than reporting an error and making the user split the line: the order
-             * the user reads must be the order that executes. Only calls count as evidence; the order of `new`,
-             * literals, and conversions is not observable, so they are not reported. */
-            if (!c->ctx->mirTransfers && !repeatablePure(e->u.coalesce.main)) {
-                checkFallback(c, NULL, e->u.coalesce.fallback);
-                /* The temporary is emitted before the whole statement, so it would run even
-                 * where this position is skipped. */
-                if (c->skipEval) {
-                    ckError(c, e->line,
-                            "The subject of `??` is computed into a temporary **before the whole"
-                            " statement**, so it would run even where this position does not."
-                            " Bind it first: `var t = f() ?? 0`.",
-                            "`??` here cannot be evaluated ahead of time -- the temporary would"
-                            " run even when this position is skipped");
-                    return ttError(tt);
-                }
-                if (priorFx && !c->noHoist) {
-                    ckError(c, e->line,
-                            "The subject of `??` is computed into a temporary **before the whole"
-                            " statement** (that is what makes it run only once). So an earlier"
-                            " side effect in the same statement would run *after* it -- the"
-                            " opposite of what the line reads like. Split the statement in two"
-                            " (`var t = f() ?? 0` then use `t`).",
-                            "`??` here would run **before** the call that comes earlier in this"
-                            " statement; split the line so the order you read is the order it runs");
-                    return ttError(tt);
-                }
-                if (c->noHoist) {
-                    ckError(c, e->line,
-                            "`while` re-evaluates its condition every round, but a temporary"
-                            " can only be computed once, before the loop. Bind it inside the"
-                            " loop body: `while true { let r = f()  if ... { break } }`",
-                            "`??` here cannot be evaluated ahead of time -- the temporary"
-                            " would run once instead of every round");
-                    return ttError(tt);
-                }
-                planSetNeedTemp(e, true);        /* codegen evaluates it once, then tests the temp */
-                /* All side effects of the subject are hoisted into the prefix in source order together with the
-                 * other temporaries, so the subject does not count as "a call left in place"; the fallback stays
-                 * in the conditional expression and runs only when the subject has no value, so it does
-                 * count. */
-                c->stmtFx = priorFx ? 1 : 0;
-                if (exprHasCall(c, e->u.coalesce.fallback)) c->stmtFx = 1;
-                return want;
-            }
-
             adoptContextType(e->u.coalesce.fallback, want);
             Type *ft = checkFallback(c, want, e->u.coalesce.fallback);
             if (ft->kind != TY_NEVER)
                 checkAssignable(c, want, ft, e->u.coalesce.fallback, "the right side of `??`");
-            e->type = want;
-            return want;
+            return typedResult(e, want);
         }
 
         case EX_MATCH: {
-            /* `match e { a => 1, b => 2 }` in value position. C has no statement expression, so
-             * the value becomes a result temporary plus one branch per arm. Those statements are
-             * emitted before the statement the expression sits in, which is why the construct is
-             * rejected where the position may not run at all (see `skipEval`) and where an
-             * earlier side effect in the same statement would end up running later. */
-            if (!c->ctx->mirTransfers && c->skipEval) {
-                ckError(c, e->line,
-                        "A `match` in value position turns into a result temporary plus one"
-                        " branch per arm, so its temporaries run before the statement it sits in."
-                        " Bind it first: `let v = match e { ... }`.",
-                        "this position may be skipped (the right side of `&&` / `||`, the"
-                        " fallback of `??`)");
-                return ttError(tt);
-            }
-            if (!c->ctx->mirTransfers && c->noHoist) {
-                ckError(c, e->line,
-                        "A loop condition is re-evaluated every round, but the value of a `match`"
-                        " is computed into a temporary once, before the loop. Bind it inside the"
-                        " loop body.",
-                        "a value `match` here cannot be evaluated ahead of time -- the temporary"
-                        " would run once instead of every round");
-                return ttError(tt);
-            }
-            /* Read before checking anything: the scrutinee's own call is not an "earlier effect",
-             * it happens right here, in order. */
-            bool priorFx = c->stmtFx != 0;
             Type *want = c->expectRet;
             /* The scrutinee is matched, not converted to the arm's type, so it must not see the
              * outer expectation. */
@@ -5175,16 +5048,6 @@ static Type *checkExprCore(Checker *c, Expr *e) {
             bool validMatch = checkMatchHead(c, e->u.match_.scrutinee, &e->u.match_.arms, e->line, &td);
             c->expectRet = want;
             if (!validMatch) return ttError(tt);
-            if (!c->ctx->mirTransfers && priorFx && !c->noHoist) {
-                ckError(c, e->line,
-                        "The value of a `match` is computed into a temporary **before the whole"
-                        " statement**, so an earlier side effect in the same statement would run"
-                        " *after* it -- the opposite of what the line reads like. Split the"
-                        " statement in two.",
-                        "`match` here would run **before** the call that comes earlier in this"
-                        " statement; split the line so the order you read is the order it runs");
-                return ttError(tt);
-            }
             Type *sb = ttBase(e->u.match_.scrutinee->type);
             Type *rt = want;
             bool normal = false;
@@ -5204,18 +5067,13 @@ static Type *checkExprCore(Checker *c, Expr *e) {
                     popScope(c);
                     return ttError(tt);
                 }
-                /* Each arm is a position of its own: a call in one arm is not an earlier effect
-                 * for the next one, and the arm's value only runs when its branch does. */
-                bool savedFx = c->stmtFx != 0;
-                c->stmtFx = 0;
-                Type *at;
-                if (c->ctx->mirTransfers) {
-                    if (rt) adoptContextType(av, rt);
-                    at = checkTerminalExpr(c, av, rt);
-                } else if (want) { adoptContextType(av, want); at = checkInto(c, want, av); }
-                else if (!rt) { at = checkValue(c, av); }
-                else { adoptContextType(av, rt); at = checkInto(c, rt, av); }
-                c->stmtFx = savedFx ? 1 : 0;
+                if (rt) adoptContextType(av, rt);
+                /* A nested build call can depend on this arm's payload.
+                 * Its arguments are proven by the enclosing constant walk. */
+                bool outerArm = c->ctArm;
+                c->ctArm = c->ctArgument;
+                Type *at = checkTerminalExpr(c, av, rt);
+                c->ctArm = outerArm;
                 if (ttIsError(at)) { popScope(c); return ttError(tt); }
                 ckNarrowArm(c, entry, &joined, at->kind != TY_NEVER);
                 if (at->kind == TY_NEVER) { popScope(c); continue; }
@@ -5225,16 +5083,13 @@ static Type *checkExprCore(Checker *c, Expr *e) {
                     popScope(c);
                     return ttError(tt);
                 }
-                if (ckValueCopyNeedsClone(c, rt, av)) planSetArgClone(av, true);
                 popScope(c);
             }
             /* A value that is not cheap to repeat has to be evaluated once into a temporary
              * before the branches. */
             if (joined.factCount) ckNarrowJoin(c, joined, false);
             if (!normal) rt = tt->tNever;
-            if (!c->ctx->mirTransfers && !repeatablePure(e->u.match_.scrutinee)) planSetNeedTemp(e, true);
-            e->type = rt;
-            return rt;
+            return typedResult(e, rt);
         }
 
         case EX_SIGN: {
@@ -5246,11 +5101,6 @@ static Type *checkExprCore(Checker *c, Expr *e) {
              *   `r!` (`result<T,E>`)  -> payload T
              *   `p!` (`?ref T`)       -> `ref T`, "I know it is not null"
              * Every other type is an error: a signature has to be written where it means something. */
-            /* This case needs no `priorFx` bookkeeping: codegen emits a helper call around the
-             * operand (`unwrapHelper` for `option`/`result`, `extc_refAssert` for `?ref T`), so
-             * it is evaluated once, in place, in any expression position -- including a `while`
-             * condition, where a statement-prefix temporary cannot live; the operand's own helper
-             * call keeps the order. */
             /* A synthesized fallible reader and its assertion form one
              * build job, including when generic inference revisits it. */
             bool outer = c->inComptime;
@@ -5281,8 +5131,7 @@ static Type *checkExprCore(Checker *c, Expr *e) {
                 }
                 Type *nn = ttRef(tt, ot->inner);            /* the non-null version */
                 nn->mut = ot->mut;
-                e->type = nn;
-                return nn;
+                return typedResult(e, nn);
             }
             ckError(c, e->line,
                     "`!` means \"I sign for it\": it turns an `option` / `result` / `?ref T`"
@@ -5354,19 +5203,6 @@ static Type *checkExprCore(Checker *c, Expr *e) {
                 adoptContextType(arg, pt);
                 Type *at  = checkInto(c, pt, arg);
                 checkAssignable(c, pt, at, arg, "payload value");
-                ckOwningArgMoveOnly(c, pt, arg, "payload");
-                /* A plain name handed to a payload is **transferred**, not copied: the payload
-                 * lives inside the constructed value, so it owns what the name held and the name
-                 * is dead from here on. The generator marks that move so the name's own drop does
-                 * not free the storage a second time; recording it here turns a later read into a
-                 * diagnostic instead of a silent read of storage somebody else now owns. */
-                if (!c->ctx->mirTransfers && arg->kind == EX_IDENT && payloadOwnsStorage(c, pt, 0)) {
-                    Sym *srcSym = lookup(c, arg->u.ident.name);
-                    if (srcSym && srcSym->movedLine == 0) {
-                        srcSym->movedLine = e->line;
-                        srcSym->movedInto = et->name;
-                    }
-                }
                 /* The payload is stored inside this value, so a reference it carries must not
                  * live for less than the value does. */
                 checkEscape(c, arg, c->scopes.len, e->line, "this payload value");
@@ -5389,9 +5225,6 @@ static Type *checkExprCore(Checker *c, Expr *e) {
             if (e->u.call.callee && e->u.call.callee->kind == EX_IDENT &&
                 strcmp(e->u.call.callee->u.ident.name, "__extc_fstr_pad") == 0)
                 return checkFstrPadCall(c, e);
-            /* Two/three-subscript sugar written directly on an `ndarray`: lend the view argument before
-             * checking. */
-            sugarNdViewArg(c, e);
             Expr *application = directApplication(c, e);
             Expr *constructor = e->u.call.callee;
             if (constructor && constructor->kind == EX_IDENT && constructor->typeArg) {
@@ -5420,18 +5253,38 @@ static Type *checkExprCore(Checker *c, Expr *e) {
              * Bare function pointers always retain their declared signature. */
             Expr *callee = e->u.call.callee;
             if (callee && (callee->kind == EX_IDENT ||
-                           (c->ctx->mirTransfers && callee->kind == EX_LAMBDA))) {
+                           callee->kind == EX_LAMBDA)) {
                 Sym *sy = callee->kind == EX_IDENT ? sourceBinding(c, callee, callee->u.ident.name) : NULL;
                 Type *ct = (sy && sy->type) ? tsub(c, sy->type) : NULL;
-                if (ct && ct->kind == TY_FN) return checkCallThroughFn(c, e, ct);
-                if (callee->kind == EX_LAMBDA || (ct && (mentionsParam(ct) ||
-                    (ct->kind == TY_STRUCT && ct->sdef && anLamSig(ct->sdef))))) {
+                Type *receiver = ttBase(ct);
+                if (receiver && receiver->kind == TY_FN) {
+                    /* Use an ordinary checked dereference for a borrowed function pointer. */
+                    while (ct->kind == TY_REF) {
+                        Expr *deref = exprNew(c->arena, EX_DEREF, callee->line);
+                        deref->span = callee->span;
+                        deref->u.deref.operand = e->u.call.callee;
+                        e->u.call.callee = deref;
+                        ct = ct->inner;
+                    }
+                    return checkCallThroughFn(c, e, receiver);
+                }
+                if (callee->kind == EX_LAMBDA || (ct && mentionsParam(ct)) ||
+                    (receiver && receiver->sdef && anLamSig(receiver->sdef)) ||
+                    (receiver && (receiver->kind == TY_DYN ||
+                     (receiver->sdef && findMethod(receiver, "call"))))) {
                     Vec args = e->u.call.args;
                     e->kind = EX_METHOD;
                     e->u.method.recv = callee;
                     e->u.method.name = "call";
                     e->u.method.args = args;
                     return checkExprInner(c, e);
+                }
+                /* A concrete callback argument still shadows a same-named function. */
+                if (sy && ct && !ttIsError(ct) && c->curFunc && c->curFunc->stagedBody &&
+                    planTemplate(c->curFunc)) {
+                    ckErrorAt(c, e->line, callee->span, NULL, "`%s` of type `%s` is not callable",
+                              callee->u.ident.name, typeStr(c, ct));
+                    return ttError(tt);
                 }
             }
             /* `o.f(x)` where `f` is a **field** holding a `fn`, not a method. Without this the
@@ -5488,10 +5341,10 @@ static Type *checkExprCore(Checker *c, Expr *e) {
 
             /* Compatibility output is a fallback. A user declaration or
              * callable binding keeps its normal lookup and signature. */
-            bool printName = isPrintBuiltinName(name);
-            bool flushName = !strcmp(name, "flush");
-            FuncDef *outputDecl = printName || flushName ? sourceFunction(c, e, name) : NULL;
-            bool fallback = !outputDecl && (flushName || !strcmp(name, "print") ||
+            FuncDef *f = sourceFunction(c, e, name);
+            PlanOutput declared = planDeclaredOutput(f);
+            bool flushName = !f && !strcmp(name, "flush");
+            bool fallback = !f && (flushName || !strcmp(name, "print") ||
                             !strcmp(name, "println")) && !sourceBinding(c, e, name);
             if (flushName && fallback) {
                 planSetOutput(e, OUTPUT_FLUSH);
@@ -5502,21 +5355,13 @@ static Type *checkExprCore(Checker *c, Expr *e) {
                 return ttVoid(tt);
             }
 
-            PlanOutput declared = planDeclaredOutput(outputDecl);
-            if (printName && (fallback || declared == OUTPUT_PRINT || declared == OUTPUT_LINE)) {
+            if (fallback || declared == OUTPUT_PRINT || declared == OUTPUT_LINE) {
+                if (c->ctx->editor && f) editorCallee(c->ctx,e,f);
                 planSetOutput(e, fallback ? (!strcmp(name, "println") ? OUTPUT_LINE : OUTPUT_PRINT) : declared);
                 for (size_t i = 0; i < e->u.call.args.len; i++) {
                     Expr **slot = (Expr **)vecAt(&e->u.call.args, i);
                     Expr *a = *slot;
                     Type *at = checkPrintArg(c, a); /* takes a value, so it dereferences */
-                    /* The checked declaration, not a type-name convention, selects the projection.
-                     * MIR also resolves nested projections while generating structural traversals. */
-                    if (!c->ctx->mirTransfers && at && at->sdef && at->sdef->displayMethod) {
-                        Expr *m = exprMethodNew(c->arena, a, at->sdef->displayMethod->name, a->line);
-                        *slot = m;
-                        a = m;
-                        at = checkPrintArg(c, a);
-                    }
                     if (ttIsError(at) && at->cause) continue;
                     ckDerivedUse(c, at, a, a->line, DERIVE_DISPLAY);
                 }
@@ -5528,7 +5373,6 @@ static Type *checkExprCore(Checker *c, Expr *e) {
              * `lib::lib$open`", which is nonsense. */
             const char *shownName = e->u.call.callee->u.ident.srcName
                                     ? e->u.call.callee->u.ident.srcName : name;
-            FuncDef *f = sourceFunction(c, e, name);
             /* A function of another module written without qualification: `lib.extc` has `open`, and this
              * source writes `open()`.
              *
@@ -5542,13 +5386,13 @@ static Type *checkExprCore(Checker *c, Expr *e) {
                     FuncDef *cand = *(FuncDef **)vecAt(&c->m->funcs, i);
                     const char *d = cand->name ? strchr(cand->name, '$') : NULL;
                     if (d && cand->modName && !cand->isPrivate && strcmp(d + 1, shownName) == 0) {
-                        requireQualified(c, shownName, cand->modName, false, e->line);
+                        requireQualified(c, shownName, cand->modName, sourceModule(c, e), e->line);
                         return ttError(tt);
                     }
                 }
             }
             if (f && !f->reserved && f->modName && !anQualified(e))
-                requireQualified(c, shownName, f->modName, false, e->line);
+                requireQualified(c, shownName, f->modName, sourceModule(c, e), e->line);
             if (!f) {
                 /* The bare enum constructor. The error must point the way rather than only say "there is no such
                  * function": after `type shape = | circle(f64) | ...`, writing `circle(2.0)` has to report that
@@ -5570,14 +5414,14 @@ static Type *checkExprCore(Checker *c, Expr *e) {
                     Type *ct = ttFromNameScoped(tt, name);
                     if (ct && ct->sdef && ct->sdef->derived)
                         return ckWrap(c, ct, e, e->u.call.args, false);
-                    if (ct && ct->scalarBase) {
+                    if (ct && ct->kind == TY_BUILTIN) {
                         if (e->u.call.args.len != 1) {
                             ckError(c, e->line, NULL, "`%s` requires exactly one scalar argument", typeStr(c, ct));
                             return ttError(tt);
                         }
                         Expr *value = *(Expr **)vecAt(&e->u.call.args, 0);
                         e->kind = EX_CONV;
-                        e->u.conv.typeName = name;
+                        e->u.conv.typeName = ct->name;
                         e->u.conv.type = ct;
                         e->u.conv.operand = value;
                         return checkExprInner(c, e);
@@ -5653,9 +5497,7 @@ static Type *checkExprCore(Checker *c, Expr *e) {
             if (f->isBuiltin && !isWordOperation(c, f)) {
                 planSetBuiltinDecl(e, f);
                 if (isDomSingleDecl(f)) {
-                    planSetDomNew(e, true);          /* code generation keys off this flag, not e->func (NULL here) */
-                    e->type = f->ret;
-                    return f->ret;
+                    return typedResult(e, f->ret);
                 }
                 if (isViewOfDecl(f)) {
                     /* `extc_viewOf(p, n)`: no runtime check of any kind -- whoever calls it owns the
@@ -5679,9 +5521,7 @@ static Type *checkExprCore(Checker *c, Expr *e) {
                     if (!ttIsError(tn) && !ttIsInteger(tn))
                         ckError(c, an->line, NULL,
                                 "`extc_viewOf` wants an integer length, found `%s`", typeStr(c, tn));
-                    planSetViewOf(e, true);              /* code generation keys off this flag (no body, hence no func) */
-                    e->type = f->ret;
-                    return f->ret;
+                    return typedResult(e, f->ret);
                 }
                 if (!isParRunDecl(f)) {
                     ckError(c, e->line,
@@ -5761,22 +5601,19 @@ static Type *checkExprCore(Checker *c, Expr *e) {
                 }
                 planSetParWorker(e, wf);
                 planSetIsParWorker(wf, true);
-                planSetParTlsArena(wf, true);
                 planSetUsed(wf, true);
                 {
                     Expr *lit = exprNew(c->arena, EX_INT, wa->line);
                     lit->u.ival = 0;
                     *(Expr **)vecAt(&e->u.call.args, 0) = lit;
                 }
-                e->type = c->tI32;
-                return c->tI32;
+                return typedResult(e, c->tI32);
             }
             planSetCallee(e, f);
             /* A `@comptime` callee, and any call made inside build-time code, does not put the
              * callee into the product: only the runner pass, which runs the build-time code,
              * needs its body. */
-            if (c->inComptime) planCtAddCallee(f);
-            else if (!f->isComptime) planSetUsed(f, true);
+            if (!c->inComptime && !f->isComptime) planSetUsed(f, true);
             /* Method callers are recorded per instance too (free functions have no owner, and the helper skips
              * them itself). */
             if (e->kind == EX_METHOD)
@@ -5790,15 +5627,47 @@ static Type *checkExprCore(Checker *c, Expr *e) {
              * explicitly: `f<i32>(...)`. */
             if (f->codeProcedure) {
                 Vec args;
-                if (!ckGeneratorArguments(c, application ? application : e, f, &args)) return ttError(tt);
+                Expr *group = application ? application : e;
+                if (!bindNamedArgs(c, group, f, &group->u.call.args, 0, true)) return ttError(tt);
+                if (!ckGeneratorArguments(c, group, f, &args)) return ttError(tt);
                 f = specializeCall(c, e, f, &args);
                 if (!f) return ttError(tt);
-                if (c->inComptime) planCtAddCallee(f);
                 if (!application) {
                     exprFunctionValue(e);
                     return fnValueOf(c, e, f);
                 }
-            } else if (f->buildParams.len && !ckBuildArguments(c, e, f)) return ttError(tt);
+            }
+            if (!bindNamedArgs(c, e, f, &e->u.call.args, 0, false)) return ttError(tt);
+            if (!application && f->buildParams.len && !ckBuildArguments(c, e, f)) return ttError(tt);
+            /* Locate the view by formal position before replacing the
+             * ndarray expression with an implicit view() call. */
+            sugarNdViewArg(c, e);
+            FuncDef *original = f;
+            size_t fixed = f->params.len;
+            if (f->packName) {
+                --fixed;
+                while (e->u.call.args.len < fixed) {
+                    Param *param = *(Param **)vecAt(&f->params, e->u.call.args.len);
+                    if (!param->dflt) {
+                        ckError(c, e->line, NULL, "missing fixed argument %s before pack", param->name);
+                        return ttError(tt);
+                    }
+                    *(Expr **)vecPush(&e->u.call.args) = exprClone(c->arena, param->dflt);
+                }
+                if (e->u.call.args.len > fixed &&
+                    (*(Expr **)vecAt(&e->u.call.args, e->u.call.args.len - 1))->trailingLambda) {
+                    ckError(c, e->line, NULL, "a trailing closure requires a fixed callback parameter");
+                    return ttError(tt);
+                }
+                /* Inference uses one placeholder per operand, specialization
+                 * caches only the original declaration and the ordered shape. */
+                FuncDef *view = arenaAlloc(c->arena, sizeof *view);
+                *view = *f;
+                vecInit(&view->params, c->arena, sizeof(Param *));
+                for (size_t j = 0; j < e->u.call.args.len; ++j)
+                    *(Param **)vecPush(&view->params) = *(Param **)vecAt(&f->params, j < fixed ? j : fixed);
+                f = view;
+            }
             if (f->typeParams.len > 0) {
                 {
                     size_t need = ckMinArgsFor(f, 0);
@@ -5858,14 +5727,28 @@ static Type *checkExprCore(Checker *c, Expr *e) {
                  * from `xs` and then fits the `5`; `m<i64>(3)` fits the `3` against the written
                  * argument. Only a literal that leaves no other witness keeps the old behaviour
                  * (it is unified at its default type, which is how `f(5)` infers i32). */
-                Vec argTypes;
-                vecInit(&argTypes, c->arena, sizeof(void *));
+                argumentLengths(c, f, &e->u.call.args, 0, &targs);
+                Type **argTypes = arenaAllocZero(c->arena, f->params.len * sizeof *argTypes);
+                bool implicitCallbacks = false;
                 Vec lateArgs;
                 vecInit(&lateArgs, c->arena, sizeof(size_t));
-                for (size_t i = 0; i < f->params.len; i++) {
+                for (size_t step = 0; step < f->params.len; step++) {
+                    size_t i = e->argOrder ? e->argOrder[step] : step;
                     Param *p = *(Param **)vecAt(&f->params, i);
                     Expr  *a = *(Expr **)vecAt(&e->u.call.args, i);
-                    adoptContextType(a, p->type);
+                    if (f->packName && i >= fixed) {
+                        Type *part = checkExpr(c, a);
+                        if (!part || ttIsError(part)) return ttError(tt);
+                        argTypes[i] = f->packBorrow && part->kind == TY_REF ? part->inner : part;
+                        continue;
+                    }
+                    if (ckImplicitLambda(a)) {
+                        implicitCallbacks = true;
+                        continue;
+                    }
+                    if (contextualInput(c, a, p->type, f, &targs)) continue;
+                    adoptContextType(a, a->kind == EX_ARRAYLIT ?
+                                      arrayContext(c, p->type, f, &targs) : p->type);
                     /* A wide token has no default type. Other operands,
                      * an explicit instance or the expected result must
                      * choose its parser before we check the argument. */
@@ -5873,7 +5756,6 @@ static Type *checkExprCore(Checker *c, Expr *e) {
                     if (num && p->type->kind == TY_PARAM && (num->kind == EX_WIDE_INT ||
                         (num != a && num->kind == EX_INT && (uint64_t)num->u.ival > (UINT64_C(1) << 63)))) {
                         *(size_t *)vecPush(&lateArgs) = i;
-                        *(Type **)vecPush(&argTypes) = NULL;
                         continue;
                     }
                     Type *at = checkExpr(c, a);
@@ -5882,14 +5764,28 @@ static Type *checkExprCore(Checker *c, Expr *e) {
                      * reference, so the pointee types are unified. */
                     Type *want = p->type;
                     if (want->kind == TY_REF && at->kind == TY_REF) { want = want->inner; at = at->inner; }
-                    *(Type **)vecPush(&argTypes) = at;
+                    argTypes[i] = at;
                     if (ttHasParam(want) &&
                         (num || a->kind == EX_INT || a->kind == EX_FLOAT || a->kind == EX_BOOL ||
-                         (c->ctx->mirTransfers && a->kind == EX_STR && want->kind == TY_PARAM))) {
+                         (a->kind == EX_STR && want->kind == TY_PARAM))) {
                         *(size_t *)vecPush(&lateArgs) = i;
                         continue;
                     }
-                    if (!unifyTParams(c->tt, &f->typeParams, &targs, want, at)) {
+                    Type *witness = callbackWitness(c, want, at);
+                    if (!unifyTParams(c->tt, &f->typeParams, &targs, want, witness)) {
+                        if (want->kind == TY_FN && witness->kind == TY_FN) {
+                            /* If every parameter is known, show the conflict
+                             * against that signature, including explicit <T>. */
+                            size_t j = 0;
+                            while (j < targs.len && *(Type **)vecAt(&targs, j)) j++;
+                            Type *expected = j == targs.len ?
+                                ttSubstitute(tt, want, &f->typeParams, &targs) : want;
+                            ckErrorAt(c, a->line, a->span,
+                                      "Callback parameter and result types must agree with the same type arguments.",
+                                      "argument %zu of `%s` expects `%s`, found `%s`",
+                                      i + 1, name, typeStr(c, expected), typeStr(c, witness));
+                            return ttError(tt);
+                        }
                         ckError(c, e->line,
                                 "A generic function's type parameters are inferred from its arguments."
                                 " Write them out at the call to supply one that no argument mentions:"
@@ -5910,7 +5806,7 @@ static Type *checkExprCore(Checker *c, Expr *e) {
                     size_t i = *(size_t *)vecAt(&lateArgs, k);
                     Param *p = *(Param **)vecAt(&f->params, i);
                     Expr  *a = *(Expr **)vecAt(&e->u.call.args, i);
-                    Type *at = *(Type **)vecAt(&argTypes, i);
+                    Type *at = argTypes[i];
                     Type *want = p->type;
                     if (!at) continue; /* no default type to offer */
                     if (want->kind == TY_REF && at->kind == TY_REF) { want = want->inner; at = at->inner; }
@@ -5929,6 +5825,21 @@ static Type *checkExprCore(Checker *c, Expr *e) {
                             "cannot infer type parameter(s) of `%s` from the arguments", name);
                     return f->ret ? f->ret : ttVoid(tt);
                 }
+                if (f->packName) {
+                    Vec parts;
+                    vecInit(&parts, c->arena, sizeof(Type *));
+                    for (size_t i = fixed; i < f->params.len; ++i)
+                        *(Type **)vecPush(&parts) = argTypes[i];
+                    Type **slot = vecAt(&targs, f->packIndex);
+                    Type *shape = parts.len ? ttTuple(tt, &parts) : c->tUnit;
+                    if (!shape || ttIsError(shape) || (*slot && !ttEquals(*slot, shape))) {
+                        ckError(c, e->line, NULL, "invalid argument pack shape");
+                        return ttError(tt);
+                    }
+                    *slot = shape;
+                }
+                if (implicitCallbacks &&
+                    !inferLambdaArgs(c, f, e, 0, &targs)) return ttError(tt);
                 for (size_t i = 0; i < f->typeParams.len; i++) {
                     if (*(Type **)vecAt(&targs, i)) continue;
                     ckError(c, e->line,
@@ -5949,7 +5860,7 @@ static Type *checkExprCore(Checker *c, Expr *e) {
                  * the template body still type-checks. The call is recorded, and when the
                  * instance is checked again, the callee is redirected to the concrete instance
                  * (`idOf_i32`). */
-                f = specializeCall(c, e, f, &targs);
+                f = specializeCall(c, e, original, &targs);
                 if (!f) return ttError(tt);
             }
 
@@ -5979,17 +5890,16 @@ static Type *checkExprCore(Checker *c, Expr *e) {
                 lendArg(c, p->type, slot);
             }
             /* The arena for this call comes from the shallowest `mut ref` argument. */
-            anSetHomeDepth(e, callHomeDepth(c, &e->u.call.args, &f->params, e));
-            setCallArenaArg(c, e);      /* decide which arena the call finally passes */
-            setCallZoneArg(c, e);       /* pool-creating call: the layer the pool is allocated in */
+            anSetHomeDepth(e, callHomeDepth(c, &e->u.call.args, &f->params));
             /* The reference check has to run after the arguments are checked: until then
              * `a->type` is not filled in, `typeContainsRef` answers "no" for everything, and a
              * violation is silently accepted. The method path hit the same trap. The check itself
              * is at the end of this case. */
-            for (size_t i = 0; i < f->params.len; i++) {
+            for (size_t step = 0; step < f->params.len; step++) {
+                size_t i = e->argOrder ? e->argOrder[step] : step;
                 Param *p  = *(Param **)vecAt(&f->params, i);
                 Expr **slot = (Expr **)vecAt(&e->u.call.args, i);
-                Type *at = checkArgBorrow(c, slot, p->type);
+                Type *at = checkCallArgument(c, f, slot, p->type);
                 Expr  *a  = *slot;
 
                 /* A `ref T` / `mut ref T` parameter is borrowed from the call site; what reaches this
@@ -6008,8 +5918,6 @@ static Type *checkExprCore(Checker *c, Expr *e) {
                 /* A by-value argument of an `@value` type owns its storage: a place has to be
                  * copied through `clone`, or two values would share one storage and the callee's
                  * parameter would release what the caller still holds. */
-                if (ckValueCopyNeedsClone(c, p->type, a)) planSetArgClone(a, true);
-                ckOwningArgMoveOnly(c, p->type, a, "argument");
             }
             /* Every call site is checked, not only the ones with a home arena: what matters is
              * that the callee may store into a container the argument points at, which has
@@ -6059,12 +5967,9 @@ static Type *checkExprCore(Checker *c, Expr *e) {
                         planCallee(in) ? planCallee(in)->name : "this");
                 return ttError(tt);
             }
-            planSetExtDom(e, c->curDom);          /* code generation registers the task on this domain */
-            planSetIsExtTarget(planCallee(in), true);   /* => emit the domain adapter for it only; other outputs unaffected */
             /* The value is **deliberately void**: `let h = ext f(x)` is rejected by the type system rather than
              * by a special rule; the handle is delivered with the driver loop. */
-            e->type = ttVoid(tt);
-            return e->type;
+            return typedResult(e, ttVoid(tt));
         }
         case EX_LAMBDA: return checkLambda(c, e);
         case EX_DYN: {
@@ -6081,17 +5986,10 @@ static Type *checkExprCore(Checker *c, Expr *e) {
              * existing flag the dispatch site uses, and it must be set here too: without it the pool runtime is
              * not emitted and the generated C calls the undeclared `extc_dyn_put`. */
             if (c->curFunc) planSetMakesPool(c->curFunc, true);
-            /* The place the site sits in is where the pool belongs: the handle lives because the pool lives, so
-             * the pool may not have a shorter lifetime than the value. The rule is the same set pool-making calls
-             * use (`setCallZoneArg`): library functions are transparent to the place and leave the choice to the
-             * caller, otherwise the current block. On escape, `promoteInto2` raises this tier toward the
-             * longer-lived side. */
-            setCallZoneArg(c, e);
             dynTraitOf(c, e->u.dynv.traitName, payT, e->line);
             Type *dt = typeNamed(c->arena, e->u.dynv.traitName);
             dt->kind = TY_DYN;
-            e->type = dt;
-            return dt;
+            return typedResult(e, dt);
         }
 
         case EX_METHOD: {
@@ -6118,7 +6016,11 @@ static Type *checkExprCore(Checker *c, Expr *e) {
                 fldE->u.field.obj  = e->u.method.recv;
                 fldE->u.field.name = e->u.method.name;
                 Type *ft2 = peekFieldType(c, fldE);
-                if (ft2 && ft2->kind == TY_FN) {
+                Type *base = ttBase(ft2);
+                if (base && base->sdef && anLamSig(base->sdef)) {
+                    e->u.method.recv = fldE;
+                    e->u.method.name = "call";
+                } else if (ft2 && ft2->kind == TY_FN) {
                     Vec args = e->u.method.args;
                     e->kind = EX_CALL;
                     e->u.call.callee = fldE;
@@ -6185,6 +6087,10 @@ static Type *checkExprCore(Checker *c, Expr *e) {
             if (rejectNullableDeref(c, recvT, e->u.method.recv, "a method call")) return ttError(tt);
             Type *rb = ttBase(recvT);
 
+            if (rb && (ttIsViewType(rb) || rb->kind == TY_ARRAY) &&
+                !e->u.method.args.len && !strcmp(e->u.method.name, "len"))
+                return checkLength(c, e, e->u.method.recv, rb);
+
             FuncDef *f = findMethod(rb, e->u.method.name);
             /* An integer literal as a method receiver: the `21` in `21.doubled()` has no type of its own yet, so
              * if the default width (i32) has no such method, try the widths it fits into (the same rule
@@ -6204,7 +6110,7 @@ static Type *checkExprCore(Checker *c, Expr *e) {
                 }
             }
             if (f && f->isPrivate) {
-                const char *home = c->curFunc ? c->curFunc->modName : NULL;
+                const char *home = sourceModule(c, e);
                 if (f->modName != home) {
                     ckError(c, e->line,
                             "`@private` members are reachable only from the module that declares"
@@ -6260,9 +6166,7 @@ static Type *checkExprCore(Checker *c, Expr *e) {
                 /* The boxed result needs an arena that outlives the call site. */
                 planSetDynCall(e, true);
                 planSetArenaLevel(e, ARENA_HOME);
-                recordArenaSite(c, e);
-                e->type = tt->tAny;
-                return e->type;
+                return typedResult(e, tt->tAny);
             }
             if (!f) {
                 /* The `d` in `d.m(...)` is a `dyn Trait` value: the method lives in the **trait's** declaration,
@@ -6271,11 +6175,6 @@ static Type *checkExprCore(Checker *c, Expr *e) {
                  * the receiver node already carries a type for codegen; reading its type without checking the
                  * receiver would scramble the order of this pass. */
                 if (ttBase(recvT) && ttBase(recvT)->kind == TY_DYN) {
-                    /* The receiver may be reached through a reference (`r.tag()` with
-                     * `r: ref dyn Tag`). `ttBase` unwraps it here, so record the fact for codegen:
-                     * it has to dereference the C expression when it hands the handle to
-                     * `extc_dyn_slot`. */
-                    planSetDynRecvViaRef(e, (recvT && recvT->kind == TY_REF));
                     const char *traitName = ttBase(recvT)->name;
                     TraitDef *tr = NULL;
                     for (size_t i = 0; i < c->m->traits.len && !tr; i++) {
@@ -6311,14 +6210,14 @@ static Type *checkExprCore(Checker *c, Expr *e) {
                     /* Arguments come against the trait's declaration; a parameter mentioning `Self`
                      * is skipped -- the implementing type is deliberately unknown here, and object
                      * safety keeps such methods out of the table. */
-                    if (c->ctx->mirTransfers && ((want->ret && mentionsParam(want->ret)) ||
+                    if (((want->ret && mentionsParam(want->ret)) ||
                                                  want->typeParams.len > 1)) {
                         ckError(c, e->line, NULL, "`%s` has no uniform signature for `dyn %s`",
                                 e->u.method.name, traitName);
                         return ttError(tt);
                     }
                     Param *self = *(Param **)vecAt(&want->params, 0);
-                    if (c->ctx->mirTransfers && recvT->kind == TY_REF && !recvT->mut &&
+                    if (recvT->kind == TY_REF && !recvT->mut &&
                         self->type && self->type->kind == TY_REF && self->type->mut) {
                         ckError(c, e->line, "Use a writable borrow of the dynamic receiver.",
                                 "`%s` requires `mut ref dyn %s`", e->u.method.name, traitName);
@@ -6340,7 +6239,7 @@ static Type *checkExprCore(Checker *c, Expr *e) {
                          * widening" half of the check. */
                         Type *wantT = mentionsParam(wp->type) ? NULL : wp->type;
                         if (wantT) adoptContextType(a, wantT);
-                        Type *at = wantT ? checkInto(c, wantT, a) : checkExprInner(c, a);
+                        Type *at = wantT ? checkInto(c, wantT, a) : checkExpr(c, a);
                         /* Same rule as an ordinary call: literal arguments may land in the declared type
                          * (`d.bump(10)`), and everything else only allows lossless conversion -- rather than
                          * demanding bit-for-bit equal types. */
@@ -6348,11 +6247,9 @@ static Type *checkExprCore(Checker *c, Expr *e) {
                             (void)checkAssignable(c, ttBase(wp->type), ttBase(at), a, "argument");
                     }
                     if (c->curFunc) planSetMakesPool(c->curFunc, true);
-                    if (!c->ctx->mirTransfers) e->u.method.recv->type = ttBase(recvT);
                     planSetCallee(e, want);
                     e->dynTrait = traitName;
-                    e->type = want->ret ? want->ret : ttVoid(tt);
-                    return e->type;
+                    return typedResult(e, want->ret ? want->ret : ttVoid(tt));
                 }
                 /* A method call on a type parameter: `T` is opaque inside a template, and which method this is
                  * only becomes known per instance. Record it and hand back the error type (the error type exists
@@ -6361,13 +6258,9 @@ static Type *checkExprCore(Checker *c, Expr *e) {
                  * value of its element type -- `hashMap<K, V>` is stuck exactly here: hashing a `K` means calling
                  * `hash()` on a type parameter. */
                 if (c->curFunc && mentionsParam(recvT)) {
-                    /* The arguments are checked here even though the callee is not known yet: what
-                     * they mean does not depend on the instance, and the rest of the pass walks this
-                     * tree afterwards (unused parameters, escapes, the arena sites), so their C names
-                     * have to exist. Checking them again per instance is the same double work the
-                     * deferred operators already cost. */
-                    for (size_t i = 0; i < e->u.method.args.len; i++)
-                        (void)checkExprInner(c, *(Expr **)vecAt(&e->u.method.args, i));
+                    /* Defer the choice of method, but keep each operand's checked type and
+                     * binding. MIR substitutes these types when lowering each instance. */
+                    checkIndependentArgs(c, &e->u.method.args);
                     MethodCheck *mc = (MethodCheck *)arenaAllocZero(c->arena, sizeof(MethodCheck));
                     mc->node  = e;
                     mc->owner = c->curFunc->owner;
@@ -6395,7 +6288,7 @@ static Type *checkExprCore(Checker *c, Expr *e) {
                     size_t visible = 0;
                     for (size_t i = 0; i < sd->methods.len; i++) {
                         FuncDef *method = *(FuncDef **)vecAt(&sd->methods, i);
-                        if (method->isPrivate && method->modName != (c->curFunc ? c->curFunc->modName : NULL)) continue;
+                        if (method->isPrivate && method->modName != sourceModule(c, e)) continue;
                         if (++visible <= 8) bufPrintf(&note, " %s", method->name);
                     }
                     if (!visible) bufPuts(&note, " (none visible)");
@@ -6419,9 +6312,7 @@ static Type *checkExprCore(Checker *c, Expr *e) {
             if (f->isBuiltin) {
                 planSetBuiltinDecl(e, f);
                 if (isDomSingleDecl(f)) {
-                    planSetDomNew(e, true);          /* code generation keys off this flag, not e->func (NULL here) */
-                    e->type = f->ret;
-                    return f->ret;
+                    return typedResult(e, f->ret);
                 }
                 if (!isParRunDecl(f)) {
                     ckError(c, e->line,
@@ -6491,22 +6382,19 @@ static Type *checkExprCore(Checker *c, Expr *e) {
                 }
                 planSetParWorker(e, wf);
                 planSetIsParWorker(wf, true);
-                planSetParTlsArena(wf, true);
                 planSetUsed(wf, true);
                 {
                     Expr *lit = exprNew(c->arena, EX_INT, wa->line);
                     lit->u.ival = 0;
                     *(Expr **)vecAt(&e->u.call.args, 0) = lit;
                 }
-                e->type = c->tI32;
-                return c->tI32;
+                return typedResult(e, c->tI32);
             }
             planSetCallee(e, f);
             /* A `@comptime` callee, and any call made inside build-time code, does not put the
              * callee into the product: only the runner pass, which runs the build-time code,
              * needs its body. */
-            if (c->inComptime) planCtAddCallee(f);
-            else if (!f->isComptime) planSetUsed(f, true);
+            if (!c->inComptime && !f->isComptime) planSetUsed(f, true);
             /* Method callers are recorded per instance too (free functions have no owner, and the helper skips
              * them itself). */
             if (e->kind == EX_METHOD)
@@ -6558,13 +6446,14 @@ static Type *checkExprCore(Checker *c, Expr *e) {
                 if (objSafeBad) return ttError(tt);
             }
 
+            if (!bindNamedArgs(c, e, f, &e->u.method.args, 1, false)) return ttError(tt);
             /* A method that takes `self: mut ref T` needs a writable receiver. This is the other
              * half of making signatures tell the truth: `x.bump()` alone does not show whether
              * `x` will be modified, `self: mut ref` in the signature does, and this is where that
              * promise is enforced. */
             if (f->params.len > 0) {
                 Param *selfP = *(Param **)vecAt(&f->params, 0);
-                if (c->ctx->mirTransfers && selfP->type->kind == TY_REF &&
+                if (selfP->type->kind == TY_REF &&
                     selfP->type->mut && ttIsViewType(rb) && !rb->mut) {
                     ckError(c, e->line, NULL, "method %s requires a writable view", f->name);
                     return ttError(tt);
@@ -6580,36 +6469,10 @@ static Type *checkExprCore(Checker *c, Expr *e) {
                 Param *selfP = *(Param **)vecAt(&f->params, 0);
                 if (selfP->type && selfP->type->kind == TY_REF && selfP->type->mut) {
                     int d = slotDepth(c, e->u.method.recv);
-                    /* The `self: mut ref` branch does not go through `callHomeDepth`, so the escape decision has to
-                     * be made here too. */
-                    const char *rrn = placeRootName(e->u.method.recv);
-                    if (d != 0 && rrn && isEscapeeName(c, rrn)) d = -1;
                     anSetHomeDepth(e, (d == 0) ? -1 : d);
-                    /* This receiver branch depends on the escape information as well, and that
-                     * information is not final while the body is being checked: it is complete
-                     * only once the closure of the call graph is closed. So the site is recorded
-                     * and recomputed at the end.
-                     * The shape that needs it:
-                     *     fn fill(out) { var l: list  l.pushOne(7)  out.take(l) }
-                     * Here `l` is published by a method call afterwards, so the receiver has to be
-                     * treated as escaping. */
-                    /* Recorded for a receiver at any depth, `d == 0` included: the arena is
-                     * settled then, but the **zone** is not (it waits for the `makesPool`
-                     * closure), and the final pass needs the site to promote it. */
-                    if (rrn && c->eSites.arena) {
-                        EArenaSite *rec = (EArenaSite *)arenaAllocZero(c->arena, sizeof(EArenaSite));
-                        rec->call = e;
-                        rec->argRoot[0]  = (char *)rrn;      /* the receiver is argument 0 */
-                        rec->argDepth[0] = (d == 0) ? 0 : d;
-                        rec->n = 1;
-                        *(EArenaSite **)vecPush(&c->eSites) = rec;
-                    }
                 } else {
-                    anSetHomeDepth(e, callHomeDepth(c, &e->u.method.args, &f->params, e));
+                    anSetHomeDepth(e, callHomeDepth(c, &e->u.method.args, &f->params));
                 }
-                /* Resolve which arena the call finally passes; both numbers are decided here. */
-                setCallArenaArg(c, e);
-                setCallZoneArg(c, e);       /* pool-creating call: the layer the pool is allocated in */
                 /* Whichever way the argument was a local or a parameter, the depth of the thing pushed into the
                  * container must be recorded. */
                 /* A method call has to be checked like every other call site: the contents flow does not depend on
@@ -6637,11 +6500,22 @@ static Type *checkExprCore(Checker *c, Expr *e) {
                 sa = &rb->targs;
             }
             if (f->typeParams.len) {
+                bool implicitCallbacks = false;
                 Vec mt;
                 vecInit(&mt, c->arena, sizeof(Type *));
+                /* The receiver fixes its own arguments. Only infer the method's
+                 * remaining parameters from the explicit operands. */
+                size_t bound = f->stagedBody && f->owner ? f->owner->typeParams.len : 0;
+                if (bound && (!sa || sa->len != bound || bound >= f->typeParams.len)) {
+                    ckError(c, e->line, NULL, "cannot determine the receiver type of `%s`", f->name);
+                    return ttError(tt);
+                }
+                size_t own = f->typeParams.len - bound;
                 for (size_t i = 0; i < f->typeParams.len; i++)
-                    *(Type **)vecPush(&mt) = NULL;
-                for (size_t i = 0; i < e->u.method.args.len && i < f->params.len; i++) {
+                    *(Type **)vecPush(&mt) = i < own ? NULL : *(Type **)vecAt(sa, i - own);
+                argumentLengths(c, f, &e->u.method.args, 1, &mt);
+                for (size_t step = 0; step < e->u.method.args.len && step + 1 < f->params.len; step++) {
+                    size_t i = e->argOrder ? e->argOrder[step] : step;
                     Param *p = *(Param **)vecAt(&f->params, i + 1);
                     Expr  *arg = *(Expr **)vecAt(&e->u.method.args, i);
                     Type  *want = ttSubstitute(tt, p->type, sp, sa);
@@ -6649,9 +6523,18 @@ static Type *checkExprCore(Checker *c, Expr *e) {
                      * `s.append(va)`). */
                     if (lendArg(c, want, (Expr **)vecAt(&e->u.method.args, i)))
                         arg = *(Expr **)vecAt(&e->u.method.args, i);
+                    if (ckImplicitLambda(arg)) {
+                        implicitCallbacks = true;
+                        continue;
+                    }
+                    if (contextualInput(c, arg, want, f, &mt)) continue;
+                    if (arg->kind == EX_ARRAYLIT)
+                        adoptContextType(arg, arrayContext(c, want, f, &mt));
                     Type  *got  = checkExprInner(c, arg);
-                    (void)unifyTParams(tt, &f->typeParams, &mt, want, got);
+                    (void)unifyTParams(tt, &f->typeParams, &mt, want, callbackWitness(c, want, got));
                 }
+                if (implicitCallbacks &&
+                    !inferLambdaArgs(c, f, e, 1, &mt)) return ttError(tt);
                 bool missing = false;
                 for (size_t i = 0; i < mt.len; i++) {
                     if (*(Type **)vecAt(&mt, i)) continue;
@@ -6667,13 +6550,16 @@ static Type *checkExprCore(Checker *c, Expr *e) {
                 Vec *methodTypes = arenaAlloc(c->arena, sizeof *methodTypes);
                 *methodTypes = mt;
                 planSetMethodTypes(e, methodTypes);
-                /* The method's own parameters come **after** the receiver's, so the parallel lists
-                 * the substitutions below use cover both. */
+                if (f->stagedBody && f->owner) {
+                    FuncDef *inst = specializeCall(c, e, f, methodTypes);
+                    if (!inst) return ttError(tt);
+                }
                 for (size_t i = 0; i < f->typeParams.len; i++) {
                     *(const char **)vecPush(&mp) = *(const char **)vecAt(&f->typeParams, i);
                     *(Type **)vecPush(&ma) = *(Type **)vecAt(&mt, i);
                 }
-                if (sp) {
+                /* Shared method templates keep the owner arguments separate. */
+                if (sp && !bound) {
                     for (size_t i = 0; i < sp->len; i++) {
                         *(const char **)vecPush(&mp) = *(const char **)vecAt(sp, i);
                         *(Type **)vecPush(&ma) = *(Type **)vecAt(sa, i);
@@ -6690,8 +6576,7 @@ static Type *checkExprCore(Checker *c, Expr *e) {
                 size_t need = ckMinArgsFor(f, 1);
                 if (e->u.method.args.len < need || e->u.method.args.len > want) {
                     if (need == want)
-                        ckError(c, e->line, NULL, "`%s` expects %zu argument(s), got %zu",
-                                e->u.method.name, want, e->u.method.args.len);
+                        ckMethodArityError(c, e, want);
                     else if (need == 0)
                         ckError(c, e->line, NULL, "`%s` expects at most %zu argument(s), got %zu",
                                 e->u.method.name, want, e->u.method.args.len);
@@ -6703,7 +6588,8 @@ static Type *checkExprCore(Checker *c, Expr *e) {
                 }
                 fillDefaultArgs(c, &e->u.method.args, f, 1);
             }
-            for (size_t i = 0; i < want; i++) {
+            for (size_t step = 0; step < want; step++) {
+                size_t i = e->argOrder ? e->argOrder[step] : step;
                 Param *p = *(Param **)vecAt(&f->params, i + 1);
                 Expr  *a = *(Expr **)vecAt(&e->u.method.args, i);
                 Type *pt = ttSubstitute(tt, p->type, sp, sa);
@@ -6712,7 +6598,7 @@ static Type *checkExprCore(Checker *c, Expr *e) {
                  * also accepts "expression results" such as a value f-string. */
                 Expr **slot = (Expr **)vecAt(&e->u.method.args, i);
                 lendArg(c, pt, slot);
-                Type *at = checkArgBorrow(c, slot, pt);
+                Type *at = checkBorrowArg(c, slot, pt);
                 a = *slot;
                 if (pt->kind == TY_REF && at->kind != TY_REF && !ttIsError(at)) {
             ckError(c, a->line,
@@ -6727,8 +6613,6 @@ static Type *checkExprCore(Checker *c, Expr *e) {
                 checkArgumentType(c, pt, at, a, i, p);
                 /* A method argument follows the same `@value` rule as an ordinary call: the
                  * callee's parameter owns what it is given and drops it on the way out. */
-                if (ckValueCopyNeedsClone(c, pt, a)) planSetArgClone(a, true);
-                ckOwningArgMoveOnly(c, pt, a, "argument");
             }
             /* The rule is checked only after the arguments have been checked: before that `a->type` is not filled
              * in yet and `typeContainsRef` says "no" to everything, so violations would slip through silently.
@@ -6754,6 +6638,41 @@ static Type *checkExprCore(Checker *c, Expr *e) {
              * `ttResolve`, which also reports the ambiguous case (`pair` exported by two
              * modules). The literal's own fields are then looked up in the resolved struct. */
             Type *st = e->typeArg ? e->typeArg : e->type;
+            if (e->tupleLiteral || (e->generatedFields && e->typeArg && ttIsTuple(st))) {
+                Type *context = ttIsTuple(st) ? st : c->expectRet;
+                size_t n = e->u.lit.inits.len;
+                if (ttIsTuple(context) && context->targs.len != n) {
+                    ckError(c, e->line, NULL, "expected a tuple of %zu elements, found %zu",
+                            context->targs.len, n);
+                    return ttError(tt);
+                }
+                /* Each element is checked exactly once. A contextual product
+                 * can type literals and callbacks without erasing nominal types. */
+                Vec parts;
+                vecInit(&parts, c->arena, sizeof(Type *));
+                Type *saved = c->expectRet;
+                c->expectRet = NULL;
+                for (size_t i = 0; i < n; ++i) {
+                    Expr *item = (*(FieldInit **)vecAt(&e->u.lit.inits, i))->value;
+                    Type *want = ttIsTuple(context) ? *(Type **)vecAt(&context->targs, i) : NULL;
+                    if (want && ttHasParam(want)) want = NULL;
+                    if (want) adoptContextType(item, want);
+                    Type *got = want ? checkInto(c, want, item) : checkExpr(c, item);
+                    if (want) checkAssignable(c, want, got, item, "tuple element");
+                    Type *part = want ? want : got;
+                    if (part && !ttIsError(part)) {
+                        if (part->kind == TY_VOID || part->kind == TY_NEVER || part->kind == TY_VALUE)
+                            ckErrorAt(c, item->line, item->span, NULL, "a tuple element must produce a value");
+                    }
+                    *(Type **)vecPush(&parts) = part;
+                }
+                c->expectRet = saved;
+                return ttTuple(tt, &parts);
+            }
+            if (ttIsTuple(st)) {
+                ckError(c, e->line, NULL, "construct a tuple with parentheses");
+                return ttError(tt);
+            }
             if (!e->typeArg && e->u.lit.name &&
                 !(st && literalOwner(tt, st, e->u.lit.name))) {
                 Type *named = typeNamed(c->arena, e->u.lit.name);
@@ -6790,6 +6709,10 @@ static Type *checkExprCore(Checker *c, Expr *e) {
                           arenaAllocZero(c->arena, sd->fields.len * sizeof *given);
             for (size_t i = 0; i < e->u.lit.inits.len; i++) {
                 FieldInit *fi = *(FieldInit **)vecAt(&e->u.lit.inits, i);
+                if (fi->update) {
+                    checkRecordUpdate(c, st, fi->value, given, sourceModule(c, e));
+                    return st;
+                }
                 size_t index;
                 FieldDef *fd = findFieldAt(sd, fi->name, &index);
                 if (!fd) {
@@ -6802,7 +6725,7 @@ static Type *checkExprCore(Checker *c, Expr *e) {
                             "struct `%s` has no field `%s`", DN(sd), fi->name);
                     continue;
                 }
-                if (given[index] && c->ctx->mirTransfers)
+                if (given[index])
                     ckErrorAt(c, fi->value->line, fi->value->span, NULL,
                               "field `%s` is initialized more than once", fi->name);
                 given[index] = true;
@@ -6811,7 +6734,7 @@ static Type *checkExprCore(Checker *c, Expr *e) {
                  * there. Assignment goes through the field path, which is checked; a literal does
                  * not, so it needs its own check. */
                 {
-                    const char *home = c->curFunc ? c->curFunc->modName : NULL;
+                    const char *home = sourceModule(c, e);
                     if (fd->isPrivate && sd->modName != home) {
                         ckError(c, fi->value->line,
                                 "Construct the value through the type's own constructor: storage"
@@ -6833,19 +6756,6 @@ static Type *checkExprCore(Checker *c, Expr *e) {
                 checkAssignable(c, want, vt, fi->value, bufCstr(&what));
                 /* A field of an `@value` type owns its storage: a literal that copies a place
                  * into it would leave two owners, so the copy is built through `clone`. */
-                if (ckValueCopyNeedsClone(c, want, fi->value)) planSetArgClone(fi->value, true);
-                ckOwningArgMoveOnly(c, want, fi->value, "field");
-                /* A plain name written into a field of an owning type is **transferred**, the
-                 * same rule a payload follows: the literal owns the storage, the name is dead
-                 * from here on. The generator marks the move so the name's own drop does not
-                 * free the storage twice. */
-                if (!c->ctx->mirTransfers && !planArgClone(fi->value) && fi->value->kind == EX_IDENT && payloadOwnsStorage(c, want, 0)) {
-                    Sym *srcSym = lookup(c, fi->value->u.ident.name);
-                    if (srcSym && srcSym->movedLine == 0) {
-                        srcSym->movedLine = e->line;
-                        srcSym->movedInto = sd->name;
-                    }
-                }
             }
 
             /* MIR supplies typed defaults for omitted fields. Raw zeros are
@@ -6858,7 +6768,7 @@ static Type *checkExprCore(Checker *c, Expr *e) {
                 if (st->kind == TY_GENERIC)
                     ft = ttSubstitute(tt, ft, &sd->typeParams, &st->targs);
                 ckDerivedUse(c, ft, e, e->line, DERIVE_ZERO);
-                if (c->ctx->mirTransfers ? typeLacksDefaultValue(tt, ft) : typeLacksZeroValue(tt, ft))
+                if (typeLacksDefaultValue(tt, ft))
                     ckError(c, e->line,
                             typeContainsFn(tt, ft)
                                 ? "A `fn` field is a code pointer, and this language has no null"
@@ -6871,338 +6781,6 @@ static Type *checkExprCore(Checker *c, Expr *e) {
         }
     }
     return ttError(tt);
-}
-
-/* Declared here because the two walks below recurse through it. */
-static bool funcMayPrint(Checker *c, FuncDef *f);
-
-static bool stmtMayPrint(Checker *c, Stmt *s);
-
-/**
- * @brief Tell whether evaluating an expression prints, directly or through a call.
- *
- * @param c  Checker.
- * @param e  Expression to look at; NULL counts as "does not print".
- * @return   True when a `print` / `println` call is reachable from here.
- */
-static bool exprMayPrint(Checker *c, Expr *e) {
-    if (!e) return false;
-    if (planOutput(e) == OUTPUT_PRINT || planOutput(e) == OUTPUT_LINE) return true;
-    if (planOutput(e) == OUTPUT_FLUSH) return false;
-    switch (e->kind) {
-    /* The payload of `dyn Trait(x)` is a subexpression (`dynv.payload`), and every walker has to look into it
-     * -- the walkers all end in `default:`, so `-Wswitch` will not point out the missing branch. */
-    case EX_DYN: return exprMayPrint(c, e->u.dynv.payload);
-    case EX_CALL:
-        if (planCallee(e) && funcMayPrint(c, planCallee(e))) return true;
-        for (size_t i = 0; i < e->u.call.args.len; i++)
-            if (exprMayPrint(c, *(Expr **)vecAt(&e->u.call.args, i))) return true;
-        return false;
-    case EX_METHOD:
-        if (planCallee(e) && funcMayPrint(c, planCallee(e))) return true;
-        if (exprMayPrint(c, e->u.method.recv)) return true;
-        for (size_t i = 0; i < e->u.method.args.len; i++)
-            if (exprMayPrint(c, *(Expr **)vecAt(&e->u.method.args, i))) return true;
-        return false;
-    case EX_ASSOC:
-        if (planCallee(e) && funcMayPrint(c, planCallee(e))) return true;
-        for (size_t i = 0; i < e->u.assoc.args.len; i++)
-            if (exprMayPrint(c, *(Expr **)vecAt(&e->u.assoc.args, i))) return true;
-        return false;
-    case EX_BIN:   return exprMayPrint(c, e->u.bin.left) || exprMayPrint(c, e->u.bin.right);
-    case EX_UN:    return exprMayPrint(c, e->u.un.operand);
-    case EX_FIELD: return exprMayPrint(c, e->u.field.obj);
-    case EX_INDEX: return exprMayPrint(c, e->u.index.obj) || exprMayPrint(c, e->u.index.index);
-    case EX_SLICE: return exprMayPrint(c, e->u.slice.obj) || exprMayPrint(c, e->u.slice.lo) ||
-                          exprMayPrint(c, e->u.slice.hi);
-    case EX_STRUCTLIT:
-        for (size_t i = 0; i < e->u.lit.inits.len; i++)
-            if (exprMayPrint(c, (*(FieldInit **)vecAt(&e->u.lit.inits, i))->value)) return true;
-        return false;
-    /* A lambda's value is its environment: the field values are the reads that happen here;
-     * the body belongs to the generated `call` method and is analysed there. */
-    case EX_LAMBDA:
-        for (size_t i = 0; i < e->u.lambda.inits.len; i++)
-            if (exprMayPrint(c, (*(FieldInit **)vecAt(&e->u.lambda.inits, i))->value)) return true;
-        return false;
-    case EX_ARRAYLIT:
-        for (size_t i = 0; i < e->u.arraylit.elems.len; i++)
-            if (exprMayPrint(c, *(Expr **)vecAt(&e->u.arraylit.elems, i))) return true;
-        return false;
-    case EX_REF:   return exprMayPrint(c, e->u.ref.operand);
-    case EX_EXT: return exprMayPrint(c, e->u.ext_.call);   /* `ext f(x)`: spawned call (cloned from EX_REF) */
-    case EX_DEREF: return exprMayPrint(c, e->u.deref.operand);
-    case EX_SPLICE: return exprMayPrint(c, e->u.splice.value);
-    case EX_SIGN:  return exprMayPrint(c, e->u.sign.operand);
-    case EX_CONV:  return exprMayPrint(c, e->u.conv.operand);
-    case EX_TRY:   return exprMayPrint(c, e->u.try_.operand);
-    case EX_NEW:   return exprMayPrint(c, e->u.new_.count);
-    case EX_GENCALL:
-        for (size_t i = 0; i < e->u.gencall.args.len; i++)
-            if (exprMayPrint(c, *(Expr **)vecAt(&e->u.gencall.args, i))) return true;
-        return false;
-    case EX_ENUMVAL:
-        for (size_t i = 0; i < e->u.enumval.args.len; i++)
-            if (exprMayPrint(c, *(Expr **)vecAt(&e->u.enumval.args, i))) return true;
-        return false;
-    case EX_COALESCE:
-        return exprMayPrint(c, e->u.coalesce.main) || exprMayPrint(c, e->u.coalesce.fallback);
-    case EX_BLOCK:
-        return stmtMayPrint(c, e->u.block_.body) || exprMayPrint(c, e->u.block_.tail);
-    case EX_IF:
-        return exprMayPrint(c, e->u.if_.cond) || exprMayPrint(c, e->u.if_.thenValue) ||
-               exprMayPrint(c, e->u.if_.elseValue);
-    case EX_MATCH: {
-        if (exprMayPrint(c, e->u.match_.scrutinee)) return true;
-        for (size_t i = 0; i < e->u.match_.arms.len; i++) {
-            Expr *av = matchArmValue(*(MatchArm **)vecAt(&e->u.match_.arms, i));
-            if (av && exprMayPrint(c, av)) return true;
-        }
-        return false;
-    }
-    default: return false;
-    }
-}
-
-/**
- * @brief Tell whether executing a statement prints, directly or through a call.
- *
- * @param c  Checker.
- * @param s  Statement to look at; NULL counts as "does not print".
- * @return   True when a `print` / `println` call is reachable from here.
- */
-static bool stmtMayPrint(Checker *c, Stmt *s) {
-    if (!s) return false;
-    switch (s->kind) {
-    case ST_YIELD:  return exprMayPrint(c, s->u.yield_.value);
-    case ST_TRAP:   return true;      /* it writes a line to stderr itself */
-    case ST_DROP:   return false;     /* the hook is a plain method; a hook that prints is a call */
-    case ST_VAR:    return exprMayPrint(c, s->u.var.init);
-    case ST_ASSIGN: return exprMayPrint(c, s->u.assign.target) || exprMayPrint(c, s->u.assign.value);
-    case ST_EXPR:   return exprMayPrint(c, s->u.expr.expr);
-    case ST_RETURN: return exprMayPrint(c, s->u.ret.value);
-    case ST_IF:     return exprMayPrint(c, s->u.ifs.cond) ||
-                           stmtMayPrint(c, s->u.ifs.thenBody) || stmtMayPrint(c, s->u.ifs.elseBody);
-    /* `d.run { … }`: the receiver is an expression, the block is a body -- walk both. */
-    case ST_DOMAIN: return exprMayPrint(c, s->u.domain_.callee) || stmtMayPrint(c, s->u.domain_.body);
-    case ST_NURSERY: return stmtMayPrint(c, s->u.nursery_.body);
-    case ST_WHILE:  return exprMayPrint(c, s->u.whiles.cond) || stmtMayPrint(c, s->u.whiles.body);
-    case ST_BLOCK:
-        for (size_t i = 0; i < s->u.block.stmts.len; i++)
-            if (stmtMayPrint(c, *(Stmt **)vecAt(&s->u.block.stmts, i))) return true;
-        return false;
-    case ST_MATCH:
-        if (exprMayPrint(c, s->u.match.scrutinee)) return true;
-        for (size_t i = 0; i < s->u.match.arms.len; i++)
-            if (stmtMayPrint(c, (*(MatchArm **)vecAt(&s->u.match.arms, i))->body)) return true;
-        return false;
-    default: return false;
-    }
-}
-
-/**
- * @brief Tell whether a function prints, directly or through the calls it makes, with a cycle guard.
- *
- * `FuncDef.callees` is only filled in once a body has been checked, so it cannot be used while a body is
- * being checked; this walks the callee AST instead, which needs its own cycle guard. An unresolvable
- * callee and a function inside a recursive cycle both count as printing, the safe direction for the
- * "can this be reordered" question.
- *
- * @param c  Checker.
- * @param f  Function to look at; NULL means the callee could not be resolved.
- * @return   True when a `print` / `println` call is reachable from here.
- */
-static bool funcMayPrint(Checker *c, FuncDef *f) {
-    if (!f) return true;                       /* unresolved: assume it prints */
-    if (anMayPrintState(f) == 1) return true;
-    if (anMayPrintState(f) == 2) return false;
-    if (anMayPrintState(f) == 3) return true;    /* a cycle: assume it prints */
-    anSetMayPrintState(f, 3);
-    bool r = stmtMayPrint(c, f->body);
-    anSetMayPrintState(f, r ? 1 : 2);
-    return r;
-}
-
-/**
- * @brief Tell whether calling a function has an observable side effect.
- *
- * Printing, taking a `mut ref` or `mut` view parameter (and so possibly writing an argument), itself
- * reaching such a call, or being unresolvable at all, all count as effectful. A pure getter does not:
- * swapping two getters is unobservable, and judging by "contains a call" would reject programs written
- * with ordinary accessors.
- *
- * @param c  Checker.
- * @param f  Callee; NULL means it could not be resolved.
- * @return   True when reordering this call would change what the program does.
- */
-static bool callIsEffectful(Checker *c, FuncDef *f) {
-    if (!f) return true;
-    for (size_t i = 0; i < f->params.len; i++) {
-        Param *p = *(Param **)vecAt(&f->params, i);
-        if (!p->type) continue;
-        if (p->type->kind == TY_REF && p->type->mut) return true;      /* may write the argument */
-        if (p->type->kind == TY_GENERIC && p->type->mut) return true;  /* a `mut` view */
-    }
-    return funcMayPrint(c, f);
-}
-
-/**
- * @brief Tell whether an expression contains a **call** at all, no matter what the effect summary says
- *        (a syntactic question).
- *
- * `exprHasCall` answers the semantic question ("can evaluating twice be observed"), which the `??`
- * ordering rule needs. This one answers a syntactic question, and is deliberately blunt: it guards the
- * only place the compiler has to name an expression twice -- a compound assignment whose operator is a
- * user-defined method (`x += y` becomes `x = add(&x, y)`). There "the summary says it is pure" is not
- * reason enough to duplicate a call: a function body that reads a global but never writes it is pure by
- * the summary, and duplicating it is still wrong. There is one rule with no exceptions: if the target
- * contains a call, reject, and the message tells the user to split the line.
- *
- * @param e  Expression to look at; NULL counts as "has no call".
- * @return   True when a call appears at any depth.
- */
-static bool noNestedCallExpr(void *ctx, Expr *e) {
-    return !(ctx ? exprHasCall(ctx, e) : exprHasAnyCall(e));
-}
-
-/** @brief Traverse all the statements of an expression block, including early exits. */
-static bool noNestedCalls(void *ctx, Stmt *s) {
-    return astWalkStmtChildren(s, &(AstVisit){noNestedCallExpr, noNestedCalls, ctx});
-}
-
-/** @brief Check for a call independently of name resolution. */
-static bool exprHasAnyCall(Expr *e) {
-    if (!e) return false;
-    switch (e->kind) {
-    /* The payload of `dyn Trait(x)` is a subexpression (`dynv.payload`), and every walker has to look into it
-     * -- the walkers all end in `default:`, so `-Wswitch` will not point out the missing branch. */
-    case EX_DYN: return exprHasAnyCall(e->u.dynv.payload);
-    case EX_CALL: case EX_METHOD: case EX_ASSOC: case EX_GENCALL: return true;
-    case EX_BIN:   return exprHasAnyCall(e->u.bin.left) || exprHasAnyCall(e->u.bin.right);
-    case EX_UN:    return exprHasAnyCall(e->u.un.operand);
-    case EX_REF:   return exprHasAnyCall(e->u.ref.operand);
-    case EX_EXT: return exprHasAnyCall(e->u.ext_.call);   /* `ext f(x)`: spawned call (cloned from EX_REF) */
-    case EX_DEREF: return exprHasAnyCall(e->u.deref.operand);
-    case EX_SPLICE: return exprHasAnyCall(e->u.splice.value);
-    case EX_SIGN:  return exprHasAnyCall(e->u.sign.operand);
-    case EX_CONV:  return exprHasAnyCall(e->u.conv.operand);
-    case EX_TRY:   return exprHasAnyCall(e->u.try_.operand);
-    case EX_FIELD: return exprHasAnyCall(e->u.field.obj);
-    case EX_INDEX: return exprHasAnyCall(e->u.index.obj) || exprHasAnyCall(e->u.index.index);
-    case EX_SLICE: return exprHasAnyCall(e->u.slice.obj) || exprHasAnyCall(e->u.slice.lo) ||
-                          exprHasAnyCall(e->u.slice.hi);
-    case EX_NEW:   return exprHasAnyCall(e->u.new_.count);
-    case EX_COALESCE:
-        return exprHasAnyCall(e->u.coalesce.main) || exprHasAnyCall(e->u.coalesce.fallback);
-    case EX_BLOCK:
-        return !noNestedCalls(NULL, e->u.block_.body) || exprHasAnyCall(e->u.block_.tail);
-    case EX_IF:
-        return exprHasAnyCall(e->u.if_.cond) || exprHasAnyCall(e->u.if_.thenValue) ||
-               exprHasAnyCall(e->u.if_.elseValue);
-    case EX_MATCH: {
-        if (exprHasAnyCall(e->u.match_.scrutinee)) return true;
-        for (size_t i = 0; i < e->u.match_.arms.len; i++) {
-            Expr *av = matchArmValue(*(MatchArm **)vecAt(&e->u.match_.arms, i));
-            if (av && exprHasAnyCall(av)) return true;
-        }
-        return false;
-    }
-    case EX_ARRAYLIT:
-        for (size_t i = 0; i < e->u.arraylit.elems.len; i++)
-            if (exprHasAnyCall(*(Expr **)vecAt(&e->u.arraylit.elems, i))) return true;
-        return false;
-    case EX_ENUMVAL:
-        for (size_t i = 0; i < e->u.enumval.args.len; i++)
-            if (exprHasAnyCall(*(Expr **)vecAt(&e->u.enumval.args, i))) return true;
-        return false;
-    case EX_STRUCTLIT:
-        for (size_t i = 0; i < e->u.lit.inits.len; i++)
-            if (exprHasAnyCall((*(FieldInit **)vecAt(&e->u.lit.inits, i))->value)) return true;
-        return false;
-    /* A lambda's value is its environment: the field values are the reads that happen here;
-     * the body belongs to the generated `call` method and is analysed there. */
-    case EX_LAMBDA:
-        for (size_t i = 0; i < e->u.lambda.inits.len; i++)
-            if (exprHasAnyCall((*(FieldInit **)vecAt(&e->u.lambda.inits, i))->value)) return true;
-        return false;
-    default: return false;      /* literals, bindings, `null` */
-    }
-}
-
-/**
- * @brief Tell whether an expression contains a call that is **observable when reordered** (the semantic
- *        question).
- *
- * Every switch branch returns a value and `default:` gives `false`, so the walk always has a definite
- * answer: a call with a known absence of side effects (`pure(x)`) is reported as absent, so "there is
- * still a call ahead that was not moved out" is decided by the expression rather than by an uncertain
- * result.
- *
- * @param c  Checker.
- * @param e  Expression to look at; NULL counts as "has no call".
- * @return   True when an effectful call appears at any depth.
- */
-static bool exprHasCall(Checker *c, Expr *e) {
-    if (!e) return false;
-    switch (e->kind) {
-    /* The payload of `dyn Trait(x)` is a subexpression (`dynv.payload`), and every walker has to look into it
-     * -- the walkers all end in `default:`, so `-Wswitch` will not point out the missing branch. */
-    case EX_SPLICE: return exprHasCall(c, e->u.splice.value);
-    case EX_DYN: return exprHasCall(c, e->u.dynv.payload);
-    case EX_CALL: case EX_METHOD: case EX_ASSOC:
-        if (callIsEffectful(c, planCallee(e))) return true;
-        return false;
-    case EX_BIN:      return exprHasCall(c, e->u.bin.left) || exprHasCall(c, e->u.bin.right);
-    case EX_UN:       return exprHasCall(c, e->u.un.operand);
-    case EX_FIELD:    return exprHasCall(c, e->u.field.obj);
-    case EX_INDEX:    return exprHasCall(c, e->u.index.obj) || exprHasCall(c, e->u.index.index);
-    case EX_SLICE:    return exprHasCall(c, e->u.slice.obj) || exprHasCall(c, e->u.slice.lo) ||
-                             exprHasCall(c, e->u.slice.hi);
-    case EX_STRUCTLIT:
-        for (size_t i = 0; i < e->u.lit.inits.len; i++)
-            if (exprHasCall(c, (*(FieldInit **)vecAt(&e->u.lit.inits, i))->value)) return true;
-        return false;
-    /* A lambda's value is its environment: the field values are the reads that happen here;
-     * the body belongs to the generated `call` method and is analysed there. */
-    case EX_LAMBDA:
-        for (size_t i = 0; i < e->u.lambda.inits.len; i++)
-            if (exprHasCall(c, (*(FieldInit **)vecAt(&e->u.lambda.inits, i))->value)) return true;
-        return false;
-    case EX_ARRAYLIT:
-        for (size_t i = 0; i < e->u.arraylit.elems.len; i++)
-            if (exprHasCall(c, *(Expr **)vecAt(&e->u.arraylit.elems, i))) return true;
-        return false;
-    case EX_REF: case EX_DEREF: case EX_SIGN: case EX_CONV: case EX_TRY:
-        return exprHasCall(c, e->kind == EX_REF ? e->u.ref.operand :
-                              e->kind == EX_DEREF ? e->u.deref.operand :
-                              e->kind == EX_SIGN ? e->u.sign.operand :
-                              e->kind == EX_CONV ? e->u.conv.operand : e->u.try_.operand);
-    case EX_EXT:      return exprHasCall(c, e->u.ext_.call);   /* `ext f(x)`: the spawned call */
-    case EX_NEW:      return exprHasCall(c, e->u.new_.count);
-    case EX_GENCALL:
-        for (size_t i = 0; i < e->u.gencall.args.len; i++)
-            if (exprHasCall(c, *(Expr **)vecAt(&e->u.gencall.args, i))) return true;
-        return false;
-    case EX_ENUMVAL:
-        for (size_t i = 0; i < e->u.enumval.args.len; i++)
-            if (exprHasCall(c, *(Expr **)vecAt(&e->u.enumval.args, i))) return true;
-        return false;
-    case EX_COALESCE: return exprHasCall(c, e->u.coalesce.main) || exprHasCall(c, e->u.coalesce.fallback);
-    case EX_BLOCK:
-        return !noNestedCalls(c, e->u.block_.body) || exprHasCall(c, e->u.block_.tail);
-    case EX_IF:
-        return exprHasCall(c, e->u.if_.cond) || exprHasCall(c, e->u.if_.thenValue) ||
-               exprHasCall(c, e->u.if_.elseValue);
-    case EX_MATCH: {
-        if (exprHasCall(c, e->u.match_.scrutinee)) return true;
-        for (size_t i = 0; i < e->u.match_.arms.len; i++) {
-            Expr *av = matchArmValue(*(MatchArm **)vecAt(&e->u.match_.arms, i));
-            if (av && exprHasCall(c, av)) return true;
-        }
-        return false;
-    }
-    default:          return false;      /* literals, bindings, and `null` */
-    }
 }
 
 /**
@@ -7232,12 +6810,7 @@ static bool exprTooDeep(Checker *c, Expr *e) {
 /**
  * @brief Check an expression and write its type back onto the node, without dereferencing references.
  *
- * This is the entry point the rest of the checker uses; the result is also left on `e->type`. When the
- * expression contains a call, the statement-effect flag is raised so `??` can decide whether a temporary
- * has to be taken first. The flag is raised by the expression being evaluated, not by a `??` subject:
- * its temporary is hoisted together with the other temporaries in source order, so their relative order
- * does not change.
- *
+ * Keep the type on the node for subsequent checks and lowering.
  * @param c  Checker.
  * @param e  Expression; NULL yields the error type directly.
  * @return   The expression's type; the error type when it cannot be determined, so callers never see an
@@ -7246,21 +6819,41 @@ static bool exprTooDeep(Checker *c, Expr *e) {
 Type *checkExpr(Checker *c, Expr *e) {
     if (!e) return ttError(c->tt);
     if (exprTooDeep(c, e)) return ttError(c->tt);
+    bool freeze = e->stageValue && !c->inComptime;
+    if (freeze) c->inComptime = true;
     Type *t = checkExprInner(c, e);
+    if (freeze) {
+        c->inComptime = false;
+        if (t && !ttIsError(t)) {
+            Expr *literal = e->kind == EX_METHOD ? e->u.method.recv : NULL;
+            if (!literal || literal->kind != EX_LAMBDA || !literal->stageBody || !planCallee(e)) {
+                ckErrorAt(c, e->line, e->span, NULL, "cannot resolve the comptime expression");
+                t = ckReportedError(c);
+            } else if (literal->u.lambda.inits.len) {
+                FieldInit *first = *(FieldInit **)vecAt(&literal->u.lambda.inits, 0);
+                Expr *v = first->value;
+                const char *name = v && v->kind == EX_IDENT ? v->u.ident.name : first->name;
+                ckErrorAt(c, e->line, e->span, "Use a module constant or compute the value inside the build expression.",
+                          "a comptime expression cannot capture runtime binding `%s`", name);
+                t = ckReportedError(c);
+            } else if (ckCtValueType(c, t, e->line, "a comptime result"))
+                ckCtRecord(c, e, planCallee(e), t);
+            else t = ckReportedError(c);
+        }
+    }
     /* A receiver may lend storage without an explicit ref expression.
      * Retain this fact separately from mutable-alias depth tracking. */
     if (t && !ttIsError(t) && (e->kind == EX_SLICE ||
         (e->kind == EX_METHOD && (t->kind == TY_REF || ttIsViewType(t) || typeContainsRef(c->tt, t))))) {
         Sym *root = placeRoot(c, e->kind == EX_SLICE ? e->u.slice.obj : e->u.method.recv);
-        if (root) root->projectedBorrow = true;
+        if (root) {
+            root->projectedBorrow = true;
+            checkEarlierMoves(root);
+        }
     }
     c->exprDepth--;
-    /* `!` is deliberately not included here: its operand is an argument to an unwrap helper, the calls inside
-     * it execute in place, and the flag is raised as usual. */
-    if (exprHasCall(c, e) &&
-        !(e->kind == EX_COALESCE && planNeedTemp(e))) c->stmtFx = 1;
     if (!t) t = ttError(c->tt);
-    e->type = t;
+    typedResult(e, t);
+    if (c->ctx->editor) editorExpression(c->ctx,e);
     return t;
 }
-

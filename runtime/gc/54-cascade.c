@@ -39,7 +39,7 @@ static void extc_rc_cascArm(void) {
 __attribute__((unused)) static int extc_rc_cascadePush(ExtcRcRegion *r, ExtcRcSlab *s, size_t i) {
     if (r->csp == r->cscap) {
         size_t nc = r->cscap ? r->cscap * 2 : 256;
-        void **ns = (void **)realloc(r->cstk, nc * 2 * sizeof(void *));
+        void **ns = (void **)extc_rt_realloc(r->cstk, nc * 2 * sizeof(void *));
         if (!ns) return 0;   /* skip:cascade-oom: out of memory: the child keeps its count and the sweep collects it */
         r->cstk = ns;
         r->cscap = nc;

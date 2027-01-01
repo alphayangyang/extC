@@ -1,0 +1,101 @@
+// A task is a value with a run() method. Placement is a compile-time choice.
+// The continuation receives a lexical operation that obtains the result.
+alias wait<R> = macro() -> R
+
+@private fn execute<J>(job: J, comptime R: type) -> R {
+    return job.run()
+}
+
+fn finish<R>(ticket: task<R>) -> R { return ticket.join() }
+
+// One lexical lifetime for any number of submissions. Leaving the
+// continuation early still invokes the host group's cleanup.
+fn group(body: macro()) {
+    nursery { body() }
+}
+
+// Post into the caller's group. Keep the ticket lexical so that the
+// compiler sees the exact loan and can reject use before finish().
+fn post<J>(comptime R: type, job: J, body: macro(task<R>)) {
+    let ticket = spawn execute(job, R)
+    body(ticket)
+}
+
+@private fn readJob<J,C>(job: J, context: ref C, comptime R: type) -> R {
+    return job.run(context)
+}
+
+fn postRead<J,C>(comptime R: type, job: J, context: ref C, body: macro(task<R>)) {
+    let ticket = spawn readJob(job, context, R)
+    body(ticket)
+}
+
+@private fn editJob<J,C>(job: J, context: mut ref C, comptime R: type) -> R {
+    return job.run(context)
+}
+
+fn postEdit<J,C>(comptime R: type, job: J, context: mut ref C, body: macro(task<R>)) {
+    let ticket = spawn editJob(job, context, R)
+    body(ticket)
+}
+
+fn submit<J>(comptime R: type, comptime threaded: bool, job: J, body: macro(wait<R>)) {
+    comptime if threaded {
+        group() macro {
+            post(R, job) macro(ticket) {
+                body(macro() { finish(ticket) })
+            }
+        }
+    } else {
+        let result: R = job.run()
+        body(macro() { result })
+    }
+}
+
+struct cpu<R> {
+    fn submit<J>(self: ref cpu<R>, job: J, body: macro(wait<R>)) {
+        submit(R, true, job, body)
+    }
+}
+
+struct local<R> {
+    fn submit<J>(self: ref local<R>, job: J, body: macro(wait<R>)) {
+        submit(R, false, job, body)
+    }
+}
+
+@private fn runPart<J>(comptime R: type, work: ref J, index: i64, lo: i64, hi: i64) -> R {
+    return work.run(index, lo, hi)
+}
+
+// Split [0, count) into up to width nonempty ranges. Each reader receives
+// the same immutable job. Collect independent results in increasing order.
+// Multiplying by the quotient (not count) keeps all endpoints within i64.
+fn partition<J>(comptime R: type, comptime width: i64, count: i64, work: ref J,
+                collect: macro(i64, R)) {
+    comptime assert(width >= 1 && width <= 256, "partition width must be 1..256")
+    if count < 0 { trap("partition length must be nonnegative") }
+    if count > 0 {
+        comptime if width == 1 {
+            let value: R = work.run(i64(0), i64(0), count)
+            collect(i64(0), value)
+        } else {
+            let used = count.min(width)
+            let len = count / used
+            let extra = count % used
+            group() macro {
+                var tickets: [width]task<R>
+                for k in 0..used {
+                    let lo = len * k + k.min(extra)
+                    var hi = lo + len
+                    if k < extra { hi += 1 }
+                    tickets[k] = spawn runPart(R, work, k, lo, hi)
+                }
+                for k in 0..used {
+                    let value = tickets[k].join()
+                    collect(k, value)
+                }
+            }
+        }
+    }
+}

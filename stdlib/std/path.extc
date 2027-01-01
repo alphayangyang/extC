@@ -1,0 +1,246 @@
+/** @file path.extc
+ * @brief Lexical byte paths. No filesystem lookups or symlink resolution.
+ * Native separators follow the target. Explicit flavors work on any host.
+ */
+use std::sys::file as sysfile
+use std::text::string
+
+type flavor = | native | posix | windows
+type pathError = | invalid | incompatibleRoot
+
+@private
+@inline
+fn windowsMode(style: flavor) -> bool {
+    if style == flavor.native { return sysfile::extc_path_windows() != 0 }
+    return style == flavor.windows
+}
+
+@private
+@inline
+fn sep(c: u8, win: bool) -> bool { return c == '/' || win && c == '\\' }
+
+/** @brief Native or explicitly selected directory separator. */
+fn separatorAs(style: flavor) -> u8 {
+    if windowsMode(style) { return u8(92) }
+    return u8(47)
+}
+
+@private
+fn skipSeparators(s: slice<u8>, start: i64, win: bool) -> i64 {
+    var i = start
+    while i < s.len() && sep(s[i], win) { i += 1 }
+    return i
+}
+
+@private
+fn endComponent(s: slice<u8>, start: i64, win: bool) -> i64 {
+    var i = start
+    while i < s.len() && !sep(s[i], win) { i += 1 }
+    return i
+}
+
+/** @brief A borrowed decomposition. The volume is empty, a drive or a UNC share.
+ * Separators are skipped, dot and parent components are preserved. */
+struct components {
+    volume: slice<u8>
+    rooted: bool
+    @private source: slice<u8>
+    @private start: i64
+    @private win: bool
+
+    fn iter(self: ref components) -> componentIter {
+        return { source: self.source, first: self.start, end: self.start, win: self.win }
+    }
+}
+
+struct componentIter {
+    @private source: slice<u8>
+    @private first: i64
+    @private end: i64
+    @private win: bool
+
+    fn next(self: mut ref componentIter) -> bool {
+        self.first = skipSeparators(self.source, self.end, self.win)
+        self.end = endComponent(self.source, self.first, self.win)
+        return self.first < self.end
+    }
+
+    fn value(self: ref componentIter) -> slice<u8> { return self.source[self.first..self.end] }
+    fn prefix(self: ref componentIter) -> slice<u8> { return self.source[..self.end] }
+}
+
+/** @brief Parse ordinary POSIX paths, drive-relative or rooted Windows paths,
+ * and UNC shares. Reject NUL, malformed UNC roots and Windows device paths. */
+fn partsAs(s: slice<u8>, style: flavor) -> result<components, pathError> {
+    if s.contains("\0") { return failure(pathError.invalid) }
+    let win = windowsMode(style)
+    var n: i64 = 0
+    var unc = false
+    if win && s.len() >= 2 {
+        if s[1] == ':' {
+            if !(s[0] >= 'a' && s[0] <= 'z' || s[0] >= 'A' && s[0] <= 'Z') {
+                return failure(pathError.invalid)
+            }
+            n = 2
+        } else if sep(s[0], true) && sep(s[1], true) {
+            let host = endComponent(s, 2, true)
+            if host == 2 || host >= s.len() || s[2..host] == "." || s[2..host] == ".." || s[2..host] == "?" {
+                return failure(pathError.invalid)
+            }
+            n = endComponent(s, host + 1, true)
+            if n == host + 1 || s[host+1..n] == "." || s[host+1..n] == ".." {
+                return failure(pathError.invalid)
+            }
+            unc = true
+        }
+    }
+    let first = skipSeparators(s, n, win)
+    return success(components{volume:s[..n], rooted:unc || first > n, source:s, start:first, win:win})
+}
+
+/** @brief Final nonempty component, or the empty slice at a root. */
+fn fileNameAs(s: slice<u8>, style: flavor) -> slice<u8> {
+    let p = partsAs(s, style) ?? return s[..0]
+    var end = s.len()
+    while end > p.start && sep(s[end-1], p.win) { end -= 1 }
+    var i = end
+    while i > p.start && !sep(s[i-1], p.win) { i -= 1 }
+    return s[i..end]
+}
+
+/** @brief Replace just the final extension. An empty extension removes it.
+ * A lone leading dot in a basename does not begin an extension. */
+fn withExtensionAs(s: slice<u8>, ext: slice<u8>, style: flavor) -> result<string, pathError> {
+    let win = windowsMode(style)
+    let name = fileNameAs(s, style)
+    if name.len() == 0 || name == "." || name == ".." || sep(s[s.len()-1], win) {
+        return failure(pathError.invalid)
+    }
+    for c in ext {
+        if c == 0 || sep(c, win) { return failure(pathError.invalid) }
+    }
+    var n = s.len()
+    if let some(dot) = name.rfind(".") {
+        if dot > 0 { n -= name.len() - dot }
+    }
+    var out = string::from(s[..n])
+    if ext.len() != 0 { out.push(u8(46))  out.append(ext) }
+    return success(take out)
+}
+
+/** @brief Use the output itself as the component stack. Save input bytes
+ * only when they alias the destination to be cleared. */
+fn cleanIntoAs(dst: mut ref string, s: slice<u8>, style: flavor) -> result<unit, pathError> {
+    if s.len() == 0 {
+        dst.clear()
+        dst.push(u8(46))
+        return success(unit{})
+    }
+    if s.len() <= dst.len() && sysfile::extc_path_shares(dst.view().data, dst.len(), s.data) != 0 {
+        let saved = string::from(s)
+        return cleanDistinct(dst, saved.view(), style)
+    }
+    return cleanDistinct(dst, s, style)
+}
+
+@private
+fn cleanDistinct(dst: mut ref string, s: slice<u8>, style: flavor) -> result<unit, pathError> {
+    let p = partsAs(s, style)?
+    let slash = separatorAs(style)
+    dst.clear()
+    for c in p.volume {
+        if sep(c, p.win) { dst.push(slash) } else { dst.push(c) }
+    }
+    if p.rooted { dst.push(slash) }
+    let start = dst.len()
+    var floor = start
+    for part in p {
+        if part == "." { continue }
+        if part == ".." {
+            if dst.len() > floor {
+                var i = dst.len()
+                while i > floor && dst.at(i-1)! != slash { i -= 1 }
+                if i > floor { i -= 1 }
+                dst.erase(i, dst.len())
+                continue
+            }
+            if p.rooted { continue }
+        }
+        if dst.len() > start { dst.push(slash) }
+        dst.append(part)
+        if part == ".." { floor = dst.len() }
+    }
+    if !p.rooted && dst.len() == start { dst.push(u8(46)) }
+    return success(unit{})
+}
+
+fn cleanAs(s: slice<u8>, style: flavor) -> result<string, pathError> {
+    var out = string::withCap(s.len())
+    cleanDistinct(out, s, style)?
+    return success(take out)
+}
+
+@private
+fn sameVolume(a: slice<u8>, b: slice<u8>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] && !(a.len() == 2 && i == 0 && (a[i] | 32) == (b[i] | 32)) {
+            return false
+        }
+    }
+    return true
+}
+
+@private
+fn appendPart(dst: mut ref string, value: slice<u8>, slash: u8) {
+    if dst.len() > 0 { dst.push(slash) }
+    dst.append(value)
+}
+
+/** @brief Relative lexical path. The base names a directory. Different
+ * volumes or an unresolved parent in the unmatched base are errors. */
+fn relativeAs(base: slice<u8>, target: slice<u8>, style: flavor) -> result<string, pathError> {
+    let left = cleanAs(base, style)?
+    let right = cleanAs(target, style)?
+    let a = partsAs(left.view(), style)?
+    let b = partsAs(right.view(), style)?
+    if a.rooted != b.rooted || !sameVolume(a.volume, b.volume) {
+        return failure(pathError.incompatibleRoot)
+    }
+    var x = a.iter()
+    var y = b.iter()
+    var moreX = x.next() && x.value() != "."
+    var moreY = y.next() && y.value() != "."
+    while moreX && moreY && x.value() == y.value() {
+        moreX = x.next()
+        moreY = y.next()
+    }
+    var out: string
+    let slash = separatorAs(style)
+    while moreX {
+        if x.value() == ".." { return failure(pathError.incompatibleRoot) }
+        appendPart(out, "..", slash)
+        moreX = x.next()
+    }
+    while moreY {
+        appendPart(out, y.value(), slash)
+        moreY = y.next()
+    }
+    if out.len() == 0 { out.append(".") }
+    return success(take out)
+}
+
+/* Native convenience entry points. Keep the rule set explicit for foreign paths. */
+fn separator() -> u8 { return separatorAs(flavor.native) }
+fn parts(s: slice<u8>) -> result<components, pathError> { return partsAs(s, flavor.native) }
+fn fileName(s: slice<u8>) -> slice<u8> { return fileNameAs(s, flavor.native) }
+fn withExtension(s: slice<u8>, ext: slice<u8>) -> result<string, pathError> {
+    return withExtensionAs(s, ext, flavor.native)
+}
+fn cleanInto(dst: mut ref string, s: slice<u8>) -> result<unit, pathError> {
+    return cleanIntoAs(dst, s, flavor.native)
+}
+fn clean(s: slice<u8>) -> result<string, pathError> { return cleanAs(s, flavor.native) }
+fn relative(base: slice<u8>, target: slice<u8>) -> result<string, pathError> {
+    return relativeAs(base, target, flavor.native)
+}

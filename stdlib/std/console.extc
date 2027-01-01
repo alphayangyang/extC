@@ -1,0 +1,35 @@
+// Interactive, best-effort output shares the runtime buffer and exit flush.
+// Use fmt with an explicit writer to observe transport errors.
+use std::io
+use std::fmt
+use std::scan
+use std::text::string
+use std::sys::io as sysio
+
+@private
+struct output {}
+
+impl io::Writer for output {
+    fn writeSome(self: mut ref output, data: slice<u8>) -> result<i64, io::ioError> {
+        io::writeBytes(data)
+        return success(data.len())
+    }
+}
+
+fn print<A>(...args: A) {
+    var dst: output
+    fmt::print(ref dst, ...args)!
+}
+
+fn println<A>(...args: A) {
+    var dst: output
+    fmt::println(ref dst, ...args)!
+}
+
+fn flush() { sysio::extc_cout_flush() }
+
+fn read(...Ts: type) -> result<scan::shape(...Ts), io::ioError> {
+    return scan::read(...Ts)
+}
+
+fn readLine() -> result<?string, io::ioError> { return scan::readLine() }

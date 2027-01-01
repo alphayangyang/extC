@@ -20,7 +20,7 @@ __attribute__((unused)) static uint64_t extc_rc_weakTag(void *p) {
     if (k >= s->nslots || (s->occ[extc_rc_word(k)] & extc_rc_bit(k)) == 0)
         extc_rc_oops("weak reference of an object that is not a live reclaimed slot");     /* skip:weak-vacant */
     if (!s->ver) {
-        s->ver = (uint32_t *)calloc((size_t)s->nslots, sizeof(uint32_t));
+        s->ver = (uint32_t *)extc_rt_calloc((size_t)s->nslots, sizeof(uint32_t));
         if (!s->ver) extc_rc_oops("out of memory for the weak version table");
     }
     extc_rc_weakOf++;

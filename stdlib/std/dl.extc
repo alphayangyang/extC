@@ -41,7 +41,7 @@ const RTLD_GLOBAL: i32 = 256
  * **编译器看不出来**，而它是按能证明的东西说话的。让调用方给一个活得够久的缓冲区，
  * 这件事就不需要证明。 */
 fn cstr(s: slice<u8>) -> mut slice<u8> {
-    var n: i64 = s.len
+    var n: i64 = s.len()
     var b: mut slice<u8> = new u8[n + 1]
     var i: i64 = 0
     while i < n {

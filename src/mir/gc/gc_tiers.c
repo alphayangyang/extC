@@ -28,7 +28,7 @@ static bool idle(MirAnalyses *a, MirReclamation *gc) {
                         !next || next->opcode != MIR_STORE || next->place.kind != MP_LOCAL ||
                         !next->declaration || next->value != i || next->data.join) return false;
                 }
-                if (i->opcode == MIR_CALL && !mirCallSite(m, i)->output &&
+                if (i->opcode == MIR_CALL && !mirProviderCall(i) && !mirCallSite(m, i)->output &&
                     mirCallee(m, i) >= m->bodies.len) return false;
                 if (i->opcode != MIR_STORE || !gc->layouts[i->typeId].width) continue;
                 if (i->place.kind == MP_LOCAL && i->declaration && !i->data.join &&
@@ -90,10 +90,10 @@ static const char *event(MirAnalyses *a, MirReclamation *gc) {
         size_t borrowedUntil = 0;
         for (size_t l = 0; l < b->code.len; ++l) {
             MirInst *i = instruction(b, l);
-            if (i->opcode == MIR_CALL && !mirCallSite(m, i)->output) return "call-ownership";
+            if (i->opcode == MIR_CALL && !mirProviderCall(i) && !mirCallSite(m, i)->output) return "call-ownership";
             if (i->opcode == MIR_ADDR || i->opcode == MIR_RESERVE || i->opcode == MIR_END)
                 return "indirect-holder";
-            if (i->opcode == MIR_ARENA_EXIT && borrowedUntil > l) return "borrow-across-exit";
+            if (mirScopeExit(i) && borrowedUntil > l) return "borrow-across-exit";
             if (!gc->layouts[i->typeId].width) continue;
             const MirType *t = mirType(m, i->typeId);
             if (t->kind != MT_REF || !gc->heapMaps[t->element].pool) return "aggregate-holder";

@@ -16,6 +16,7 @@ static void stepParameters(Builder *b, int line) {
  * Subsequent resumes obtain persistent locals from the liveness analysis. */
 static void captureArguments(Builder *b) {
     FuncDef *f = b->instance->func;
+    const MirDecl *ctor = mirDecl(b->moduleIR, b->instance->parent->ordinal);
     MirTypeId ptr = *(MirTypeId *)b->fn->decl->parameterTypes.data;
     const MirRecord *r = mirRecord(b->moduleIR, mirType(b->moduleIR, ptr)->element);
     for (size_t k = 0; k < f->params.len; k++) {
@@ -32,6 +33,24 @@ static void captureArguments(Builder *b) {
         save->isRef = mirType(b->moduleIR, field->type)->kind == MT_REF;
         save->value = arg;
         useOrigin(b, save)->store = MIR_USE_INIT;
+        if (mirReceives(b->moduleIR, ctor, k)) {
+            *(OwnedLocal *)vecPush(&b->owned) = (OwnedLocal){
+                dst, concrete(b->instance, p->type), b->current->scope, NULL, false};
+            if (!mayEnd(b, dst.key)) *(const char **)vecPush(&b->ended) = dst.key;
+        }
+    }
+    /* The activation owns take arguments until its first entry. Closing
+     * an unstarted frame follows the normal exit with only those inputs
+     * live. Suspended frames already have their own cleanup edges. */
+    if (b->fn->decl->closeUnstarted) {
+        int line = f->line;
+        MirInst *closing = accessPlace(b, MIR_LOAD, line, local("$closing"), b->fn->decl->returnType);
+        MirBlock *close = block(b, b->current->scope);
+        MirBlock *run = block(b, b->current->scope);
+        end(b, MIR_BRANCH, line, closing, close, run);
+        b->current = close;
+        end(b, MIR_RETURN, line, NULL, NULL, NULL);
+        b->current = run;
     }
 }
 
@@ -46,18 +65,20 @@ static void coroutineConstructor(Builder *b) {
     enterBlock(b, line);
     const MirType *h = mirType(m, family);
     if (!h || h->kind != MT_COROUTINE || h->argCount != 2 || h->argIds[1] != owner->yieldType) {
-        emit(b, MIR_UNKNOWN, line, "coroutine-signature");
+        emit(b, MIR_GAP, line, "coroutine-signature");
         return;
     }
     MirTypeId request = h->argIds[0];
     size_t count = b->fn->params.len;
+    bool owns = false;
     MirField *fields = arenaAlloc(b->arena, (count+1) * sizeof *fields);
     fields[0] = (MirField){"$last", owner->yieldType};
     for (size_t j = 0; j < count; j++) {
         MirParam *p = vecAt(&b->fn->params, j);
         fields[j+1] = (MirField){arenaPrintf(b->arena, "$arg%zu", j), p->typeId};
-        if (mirReceives(m, owner, j) || mirValueObligations(m, p->typeId).effective & MIR_VALUE_RESOURCE) {
-            emit(b, MIR_UNKNOWN, p->line, "coroutine-capture-requires-borrow");
+        if (mirReceives(m, owner, j)) owns = true;
+        else if (mirValueObligations(m, p->typeId).effective & MIR_VALUE_RESOURCE) {
+            emit(b, MIR_GAP, p->line, "coroutine-capture-requires-borrow");
             return;
         }
     }
@@ -65,7 +86,7 @@ static void coroutineConstructor(Builder *b) {
         .name = arenaPrintf(b->arena, "$activation.D%zu", owner->id)});
     size_t tag = mirDefineRecord(m, env, fields, count+1) ? mirDynamicCase(m, family, env) : 0;
     if (!tag) {
-        emit(b, MIR_UNKNOWN, line, "coroutine-environment");
+        emit(b, MIR_GAP, line, "coroutine-environment");
         return;
     }
     Source *step = addSource(b->sources, b->arena, s->tt, s->func, s->owner);
@@ -75,6 +96,7 @@ static void coroutineConstructor(Builder *b) {
     MirDecl *d = mirAddDecl(m, arenaPrintf(b->arena, "$step.%s", owner->name),
                              MIR_DECL_FUNCTION, MIR_ABI_NATIVE);
     d->resumes = family;
+    d->closeUnstarted = owns;
     d->returnType = mirInternType(m, (MirType){.kind = MT_BUILTIN, .name = "bool"});
     const MirVariant *v = &mirEnum(m, family)->variants[tag];
     *(MirTypeId *)vecPush(&d->parameterTypes) = v->payloadTypes[0];
@@ -84,7 +106,6 @@ static void coroutineConstructor(Builder *b) {
     MirInst *ptr = emit(b, MIR_ALLOC, line, "activation");
     ptr->typeId = v->payloadTypes[0];
     ptr->data.payload = family;
-    observeHome(b, ptr);
     for (size_t j = 0; j < count; j++) {
         MirParam *p = vecAt(&b->fn->params, j);
         MirInst *arg = accessPlace(b, MIR_LOAD, line, local(p->binding), p->typeId);
@@ -104,7 +125,7 @@ static void suspendBody(Builder *b, Stmt *s) {
     int line = s->line;
     const MirDecl *d = b->fn->decl;
     if (!d->resumes) {
-        emit(b, MIR_UNKNOWN, line, "suspend-outside-coroutine");
+        emit(b, MIR_GAP, line, "suspend-outside-coroutine");
         return;
     }
     MirInst *value = expr(b, s->u.yield_.value);
@@ -119,7 +140,7 @@ static void suspendBody(Builder *b, Stmt *s) {
     useOrigin(b, store)->store = MIR_USE_UPDATE;
     MirBlock *resume = block(b, b->current->scope);
     MirBlock *cancel = block(b, b->current->scope);
-    end(b, MIR_SUSPEND, line, value, resume, cancel);
+    end(b, MIR_RETURN, line, value, resume, cancel);
     b->current = cancel;
     b->cancelling = true;
     end(b, MIR_RETURN, line, NULL, NULL, NULL);
@@ -187,7 +208,7 @@ static void lowerCoroutineDriver(Builder *b, DispatchMethod *method) {
             const MirDecl *step = mirDecl(m, r->activation - 1);
             MirInst *arg = method->op == CORO_SEND ? accessPlace(b, MIR_LOAD, line, local("arg1"), request) :
                 materializeEmpty(b, NULL, request, mirClassifyValue(m, request).emptyOp, line);
-            if (!arg) arg = emit(b, MIR_UNKNOWN, line, "coroutine-default-request");
+            if (!arg) arg = emit(b, MIR_GAP, line, "coroutine-default-request");
             MirInst *close = emit(b, MIR_BOOL, line, NULL);
             close->typeId = step->returnType;
             close->data.boolean = method->op == CORO_CLOSE;
@@ -198,11 +219,10 @@ static void lowerCoroutineDriver(Builder *b, DispatchMethod *method) {
             *(MirInst **)vecPush(&args) = close;
             result = emit(b, MIR_CALL, line, step->name);
             result->typeId = step->returnType;
-            result->inputs = args;
+            result->inputs = mirFreezeInputs(args);
             result->callId = m->calls.len;
             *(MirCallSite *)vecPush(&m->calls) = (MirCallSite){.uid = result->uid, .caller = b->fn->id,
                 .kind = MIR_CALL_DIRECT, .abi = step->abi, .declId = step->id};
-            observeHome(b, result);
         }
         if (method->op == CORO_DRAIN) {
             MirBlock *done = block(b, b->current->scope);

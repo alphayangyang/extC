@@ -1,0 +1,277 @@
+use facts
+use options
+use output
+use store
+use std::json
+
+fn api(kind:slice<u8>)->bool {
+    return match kind {
+        "function" | "method" | "type" | "field" | "struct" | "global"=>true,
+        _=>false
+    }
+}
+
+// The compiler serializes a plain kind first (see store::partition).
+// Reject irrelevant records cheaply. Any other spelling or encoding
+// still goes through the full decoder and the normal visibility tests.
+fn nonApiRow(row:slice<u8>)->bool {
+    if row.len()<11 || row[..9]!="{\"kind\":\"" {return false}
+    var i:i64=9
+    while i<row.len() && row[i]>=97 && row[i]<=122 {i+=1}
+    return i>9 && i<row.len() && row[i]==34 && !api(row[9..i])
+}
+
+fn imported(modules:slice<u8>,module:slice<u8>,path:slice<u8>)->bool {
+    var it=facts::scan(modules)
+    while true {
+        if let some(d)=it.next() {
+            if facts::text(ref d,"kind")!="import" {continue}
+            if module!=facts::text(ref d,"name") && module!=facts::text(ref d,"detail") {continue}
+            if facts::text(ref d,"definition.path")==path {return true}
+        } else {break}
+    }
+    return false
+}
+
+fn declaredIn(modules:slice<u8>,module:slice<u8>,name:slice<u8>,path:slice<u8>)->bool {
+    if imported(modules,module,path) {return true}
+    var it=facts::scan(modules)
+    while true {
+        if let some(d)=it.next() {
+            if facts::text(ref d,"kind")!="reexport" || facts::text(ref d,"name")!=name {continue}
+            if facts::text(ref d,"definition.path")==path &&
+               imported(modules,module,facts::text(ref d,"site.path")) {return true}
+        } else {break}
+    }
+    return false
+}
+
+fn contains(keys:slice<facts::binding>,key:ref facts::binding)->bool {
+    for k in keys {if k.same(key) {return true}}
+    return false
+}
+
+// Never join on spelling alone. The editor supplies the exact defining extent,
+// including for shadowed names and declarations in another module.
+fn symbols(r:ref options::request,s:ref store::snapshot,out:mut ref output::report) {
+    let rows=s.parts[store::SYMBOL]
+    let modules=s.parts[store::MODULE]
+    let refs=r.cmd=="references"
+    let resolve=(refs && r.selector.len()>0) || (r.cmd=="definition" && r.line>0)
+    var keys:mut slice<facts::binding> = new facts::binding[0]
+    if resolve {keys=new facts::binding[facts::count(rows)]}
+    var n:i64=0
+    var it=facts::scan(rows)
+    let sep=options::colon(r.name)
+    let apiOnly=r.cmd=="api"
+    let needDecl=r.name.len()>0 || resolve || r.cmd=="definition"
+    while true {
+        if let some(row)=it.row() {
+            if apiOnly && nonApiRow(row) {continue}
+            let d=it.decode(row)
+            let decl=needDecl && facts::yes(ref d,"declaration")
+            if r.name.len()>0 && !decl {continue}
+            if sep>0 && r.name[sep-1]==58 {
+                if r.name[sep+1..]!=facts::text(ref d,"name") || !api(facts::text(ref d,"kind")) ||
+                   !declaredIn(modules,r.name[..sep-1],r.name[sep+1..],facts::text(ref d,"site.path")) {continue}
+            } else if !facts::matches(r,ref d) {continue}
+            if resolve {
+                let key=facts::key(ref d,decl)
+                if key.path.len()==0 || contains(keys[..n],ref key) {continue}
+                keys[n]=key
+                n+=1
+            } else {
+                if r.cmd=="api" && (!api(facts::text(ref d,"kind")) || facts::yes(ref d,"private")) {continue}
+                if r.cmd=="definition" && !decl {continue}
+                if refs && facts::text(ref d,"definition.path").len()==0 {continue}
+                out.emit(ref d,"",r.cmd)
+            }
+        } else {break}
+    }
+    if n==0 {return}
+    out.bindings=n>1
+    var again=facts::scan(rows)
+    while true {
+        if let some(d)=again.next() {
+            if !refs && !facts::yes(ref d,"declaration") {continue}
+            let key=facts::key(ref d,!refs)
+            if key.path.len()>0 && contains(keys[..n],ref key) {out.emit(ref d,"",r.cmd)}
+        } else {break}
+    }
+}
+
+struct body {
+    name:slice<u8>
+    row:slice<u8>
+    chosen:bool
+}
+
+fn bodies(r:ref options::request,bytes:slice<u8>,out:mut ref output::report)->mut slice<body> {
+    var table:mut slice<body> = new body[facts::count(bytes)]
+    var it=facts::scan(bytes)
+    var count:i64=0
+    let graph=r.cmd=="callers" || r.cmd=="impact"
+    while true {
+        if let some(d)=it.next() {
+            let id=facts::number(ref d,"id")
+            let chosen=facts::matches(r,ref d)
+            table[id]=body{name:facts::text(ref d,"name"),row:d.text,chosen:chosen}
+            if chosen {
+                count+=1
+                if r.cmd=="effects" || r.cmd=="inline" || r.cmd=="lifetime" || r.cmd=="why" {
+                    out.emit(ref d,"",r.cmd)
+                }
+            }
+        } else {break}
+    }
+    out.bodies=!graph && r.name.len()>0 && count>1
+    return table
+}
+
+fn operations(r:ref options::request,bytes:slice<u8>,kind:slice<u8>,table:slice<body>,
+              out:mut ref output::report) {
+    var it=facts::scan(bytes)
+    while true {
+        if let some(d)=it.next() {
+            if facts::text(ref d,"kind")!=kind {continue}
+            if kind=="comptime" {
+                if facts::matches(r,ref d) {out.emit(ref d,"",r.cmd)}
+                continue
+            }
+            let id=facts::number(ref d,"body")
+            if table[id].chosen || r.line>0 && facts::at(r,ref d) {
+                out.emit(ref d,table[id].name,r.cmd)
+            }
+        } else {break}
+    }
+}
+
+struct edge {
+    source:i64
+    target:i64
+    raw:slice<u8>
+    next:i64
+    boundaryMatch:bool
+}
+
+struct visit {
+    id:i64
+    depth:i64
+    via:i64
+}
+
+fn affected(node:body,depth:i64,edgeRow:slice<u8>,out:mut ref output::report) {
+    if !out.begin() {return}
+    var it=facts::scan(node.row)
+    let d=it.next()!
+    if !out.json {
+        output::location(ref d)
+        println("affected ",node.name," distance=",depth)
+        return
+    }
+    print("{\"kind\":\"affected\",\"id\":",facts::number(ref d,"id"),",\"name\":")
+    output::quote(node.name)
+    print(",\"site\":") output::field(ref d,"site")
+    print(",\"distance\":",depth)
+    if depth>0 {
+        var via=facts::scan(edgeRow)
+        let call=via.next()!
+        print(",\"via\":{\"site\":") output::field(ref call,"site")
+        print(",\"target\":") output::field(ref call,"target")
+        print(",\"target_id\":") output::field(ref call,"target_id")
+        print("}")
+    }
+    print("}")
+}
+
+// Build reverse adjacency in worker order. A mark on enqueue prevents duplicate
+// recursive visits and retains a shortest path witness for every reported body.
+fn graph(r:ref options::request,bytes:slice<u8>,table:mut slice<body>,out:mut ref output::report) {
+    var edges:mut slice<edge> = new edge[facts::count(bytes)+1]
+    var it=facts::scan(bytes)
+    var count:i64=0
+    while true {
+        if let some(d)=it.next() {
+            let dispatch=facts::text(ref d,"dispatch")
+            if dispatch=="indirect" || dispatch=="virtual" || dispatch=="unresolved" {out.unknown+=1}
+            if facts::text(ref d,"foreign").len()>0 {out.foreign=true}
+            let src=facts::number(ref d,"body")
+            let dst=facts::number(ref d,"target_id")
+            let here=r.line>0 && facts::at(r,ref d)
+            if dst>=0 && here {table[dst].chosen=true}
+            let boundary=dst<0 && (here || r.selector.len()==0 || facts::named(facts::text(ref d,"target"),r.name))
+            count+=1
+            edges[count]=edge{source:src,target:dst,raw:d.text,boundaryMatch:boundary}
+        } else {break}
+    }
+    if r.cmd=="callers" {
+        for i in 1..count+1 {
+            let e=edges[i]
+            if e.boundaryMatch || e.target>=0 && table[e.target].chosen {
+                var row=facts::scan(e.raw)
+                let d=row.next()!
+                out.emit(ref d,table[e.source].name,r.cmd)
+            }
+        }
+        return
+    }
+    var head:mut slice<i64> = new i64[table.len()]
+    var j=count
+    while j>0 {
+        let dst=edges[j].target
+        if dst>=0 {
+            edges[j].next=head[dst]
+            head[dst]=j
+        }
+        j-=1
+    }
+    var queue:mut slice<visit> = new visit[table.len()]
+    var tail:i64=0
+    for i in 0..table.len() {
+        if table[i].chosen {queue[tail]=visit{id:i} tail+=1}
+    }
+    var first:i64=0
+    while first<tail {
+        let v=queue[first]
+        first+=1
+        if v.depth==0 {affected(table[v.id],0,"",out)}
+        else {affected(table[v.id],v.depth,edges[v.via].raw,out)}
+        var p=head[v.id]
+        while p>0 {
+            let src=edges[p].source
+            if !table[src].chosen {
+                table[src].chosen=true
+                queue[tail]=visit{id:src,depth:v.depth+1,via:p}
+                tail+=1
+            }
+            p=edges[p].next
+        }
+    }
+}
+
+fn run(r:ref options::request,s:ref store::snapshot,out:mut ref output::report) {
+    if r.cmd=="diagnostics" {return}
+    if store::wants(r.cmd,store::SYMBOL) {symbols(r,s,out) return}
+    if r.cmd=="dependencies" {
+        var it=facts::scan(s.parts[store::MODULE])
+        while true {
+            if let some(d)=it.next() {
+                if facts::matches(r,ref d) {out.emit(ref d,"",r.cmd)}
+            } else {break}
+        }
+        return
+    }
+    var table=bodies(r,s.parts[store::BODY],out)
+    if r.cmd=="callers" || r.cmd=="impact" {
+        graph(r,s.parts[store::CALL],table,out)
+        return
+    }
+    let all=r.cmd=="why" || r.cmd=="lifetime"
+    let rows=s.parts[store::OP]
+    if all || r.cmd=="allocation" {operations(r,rows,"allocation",table,out)}
+    if all {operations(r,s.parts[store::CALL],"call",table,out)}
+    if all || r.cmd=="copy" {operations(r,rows,"transfer",table,out)}
+    if all {operations(r,rows,"guard",table,out)}
+    if r.cmd=="proofs" || r.cmd=="why" {operations(r,rows,"proof",table,out)}
+    if r.cmd=="origins" || r.cmd=="why" {operations(r,rows,"comptime",table,out)}
+}

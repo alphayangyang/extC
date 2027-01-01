@@ -30,10 +30,10 @@
  *  @return 和；空视图是 `none`。
  */
 fn sum<T>(a: slice<T>) -> ?T {
-    if a.len == 0 { return none }
+    if a.len() == 0 { return none }
     var s: T = a[0]
     var i: i64 = 1
-    while i < a.len {
+    while i < a.len() {
         s = s + a[i]
         i = i + 1
     }
@@ -45,10 +45,10 @@ fn sum<T>(a: slice<T>) -> ?T {
  *  @return 最大值；空视图是 `none`。
  */
 fn max<T>(a: slice<T>) -> ?T {
-    if a.len == 0 { return none }
+    if a.len() == 0 { return none }
     var best: T = a[0]
     var i: i64 = 1
-    while i < a.len {
+    while i < a.len() {
         if a[i] > best { best = a[i] }
         i = i + 1
     }
@@ -60,10 +60,10 @@ fn max<T>(a: slice<T>) -> ?T {
  *  @return 最小值；空视图是 `none`。
  */
 fn min<T>(a: slice<T>) -> ?T {
-    if a.len == 0 { return none }
+    if a.len() == 0 { return none }
     var best: T = a[0]
     var i: i64 = 1
-    while i < a.len {
+    while i < a.len() {
         if a[i] < best { best = a[i] }
         i = i + 1
     }
@@ -94,24 +94,24 @@ fn count<T>(a: slice<T>, v: T) -> i64 {
 // 浮点 `sum` 不在此列：分块改变了加法结合顺序，浮点加法不结合，所以并行合并的结果不能同时
 // 保证"与从左到右串行逐位相同"。浮点求和仍走 `sum`（串行）或"先算进数组再 `sum`"。
 //
-// 前置条件：`parts.len <= a.len`（每段至少一个元素，`max`/`min` 才有初值）；不满足时返回
-// `none`。段长是 `ceil(a.len / parts.len)`，固定不变 ⇒ 同一个 `parts.len` 下结果可复现。
+// 前置条件：`parts.len() <= a.len()`（每段至少一个元素，`max`/`min` 才有初值）；不满足时返回
+// `none`。段长是 `ceil(a.len() / parts.len())`，固定不变 ⇒ 同一个 `parts.len()` 下结果可复现。
 
 /** @brief 固定分块的整数求和：每段之和写进 `parts[b]`，再按段序串行合并。
  *
  *  @param a     参与求和的只读视图。
- *  @param parts 每段结果的输出视图（长度 = 段数，必须 `<= a.len`）。
- *  @return 总和；`a` 或 `parts` 为空、或 `parts.len > a.len` 时是 `none`。
+ *  @param parts 每段结果的输出视图（长度 = 段数，必须 `<= a.len()`）。
+ *  @return 总和；`a` 或 `parts` 为空、或 `parts.len() > a.len()` 时是 `none`。
  */
 fn sumBlocksI64(a: slice<i64>, parts: mut slice<i64>) -> ?i64 {
-    if a.len == 0 { return none }
-    if parts.len == 0 { return none }
-    if parts.len > a.len { return none }
-    let blk: i64 = (a.len + parts.len - 1) / parts.len
-    par b in 0..parts.len {
+    if a.len() == 0 { return none }
+    if parts.len() == 0 { return none }
+    if parts.len() > a.len() { return none }
+    let blk: i64 = (a.len() + parts.len() - 1) / parts.len()
+    par b in 0..parts.len() {
         let lo: i64 = b * blk
         var hi: i64 = lo + blk
-        if hi > a.len { hi = a.len }
+        if hi > a.len() { hi = a.len() }
         var s: i64 = 0
         var i: i64 = lo
         while i < hi {
@@ -122,7 +122,7 @@ fn sumBlocksI64(a: slice<i64>, parts: mut slice<i64>) -> ?i64 {
     }
     var t: i64 = 0
     var j: i64 = 0
-    while j < parts.len {
+    while j < parts.len() {
         t = t + parts[j]
         j = j + 1
     }
@@ -132,18 +132,18 @@ fn sumBlocksI64(a: slice<i64>, parts: mut slice<i64>) -> ?i64 {
 /** @brief 固定分块的 `f64` 求最大值：每段的极值写进 `parts[b]`，再按段序合并。
  *
  *  @param a     参与比较的只读视图。
- *  @param parts 每段结果的输出视图（长度 = 段数，必须 `<= a.len`）。
- *  @return 最大值；`a` 或 `parts` 为空、或 `parts.len > a.len` 时是 `none`。
+ *  @param parts 每段结果的输出视图（长度 = 段数，必须 `<= a.len()`）。
+ *  @return 最大值；`a` 或 `parts` 为空、或 `parts.len() > a.len()` 时是 `none`。
  */
 fn maxBlocksF64(a: slice<f64>, parts: mut slice<f64>) -> ?f64 {
-    if a.len == 0 { return none }
-    if parts.len == 0 { return none }
-    if parts.len > a.len { return none }
-    let blk: i64 = (a.len + parts.len - 1) / parts.len
-    par b in 0..parts.len {
+    if a.len() == 0 { return none }
+    if parts.len() == 0 { return none }
+    if parts.len() > a.len() { return none }
+    let blk: i64 = (a.len() + parts.len() - 1) / parts.len()
+    par b in 0..parts.len() {
         let lo: i64 = b * blk
         var hi: i64 = lo + blk
-        if hi > a.len { hi = a.len }
+        if hi > a.len() { hi = a.len() }
         var m: f64 = a[lo]
         var i: i64 = lo + 1
         while i < hi {
@@ -154,7 +154,7 @@ fn maxBlocksF64(a: slice<f64>, parts: mut slice<f64>) -> ?f64 {
     }
     var t: f64 = parts[0]
     var j: i64 = 1
-    while j < parts.len {
+    while j < parts.len() {
         if parts[j] > t { t = parts[j] }
         j = j + 1
     }
@@ -164,18 +164,18 @@ fn maxBlocksF64(a: slice<f64>, parts: mut slice<f64>) -> ?f64 {
 /** @brief 固定分块的 `f64` 求最小值：每段的极值写进 `parts[b]`，再按段序合并。
  *
  *  @param a     参与比较的只读视图。
- *  @param parts 每段结果的输出视图（长度 = 段数，必须 `<= a.len`）。
- *  @return 最小值；`a` 或 `parts` 为空、或 `parts.len > a.len` 时是 `none`。
+ *  @param parts 每段结果的输出视图（长度 = 段数，必须 `<= a.len()`）。
+ *  @return 最小值；`a` 或 `parts` 为空、或 `parts.len() > a.len()` 时是 `none`。
  */
 fn minBlocksF64(a: slice<f64>, parts: mut slice<f64>) -> ?f64 {
-    if a.len == 0 { return none }
-    if parts.len == 0 { return none }
-    if parts.len > a.len { return none }
-    let blk: i64 = (a.len + parts.len - 1) / parts.len
-    par b in 0..parts.len {
+    if a.len() == 0 { return none }
+    if parts.len() == 0 { return none }
+    if parts.len() > a.len() { return none }
+    let blk: i64 = (a.len() + parts.len() - 1) / parts.len()
+    par b in 0..parts.len() {
         let lo: i64 = b * blk
         var hi: i64 = lo + blk
-        if hi > a.len { hi = a.len }
+        if hi > a.len() { hi = a.len() }
         var m: f64 = a[lo]
         var i: i64 = lo + 1
         while i < hi {
@@ -186,7 +186,7 @@ fn minBlocksF64(a: slice<f64>, parts: mut slice<f64>) -> ?f64 {
     }
     var t: f64 = parts[0]
     var j: i64 = 1
-    while j < parts.len {
+    while j < parts.len() {
         if parts[j] < t { t = parts[j] }
         j = j + 1
     }
@@ -203,7 +203,7 @@ fn minBlocksF64(a: slice<f64>, parts: mut slice<f64>) -> ?f64 {
  *
  * **为什么整段写在一个函数里**：划分、下沉、插入排序共享同一份比较协议与显式栈，拆成
  * 几个泛型辅助函数只是形态上的拆分；等另一处也要同一份 helper 时再抽（泛型函数之间可以
- * 互调，`tests/generics/deferred_op_through_call.extc` 守着这条）。这里用**显式栈**而不是
+ * 互调，`deferred op through call case` 守着这条）。这里用**显式栈**而不是
  * 递归：栈是 64 项定长数组，无堆分配。
  *
  * **不承诺稳定**：稳定排序要么额外缓冲（归并），要么额外搬运（旋转）—— 与"原地、无分配"
@@ -216,9 +216,23 @@ fn minBlocksF64(a: slice<f64>, parts: mut slice<f64>) -> ?f64 {
 
 const SMALL: i64 = 12          /* 这个规模以下走插入排序 */
 
+/* 默认比较器不携带状态，按类型静态特化。 */
+@private
+struct natural<T> {
+    @inline
+    fn call(self: ref natural<T>, x: T, y: T) -> bool { return x < y }
+}
+
 /* 把整条 `a` 排成非降序。 */
 fn sort<T>(a: mut slice<T>) {
-    let n = a.len
+    var order: natural<T>
+    sortBy(a, order)
+}
+
+/** @brief 以局部比较规则原地排序。less 必须给出严格弱序，比较期间不可变更待排序列。
+ *  使用与 sort 相同的内省排序，不承诺稳定性。 */
+fn sortBy<T, F>(a: mut slice<T>, less: F) {
+    let n = a.len()
     if n < 2 { return }
 
     /* 深度上限 ≈ 2·log2(n)：超限的那一段改用 heapsort 收尾。 */
@@ -251,8 +265,8 @@ fn sort<T>(a: mut slice<T>) {
                     var r: i64 = k
                     while r * 2 + 1 < cnt {
                         var c: i64 = r * 2 + 1
-                        if c + 1 < cnt && a[lo + c] < a[lo + c + 1] { c = c + 1 }
-                        if a[lo + r] < a[lo + c] {
+                        if c + 1 < cnt && less(a[lo + c], a[lo + c + 1]) { c = c + 1 }
+                        if less(a[lo + r], a[lo + c]) {
                             let t = a[lo + r]  a[lo + r] = a[lo + c]  a[lo + c] = t
                             r = c
                         } else {
@@ -266,8 +280,8 @@ fn sort<T>(a: mut slice<T>) {
                     var r: i64 = 0
                     while r * 2 + 1 < e {
                         var c: i64 = r * 2 + 1
-                        if c + 1 < e && a[lo + c] < a[lo + c + 1] { c = c + 1 }
-                        if a[lo + r] < a[lo + c] {
+                        if c + 1 < e && less(a[lo + c], a[lo + c + 1]) { c = c + 1 }
+                        if less(a[lo + r], a[lo + c]) {
                             let u = a[lo + r]  a[lo + r] = a[lo + c]  a[lo + c] = u
                             r = c
                         } else {
@@ -281,10 +295,10 @@ fn sort<T>(a: mut slice<T>) {
                 d = d - 1
                 /* ---- median-of-three：把中位数换到 `lo`，另外两个排好 ---- */
                 let mid: i64 = lo + (hi - lo) / 2
-                if a[mid] < a[lo] { let t = a[mid]  a[mid] = a[lo]  a[lo] = t }
-                if a[hi - 1] < a[mid] {
+                if less(a[mid], a[lo]) { let t = a[mid]  a[mid] = a[lo]  a[lo] = t }
+                if less(a[hi - 1], a[mid]) {
                     let t = a[hi - 1]  a[hi - 1] = a[mid]  a[mid] = t
-                    if a[mid] < a[lo] { let u = a[mid]  a[mid] = a[lo]  a[lo] = u }
+                    if less(a[mid], a[lo]) { let u = a[mid]  a[mid] = a[lo]  a[lo] = u }
                 }
                 let t0 = a[lo]  a[lo] = a[mid]  a[mid] = t0
                 let pivot = a[lo]
@@ -300,9 +314,9 @@ fn sort<T>(a: mut slice<T>) {
                 var running: bool = true
                 while running {
                     i = i + 1
-                    while a[i] < pivot { i = i + 1 }
+                    while less(a[i], pivot) { i = i + 1 }
                     j = j - 1
-                    while pivot < a[j] { j = j - 1 }
+                    while less(pivot, a[j]) { j = j - 1 }
                     if i >= j {
                         running = false
                     } else {
@@ -326,7 +340,7 @@ fn sort<T>(a: mut slice<T>) {
         while i < hi {
             let x = a[i]
             var j: i64 = i
-            while j > lo && x < a[j - 1] {
+            while j > lo && less(x, a[j - 1]) {
                 a[j] = a[j - 1]
                 j = j - 1
             }
@@ -339,9 +353,141 @@ fn sort<T>(a: mut slice<T>) {
 /* 判据用的读数：整条已经非降序吗（一趟 O(n)）。 */
 fn isSorted<T>(a: slice<T>) -> bool {
     var i: i64 = 1
-    while i < a.len {
+    while i < a.len() {
         if a[i] < a[i - 1] { return false }
         i = i + 1
     }
     return true
+}
+
+/** @brief 在先真后假的视图上二分，返回第一个假值下标，全真返回长度。 */
+fn partitionPoint<T,F>(a: slice<T>, before: F) -> i64 {
+    var lo: i64 = 0
+    var hi = a.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if before(a[mid]) { lo = mid + 1 } else { hi = mid }
+    }
+    return lo
+}
+
+/** @brief 升序视图中第一个不小于 value 的位置。 */
+fn lowerBound<T>(a: slice<T>, value: T) -> i64 {
+    return partitionPoint(a) fn(x: T) -> bool { return x < value }
+}
+
+/** @brief 升序视图中第一个大于 value 的位置。 */
+fn upperBound<T>(a: slice<T>, value: T) -> i64 {
+    return partitionPoint(a) fn(x: T) -> bool { return !(value < x) }
+}
+
+// 两种宽度入口共用一处遍历。回调前推进，continue 不会重复当前段。
+@private
+fn visitSlices<T>(a: slice<T>, width: i64, comptime sliding: bool, body: macro(slice<T>)) {
+    let n = a.len()
+    var i: i64 = 0
+    // width 已验正，最后不足整窗的尾部只交给分批遍历。
+    let minimum = if sliding { width } else { i64(1) }
+    while n - i >= minimum {
+        let start = i
+        comptime if sliding {
+            i += 1
+            body(a[start..start + width])
+        } else {
+            i += (n - i).min(width)
+            body(a[start..i])
+        }
+    }
+}
+
+/** @brief 每 width 项一段，保留末尾不足整段的元素。 */
+fn chunks<T>(a: slice<T>, comptime width: i64, body: macro(slice<T>)) {
+    comptime assert(width > 0, "chunk width must be positive")
+    visitSlices(a, width, false, body)
+}
+
+/** @brief 动态宽度分段，非正宽度返回 false 并且不访问任何元素。 */
+fn tryChunks<T>(a: slice<T>, width: i64, body: macro(slice<T>)) -> bool {
+    let valid = width > 0
+    if valid { visitSlices(a, width, false, body) }
+    return valid
+}
+
+/** @brief 每次滑动一项，仅交付完整的 width 项窗口。 */
+fn windows<T>(a: slice<T>, comptime width: i64, body: macro(slice<T>)) {
+    comptime assert(width > 0, "window width must be positive")
+    visitSlices(a, width, true, body)
+}
+
+/** @brief 动态宽度滑动窗口，非正宽度返回 false 并且不访问任何元素。 */
+fn tryWindows<T>(a: slice<T>, width: i64, body: macro(slice<T>)) -> bool {
+    let valid = width > 0
+    if valid { visitSlices(a, width, true, body) }
+    return valid
+}
+
+/** @brief 按相邻元素是否相等划分，每个连续段交付一次。 */
+fn runs<T>(a: slice<T>, body: macro(slice<T>)) {
+    let n = a.len()
+    var i: i64 = 0
+    while i < n {
+        let start = i
+        i += 1
+        while i < n && a[i - 1] == a[i] { i += 1 }
+        body(a[start..i])
+    }
+}
+
+/** @brief 逐对交付，任一边没有下一个元素时停止。 */
+fn zipShortest<T,U>(left: slice<T>, right: slice<U>, body: macro(T,U)) {
+    let n = left.len().min(right.len())
+    for i in 0..n { body(left[i], right[i]) }
+}
+
+@private
+fn visitRolling<T,A>(a: slice<T>, width: i64, first: macro(slice<T>)->A,
+                     slide: macro(A,T,T)->A, body: macro(A)) {
+    let n = a.len()
+    if width <= n {
+        var state = first(a[..width])
+        // Peel the first window out of the hot loop. It needs its own
+        // loop target: break finishes the visit, continue starts sliding.
+        for phase in 0..2 {
+            if phase == 0 {
+                body(state)
+            } else {
+                for i in width..n {
+                    state = slide(state, a[i-width], a[i])
+                    body(state)
+                }
+            }
+        }
+    }
+}
+
+/** @brief 用首个完整窗口初始化，再按旧状态、移出值、移入值的顺序更新。 */
+fn rolling<T,A>(a: slice<T>, comptime width: i64, first: macro(slice<T>)->A,
+                slide: macro(A,T,T)->A, body: macro(A)) {
+    comptime assert(width > 0, "rolling width must be positive")
+    visitRolling(a, width, first, slide, body)
+}
+
+/** @brief 运行时宽度。非正数返回 false，不调用任何片段。 */
+fn tryRolling<T,A>(a: slice<T>, width: i64, first: macro(slice<T>)->A,
+                   slide: macro(A,T,T)->A, body: macro(A)) -> bool {
+    let valid = width > 0
+    if valid { visitRolling(a, width, first, slide, body) }
+    return valid
+}
+
+/** @brief 从左到右求首窗和。此后严格按 total + (incoming - outgoing) 更新。 */
+fn rollingSum<T>(a: slice<T>, comptime width: i64, body: macro(T)) {
+    rolling(a, width, macro(part) { sum(part)! },
+            macro(total, outgoing, incoming) { total + (incoming - outgoing) }, body)
+}
+
+/** @brief 动态宽度的滚动和。正宽度且输入过短时成功，不交付窗口。 */
+fn tryRollingSum<T>(a: slice<T>, width: i64, body: macro(T)) -> bool {
+    return tryRolling(a, width, macro(part) { sum(part)! },
+                      macro(total, outgoing, incoming) { total + (incoming - outgoing) }, body)
 }

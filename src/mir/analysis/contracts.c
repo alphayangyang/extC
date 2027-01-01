@@ -115,7 +115,7 @@ static void inspect(MirAnalyses *a, MirBody *fn, size_t n, Vec *edges, bool *der
                             (!i->declaration && aliasKey(&aliases, place.key)));
                 bool access = root || (place.base && derived[place.base->id]);
                 if (place.base && mirOverlaps(a->values[place.base->uid].sources, slots)) access = true;
-                if (i->opcode == MIR_UNKNOWN) c->reasons |= MIR_GAP_OPERATION;
+                if (i->opcode == MIR_GAP) c->reasons |= MIR_GAP_OPERATION;
                 derived[k] = false;
                 if (access) {
                     if (i->opcode == MIR_STORE) c->observed |= MIR_ACCESS_WRITE;
@@ -138,9 +138,9 @@ static void inspect(MirAnalyses *a, MirBody *fn, size_t n, Vec *edges, bool *der
                 if ((i->calleeValue && derived[i->calleeValue->id]) ||
                     (place.subscript && derived[place.subscript->id])) c->reasons |= MIR_GAP_OPERATION;
                 for (size_t j = 0; j < i->inputs.len; j++) {
-                    MirInst *arg = *(MirInst **)vecAt(&i->inputs, j);
+                    MirInst *arg = i->inputs.data[j];
                     if (!derived[arg->id]) continue;
-                    if (i->opcode == MIR_CALL) forward(a, edges, c, i, j, arg->typeId);
+                    if (i->opcode == MIR_CALL && !mirProviderCall(i)) forward(a, edges, c, i, j, arg->typeId);
                     else if (enumeration && i->opcode == MIR_IS_VARIANT) continue;
                     else if (enumeration && i->opcode == MIR_PAYLOAD)
                         derived[k] = mirType(a->moduleIR, i->typeId)->kind == MT_RECORD;
@@ -148,7 +148,7 @@ static void inspect(MirAnalyses *a, MirBody *fn, size_t n, Vec *edges, bool *der
                 }
             }
             if (bb->value && derived[bb->value->id]) {
-                if (bb->term == MIR_RETURN) {
+                if (mirFinalReturn(bb)) {
                     c->observed |= MIR_ACCESS_RETAIN;
                     if (bb->value->typeId == p->typeId) c->observed |= MIR_ACCESS_CONSUME;
                 } else c->reasons |= MIR_GAP_OPERATION;
@@ -212,10 +212,9 @@ unsigned mirOutputEffects(MirOutput output) {
     if (output == MIR_IO_DIAGNOSTIC) return MIR_EXT_STDERR;
     if (output == MIR_IO_TRAP_PREFIX) return MIR_EXT_STDERR | MIR_EXT_STDOUT | MIR_EXT_FLUSH;
     unsigned effects = MIR_EXT_STDOUT;
-    if (output == MIR_IO_FLUSH || output == MIR_IO_FLUSH_ALL || output == MIR_IO_ERR)
+    if (output == MIR_IO_FLUSH || output == MIR_IO_FLUSH_ALL)
         effects |= MIR_EXT_FLUSH;
-    if (output == MIR_IO_FLUSH_ALL || output == MIR_IO_ERR) effects |= MIR_EXT_FLUSH_ALL;
-    if (output == MIR_IO_ERR) effects |= MIR_EXT_STDERR;
+    if (output == MIR_IO_FLUSH_ALL) effects |= MIR_EXT_FLUSH_ALL;
     return effects;
 }
 
@@ -261,6 +260,20 @@ unsigned mirPrimitiveAccess(Primitive op, size_t k) {
     case PRIM_WEAK_ADDR: case PRIM_WEAK_TAG: case PRIM_WEAK_GEN: return MIR_ACCESS_READ;
     default: return 0;
     }
+}
+
+/** @brief Handle authority does not imply overwriting the handle itself.
+ * Only delivery of a resource retires an existing source obligation. */
+unsigned mirProviderAccess(MirModule *m, const MirInst *i, size_t k) {
+    const ProviderMethod *spec = providerMethod(i->data.provider);
+    if (spec->hook == PH_COMPLETE) return 0; /* task permission is proven by completion */
+    if (!k && spec->writesSelf) return MIR_ACCESS_READ | MIR_ACCESS_WRITE;
+    if (k && spec->transfer) {
+        const MirInst *arg = i->inputs.data[k];
+        if (mirValueObligations(m, arg->typeId).effective & MIR_VALUE_RESOURCE)
+            return MIR_ACCESS_READ | MIR_ACCESS_CONSUME;
+    }
+    return MIR_ACCESS_READ;
 }
 
 /** @brief Determine the dispatch form independently of its effect evidence. */
@@ -335,7 +348,9 @@ MirCallContract *mirResolveCall(MirAnalyses *a, const MirInst *i) {
         if (c->count != ((MirBody *)vecAt(&m->bodies, target))->params.len) c->gaps |= MIR_GAP_ARITY;
     } else if (mirForeign(m, i)) c->external = mirForeignEffects(mirForeign(m, i));
     else if (site->output) c->external = mirOutputEffects(site->output);
-    else if (d && d->primitive) {
+    else if (mirProviderCall(i)) {
+        if (mirIndependentCall(i)) c->external = MIR_EXT_SHARED;
+    } else if (d && d->primitive) {
         if (d->primitive == PRIM_ALLOC) {
             c->escapesAllocation = true;
             c->operations |= MIR_CAP_ALLOC;
@@ -360,12 +375,26 @@ MirCallContract *mirResolveCall(MirAnalyses *a, const MirInst *i) {
 
     for (size_t k = 0; k < c->count; k++) {
         MirCallArgument *arg = &args[k];
-        arg->actual = ((MirInst *const *)i->inputs.data)[k]->typeId;
+        arg->actual = i->inputs.data[k]->typeId;
         arg->formal = d && k < d->parameterTypes.len ? ((const MirTypeId *)d->parameterTypes.data)[k] :
                       sig && k < sig->argCount ? sig->argIds[k] : arg->actual;
         const MirFacts *f = c->body;
         if (!f) {
+            const ProviderMethod *method = mirProviderCall(i) ? providerMethod(i->data.provider) : NULL;
+            if (k && method && method->param == PT_ITEM) {
+                const MirType *self = mirType(m, args[0].actual);
+                arg->formal = mirHandleElement(m, self->element, method->role);
+            }
             declaredArgument(m, c, arg, k);
+            if (mirProviderCall(i)) {
+                unsigned access = mirProviderAccess(m, i, k);
+                arg->passing.observed = access;
+                if (access & MIR_ACCESS_READ) c->operations |= MIR_CAP_READ;
+                if (access & MIR_ACCESS_WRITE) c->operations |= MIR_CAP_WRITE;
+                if (access & MIR_ACCESS_CONSUME) arg->passing.mode = MIR_PASS_TAKE;
+                arg->returned = mirCompletesAccess(i);
+                continue;
+            }
             const MirBoundary *foreign = mirForeign(m, i);
             if (foreign) {
                 unsigned access = mirForeignAccess(m, i, k);

@@ -79,7 +79,10 @@ struct natural {
 
     fn bitLen(self: ref natural) -> i64 {
         if self.n == 0 { return 0 }
-        return (self.n - 1) * 32 + 64 - u64(self.words[self.n - 1]).clz()
+        // Every nonzero u32 is exact in f64. Its biased exponent gives
+        // floor(log2(word)) + 1023, without an inline C dependency on clz.
+        let word = f64(self.words[self.n - 1])
+        return (self.n - 1) * 32 + i64(bits::to64(word) >> 52) - 1022
     }
 
     fn compare(self: ref natural, other: ref natural) -> i32 {
@@ -133,23 +136,32 @@ fn digit(c: u8) -> bool { return c >= 48 && c <= 57 }
  * point, and retain a prefix for the common case. A very large exponent
  * exceeds every possible offset from the mantissa above len+400. */
 @private
-fn scan(s: slice<u8>) -> ?token {
-    if s.len == 0 { return none }
+fn scan(s: slice<u8>, comptime json: bool) -> ?token {
+    if s.len() == 0 { return none }
     var i: i64 = 0
     var t: token
     if s[0] == 45 { t.negative = true  i = 1 }
-    if i == s.len || !digit(s[i]) { return none }
-    if s[i] == 48 && i + 1 < s.len && digit(s[i + 1]) { return none }
+    comptime if json {
+        if i == s.len() || !digit(s[i]) { return none }
+        if s[i] == 48 && i + 1 < s.len() && digit(s[i + 1]) { return none }
+    } else {
+        if s[0] == 43 { i = 1 }
+        if i == s.len() { return none }
+        // Text permits .5 or 5. but still needs at least one mantissa digit.
+        if !digit(s[i]) && (s[i] != 46 || i + 1 == s.len() || !digit(s[i + 1])) { return none }
+    }
     var point: i64 = -1
-    while i < s.len {
+    while i < s.len() {
         let c = s[i]
         if c == 46 && point == -1 {
             point = i
-            if i + 1 == s.len || !digit(s[i + 1]) { return none }
+            comptime if json {
+                if i + 1 == s.len() || !digit(s[i + 1]) { return none }
+            }
         } else if digit(c) {
             if c != 48 || t.digits > 0 {
                 if t.digits == 0 { t.start = i }
-                if t.digits < 19 { t.prefix = t.prefix * 10 + u64(c - 48) }
+                if t.digits < 19 { t.prefix = t.prefix * 10 + (u64(c) - 48) }
                 t.digits += 1
             }
         } else { break }
@@ -157,17 +169,17 @@ fn scan(s: slice<u8>) -> ?token {
     }
     t.end = i
     var power: i64 = 0
-    if i < s.len {
+    if i < s.len() {
         if s[i] != 69 && s[i] != 101 { return none }
         i += 1
-        if i >= s.len { return none }
+        if i >= s.len() { return none }
         let minus = s[i] == 45
         if minus || s[i] == 43 { i += 1 }
-        if i == s.len { return none }
-        while i < s.len {
+        if i == s.len() { return none }
+        while i < s.len() {
             let c = s[i]
             if !digit(c) { return none }
-            if power <= s.len + 400 { power = power * 10 + i64(c - 48) }
+            if power <= s.len() + 400 { power = power * 10 + (i64(c) - 48) }
             i += 1
         }
         if minus { power = -power }
@@ -190,7 +202,7 @@ fn collect(s: slice<u8>, t: ref token, n: mut ref natural) -> bool {
         if c != 46 {
             if count < 800 {
                 factor *= 10
-                part = part * 10 + u64(c - 48)
+                part = part * 10 + (u64(c) - 48)
                 if factor == 1000000000 {
                     n.mulAdd(factor, part)
                     factor = 1
@@ -257,9 +269,8 @@ fn scale64(power: i64) -> f64 {
     return v
 }
 
-/** @brief 把一个完整 JSON 数字舍入到 f64，正中取偶。无效或溢出为无穷时返回 none。 */
-fn parse64(s: slice<u8>) -> ?f64 {
-    let t = scan(s)?
+@private
+fn value64(s: slice<u8>, t: ref token) -> ?f64 {
     var v: f64 = 0.0
     if t.digits > 0 && t.order >= -324 {
         if t.order > 308 { return none }
@@ -273,9 +284,21 @@ fn parse64(s: slice<u8>) -> ?f64 {
     return some(v)
 }
 
+/** @brief 把一个完整 JSON 数字舍入到 f64，正中取偶。无效或溢出为无穷时返回 none。 */
+fn parse64(s: slice<u8>) -> ?f64 {
+    let t = scan(s, true)?
+    return value64(s, ref t)
+}
+
+/** @brief 解析普通十进制文本，允许前导正号、前导零和单侧省略数字的小数点。 */
+fn parseText64(s: slice<u8>) -> ?f64 {
+    let t = scan(s, false)?
+    return value64(s, ref t)
+}
+
 /** @brief 直接把一个完整 JSON 数字舍入到 f32，正中取偶。无效或溢出为无穷时返回 none。 */
 fn parse32(s: slice<u8>) -> ?f32 {
-    let t = scan(s)?
+    let t = scan(s, true)?
     var v: f32 = 0.0
     if t.digits > 0 && t.order >= -46 {
         if t.order > 38 { return none }
@@ -363,7 +386,7 @@ struct digits {
             buf[j] = u8(48 + power % 10)
             j += 1
         }
-        if j > out.len { return none }
+        if j > out.len() { return none }
         i = 0
         while i < j { out[i] = buf[i]  i += 1 }
         return some(j)
@@ -443,12 +466,12 @@ fn format(value: u64, bias: i64, width: i64, out: mut slice<u8>) -> ?i64 {
     if exp > 0 { m += implicit  e = exp - bias - width }
     if m == 0 {
         if minus {
-            if out.len < 2 { return none }
+            if out.len() < 2 { return none }
             out[0] = 45
             out[1] = 48
             return some(i64(2))
         }
-        if out.len == 0 { return none }
+        if out.len() == 0 { return none }
         out[0] = 48
         return some(i64(1))
     }

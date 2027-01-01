@@ -20,17 +20,12 @@ static CtSite *g_sites;  /* grown by doubling; never freed, it lives as long as 
 static int     g_count;
 static int     g_cap;
 
-static FuncDef **g_roots;  /* callees only build-time code reaches; same lifetime as the sites */
-static int       g_rootsCount;
-static int       g_rootsCap;
-
 /**
  * @brief Empty the site table, so a new build starts from id zero.
  */
 void planCtReset(void) {
     for (int i = 0; i < g_count; i++) free((void *)g_sites[i].res);
     g_count = 0;
-    g_rootsCount = 0;
 }
 
 /**
@@ -68,7 +63,6 @@ int planCtAddCall(FuncDef *fn, Expr *call, Type *type, int line, const char *pat
     return g_count++;
 }
 
-
 /** @brief Remember the initial value separately from any later build-time mutation. */
 int planCtAddBinding(GlobalDef *binding, const char *path) {
     int id = planCtAddCall(NULL, binding->init, binding->ann, binding->line, path);
@@ -102,40 +96,6 @@ int planCtCount(void) {
 const CtSite *planCtAt(int id) {
     if (id < 0 || id >= g_count) return NULL;
     return &g_sites[id];
-}
-
-/**
- * @brief Record a callee that only build-time code reaches.
- *
- * @param f  The callee; NULL ignores this call.
- */
-void planCtAddCallee(FuncDef *f) {
-    if (!f) return;
-    for (int i = 0; i < g_rootsCount; i++)
-        if (g_roots[i] == f) return;
-    if (g_rootsCount == g_rootsCap) {
-        int cap = g_rootsCap ? g_rootsCap * 2 : 8;
-        FuncDef **grown = (FuncDef **)realloc(g_roots, (size_t)cap * sizeof(FuncDef *));
-        if (!grown) return;                       /* an unrecorded callee only makes the runner fail loudly */
-        g_roots = grown;
-        g_rootsCap = cap;
-    }
-    g_roots[g_rootsCount++] = f;
-}
-
-/**
- * @brief Tell whether a function is needed by the runner pass only.
- *
- * @param f  The function to ask about; NULL answers false.
- * @return   true when a site calls it, or a call inside build-time code names it.
- */
-bool planCtIsRunnerFn(const FuncDef *f) {
-    if (!f) return false;
-    for (int i = 0; i < g_count; i++)
-        if (g_sites[i].siteCallee == f) return true;
-    for (int i = 0; i < g_rootsCount; i++)
-        if (g_roots[i] == f) return true;
-    return false;
 }
 
 /**

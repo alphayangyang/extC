@@ -7,22 +7,19 @@
  * arena levels.
  */
 
+#include "semantic.h"
 #include "dbg.h"
 #include "check_internal.h"
-#include "check_placement.h"
 #include "constfold.h"
+#include "parser.h"
 #include "typelayer.h"   /* the pool questions below are shared with codegen */
 #include "plan.h"          /* plan/analysis products: written through setters, read through accessors */
-/* Defined further down; the call-site publication needs it (INV-K). */
-static void noteFieldSrc(Checker *c, Sym *root, const char *field, int d2, Expr *src);
-#include "dataflow.h"
-#include <stdlib.h>
 #include <stdio.h>
-#include <stdlib.h>
-#include <stdlib.h>
-
 #include <stdlib.h>   /* getenv (the EXTC_DUMP_EFFECTS debug switch) */
 #include <time.h>
+
+/* Defined further down; the call-site publication needs it (INV-K). */
+static void noteFieldSrc(Checker *c, Sym *root, const char *field, int d2, Expr *src);
 
 /**
  * @brief Whether phase timing is enabled (environment variable `EXTC_DBG_TIME`).
@@ -83,6 +80,171 @@ static bool exprIsFresh(Expr *e);   /* used by the call-site publication (INV-K)
 
 /* ------------------------------------------------------------------- top level */
 
+/* The ordinary checker shares a single body across instances. A call
+ * through an opaque parameter can change the types of the arguments and
+ * inferred locals, so request a concrete body before checking that call.
+ * This scan selects a checking strategy only. Name resolution and all
+ * permissions are checked on the selected body, including shadowing. */
+typedef struct {
+    AstVisit visit;
+    FuncDef *func;
+    TypeTable *tt;
+    Vec seen; /* declarations visited through annotations of generic locals */
+    Vec names; /* const char *: opaque parameters and their local aliases */
+} CallScan;
+
+/** @brief Resolve a projection through nested generic products for the checking-strategy
+ * scan only. The concrete checker still resolves names, mutability and all uses. */
+static Type *projectedParameter(CallScan *scan, Expr *obj) {
+    if (!obj) return NULL;
+    if (obj->kind == EX_IDENT) {
+        int i = paramIndexByName(scan->func, obj->u.ident.name);
+        if (i < 0) return NULL;
+        Param *param = *(Param **)vecAt(&scan->func->params, (size_t)i);
+        return ttBase(param->type);
+    }
+    if (obj->kind != EX_FIELD) return NULL;
+    Type *parent = projectedParameter(scan, obj->u.field.obj);
+    if (!parent || parent->kind != TY_GENERIC || !parent->sdef ||
+        !ttArgsHaveParam(&parent->targs)) return NULL;
+    FieldDef *field = findField(parent->sdef, obj->u.field.name);
+    if (!field || !field->type) return NULL;
+    return ttBase(ttSubstitute(scan->tt, field->type, &parent->sdef->typeParams, &parent->targs));
+}
+
+/** @brief A generic record may hold the callback in a field, including self.f. */
+static bool opaqueField(CallScan *scan, Expr *obj, const char *name) {
+    Type *t = projectedParameter(scan, obj);
+    if (!t || t->kind != TY_GENERIC || !t->sdef || !ttArgsHaveParam(&t->targs)) return false;
+    FieldDef *field = findField(t->sdef, name);
+    Type *type = field ? ttBase(field->type) : NULL;
+    return type && type->kind == TY_PARAM;
+}
+
+/** @brief Recognize direct generic receivers and simple local aliases. */
+static bool opaqueBinding(CallScan *scan, Expr *e) {
+    if (e && e->kind == EX_FIELD) return opaqueField(scan, e->u.field.obj, e->u.field.name);
+    if (!e || e->kind != EX_IDENT) return false;
+    for (size_t i = 0; i < scan->names.len; ++i)
+        if (!strcmp(e->u.ident.name, *(const char **)vecAt(&scan->names, i))) return true;
+    return false;
+}
+
+/** @brief Stop at the first call requiring the concrete signature. */
+static bool scanInvocation(void *ctx, Expr *e) {
+    CallScan *scan = ctx;
+    /* Methods with their own type parameters on a concrete owner have no
+     * receiver instantiation to replay a nested generic call against. Bind
+     * forwarded parameters and aliases per method instance, just like a
+     * directly invoked callback. Do not change the shared free-function path. */
+    if (scan->func->owner && scan->func->typeParams.len && funcIsMethod(scan->func)) {
+        Vec *args = e->kind == EX_CALL ? &e->u.call.args :
+                    e->kind == EX_METHOD ? &e->u.method.args :
+                    e->kind == EX_ASSOC ? &e->u.assoc.args :
+                    e->kind == EX_GENCALL ? &e->u.gencall.args : NULL;
+        for (size_t i = 0; args && i < args->len; ++i)
+            if (opaqueBinding(scan, *(Expr **)vecAt(args, i))) return false;
+    }
+    if (e->kind == EX_CALL && opaqueBinding(scan, e->u.call.callee)) return false;
+    if (e->kind == EX_METHOD && opaqueField(scan, e->u.method.recv, e->u.method.name)) return false;
+    /* A unary operator or conversion needs the concrete operand type to
+     * select the operation and any required checked conversion. */
+    Expr *operand = e->kind == EX_UN ? e->u.un.operand : e->kind == EX_CONV ? e->u.conv.operand : NULL;
+    if (operand && operand->kind == EX_METHOD && opaqueBinding(scan, operand->u.method.recv))
+        return false;
+    /* Ordinary nullary methods with no inferred binding can still use
+     * deferred resolution on a shared body. In particular, keep captures
+     * of unresolved type parameters subject to the dyn layout checks. */
+    if (e->kind == EX_METHOD && (e->u.method.args.len || !strcmp(e->u.method.name, "call")) &&
+        opaqueBinding(scan, e->u.method.recv)) return false;
+    return astWalkExprChildren(e, &scan->visit);
+}
+
+/** @brief An alias or a field can hide a dimension from the parser. Follow
+ * only open instances. Visiting each declaration once also handles ref cycles. */
+static bool dependsOnDimension(Type *t, Vec *seen) {
+    if (!t) return false;
+    if (t->kind == TY_REF) return dependsOnDimension(t->inner, seen);
+    if (t->kind == TY_ARRAY) return t->bound || dependsOnDimension(t->inner, seen);
+    if (t->kind == TY_FN) {
+        for (size_t i = 0; i < t->params.len; ++i)
+            if (dependsOnDimension(*(Type **)vecAt(&t->params, i), seen)) return true;
+        return dependsOnDimension(t->ret, seen);
+    }
+    if ((t->kind != TY_GENERIC && t->kind != TY_ENUM) || !ttArgsHaveParam(&t->targs))
+        return false;
+    for (size_t i = 0; i < t->targs.len; ++i)
+        if (dependsOnDimension(*(Type **)vecAt(&t->targs, i), seen)) return true;
+    const void *decl = t->sdef ? (const void *)t->sdef : (const void *)t->edef;
+    if (!decl) return false;
+    for (size_t i = 0; i < seen->len; ++i)
+        if (*(const void **)vecAt(seen, i) == decl) return false;
+    *(const void **)vecPush(seen) = decl;
+    if (t->sdef) {
+        for (size_t i = 0; i < t->sdef->fields.len; ++i) {
+            FieldDef *field = *(FieldDef **)vecAt(&t->sdef->fields, i);
+            if (dependsOnDimension(field->type, seen)) return true;
+        }
+    } else {
+        for (size_t i = 0; i < t->edef->variants.len; ++i) {
+            Variant *v = *(Variant **)vecAt(&t->edef->variants, i);
+            for (size_t j = 0; j < v->types.len; ++j)
+                if (dependsOnDimension(*(Type **)vecAt(&v->types, j), seen)) return true;
+        }
+    }
+    return false;
+}
+
+/** @brief Inspect open annotations without resolving the local declaration
+ * early. The actual arguments are checked in the concrete lexical context. */
+static bool localDimension(CallScan *scan, Type *t) {
+    if (!t) return false;
+    if (t->kind == TY_REF || t->kind == TY_ARRAY) return localDimension(scan, t->inner);
+    if (t->kind != TY_UNRESOLVED || !t->targs.len) return false;
+    for (size_t i = 0; i < t->targs.len; ++i)
+        if (localDimension(scan, *(Type **)vecAt(&t->targs, i))) return true;
+    TypeDef *alias = ttAliasDefinition(scan->tt, t->name);
+    if (alias) return dependsOnDimension(alias->type, &scan->seen);
+    Type *base = ttFromNameScoped(scan->tt, t->name);
+    if (!base || !base->sdef) return false;
+    for (size_t i = 0; i < base->sdef->fields.len; ++i) {
+        FieldDef *field = *(FieldDef **)vecAt(&base->sdef->fields, i);
+        if (dependsOnDimension(field->type, &scan->seen)) return true;
+    }
+    return false;
+}
+
+/** @brief Follow local aliases within their block and recognize inferred result types. */
+static bool scanBinding(void *ctx, Stmt *s) {
+    CallScan *scan = ctx;
+    size_t before = scan->names.len;
+    if (!astWalkStmtChildren(s, &scan->visit)) return false;
+    if (s->kind == ST_BLOCK) scan->names.len = before;
+    if (s->kind == ST_VAR) {
+        if (scan->tt->hasDependentBounds && localDimension(scan, s->u.var.ann)) return false;
+        Expr *init = s->u.var.init;
+        if (init && !s->u.var.ann && init->kind == EX_METHOD && opaqueBinding(scan, init->u.method.recv))
+            return false;
+        if (opaqueBinding(scan, init)) *(const char **)vecPush(&scan->names) = s->u.var.name;
+    }
+    return true;
+}
+
+/** @brief Scan only when a callback or dependent array could require a concrete body. */
+static bool needsCallInstance(Checker *c, FuncDef *f) {
+    CallScan scan = {.visit = {scanInvocation, scanBinding, &scan}, .func = f, .tt = c->tt};
+    vecInit(&scan.seen, c->arena, sizeof(const void *));
+    bool fields = false;
+    vecInit(&scan.names, c->arena, sizeof(const char *));
+    for (size_t i = 0; i < f->params.len; i++) {
+        Param *param = *(Param **)vecAt(&f->params, i);
+        Type *t = ttBase(param->type);
+        if (t && t->kind == TY_PARAM) *(const char **)vecPush(&scan.names) = param->name;
+        if (t && t->kind == TY_GENERIC && t->sdef && ttArgsHaveParam(&t->targs)) fields = true;
+    }
+    return (fields || scan.names.len || c->tt->hasDependentBounds) && !scanBinding(&scan, f->body);
+}
+
 /**
  * @brief Resolve every type named in a signature, in place.
  *
@@ -98,8 +260,24 @@ void resolveSignature(Checker *c, FuncDef *f) {
      * the later method-body and protocol checks run. */
     if (f->owner && (!f->params.len || strcmp((*(Param **)vecAt(&f->params, 0))->name, "self")))
         anSetIsAssoc(f, true);
-    /* A method sees the type parameters of the struct it belongs to; a free function
-     * sees its own (`funcTParams` returns whichever applies). */
+    /* A generic method of a generic owner needs both sets of names in
+     * its signature, its checked body and the specialization cache. Keep
+     * method formals first and bind the suffix from the receiver. */
+    if (f->owner && f->owner->typeParams.len &&
+        f->typeParams.len && funcIsMethod(f)) {
+        Vec names;
+        vecInit(&names, c->arena, sizeof(const char *));
+        for (size_t i = 0; i < f->typeParams.len; ++i)
+            *(const char **)vecPush(&names) = *(const char **)vecAt(&f->typeParams, i);
+        for (size_t i = 0; i < f->owner->typeParams.len; ++i) {
+            const char *name = *(const char **)vecAt(&f->owner->typeParams, i);
+            for (size_t j = 0; j < f->typeParams.len; ++j)
+                if (!strcmp(name, *(const char **)vecAt(&f->typeParams, j)))
+                    ckError(c, f->line, NULL, "method type parameter `%s` shadows a receiver type parameter", name);
+            *(const char **)vecPush(&names) = name;
+        }
+        funcStageBody(f, &names);
+    }
     Vec *params = funcTParams(f);
     /* The type names in a signature belong to the file that declares it, so they are
      * resolved under that file's context (`FuncDef.ctx`), not the entry file's. */
@@ -114,27 +292,54 @@ void resolveSignature(Checker *c, FuncDef *f) {
         Param *p = *(Param **)vecAt(&f->params, i);
         p->type = ttResolve(c->tt, c->ctx, p->type, p->line, params);
     }
+    /* A shared template cannot give 'let result = f(x)' one type when
+     * different callbacks return different types. Likewise a const array
+     * may be sliced, indexed or forwarded to another template. Check each
+     * concrete length rather than the symbolic sentinel. */
+    if (!f->stagedBody && params && params->len && f->body &&
+        (!f->owner || !f->typeParams.len || (funcIsMethod(f) && !f->owner->typeParams.len)) &&
+        (f->constParams.len || needsCallInstance(c, f)))
+        funcStageBody(f, NULL);
     /* Keep the bottom type out of value layouts and foreign signatures. */
     if (f->ret && f->ret->kind == TY_UNRESOLVED && f->ret->name && !strcmp(f->ret->name, "never") &&
-        !f->ret->mut && !f->ret->targs.len && c->ctx->mirTransfers) {
+        !f->ret->mut && !f->ret->targs.len) {
         if (!f->body || f->isExtern || f->isExport || f->isBuiltin || planIsCoro(f))
             ckErrorAt(c, f->line, f->nameSpan, NULL, "`never` requires a native function body");
         f->ret = c->tt->tNever;
     } else if (f->ret) f->ret = ttResolve(c->tt, c->ctx, f->ret, f->line, params);
     if (f->ret && ttIs(f->ret, "void")) f->ret = NULL;
-    /* The thread rules are part of resolving a written type, and this is where a signature's
-     * types are resolved: a `task<T>` that names a parameter or a result would outlive the
-     * nursery that owns it (R6), and a `chan<X>` element type has to be sendable (R7).
+    if (c->tt->hasDependentBounds && !f->stagedBody &&
+        params && params->len && f->body) {
+        Vec seen;
+        vecInit(&seen, c->arena, sizeof(const void *));
+        bool dependent = dependsOnDimension(f->ret, &seen);
+        for (size_t i = 0; !dependent && i < f->params.len; ++i)
+            dependent = dependsOnDimension((*(Param **)vecAt(&f->params, i))->type, &seen);
+        if (dependent) funcStageBody(f, NULL);
+    }
+    /* A direct native MIR parameter may borrow the caller's ticket for the
+     * duration of the call. MIR checks all its uses and proves completion
+     * separately. Results, embedded handles and foreign signatures retain R6.
      *
      * Skipped for the protocol methods synthesized by `ckThreadsSetup`/`coroSetup`: their
      * parameters *are* the markers, and they exist exactly to give those types their
      * operations -- validating them would refuse the compiler's own protocol. The guard is the
      * plan number, not a name: a synthesized method has one, a declared one cannot. */
-    if (planTaskProto(f) == 0 && planChanProto(f) == 0 && planCellProto(f) == 0 && planSnapProto(f) == 0) {
-        for (size_t i = 0; i < f->params.len; i++)
-            ckValidateThreadType(c, (*(Param **)vecAt(&f->params, i))->type,
-                                 (*(Param **)vecAt(&f->params, i))->line);
+    if (planProvider(f) == 0) {
+        CheckOrigin saved = c->origin;
+        for (size_t i = 0; i < f->params.len; i++) {
+            Param *p = *(Param **)vecAt(&f->params, i);
+            Type *t = p->type;
+            if (f->body && !f->isExtern && !f->isExport && !f->isBuiltin &&
+                !planIsCoro(f) && t && t->kind == TY_GENERIC && c->completionType && t->sdef == c->completionType &&
+                t->targs.len == 1)
+                t = *(Type **)vecAt(&t->targs, 0);
+            c->origin = (CheckOrigin){c->ctx, p->line, p->nameSpan};
+            ckValidateThreadType(c, t, p->line);
+        }
+        c->origin = (CheckOrigin){c->ctx, f->line, f->nameSpan};
         ckValidateThreadType(c, f->ret, f->line);
+        c->origin = saved;
     }
     c->ctx = savedCtx;
     c->tt->curModName = savedModName;
@@ -276,6 +481,14 @@ static void checkInstanceMethods(Checker *c, StructDef *holder, FuncDef *method)
     Type *instance = holder->type;
     if (!instance || instance->kind != TY_GENERIC || !instance->sdef) return;
     StructDef *body = instance->sdef;
+    if (ttIsViewType(instance) && !strcmp(method->name, "len")) {
+        Ctx *saved = c->ctx;
+        if (method->ctx) c->ctx = method->ctx;
+        ckErrorAt(c, method->line, method->nameSpan, NULL,
+                  "cannot override the length of a slice");
+        c->ctx = saved;
+        return;
+    }
     if (body == holder || body->reserved) return;
     bool extension = !sameModule(body->modName, method->modName);
     if (extension && findField(body, method->name)) {
@@ -328,9 +541,8 @@ static void checkDeclarations(Checker *c) {
         }
     }
     for (size_t i = 0; i < m->funcs.len; i++) {
-        if (i + 8 < m->funcs.len) __builtin_prefetch(*(FuncDef **)vecAt(&m->funcs, i + 8), 0, 0);
         FuncDef *a = *(FuncDef **)vecAt(&m->funcs, i);
-        for (size_t j = i + 1; j < m->funcs.len; j++) {
+        for (size_t j = ckNextFunction(c, i); j != SIZE_MAX; j = ckNextFunction(c, j)) {
             FuncDef *b = *(FuncDef **)vecAt(&m->funcs, j);
             if (strcmp(a->name, b->name) == 0) {
                 if (a->isExtern && b->isExtern) {
@@ -369,7 +581,11 @@ static void checkDeclarations(Checker *c) {
         for (size_t j = 0; j < sd->methods.len; j++) {
             if (j + 8 < sd->methods.len) __builtin_prefetch(*(FuncDef **)vecAt(&sd->methods, j + 8), 0, 0);
             FuncDef *ma = *(FuncDef **)vecAt(&sd->methods, j);
-            if (findField(sd, ma->name)) {
+            /* Only the prelude's slice descriptor exposes its ABI length
+             * through a method as well. Its immutable word remains readable. */
+            bool extent = !strcmp(ma->name, "len") && !strcmp(sd->name, "slice") &&
+                          !planBuiltinHolder(sd);
+            if (!extent && findField(sd, ma->name)) {
                 Ctx *saved = c->ctx;
                 if (ma->ctx) c->ctx = ma->ctx;
                 ckErrorAt(c, ma->line, ma->nameSpan, NULL, "`%s.%s`: a field and a method cannot share a name",
@@ -392,7 +608,7 @@ static void checkDeclarations(Checker *c) {
             if (strcmp(a->name, b->name) == 0)
                 ckError(c, b->line, NULL, "duplicate type `%s`", b->name);
         }
-        if (!a->scalarName && !a->members && a->variants.len == 0)
+        if (!a->scalarName && !a->members && !a->aliasTarget && a->variants.len == 0)
             ckError(c, a->line, NULL, "type `%s` has no variants", a->name);
         for (size_t j = 0; j < a->variants.len; j++) {
             if (j + 8 < a->variants.len) __builtin_prefetch(*(Variant **)vecAt(&a->variants, j + 8), 0, 0);
@@ -456,13 +672,16 @@ static void checkDeclarations(Checker *c) {
                 if (strcmp(cand->name, want->name) == 0) have = cand;
             }
             if (!have) continue;            /* absence was reported at attachment */
+            Ctx *savedCtx = c->ctx;
+            if (have->ctx) c->ctx = have->ctx;
             if (funcIsMethod(want) != funcIsMethod(have) ||
                 want->params.len != have->params.len) {
-                ckError(c, im->line,
+                ckErrorAt(c, have->line, have->nameSpan,
                         "The implementation repeats the trait's signature exactly, including"
                         " whether the method takes a receiver.",
                         "`%s`: `%s` does not match the signature the trait declares",
                         planImplTrait(im)->name, want->name);
+                c->ctx = savedCtx;
                 continue;
             }
             for (size_t j = 0; j < want->params.len; j++) {
@@ -476,7 +695,7 @@ static void checkDeclarations(Checker *c) {
                              ? ttSubstitute(c->tt, wp->type, &selfParams, &selfArgs)
                              : wp->type;
                 if (!ttEquals(wantT, hp->type) || wp->receives != hp->receives)
-                    ckError(c, have->line,
+                    ckErrorAt(c, hp->line, hp->nameSpan,
                             "A trait method's parameter types are part of the contract and must"
                             " match exactly (`Self` stands for the implementing type).",
                             "`%s`: parameter %zu of `%s` is `%s`, but the trait declares `%s`",
@@ -488,11 +707,12 @@ static void checkDeclarations(Checker *c) {
                         : want->ret;
             Type *haveR = have->ret;
             if (!ttEquals(wantR, haveR))
-                ckError(c, have->line,
+                ckErrorAt(c, have->line, have->nameSpan,
                         "A trait method's return type is part of the contract and must match"
                         " exactly (`Self` stands for the implementing type).",
                         "`%s`: `%s` returns `%s`, but the trait declares `%s`",
                         planImplTrait(im)->name, want->name, typeStr(c, haveR), typeStr(c, wantR));
+            c->ctx = savedCtx;
         }
     }
 
@@ -624,9 +844,9 @@ static void checkMethodShapeCore(Checker *c, FuncDef *f) {
                         "may not read anything: a literal (or a conversion or negation of one) is "
                         "the whole language here",
                         "a default value must be a compile-time constant");
-        } else if (sawDefault) {
+        } else if (sawDefault && !(f->packName && i + 1 == f->params.len)) {
             ckErrorAt(c, p->line, p->nameSpan,
-                    "a call leaves out the arguments at the end only, so every parameter after the "
+                    "a positional call omits arguments at the end only, so every parameter after the "
                     "first one with a default value needs one too",
                     "parameter `%s` comes after a parameter with a default value, so it needs one "
                     "too", p->name);
@@ -667,7 +887,7 @@ static void checkMethodShapeCore(Checker *c, FuncDef *f) {
         /* A mutating view method needs write permission on the element
          * storage as well as the descriptor. Keep ordinary ref parameters
          * invariant and leave the read-only specialization untouched. */
-        if (selfOk && c->ctx->mirTransfers && p0->type->mut &&
+        if (selfOk && p0->type->mut &&
             ttIsViewType(p0->type->inner) && !p0->type->inner->mut)
             p0->type->inner = ttViewMut(c->tt, p0->type->inner, true);
         if (!selfOk)
@@ -702,7 +922,7 @@ static void checkMethodShapeCore(Checker *c, FuncDef *f) {
         bool view = f->params.len == 1 && f->ret && !f->ret->mut && ttEquals(f->ret, c->tSliceU8);
         Param *sink = f->params.len == 2 ? *(Param **)vecAt(&f->params, 1) : NULL;
         Type *out = sink ? sink->type : NULL;
-        bool writer = c->ctx->mirTransfers && out && !sink->dflt && out->kind == TY_REF &&
+        bool writer = out && !sink->dflt && out->kind == TY_REF &&
             out->mut && !out->nullable && out->inner && out->inner->kind == TY_ARRAY &&
             out->inner->asize > 0 && ttEquals(out->inner->inner, ttFromName(c->tt, "u8")) &&
             ttEquals(f->ret, c->tI64);
@@ -765,23 +985,6 @@ static void checkMethodShapeCore(Checker *c, FuncDef *f) {
  */
 bool stmtHasNew(Stmt *s);
 static void coroFrameLay(Checker *c, FuncDef *f);
-void coroCheckDeferred(Checker *c, Module *m);
-
-typedef struct {
-    const char *cname;
-    Expr       *init;
-    int         line;
-    /* Did the initializer name storage that outlives every frame? Recorded while the scopes were
-     * live (`ST_VAR.initOutOfFrame`): by the time `coroCheckDeferred` runs, `lookup` cannot
-     * find a function-local name, so asking `exprOutOfFrame` again would answer "no" for a view of
-     * a `global` declaration. */
-    bool        outOfFrame;
-    /* Declared type of the local; NULL when the declaration carries none. The deferred decision
-     * needs it because whether a value may outlive a suspension is a property of the **type**
-     * (does it own the storage its views point into), not of the initializer expression. */
-    Type       *type;
-} CoroDeferred;
-
 static bool hasNewInStmt(void *ctx, Stmt *s);
 /**
  * @brief Tell whether an expression contains `new` or `alloc<T>(n)`.
@@ -820,22 +1023,10 @@ static bool hasNewInStmt(void *ctx, Stmt *s) {
     AstVisit v = { hasNewInExpr, hasNewInStmt, ctx };
     return astWalkStmtChildren(s, &v);
 }
-
-/**
- * @brief Tell whether an expression contains `new` or `alloc<T>(n)`.
- *
- * @param e  Expression; NULL returns false.
- * @return   True when it does.
- */
-static bool exprHasNew(Expr *e) {
-    if (!e) return false;
-    return !hasNewInExpr(NULL, e);
-}
-
 /**
  * @brief Tell whether an expression **allocates fresh storage**.
  *
- * The same walk as `exprHasNew`. The "buffer written into a binding from an enclosing block" warning
+ * The "buffer written into a binding from an enclosing block" warning
  * asks this narrower question: the storage a call allocates is what piles up, and a call that only
  * borrows (a view over storage the caller already owns) does not.
  *
@@ -857,76 +1048,6 @@ bool stmtHasNew(Stmt *s) {
     if (!s) return false;
     return !hasNewInStmt(NULL, s);
 }
-
-/* Does the body call a function that needs a home arena?
- *
- * Params:
- *   s - statement to walk
- *
- * Returns:
- *   True when some call in the statement reaches a callee with `needsHome` set.
- *
- * Notes:
- *   - Only valid after the calls have been resolved: the walk reads `planCallee(e)`, which
- *     the checker fills in when it resolves a call.
- */
-/* Does the statement call a function that needs a home arena?
- *
- * Params:
- *   s - statement to walk; may be NULL
- *
- * Returns:
- *   True when some call in the statement reaches a callee whose `needsHome` is set.
- *
- * Notes:
- *   - Only valid after the calls have been resolved: the walk reads `planCallee(e)`, which the
- *     checker fills in when it resolves a call.
- */
-/* Does this expression, or this statement, reach a callee that needs a home arena?
- *
- * Two questions, one walk:
- *   precise = false  "does the callee reach a function with a home arena?"  -- the escape
- *                    question, which is what decides whether *this* function gets one;
- *   precise = true   "does the callee itself take a home arena?"             -- the narrow
- *                    question a **signature** needs.
- * `callsNeedsHome` / `callsUsesHome` below name the two, so no call site carries a bare flag.
- *
- * The walk is `astWalkExprChildren` / `astWalkStmtChildren` (`ast.c`), the one place that lists
- * the AST kinds. That matters here more than anywhere else, because the answer decides where
- * storage lives -- bugs of exactly this shape are on record:
- *
- *   - `EX_STRUCTLIT` was missing from this predicate, so `var b: box = { r: mknode() }` looked
- *     like a body that reaches no callee with a home arena. The function was not given one, the
- *     callee allocated into the caller's *block* arena (released when the block ends) while the
- *     depth recorded for the value said 0, and the pointer dangled. Every shape a call can hide
- *     in therefore has to be listed -- which is now the job of `ast.c`, not of this file.
- * The same missing-kind mistake was also made once for `EX_DYN`'s payload and once for
- * `EX_SLICE`'s bounds; migrating this predicate ends that class
- * of bug for it.
- *
- * Notes:
- *   - Only valid after the calls have been resolved: the walk reads `planCallee(e)`, which the checker
- *     fills in when it resolves a call. A node without one (a generic primitive) is descended
- *     into like any other.
- *   - An associated call (`EX_ASSOC`) counts as well: an associated function such as
- *     `T::make` is declared without `self` but takes a home arena like any other. */
-/* **One question, one name.** The question travels as a predicate with a name, never as a bare
- * `bool` switch that changes what the predicate below *meant* ("does the callee reach a home arena?"
- * versus "does it take one itself?"). A bare switch is precisely the shape that lets the two sides
- * of a convention drift apart: the definition asks one, the call site the other, and nothing in the
- * code says which is which. The two entry points below (`callsNeedsHome` / `callsUsesHome`) are the
- * only places that pick one. */
-typedef struct { bool (*takesHomeArena)(const FuncDef *); } HomeQ;
-
-/**
- * @brief Whether this function reaches, transitively, a callee that takes a home arena.
- *
- * The conservative question that decides whether this function body needs a home arena of its own.
- *
- * @param f  Function definition.
- * @return   True when needed; false when `f` is NULL.
- */
-static bool reachesHomeArenaTaker(const FuncDef *f) { return f && anNeedsHome(f); }
 
 /**
  * @brief Whether this node is a call shape that carries a callee.
@@ -962,59 +1083,6 @@ bool exprCarriesCallee(const Expr *e) {
 bool exprIsCallKind(const Expr *e) {
     return e && (e->kind == EX_CALL || e->kind == EX_METHOD || e->kind == EX_ASSOC);
 }
-
-static bool needsHomeInStmt(void *ctx, Stmt *s);
-
-/**
- * @brief Tell whether an expression calls a callee that satisfies the given predicate.
- *
- * The predicate comes from the caller: `reachesHomeArenaTaker` asks "can a callee that needs a home
- * arena be reached", `funcTakesHomeArena` asks "does the callee itself take a home arena".
- *
- * @param ctx  `HomeQ *`, carrying the callee predicate.
- * @param e    Expression.
- * @return     Callback convention: false to stop the walk when found, true otherwise.
- */
-static bool needsHomeInExpr(void *ctx, Expr *e) {
-    HomeQ *q = (HomeQ *)ctx;
-    /* Operators ARE method calls (`planCallee` sits on `EX_BIN`/`EX_UN`), so this group must accept
- * them: otherwise a function that only reaches a home-arena-taking callee through an operator is not
- * marked `needsHome`, the definition does not emit `__extc_home`, while the call site still passes
- * the home arena ⇒ the generated C has an undeclared `__extc_a` / `__extc_home`. */
-    if (exprCarriesCallee(e) && planCallee(e) && q->takesHomeArena(planCallee(e)))
-        return false;                       /* found: stop the walk */
-    AstVisit v = { needsHomeInExpr, needsHomeInStmt, ctx };
-    return astWalkExprChildren(e, &v);
-}
-
-/**
- * @brief Statement-side walk callback for `needsHomeInExpr`.
- *
- * @param ctx  `HomeQ *`, carrying the callee predicate.
- * @param s    Statement.
- * @return     Callback convention: false to stop the walk when found, true otherwise.
- */
-static bool needsHomeInStmt(void *ctx, Stmt *s) {
-    AstVisit v = { needsHomeInExpr, needsHomeInStmt, ctx };
-    return astWalkStmtChildren(s, &v);
-}
-
-/**
- * @brief Tell whether a statement has a call that satisfies the given `takesHomeArena` predicate.
- *
- * Only valid after calls have been resolved: the walk reads `planCallee(e)`, which the checker fills
- * in when it resolves a call.
- *
- * @param s               Statement; NULL returns false.
- * @param takesHomeArena  Callee predicate.
- * @return                True when found.
- */
-static bool stmtCallsNeedsHome(Stmt *s, bool (*takesHomeArena)(const FuncDef *)) {
-    if (!s) return false;
-    HomeQ q = { takesHomeArena };
-    return !needsHomeInStmt(&q, s);
-}
-
 
 /* Does this expression, or this statement, mention the binding whose generated-C name is
  * `cname`?
@@ -1140,237 +1208,6 @@ static bool checkParametersOnce(Checker *c, Stmt *source) {
         if (*(Stmt **)vecAt(seen, j) == source) return false;
     *(Stmt **)vecPush(seen) = source;
     return true;
-}
-
-/**
- * @brief Whether a statement has a call that reaches, transitively, a callee taking a home arena.
- *
- * @param body  Statement.
- * @return      True when there is one.
- */
-bool callsNeedsHome(Stmt *body) { return stmtCallsNeedsHome(body, reachesHomeArenaTaker); }
-
-/**
- * @brief The exact question: whether this statement **directly** calls a function that takes a home
- *        arena.
- *
- * Uses the shared accessor `funcTakesHomeArena`, the same spelling codegen asks.
- *
- * @param body  Statement.
- * @return      True when there is one.
- */
-static bool callsUsesHome(Stmt *body)  { return stmtCallsNeedsHome(body, funcTakesHomeArena); }
-
-/* ---- how a "reaches X through its calls" property is closed over the call graph ----
- *
- * The rule is monotone and the lattice is finite, so iterating until a round changes nothing
- * yields the **least** fixed point -- which is the answer wanted, not merely a consistent one: a
- * larger fixed point would mark functions that cannot have the property and give back the
- * optimisations these passes exist for. Recursion and mutual recursion need no special case: a
- * cycle stays false until one of its members is reached from a body that really does have it, and
- * if none of them ever is, none of them can have it at all.
- *
- * This rule lives here, with the per-node criterion in `bodyReaches`, so changing it is a
- * change in one place. What legitimately differs between callers is only **which**
- * functions a round visits -- `makesPool` has an extra round over the generic instances -- and
- * that stays at the call site, where its reason is visible.
- *
- * The lazy path (`funcAllocates`) keeps its own recursion and memo: it has to answer *before*
- * these closures run, and it treats a function already on the stack as allocating, which is the
- * conservative direction for a question that is asked mid-check. Same criterion, same field; the
- * evaluation strategy is the only difference, and that difference is deliberate. */
-
-/**
- * @brief Read a function's flag for the given reach property.
- *
- * @param f  Function definition.
- * @param k  Property to read.
- * @return   Current value of that property.
- */
-static bool getReach(const FuncDef *f, ReachKind k) {
-    switch (k) {
-    case REACH_HOME:  return anNeedsHome(f);
-    case REACH_POOL:  return planMakesPool(f);
-    case REACH_ALLOC: return anAllocState(f) == 1;
-    case REACH_USES_HOME: return planUsesHome(f);
-    }
-    return false;
-}
-
-/**
- * @brief Write a function's flag for the given reach property.
- *
- * @param f  Function definition.
- * @param k  Property to write.
- * @param v  New value.
- */
-static void setReach(FuncDef *f, ReachKind k, bool v) {
-    switch (k) {
-    case REACH_HOME:  anSetNeedsHome(f, v); break;
-    case REACH_POOL:  planSetMakesPool(f, v); break;
-    case REACH_ALLOC: anSetAllocState(f, v ? 1 : 2); break;
-    case REACH_USES_HOME: planSetUsesHome(f, v); break;
-    }
-}
-
-/**
- * @brief Tell whether a function body **directly** reaches a callee with the given property.
- *
- * The transitive part is left to the fixed point in `closeReach`.
- *
- * @param f  Function definition.
- * @param k  Property to ask about.
- * @return   True when it reaches one directly.
- */
-static bool bodyReaches(FuncDef *f, ReachKind k) {
-    switch (k) {
-    case REACH_HOME:  return callsNeedsHome(f->body);
-    case REACH_POOL:  return stmtMakesPool(f->body, true);
-    case REACH_ALLOC: return stmtHasNew(f->body);   /* `funcAllocates` adds the callee half */
-    case REACH_USES_HOME:
-        /* Narrower than `needsHome` on purpose: `needsHome` is the escape question and is
-         * deliberately wide (a `new` whose value is copied into an out-parameter marks the
-         * function even though nothing escapes), while the hidden parameter is only needed when
-         * the body really reads it. The placement pass decides that per site, so a site sitting
-         * in the home arena counts, as does handing this function's home on to a callee. A
-         * function whose home arena is never read is not marked, so it gets no unused hidden
-         * parameter. */
-        if (callsUsesHome(f->body)) return true;
-        Vec as_ = anArenaSites(f);
-        for (size_t i = 0; i < as_.len; i++)
-            if (planArenaLevel(*(Expr **)vecAt(&as_, i)) == ARENA_HOME) return true;
-        return false;
-    }
-    return false;
-}
-
-/**
- * @brief Re-run the same closure round until one round changes nothing.
- *
- * The rule is monotone and the lattice is finite, so the result is the **least** fixed point, not
- * merely some consistent solution.
- *
- * @param cx     Closure context.
- * @param k      Property to close.
- * @param round  Function that runs one round; it sets `*changed` when the round changed anything.
- */
-void closeReach(CloseCtx *cx, ReachKind k,
-                       void (*round)(CloseCtx *cx, ReachKind k, bool *changed)) {
-    for (bool changed = true; changed; ) {
-        changed = false;
-        round(cx, k, &changed);
-        if (cx->c && cx->c->fxOn) cx->c->fxReachRounds++;
-    }
-}
-
-/**
- * @brief Run one round of reach propagation over a module's free functions and each struct's
- *        methods.
- *
- * @param cx          Closure context.
- * @param k           Property to propagate.
- * @param changed     Set to true when this round changed anything.
- * @param skipExtern  Skip `extern!`, which has no body to walk.
- */
-static void roundOverModule(CloseCtx *cx, ReachKind k, bool *changed, bool skipExtern) {
-    Module *m = cx->m;
-    for (size_t i = 0; i < m->funcs.len; i++) {
-        FuncDef *f = *(FuncDef **)vecAt(&m->funcs, i);
-        if (cx->c && cx->c->fxOn) cx->c->fxReachVisits++;
-        if (getReach(f, k) || !f->body || (skipExtern && f->isExtern)) continue;
-        if (bodyReaches(f, k)) { setReach(f, k, true); *changed = true; }
-    }
-    for (size_t i = 0; i < m->structs.len; i++) {
-        StructDef *sd = *(StructDef **)vecAt(&m->structs, i);
-        for (size_t j = 0; j < sd->methods.len; j++) {
-            FuncDef *f = *(FuncDef **)vecAt(&sd->methods, j);
-            if (cx->c && cx->c->fxOn) cx->c->fxReachVisits++;
-            if (getReach(f, k) || !f->body) continue;
-            if (bodyReaches(f, k)) { setReach(f, k, true); *changed = true; }
-        }
-    }
-    /* Methods **declared** in an `impl` block need a round too: they live in `m->impls`, not in
- * `m->funcs` and not in the extended type's `methods` (the block may sit in another module).
- * Missing them shows up as: a method body calls a callee that needs a home arena but `needsHome`
- * does not propagate in ⇒ the definition side does not emit the `__extc_home` parameter, while the
- * call site still passes `&__extc_a[0]` for the block level ⇒ the generated C has an undeclared
- * `__extc_a`. */
-    for (size_t i = 0; i < m->impls.len; i++) {
-        ImplDef *im = *(ImplDef **)vecAt(&m->impls, i);
-        for (size_t j = 0; j < im->methods.len; j++) {
-            FuncDef *f = *(FuncDef **)vecAt(&im->methods, j);
-            if (cx->c && cx->c->fxOn) cx->c->fxReachVisits++;
-            if (getReach(f, k) || !f->body || (skipExtern && f->isExtern)) continue;
-            if (bodyReaches(f, k)) { setReach(f, k, true); *changed = true; }
-        }
-    }
-}
-
-/**
- * @brief One `needsHome` round: walk the module's free functions and methods, skipping extern.
- *
- * @param cx       Closure context.
- * @param k        Property (`REACH_HOME`).
- * @param changed  Set to true when this round changed anything.
- */
-void roundNeedsHome(CloseCtx *cx, ReachKind k, bool *changed) {
-    roundOverModule(cx, k, changed, true);      /* an extern has no body to walk */
-}
-
-/**
- * @brief One `usesHome` round: walk the module's free functions and methods, skipping extern.
- *
- * @param cx       Closure context.
- * @param k        Property (`REACH_USES_HOME`).
- * @param changed  Set to true when this round changed anything.
- */
-void roundUsesHome(CloseCtx *cx, ReachKind k, bool *changed) {
-    roundOverModule(cx, k, changed, true);
-}
-
-void roundMakesPool(CloseCtx *cx, ReachKind k, bool *changed);   /* defined below */
-
-/* ---- Does this code create a pool? (`FuncDef.makesPool`) ----
- *
- * The runtime primitive that creates one is `extc_pool_new`, and it is the *only* one:
- * `drop`/`reset`/`generation`/`live`/`capacity`/`zoneDepth` neither create a record nor
- * need a zone to exist. So the whole predicate rests on finding calls to that one name,
- * directly or through a callee that reaches it.
- *
- * Two callers ask two different questions with it:
- *   - the fixed-point closure below asks the transitive one ("can this function create a
- *     pool at all?"), and walks nested blocks, which each have a zone of their own;
- */
-/**
- * @brief Count the `@overwrite` sites in a function body.
- *
- * The order must match codegen's `collectOwSites`: both walk the same tree in source order, so site
- * n maps to slot n.
- *
- * @param s  Function body.
- * @return   Number of `@overwrite` bindings.
- */
-int countOwSites(Stmt *s) {
-
-    if (!s) return 0;
-    switch (s->kind) {
-    case ST_VAR:  return s->u.var.overwrite ? 1 : 0;
-    case ST_BLOCK: {
-        int n = 0;
-        for (size_t i = 0; i < s->u.block.stmts.len; i++)
-            n += countOwSites(*(Stmt **)vecAt(&s->u.block.stmts, i));
-        return n;
-    }
-    case ST_IF:    return countOwSites(s->u.ifs.thenBody) + countOwSites(s->u.ifs.elseBody);
-    case ST_WHILE: return countOwSites(s->u.whiles.body);
-    case ST_MATCH: {
-        int n = 0;
-        for (size_t i = 0; i < s->u.match.arms.len; i++)
-            n += countOwSites((*(MatchArm **)vecAt(&s->u.match.arms, i))->body);
-        return n;
-    }
-    default: return 0;
-    }
 }
 
 /**
@@ -1704,57 +1541,6 @@ bool computeEffectsTransitive(Checker *c, FuncDef *f) {
     return complete;
 }
 
-/** @brief Expression-side walk callback for `callMayGrow`. */
-static bool growsInExpr(void *ctx, Expr *e);
-/** @brief Statement-side walk callback for `callMayGrow`. */
-static bool growsInStmt(void *ctx, Stmt *s);
-
-/**
- * @brief Statement-side walk callback for `callMayGrow`.
- *
- * @param ctx  Unused.
- * @param s    Statement whose children are visited.
- * @return     Callback convention: false to stop the walk when a growing call is found.
- */
-static bool growsInStmt(void *ctx, Stmt *s) {
-    (void)ctx;
-    AstVisit v = { growsInExpr, growsInStmt, NULL };
-    return astWalkStmtChildren(s, &v);
-}
-
-/**
- * @brief Expression-side walk callback for `callMayGrow`.
- *
- * @param ctx  Unused.
- * @param e    Expression to test and whose children are visited.
- * @return     Callback convention: false to stop the walk when found.
- */
-static bool growsInExpr(void *ctx, Expr *e) {
-    (void)ctx;
-    if (e && e->kind == EX_METHOD &&
-        ckGrowMethodName(e->u.method.name, e->u.method.recv ? e->u.method.recv->type : NULL))
-        return false;
-    AstVisit v = { growsInExpr, growsInStmt, NULL };
-    return astWalkExprChildren(e, &v);
-}
-
-/**
- * @brief Whether a callee's body may move the storage of a container it was handed.
- *
- * A conservative scan: any call to a method whose name `ckGrowMethodName` lists says yes. The
- * callee's body is checked before its callers, so this sees resolved method targets.
- *
- * @param f  Callee; a body-less function cannot grow anything.
- * @return   true when the body contains a growing call at any depth.
- */
-bool ckCalleeMayGrow(FuncDef *f) {
-    if (!f || !f->body) return false;
-    AstVisit v = { growsInExpr, growsInStmt, NULL };
-    /* The walker returns false when a callback asked it to stop, which is what the
-     * expression callback does on the first growing call it sees. */
-    return !astWalkStmtChildren(f->body, &v);
-}
-
 /**
  * @brief Check that a call's reference arguments outlive the call, and set the arena level from it.
  *
@@ -1801,7 +1587,7 @@ void checkCallRefArgs(Checker *c, FuncDef *callee, Vec *args, Vec *params, int h
     /* This rule was narrowed once ("every `Addr` bit clear => skip the rule") and the
      * two-way criterion rejected it on the spot:
      *
-     *   - evidence: `tests/errors/ref_arg_too_deep` went from "must report an error" to
+     *   - evidence: `ref arg too deep case` went from "must report an error" to
      *     passing;
      *   - root cause: the effect summary had no transitive closure, so a store made one
      *     call deeper was invisible => while the summary is incomplete, "every `Addr`
@@ -1830,7 +1616,7 @@ void checkCallRefArgs(Checker *c, FuncDef *callee, Vec *args, Vec *params, int h
         if (stored == 0) return;                 /* the signature says nothing is stored */
         /* A black box that may keep a pointer forever: the destination level is 0, so the
          * place-level report can compare this decision with the others. */
-        LvlSite *lvlSite = lvlSiteNew(c, args, 0, line, fname);
+
         for (size_t j = 0; j < params->len && j < args->len && j < EFF_MAX_PARAMS; j++) {
             if (!((stored >> j) & 1u)) continue;
             Expr *a = *(Expr **)vecAt(args, j);
@@ -1838,12 +1624,12 @@ void checkCallRefArgs(Checker *c, FuncDef *callee, Vec *args, Vec *params, int h
             if (!p->type || p->type->kind != TY_REF) continue;   /* a scalar has no lifetime, so
                                                                   * the witness records no opinion
                                                                   * for it */
-            lvlSiteMark(lvlSite, j, LVL_CAND_SKIP);
-            lvlSiteRole(lvlSite, j, LVL_ROLE_DEST);
+
+
             Expr *place = (a->kind == EX_REF) ? a->u.ref.operand : a;
             int d = placeRoot(c, place) ? slotDepth(c, place) : targetDepth(c, a);
-            if (d == 0) { lvlSiteMark(lvlSite, j, LVL_CAND_ACCEPT); continue; } /* already outlives */
-            lvlSiteMark(lvlSite, j, LVL_CAND_REJECT);
+            if (d == 0) continue; /* already outlives */
+
             ckError(c, line,
                     "A C function is a black box: unless its declaration says it does not keep the"
                     " pointer, it may store it somewhere that outlives this frame. Sign it --"
@@ -1856,7 +1642,7 @@ void checkCallRefArgs(Checker *c, FuncDef *callee, Vec *args, Vec *params, int h
     }
 
     /* Native retention and access effects use the same actual sites in MIR. */
-    if (c->ctx->mirTransfers && callee && callee->body && !callee->cBody) return;
+    if (callee && callee->body && !callee->cBody) return;
     bool complete = callee && computeEffectsTransitive(c, callee);
     /* The summary this check is about to use -- the switch that answers "why was this call
      * site rejected / why did it pass". Same shape as `EXTC_DBG_ZONE` / `EXTC_DUMP_EFFECTS`. */
@@ -1898,12 +1684,12 @@ void checkCallRefArgs(Checker *c, FuncDef *callee, Vec *args, Vec *params, int h
      *
      * min() can only make the requirement STRICTER than the destination really demands, so
      * nothing that was rejected for a real lifetime reason becomes accepted; the guards stay
-     * `tests/errors/ref_arg_too_deep` and `tests/errors/borrowed_into_param_place`, and a
+     * `ref arg too deep case` and `borrowed into param place case`, and a
      * destination that lives forever (depth 0) still forces depth 0 on the source. */
     /* Only when the callee did NOT declare its arena (`homeDepth > 0` is an explicit
      * declaration and stays authoritative -- narrowing it further rejected four examples:
      * examples/borrowing, examples/container-of-view, examples/stream-sum,
-     * tests/traps/main_question). */
+     * main question case). */
     if ((addrMaybe || contMaybe) && homeDepth <= 0) {
         bool haveDest = false;
         for (size_t i2 = 0; i2 < params->len && i2 < args->len; i2++) {
@@ -1936,10 +1722,7 @@ void checkCallRefArgs(Checker *c, FuncDef *callee, Vec *args, Vec *params, int h
         if (!haveDest && (homeDepth < 0 || !complete)) h = 0;
     }
 
-    /* `h` is final: this is the place level every store made through this call has to fit
-     * into. The verification pass (`check_lvl.c`) records the site here and the decision
-     * at each point below, so `EXTC_DBG_LVL` can compare its own answer with this one. */
-    LvlSite *lvlSite = lvlSiteNew(c, args, h, line, fname);
+    /* Each argument kept by the callee must live at least as long as h. */
 
     for (size_t i = 0; addrMaybe && i < params->len; i++) {
         Param *p = *(Param **)vecAt(params, i);
@@ -1947,20 +1730,15 @@ void checkCallRefArgs(Checker *c, FuncDef *callee, Vec *args, Vec *params, int h
         Expr *a = *(Expr **)vecAt(args, i);
         Expr *place = (a->kind == EX_REF) ? a->u.ref.operand : a;
         if (mentionsParam(p->type) || mentionsParam(place->type)) continue;  /* generic: defer */
-        lvlSiteRole(lvlSite, i, LVL_ROLE_DEST);
+
         /* An argument is not always a place (the typical case: `stash(ref l, new node)`
          * passes a `new` directly). `slotDepth` answers 0 for a non-place, and that
          * number is read as "lives forever", so the rule would check nothing. The
          * lifetime of such an argument is taken from the level of the arena block it was
          * allocated in. */
         int d = placeRoot(c, place) ? slotDepth(c, place) : targetDepth(c, place);
-        /* When the value is out of reach, first try to promote it (the same rule as on
-         * assignment edges): if it cannot be promoted, the error below stands as it is;
-         * if it can, the value really does live to this level. */
-        if (d != 0 && d > h && promoteInto(c, place, h))
-            d = placeRoot(c, place) ? slotDepth(c, place) : targetDepth(c, place);
-        if (d == 0 || d <= h) { lvlSiteMark(lvlSite, i, LVL_CAND_ACCEPT); continue; } /* lives long enough */
-        lvlSiteMark(lvlSite, i, LVL_CAND_REJECT);
+        if (d == 0 || d <= h) continue; /* lives long enough */
+
         ckError(c, line,
                 "The callee may keep this reference after it returns, so the argument has to"
                 " outlive the call: pass a parameter, a global, or a fresh `new` (its storage"
@@ -1972,7 +1750,7 @@ void checkCallRefArgs(Checker *c, FuncDef *callee, Vec *args, Vec *params, int h
     /* A view of a container that can move its storage must not be handed to a function that
      * may keep it: the callee only sees a view, and nothing in its body can tell it that the
      * bytes will be freed by a later growth at the caller. Rejecting here is the call-site
-     * half of the field-store rule; `tests/pin/view_arg_stored` is the shape. */
+     * half of the field-store rule; `view arg stored case` is the shape. */
     {
         uint64_t stores = callee ? (anAddrMask(callee) | anContMask(callee) | anOtherMask(callee))
                                  : 0;
@@ -1987,7 +1765,7 @@ void checkCallRefArgs(Checker *c, FuncDef *callee, Vec *args, Vec *params, int h
              * allocation can be promoted out to that place. A container local to this
              * frame is neither: its reservation goes back when the frame ends, and a later
              * growth hands the old bytes back as well, so storing the view outlives its
-             * storage (`tests/ops/view_promote_neg`). */
+             * storage (`the view promotion test`). */
             {
                 Expr *ownerE = (a->kind == EX_METHOD) ? a->u.method.recv : a;
                 const char *vname = NULL;
@@ -2045,8 +1823,8 @@ void checkCallRefArgs(Checker *c, FuncDef *callee, Vec *args, Vec *params, int h
  * raise the pool-constructing site to level h. The replay ignores the return value, so recording
  * extra facts introduces no new errors (the values that cannot be promoted are still handled by the
  * depth criteria below). */
-            recordLvlFact(c, a, h);
-            lvlSiteRole(lvlSite, j, LVL_ROLE_VALUE);
+
+
             int d = targetDepth(c, a);
             /* A value assembled here can still carry another expression's borrowed bytes
              * (`holder { s = k.atDense(0) }`). Ask the whole value, not just its top: whichever
@@ -2056,18 +1834,7 @@ void checkCallRefArgs(Checker *c, FuncDef *callee, Vec *args, Vec *params, int h
                 int bd = 0;
                 if (borrowDepthAnywhere(c, a, &bd) && bd > d) d = bd;
             }
-            if (d != 0 && d > h && promoteInto(c, a, h)) {
-                /* Re-read the level after the promotion. For `dyn T(x)` the value's life is the
-                 * **place** its handle lives in (`planZoneLevel`), which `promoteInto` just lowered
-                 * to `h`; `targetDepth` answers from the payload's lexical site and would still say
-                 * "the loop body", so the store would be rejected even though the slot really
-                 * moved. Keep the smaller of the two: only the promotion path uses `planZoneLevel`
-                 * here, so the ordinary arena answer is unchanged. */
-                int zl = planZoneLevel(a);
-                d = targetDepth(c, a);
-                if (zl != 0 && zl < d) d = zl;
-            }
-            if (d == 0 || d <= h) { lvlSiteMark(lvlSite, j, LVL_CAND_ACCEPT); continue; }
+            if (d == 0 || d <= h) continue;
             /* No verdict is recorded for the witness on this path. The witness models the
              * attributable store rule -- the one the summary names a parameter for -- and
              * compares the compiler against it. This branch runs exactly when no parameter
@@ -2101,28 +1868,25 @@ void checkCallRefArgs(Checker *c, FuncDef *callee, Vec *args, Vec *params, int h
         for (size_t j = 0; j < args->len && j < EFF_MAX_PARAMS; j++) {
             if (!((cont >> j) & 1u)) continue;
             Param *pj = *(Param **)vecAt(params, j);
-            if (pj->type && pj->type->kind == TY_REF) { lvlSiteMark(lvlSite, j, LVL_CAND_SKIP); continue; }   /* `ref` arg: checked above */
+            if (pj->type && pj->type->kind == TY_REF) continue;   /* `ref` arg: checked above */
             Expr *a = *(Expr **)vecAt(args, j);
-            if (mentionsParam(a->type)) { lvlSiteMark(lvlSite, j, LVL_CAND_SKIP); continue; }
+            if (mentionsParam(a->type)) continue;
             /* A value whose type cannot carry a reference owns no bytes in any place, so the
              * store rule says nothing about it. Record no opinion here rather than `skip`: the
              * witness compares the two, and the level of an expression that merely computes a
              * scalar (`g.off.get(i) ?? 0`) is not a lifetime anyone can violate. */
             if (!typeContainsRef(c->tt, tsub(c, a->type))) continue;
-            lvlSiteMark(lvlSite, j, LVL_CAND_SKIP);
-            recordLvlFact(c, a, h);         /* same as above: record the fact first, promote on the last-round replay */
-            lvlSiteRole(lvlSite, j, LVL_ROLE_VALUE);
+
+
             int d = targetDepth(c, a);
             /* A value that came out of a pool **by value** borrows that pool's bytes: the pool was
              * born where it was created, and a store cannot move it. `promoteInto` would lower the
              * call's own level and report success while the bytes stay behind (gap G1:
              * `k.atDense(0)` stored into an outer pool, then freed with the loop body). Read the
              * borrow fact of the initializer, keep the requirement, and skip promotion. */
-            bool borrowedValue = false;
             {
                 int bd = 0;
                 if (borrowDepthAnywhere(c, a, &bd)) {
-                    borrowedValue = true;
                     if (bd > d) d = bd;
                 }
             }
@@ -2142,33 +1906,9 @@ void checkCallRefArgs(Checker *c, FuncDef *callee, Vec *args, Vec *params, int h
                             "argument %zu of `%s` carries a view of `%s`, whose storage moves"
                             " when it grows, so the callee cannot keep it after it returns",
                             j + 1, fname, mowner);
-                    lvlSiteMark(lvlSite, j, LVL_CAND_REJECT);
+
                     continue;
                 }
-            }
-            /* PROMOTE BEFORE REJECTING -- the same half the incomplete-summary branch above
-             * has always had, and the reason a container can be handed to something that
-             * outlives it.
-             *
-             * A **fresh allocation** has no other owner, so its site can be moved to the
-             * level the destination needs: `stash(ref b, p)` with `p = new i32[4]` in a
-             * deeper block is safe once that `new` is promoted to `b`'s level. A **borrow**
-             * cannot be moved (`names.push(buf[..])` where `buf` is a deeper block's array),
-             * and `promoteInto` says so by returning false -- then the error below stands,
-             * which is exactly the case this branch was added for.
-             *
-             * Sharing this half matters for pools as much as for arenas: a container built
-             * inside a loop body and pushed into a container that outlives the loop needs its
-             * pool born at the destination's place. */
-            if (d != 0 && d > h && !borrowedValue && promoteInto(c, a, h)) {
-                /* Re-read the level after the promotion: for `dyn T(x)` the value's life is the
-                 * **place** the handle lives in (`planZoneLevel`), which the promotion just lowered
-                 * to `h`. `targetDepth` answers from the payload's lexical site, so it would still
-                 * report the loop body and the store would be rejected after the slot really
-                 * moved. Only the promoted path consults `planZoneLevel`, so nothing else changes. */
-                int zl = planZoneLevel(a);
-                d = targetDepth(c, a);
-                if (zl != 0 && zl < d) d = zl;
             }
             /* A by-value call result that borrows storage (`k.atDense(i)` handing back a
              * `string`) does not create data: the bytes stay in the pool the receiver names, and
@@ -2183,8 +1923,8 @@ void checkCallRefArgs(Checker *c, FuncDef *callee, Vec *args, Vec *params, int h
                 int bdb = 0;
                 if (d <= h && borrowDepthOf(c, srcb, &bdb) && bdb > h) d = bdb;
             }
-            if (d == 0 || d <= h) { lvlSiteMark(lvlSite, j, LVL_CAND_ACCEPT); continue; }
-            lvlSiteMark(lvlSite, j, LVL_CAND_REJECT);
+            if (d == 0 || d <= h) continue;
+
             ckError(c, line,
                     "The callee stores what this value points at into a container it was"
                     " given, so that data must live at least as long as that container.",
@@ -2246,13 +1986,13 @@ void checkCallRefArgs(Checker *c, FuncDef *callee, Vec *args, Vec *params, int h
                 }
                 /* The dedicated slot. No `recordLvlFact` here: constraining the level
                  * for *every* `mut ref` call was the first suspect for the three false rejections the
-                 * full version produced (`tests/pool` rt_nest/rt_rett, `tests/stl` custom). */
+                 * full version produced (`pool tests` rt_nest/rt_rett, `library tests` custom). */
                 /* Publish the dedicated slot when the level is known, **or** when the source is a
                  * promotable fresh allocation -- those are the shapes whose site can really be moved,
                  * which is what `return b` needs (`var n: mut ref node = new node`).
                  * An unknown level whose source cannot be promoted gets no slot: publishing it added
-                 * promotion pressure and nothing else, and that is what rejected `tests/pool`'s
-                 * rt_nest/rt_rett and `tests/stl`'s custom when the publication was unconditional. */
+                 * promotion pressure and nothing else, and that is what rejected `pool tests`'s
+                 * rt_nest/rt_rett and `library tests`'s custom when the publication was unconditional. */
                 Sym *ss = placeRoot(c, splace);
                 bool promotable = ss && ss->origin && exprIsFresh(ss->origin);
                 /* `callSrc` also stores the **flattened root**: when a container element is taken out in another
@@ -2280,246 +2020,16 @@ void checkCallRefArgs(Checker *c, FuncDef *callee, Vec *args, Vec *params, int h
 
 }
 
-/**
- * @brief Pick the arena for a call from whether its result escapes the current block.
- *
- * A result stored in the current block uses the current block's arena, reclaimed every round with a
- * constant peak; a result stored further out, or returned, uses this function's home arena; the
- * argument position is deliberately left unmarked so it falls back to the home arena. `homeDepth`
- * and `arenaArg` must be updated together: codegen only reads `arenaArg`.
- *
- * @param c   Checker (scope stack).
- * @param v   Call expression whose result is stored; other shapes are ignored.
- * @param at  Scope depth of the place receiving the result; 0 means the result is returned and must
- *            outlive this frame.
- */
-void markCallHomeIfEscaping(Checker *c, Expr *v, int at) {
-    if (!c->legacyPlacement || !v) return;
-    /* The destination depth of a value reaches the call that builds it through every wrapper that
-     * hands the value on unchanged: `a ?? b` stores whichever side it takes, `x?` stores `x`'s value,
-     * `T(x)` is `x`, and a literal stores its parts in the value it becomes. Walking them matters
-     * inside a loop -- `buf b = make() ?? dflt` otherwise keeps one allocation per round, because the
-     * call is handed the function's home arena, which is only released when the function returns. */
-    switch (v->kind) {
-    case EX_COALESCE:
-        markCallHomeIfEscaping(c, v->u.coalesce.main, at);
-        markCallHomeIfEscaping(c, v->u.coalesce.fallback, at);
-        return;
-    case EX_MATCH:
-        markCallHomeIfEscaping(c, v->u.match_.scrutinee, at);
-        for (size_t i = 0; i < v->u.match_.arms.len; i++) {
-            Expr *av = matchArmValue(*(MatchArm **)vecAt(&v->u.match_.arms, i));
-            if (av) markCallHomeIfEscaping(c, av, at);
-        }
-        return;
-    case EX_TRY:
-        markCallHomeIfEscaping(c, v->u.try_.operand, at);
-        return;
-    case EX_CONV:
-        markCallHomeIfEscaping(c, v->u.conv.operand, at);
-        return;
-    case EX_STRUCTLIT:
-        for (size_t i = 0; i < v->u.lit.inits.len; i++)
-            markCallHomeIfEscaping(c, (*(FieldInit **)vecAt(&v->u.lit.inits, i))->value, at);
-        return;
-    case EX_ENUMVAL:
-        for (size_t i = 0; i < v->u.enumval.args.len; i++)
-            markCallHomeIfEscaping(c, *(Expr **)vecAt(&v->u.enumval.args, i), at);
-        return;
-    case EX_ARRAYLIT:
-        for (size_t i = 0; i < v->u.arraylit.elems.len; i++)
-            markCallHomeIfEscaping(c, *(Expr **)vecAt(&v->u.arraylit.elems, i), at);
-        return;
-    default:
-        break;
-    }
-    if (!exprCarriesCallee(v) || !planCallee(v)) return;
-
-    /* -1: the value is handed out, so the call must use the caller's home arena.
-     * `scopes.len`: the value is stored in the block being checked. */
-    const int depth = (at < (int)c->scopes.len) ? -1 : (int)c->scopes.len;
-
-    /* Only a plain call and a method call answer `needsHome` this early. An associated function
-     * (`vec<u8>::withCap(4)`) waits for the final settlement: `needsHome` is a whole-program answer
-     * that can already read "yes" while the body is being checked, and answering "block" here would
-     * release the callee's blocks at block exit while the body still hands the value out through a
-     * later `return` -- the returned storage would dangle. */
-    if (exprCarriesCallee(v) && planCallee(v) && anNeedsHome(planCallee(v))) {
-        anSetHomeDepth(v, depth);
-        setCallArenaArg(c, v);      /* keep `homeDepth` and `arenaArg` in step */
-        return;
-    }
-    if (depth == -1) {
-        /* Handed out after all: a site recorded for a block has to go back to the home arena. */
-        if (anHomeDepth(v) >= 2) anSetHomeDepth(v, -1);
-        return;
-    }
-    /* Nothing to gain at body level: a value stored there lives as long as the home arena, and home
-     * is the safe answer for a value a later statement hands out. A deeper block is released when it
-     * exits -- which is the case worth fixing, since a loop body is exactly such a block. */
-    if (depth < 2) return;
-    const int cur = anHomeDepth(v);
-    if (cur == 0 || depth < cur) anSetHomeDepth(v, depth);   /* lower only: never shorten a life */
-    /* Stay pending: the final settlement asks the closed question `usesHome` and also sees an escape
-     * (`anHomeDepth == -1`) recorded after this point, which `setCallArenaArg` would have frozen. */
-    if (!v->arenaArgPending) {
-        v->arenaArgPending = true;
-        recordArenaSite(c, v);
-    }
-}
-
-/**
- * @brief Tell whether a callee can create a pool (every read site goes through here).
- *
- * A generic method's template and instance are two `FuncDef`s; the closure only reaches the
- * template, while at a call site `e->func` may be the template. A struct's `makesPoolAny` only relaxes for associated functions (the `new` /
- * `withCap` / `withParent` family), and other library methods do not join that family, so a value
- * that cannot be promoted is not misjudged as a site.
- *
- * @param f  Callee; NULL returns false.
- * @return   True when it may create a pool.
- */
-bool calleeMakesPool(FuncDef *f) {
-    if (!f) return false;
-    if (planMakesPool(f)) return true;
-    return anIsAssoc(f) && f->owner && anMakesPoolAny(f->owner);
-}
-
-/* Substitution context for the instance-closure round. */
-static TypeTable *instResTT = NULL;
-static Vec *instResParams = NULL;
-static Vec *instResTargs = NULL;
-/**
- * @brief Re-resolve a method call site under the instance-closure substitution context.
- *
- * @param e  Call expression.
- * @return   The method definition found after substitution; NULL when there is no instance context
- *           or the expression is not a method call with a receiver.
- */
-static FuncDef *resolveOnInstance(Expr *e) {
-    if (!instResTT || !instResParams || !instResTargs) return NULL;
-    if (!e || e->kind != EX_METHOD || !e->u.method.recv) return NULL;
-    Type *rt = ttSubstitute(instResTT, e->u.method.recv->type, instResParams, instResTargs);
-    return findMethod(ttBase(rt), e->u.method.name);
-}
-
-
-static bool exprMakesPool(Expr *e, bool descendBlocks);   /* defined with the pool questions at the end */
-
-/**
- * @brief Fix the zone level of a pool-constructing call site.
- *
- * A library function (non-empty `modName`) is transparent about place: it has no place of its own,
- * so the choice goes to the caller (`ZONE_HOME`); otherwise the current block is the default. Only
- * lowers, never raises: the same node may be checked more than once, and promotion has already made
- * this level smaller; overwriting it from the current block would erase that promotion (smaller
- * means longer-lived).
- *
- * @param c  Checker (scope stack).
- * @param e  Call expression; NULL is ignored.
- */
-void setCallZoneArg(Checker *c, Expr *e) {
-    if (!e) return;
-    int lvl = (c->curFunc && c->curFunc->modName && *c->curFunc->modName)
-                  ? ZONE_HOME : (int)c->scopes.len;
-    /* **Only lower, never raise**: the same node may be checked more than once (generic instances,
- * the last-round re-walk of that family), and promotion has already made this level smaller;
- * overwriting it from the current block would erase the promotion. Smaller means longer-lived, so
- * keep the smaller value. */
-    if (planZoneLevel(e) == 0 || lvl < planZoneLevel(e)) planSetZoneLevel(e, lvl);
-}
-
-/**
- * @brief Resolve `homeDepth` into the arena actually passed at the call (`Expr.arenaArg`).
- *
- * The decision is made only here; codegen just prints it, and must not fall back to the
- * per-function home flag. When no `mut ref` argument gives a reason, the site is recorded with the
- * current block and `arenaArgPending` is set, to be settled by the last round.
- *
- * @param c  Checker (scope stack).
- * @param e  Call expression with `homeDepth` already set; NULL is ignored.
- */
-void setCallArenaArg(Checker *c, Expr *e) {
-    if (!e) return;
-    if (anHomeDepth(e) == -1) {                 /* destination at the home level: my home arena */
-        planSetArenaArg(e, ARENA_HOME);
-        e->arenaArgPending = false;
-    } else if (anHomeDepth(e) >= 1) {           /* an explicit block level: use that arena */
-        planSetArenaArg(e, anHomeDepth(e));
-        e->arenaArgPending = false;
-    } else {
-        /* No `mut ref` argument gave a reason, so the fallback applies: pass my home
-         * arena if I have one, otherwise the current block.
-         *
-         * Whether I have a home arena is decided by the transitive closure of
-         * `needsHome`, which is only known after every function body has been checked.
-         * The site is therefore recorded as the current block with `arenaArgPending`
-         * set, and the final pass settles it (see `curArenaSites`).
-         *
-         * The decision lives here so it is made in exactly one place: codegen reads
-         * `arenaArg` and decides nothing on its own. */
-        planSetArenaArg(e, (int)c->scopes.len);
-        e->arenaArgPending = true;
-        recordArenaSite(c, e);   /* the final pass comes back to this site */
-    }
-}
-
-/**
- * @brief Read the arena depth to pass at a call from its `mut ref` arguments.
- *
- * The callee's allocations must outlive anything it can store, so the shallowest `mut ref`
- * argument's object decides the arena. When the argument is a parameter of this function or a
- * global it already outlives this frame, so the caller's home arena is passed instead.
- *
- * @param c         Checker.
- * @param args      Argument expressions, in call order.
- * @param params    Callee's declared parameters, in the same order.
- * @param callNode  Call expression; recorded when the answer depends on escape analysis; may be
- *                  NULL (then it is not recorded).
- * @return          Arena depth to pass; 0 when there is no `mut ref` argument, -1 when the caller's
- *                  home arena must be passed.
- */
-int callHomeDepth(Checker *c, Vec *args, Vec *params, Expr *callNode) {
+/** @brief Outermost mutable argument used by call-site reference checks. */
+int callHomeDepth(Checker *c, Vec *args, Vec *params) {
     int best = 0;                       /* 0 = no `mut ref` argument was found */
-    /* Arguments whose answer depends on the escape set E must be recorded and
-     * recomputed once the effect summaries are closed (see the `EArenaSite` comment). */
-    EArenaSite *rec = NULL;
     for (size_t i = 0; i < params->len && i < args->len; i++) {
         Param *p = *(Param **)vecAt(params, i);
         if (!p->type || p->type->kind != TY_REF || !p->type->mut) continue;
         Expr *a = *(Expr **)vecAt(args, i);
         Expr *place = (a->kind == EX_REF) ? a->u.ref.operand : a;
         int d = slotDepth(c, place);   /* a parameter reports 0, a local its block depth */
-        /* What the record keeps: 0 = a parameter or a global (outside this frame), -1 = an
-         * escaping local (also outside, for good), k >= 1 = a block of this body. */
-        int recD = d;
-        const char *rn = placeRootName(place);
         if (d == 0) d = -1;             /* the place is in a parameter: pass my home arena */
-        else if (rn && isEscapeeName(c, rn)) { d = -1; recD = -1; }
-        /* Record the site in **both** cases, including the `d == 0` one.
-         *
-         * The arena answer for a parameter is already final -- the caller's home arena is
-         * the longest-lived one there is -- but the **zone** answer is not: the zone is only
-         * passed on when the callee allocates (`makesPool`), and `makesPool` is a closure,
-         * so at this moment a callee that allocates only through its own callees still reads
-         * as "no". Without a record here the final pass never sees the site, the zone keeps
-         * its provisional level, and a call chain of two hops passes its own place down --
-         * that is H2 (`tests/arena-soundness/H2_home_zone_two_hops.extc`). */
-        if (callNode && c->eSites.arena) {
-            if (!rec) {
-                rec = (EArenaSite *)arenaAllocZero(c->arena, sizeof(EArenaSite));
-                rec->call = callNode;
-                *(EArenaSite **)vecPush(&c->eSites) = rec;
-            }
-            EXTC_DBG_ASSERT(rec->n <= 8);   /* the slot count the struct declares */
-            if (rec->n < 8) {
-                rec->argRoot[rec->n]  = (char *)rn;
-                rec->argDepth[rec->n] = recD;
-                rec->n++;
-            } else {
-                rec->overflow = true;   /* conservative final pass; no silent truncation */
-            }
-        }
         if (best == 0 || d < best) best = d;
     }
     return best;
@@ -2557,174 +2067,6 @@ static bool exprIsFresh(Expr *e) {
     }
     return false;
 }
-/**
- * @brief Record the innermost loop and the block level of each allocation line.
- *
- * The level must be the **loop body**'s level, not the block the `new` happens to be written in: an
- * allocation is reclaimed every iteration only when it lands in the loop body's arena or deeper; a
- * shallower one survives across iterations and grows with them. The loop body's level is the
- * smallest `lexicalLevel` of the sites in that loop, because nested blocks only report deeper
- * values.
- *
- * @param s         Statement to walk.
- * @param loopId    Current loop id; 0 means not inside a loop, and nothing is recorded.
- * @param nextLoop  Next free loop id.
- * @param sites     Output: `(line, loopId, lexicalLevel)` triples are appended.
- */
-static void collectLoopSites(Stmt *s, int loopId, int *nextLoop, Vec *sites) {
-    if (!s) return;
-    switch (s->kind) {
-    case ST_DROP:
-        /* The target is a place, not an expression that can allocate. */
-        return;
-    case ST_TRAP:
-        if (loopId && exprHasNew(s->u.trap_.explanation)) {
-            *(int *)vecPush(sites) = s->u.trap_.explanation->line;
-            *(int *)vecPush(sites) = loopId;
-            *(int *)vecPush(sites) = anLexicalLevel(s->u.trap_.explanation);
-        }
-        return;
-    case ST_YIELD:
-        if (loopId && exprHasNew(s->u.yield_.value)) {
-            *(int *)vecPush(sites) = s->u.yield_.value->line;
-            *(int *)vecPush(sites) = loopId;
-            *(int *)vecPush(sites) = anLexicalLevel(s->u.yield_.value);
-        }
-        return;
-    case ST_DOMAIN:
-        /* A domain block is not a loop: it introduces no new loop id, so the enclosing one is
-         * passed straight through and only the body is walked. */
-        collectLoopSites(s->u.domain_.body, loopId, nextLoop, sites);
-        return;
-    case ST_NURSERY:
-        /* A nursery is not a loop either: its body is ordinary code and the enclosing loop id
-         * is passed straight through, exactly as a domain block does. */
-        collectLoopSites(s->u.nursery_.body, loopId, nextLoop, sites);
-        return;
-    case ST_WHILE: {
-        Stmt *b = s->u.whiles.body;
-        if (!b) return;
-        int id = (*nextLoop)++;
-        collectLoopSites(b, id, nextLoop, sites);
-        return;
-    }
-    case ST_VAR:
-        if (loopId && exprHasNew(s->u.var.init)) {
-            *(int *)vecPush(sites) = s->u.var.init->line;
-            *(int *)vecPush(sites) = loopId;
-            *(int *)vecPush(sites) = anLexicalLevel(s->u.var.init);
-        }
-        return;
-    case ST_ASSIGN:
-        if (loopId && exprHasNew(s->u.assign.value)) {
-            *(int *)vecPush(sites) = s->u.assign.value->line;
-            *(int *)vecPush(sites) = loopId;
-            *(int *)vecPush(sites) = anLexicalLevel(s->u.assign.value);
-        }
-        return;
-    case ST_EXPR:
-        if (loopId && exprHasNew(s->u.expr.expr)) {
-            *(int *)vecPush(sites) = s->u.expr.expr->line;
-            *(int *)vecPush(sites) = loopId;
-            *(int *)vecPush(sites) = anLexicalLevel(s->u.expr.expr);
-        }
-        return;
-    case ST_RETURN:
-        if (loopId && exprHasNew(s->u.ret.value)) {
-            *(int *)vecPush(sites) = s->u.ret.value->line;
-            *(int *)vecPush(sites) = loopId;
-            *(int *)vecPush(sites) = anLexicalLevel(s->u.ret.value);
-        }
-        return;
-    case ST_IF:
-        collectLoopSites(s->u.ifs.thenBody, loopId, nextLoop, sites);
-        collectLoopSites(s->u.ifs.elseBody, loopId, nextLoop, sites);
-        return;
-    case ST_BLOCK:
-        for (size_t k = 0; k < s->u.block.stmts.len; k++)
-            collectLoopSites(*(Stmt **)vecAt(&s->u.block.stmts, k), loopId, nextLoop, sites);
-        return;
-    case ST_MATCH:
-        for (size_t k = 0; k < s->u.match.arms.len; k++)
-            collectLoopSites((*(MatchArm **)vecAt(&s->u.match.arms, k))->body, loopId, nextLoop, sites);
-        return;
-    default: return;
-    }
-}
-
-/**
- * @brief Fetch the id of the loop containing a line.
- *
- * @param sites  Table of `(line, loopId, lexicalLevel)` triples.
- * @param line   Source line number.
- * @return       Id of the loop containing that line; 0 when there is none.
- */
-static int loopIdOf(const Vec *sites, int line) {
-    for (size_t i = 0; i + 2 < sites->len; i += 3)
-        if (*(int *)vecAt((Vec *)sites, i) == line) return *(int *)vecAt((Vec *)sites, i + 1);
-    return 0;
-}
-
-/**
- * @brief Print the `--explain-memory` report: one line per allocation site, with the numbers used
- *        for the decision.
- *
- * The levels are the same numbers the checker decided on; stating them is the point of the report.
- * Sites are listed by the level they landed in, the shallowest level they were ever published to,
- * and whether they sit in a loop. `minAt == 0` means the site was stored into something that
- * outlives this frame, the only conclusion the numbers alone support; the level a site lands in and
- * the block release points are decided by different rules, so the report does not conclude anything
- * about growth.
- *
- * @param c    Checker.
- * @param all  All allocation sites.
- */
-void reportMemory(Checker *c, Vec *all) {
-    int nSite = 0, nLoop = 0;
-    fprintf(stderr, "extC memory report\n");
-    fprintf(stderr, "------------------\n");
-    fprintf(stderr, "  One line per allocation site, with the numbers the checker decided on.\n");
-    fprintf(stderr, "  `level` is the arena the site was placed in (0 = this frame, -1 = the\n");
-    fprintf(stderr, "  caller's); `lexical` is the block it is written in. A site whose level\n");
-    fprintf(stderr, "  is shallower than its own block is not released by that block.\n");
-    fprintf(stderr, "  (Lines under `prelude:` are in stdlib/prelude.extc, not in %s.)\n",
-            (c->ctx && c->ctx->path) ? c->ctx->path : "?");
-    for (size_t i = 0; i < all->len; i++) {
-        FuncDef *f = *(FuncDef **)vecAt(all, i);
-        if (!anArenaSites(f).len) continue;
-        Vec sites;
-        vecInit(&sites, c->arena, sizeof(int));
-        int nextLoop = 1;
-        collectLoopSites(f->body, 0, &nextLoop, &sites);
-        fprintf(stderr, "\n  %s\n", f->name ? f->name : "?");
-        Vec as_ = anArenaSites(f);
-        for (size_t j = 0; j < as_.len; j++) {
-            Expr *site = *(Expr **)vecAt(&as_, j);
-            if (!site) continue;
-            nSite++;
-            bool inLoop = loopIdOf(&sites, site->line) != 0;
-            if (inLoop) nLoop++;
-            fprintf(stderr, "    line %-5d level %-3d lexical %-3d  %s\n",
-                    site->line, planArenaLevel(site), anLexicalLevel(site),
-                    inLoop ? "allocated once per round of a loop" : "allocated outside any loop");
-        }
-    }
-    if (!nSite) {
-        fprintf(stderr, "\n  no allocation site in this module\n");
-        return;
-    }
-    fprintf(stderr, "\n  %d allocation site(s), %d of them inside a loop\n", nSite, nLoop);
-    /* What this report does not do, yet.
-     *
-     * Whether a site's memory actually grows with the iteration count needs the level of
-     * the block that releases the site's arena, and that is not derivable from the numbers
-     * printed here by a predicate over them: such a predicate either misses a shape that
-     * really grows or flags one that stays constant. The reliable form is to record, at code
-     * generation time, which loop releases which arena; until then this report prints the
-     * facts and claims nothing. */
-    fprintf(stderr, "  (this report prints facts only: it does not yet say which sites grow)\n");
-}
-
 /**
  * @brief Drop one name from the fresh set.
  *
@@ -2796,79 +2138,6 @@ static void collectFreshLocals(Arena *a, Vec *fresh, Stmt *s) {
     }
 }
 
-
-/**
- * @brief Tell whether a name is in the escape set E.
- *
- * The rule (over-approximating: one extra name costs memory, one missing name leaves a dangling
- * pointer): a name that appears in `return e` enters E; a name assigned to a binding already in E,
- * or stored into a container a parameter points at, enters E. E is closed by a fixed point.
- *
- * @param c  Checker; E lives in `c->escapees`.
- * @param n  Binding name.
- * @return   True when it is in E (its contents may leave this frame).
- */
-/**
- * @brief FNV-1a over a name, for the escape-set mirror.
- *
- * The set is keyed by spelling, not by pointer identity: the same binding reaches this code as
- * several different `Sym` strings (scopes, imports).
- *
- * @param s  The NUL-terminated name.
- * @return   The hash value.
- */
-static size_t escHash(const char *s) {
-    size_t h = 1469598103934665603ull;
-    for (; *s; s++) { h ^= (unsigned char)*s; h *= 1099511628211ull; }
-    return h;
-}
-/**
- * @brief Put a name into an already sized slot array, probing for a free slot.
- *
- * @param slots  The slot array; `cap` entries, all initialized to NULL.
- * @param cap    The number of slots, a power of two.
- * @param n      The name; it must outlive the array (names live in the arena).
- */
-void escPlace(const char **slots, size_t cap, const char *n) {
-    size_t i = escHash(n) & (cap - 1);
-    while (slots[i] && strcmp(slots[i], n) != 0) i = (i + 1) & (cap - 1);
-    slots[i] = n;
-}
-/**
- * @brief Rebuild the escape-set mirror from `c->escapees`.
- *
- * `c->escapees` is the record of truth (it is what the fixed point iterates over); the mirror is
- * only an index into it, so a resize rebuilds the mirror and leaves the vector alone.
- *
- * @param c    The checker; `escSlots` / `escCap` / `escLen` are replaced.
- * @param cap  The new slot count, a power of two.
- */
-void escRehash(Checker *c, size_t cap) {
-    const char **ns = calloc(cap, sizeof *ns);
-    if (!ns) { fputs("extc: out of memory", stderr); fputc(10, stderr); exit(1); }
-    for (size_t i = 0; i < c->escapees.len; i++)
-        escPlace(ns, cap, *(const char **)vecAt(&c->escapees, i));
-    free(c->escSlots);
-    c->escSlots = ns;
-    c->escCap = cap;
-    c->escLen = c->escapees.len;
-}
-/**
- * @brief Tell whether a name is in the escape set E, through the mirror.
- *
- * @param c  The checker; the mirror lives in `escSlots`.
- * @param n  The binding name; may be NULL.
- * @return   True when it is a known escapee.
- */
-bool isEscapeeName(Checker *c, const char *n) {
-    if (!n || !c->escCap) return false;
-    size_t i = escHash(n) & (c->escCap - 1);
-    while (c->escSlots[i]) {
-        if (strcmp(c->escSlots[i], n) == 0) return true;
-        i = (i + 1) & (c->escCap - 1);
-    }
-    return false;
-}
 
 /**
  * @brief Grow the field table on demand (doubling, starting at 4) and return the grown table.
@@ -3100,7 +2369,7 @@ void noteFieldDepthWrite(Checker *c, Sym *root, const char *field, int d2) {
          * This is how a real `stack-use-after-scope` was built once. `var h3 = h` dropped
          * the `q` slot, so after `h3.p = null` the depth of `q` vanished and `return h3`
          * was accepted; the regression test
-         * `tests/arena-soundness/H1_strongupdate_missed.extc` caught it. */
+         * `a strong-update regression` caught it. */
         *slot = d2;
     }
     refreshRootDepth(root);
@@ -3313,7 +2582,7 @@ static void classifyStoredValue(Checker *c, FuncDef *f, Expr *e, int i, bool int
      *     points at lives at least as long as the destination.
      *   - `n.next = l.head` reads a pointer out of the contents of a parameter. That is
      *     content flow.
-     * The first version treated both as content flow, and tests/errors/ref_arg_too_deep
+     * The first version treated both as content flow, and ref arg too deep case
      * went from being rejected to passing. With this slot wrong, the call-site
      * rule that requires whatever an argument points at to outlive the destination
      * accepts a dangling pointer instead. */
@@ -3372,30 +2641,29 @@ static void classifyStoredValue(Checker *c, FuncDef *f, Expr *e, int i, bool int
 
 static void collectEffectsExpr(Checker *c, FuncDef *f, Expr *e);
 
-/**
- * @brief Record every "store" a statement may perform.
- *
- * The summary is per parameter: which parameter receives an address, which receives a pointer read
- * out of another parameter, and which one is unknown.
- *
- * @param c      Checker.
- * @param f      Function whose summary is being filled in.
- * @param s      Statement to walk; NULL allowed.
- * @param fresh  Names allocated in this frame; values from them are safe and not recorded.
- */
-static void collectEffectsStmt(Checker *c, FuncDef *f, Stmt *s, Vec *fresh) {
-    if (!s) return;
-    switch (s->kind) {
-    case ST_DROP:
-        collectEffectsExpr(c, f, s->u.drop_.target);
-        return;
-    case ST_TRAP:
-        collectEffectsExpr(c, f, s->u.trap_.explanation);
-        return;
-    case ST_YIELD:
-        collectEffectsExpr(c, f, s->u.yield_.value);
-        return;
-    case ST_ASSIGN: {
+typedef struct {
+    Checker *checker;
+    FuncDef *function;
+    Vec *fresh;
+    AstVisit visit;
+} EffectWalk;
+
+/** @brief Collect all effects of this operand using the ordinary expression walk. */
+static bool effectOperand(void *ctx, Expr *e) {
+    EffectWalk *walk = ctx;
+    collectEffectsExpr(walk->checker, walk->function, e);
+    return true;
+}
+
+/** @brief Attribute stores before visiting the target and value. Keep the
+ * per-function summary and the set of freshly allocated names throughout
+ * the walk, including nested task and domain blocks. */
+static bool effectStatement(void *ctx, Stmt *s) {
+    EffectWalk *walk = ctx;
+    if (s->kind == ST_ASSIGN) {
+        Checker *c = walk->checker;
+        FuncDef *f = walk->function;
+        Vec *fresh = walk->fresh;
         /* Is the target a container named by a `mut ref` parameter?
         * `l.head = ...`, `*p = ...`, and `l.buf[i] = ...` all are. */
         const char *dstRoot = placeRootName(s->u.assign.target);
@@ -3411,42 +2679,22 @@ static void collectEffectsStmt(Checker *c, FuncDef *f, Stmt *s, Vec *fresh) {
             * arena, which is where the content flow of `push` comes from. */
             classifyStoredValue(c, f, s->u.assign.value, -1, true, fresh);
         }
-        collectEffectsExpr(c, f, s->u.assign.target);
-        collectEffectsExpr(c, f, s->u.assign.value);
-        return;
     }
-    case ST_VAR:    collectEffectsExpr(c, f, s->u.var.init); return;
-    case ST_DOMAIN:
-        /* The receiver is a domain object; the body is ordinary code. */
-        collectEffectsStmt(c, f, s->u.domain_.body, fresh);
-        return;
-    case ST_NURSERY:
-        /* The body is ordinary code: effects listed inside a task would otherwise be invisible
-         * to the caller, so the walk is the same one a block gets. */
-        collectEffectsStmt(c, f, s->u.nursery_.body, fresh);
-        return;
-    case ST_IF:
-        collectEffectsExpr(c, f, s->u.ifs.cond);
-        collectEffectsStmt(c, f, s->u.ifs.thenBody, fresh);
-        collectEffectsStmt(c, f, s->u.ifs.elseBody, fresh);
-        return;
-    case ST_WHILE:
-        collectEffectsExpr(c, f, s->u.whiles.cond);
-        collectEffectsStmt(c, f, s->u.whiles.body, fresh);
-        return;
-    case ST_RETURN: collectEffectsExpr(c, f, s->u.ret.value); return;
-    case ST_EXPR:   collectEffectsExpr(c, f, s->u.expr.expr); return;
-    case ST_BLOCK:
-        for (size_t k = 0; k < s->u.block.stmts.len; k++)
-            collectEffectsStmt(c, f, *(Stmt **)vecAt(&s->u.block.stmts, k), fresh);
-        return;
-    case ST_MATCH:
-        collectEffectsExpr(c, f, s->u.match.scrutinee);
-        for (size_t k = 0; k < s->u.match.arms.len; k++)
-            collectEffectsStmt(c, f, (*(MatchArm **)vecAt(&s->u.match.arms, k))->body, fresh);
-        return;
-    default: return;
+    if (s->kind == ST_DOMAIN || s->kind == ST_MATCH) {
+        /* A domain selector and static arm generators are syntax, not
+         * stores performed by this body. A match does read its subject. */
+        if (s->kind == ST_MATCH) effectOperand(ctx, s->u.match.scrutinee);
+        AstVisit bodies = {NULL, effectStatement, ctx};
+        return astWalkStmtChildren(s, &bodies);
     }
+    return astWalkStmtChildren(s, &walk->visit);
+}
+
+/** @brief Collect stores from one statement tree in source order. */
+static void collectEffectsStmt(Checker *c, FuncDef *f, Stmt *s, Vec *fresh) {
+    if (!s) return;
+    EffectWalk walk = {c, f, fresh, {effectOperand, effectStatement, &walk}};
+    effectStatement(&walk, s);
 }
 
 /**
@@ -3616,7 +2864,7 @@ static void collectEffectsExpr(Checker *c, FuncDef *f, Expr *e) {
              * it the unknown set on the template survives and every caller of `remove`/`contains` --
              * which reach `find` -- pays the worst case, so it cannot pass a view argument at all.
              * Only the summary of the *current* collection is affected: the conservative template
-             * answer (`tests/errors/generic_borrowed_store.extc` relies on it) stays as it is. */
+             * answer (`generic borrowed store case` relies on it) stays as it is. */
             Type *rt = tsub(c, e->u.method.recv->type);
             FuncDef *md = rt ? findMethod(ttBase(rt), e->u.method.name) : NULL;
             if (md) {
@@ -3635,8 +2883,8 @@ static void collectEffectsExpr(Checker *c, FuncDef *f, Expr *e) {
              * that prints, or that builds a buf<T>, incomplete, and an incomplete summary forces the
              * caller to prove that *every* reference argument outlives the callee place: show(v: val)
              * (which matches and prints) could not be called with a value read out of a container
-             * (tests/genmatrix/hetero_values), and vector::from(a[..]) was rejected for a local
-             * array (tests/stl/from.extc) only because buf::withCap calls extc_viewOfT. */
+             * (hetero values case), and vector::from(a[..]) was rejected for a local
+             * array (from case) only because buf::withCap calls extc_viewOfT. */
         } else if (e->kind == EX_CALL && e->u.call.callee
                    && fnTypeCarriesNoRef(c->tt, tsub(c, e->u.call.callee->type))) {
             /* An indirect call through a `fn` value whose signature has neither reference parameters nor a
@@ -3651,8 +2899,8 @@ static void collectEffectsExpr(Checker *c, FuncDef *f, Expr *e) {
              * the arguments are read for the call and nothing is kept. Falling through to the
              * unknown branch made the summary of `weak::of` incomplete, and an incomplete summary
              * makes the caller pin every reference argument -- the object the handle named stayed
-             * alive forever, which the tests/weak/stale probe saw as an upgrade that never fails. */
-            
+             * alive forever, which the stale weak handle probe saw as an upgrade that never fails. */
+
         } else {
             /* A call on a **type parameter** is deferred, not unknown: `k.hash()` inside
              * `hashMap<K,V>` cannot be resolved while the template is checked, but the instance round
@@ -3662,7 +2910,7 @@ static void collectEffectsExpr(Checker *c, FuncDef *f, Expr *e) {
              * `contains`, or anything built on them) is told "effects could not be fully analyzed"
              * and cannot pass a view argument -- even though the instantiated call is perfectly
              * decidable. The template's own conservatism lives in the `mentionsParam` rules
-             * (a `T` may carry a reference), which is where `tests/errors/generic_borrowed_store.extc`
+             * (a `T` may carry a reference), which is where `generic borrowed store case`
              * gets its rejection from; it does not depend on this bit. */
             if (!callSubjectMentionsParam(e)) {
                 anSetEffUnknown(f, true);   /* nothing to go on -> incomplete, conservatively */
@@ -3759,7 +3007,7 @@ static void collectEffectsExpr(Checker *c, FuncDef *f, Expr *e) {
          * pushed value to outlive the container, and `xs.push(dyn Tag(b))` with `b` in the loop
          * body was accepted. Only a destination that is a `mut ref` parameter needs a bit; a
          * container local to this frame dies with it, so a store there cannot dangle on a
-         * caller (`tests/dyn/dyn_payload_inline_stale` is the negative shape). */
+         * caller (`dyn payload inline stale case` is the negative shape). */
         if (e->u.gencall.name && strcmp(e->u.gencall.name, "elemPut") == 0 &&
             e->u.gencall.args.len == 3) {
             Expr *dst = *(Expr **)vecAt(&e->u.gencall.args, 0);
@@ -3827,13 +3075,6 @@ static void collectEffects(Checker *c, FuncDef *f) {
     /* `FuncDef` comes from `arenaAllocZero`, so `callees` has no arena yet; without an
      * explicit `vecInit`, `vecPush` would allocate through a NULL arena and crash. */
     if (!f->callees.arena) vecInit(&f->callees, c->arena, sizeof(FuncDef *));
-    /* The escape set decides which arena the calls in this body pass, so it has to be
-     * known before the body is walked. */
-    if (c->legacyPlacement) c->tt->collectEscapes(c, f, false);
-    /* Do not write `c->escapeesFor = (int)(size_t)f;` here -- that truncates a pointer to `int` as the
- * "already computed" key, and the field would be write-only (a dead field plus pointer truncation).
- * If memoization is really needed later, use a `FuncDef *` or `Sym *` field, not an address packed
- * into an integer. */
     if (dbgOn("EXTC_DUMP_EFFECTS")) fprintf(stderr, "[escapes-for] %s\n", FN(f));
     Vec fresh; vecInit(&fresh, c->arena, sizeof(const char *));
     collectFreshLocals(c->arena, &fresh, f->body);
@@ -3868,7 +3109,7 @@ static void collectEffects(Checker *c, FuncDef *f) {
  * @param hops  Indirect levels already followed; the walk stops past 32.
  * @return      True when the value traces back to `new` or a builtin generic allocation.
  */
-bool depthComesFromAlloc2(Checker *c, Expr *e, int hops) {
+static bool depthComesFromAlloc2(Checker *c, Expr *e, int hops) {
     if (!e || hops > 32) return false;
     switch (e->kind) {
     /* `EX_GENCALL` is over-approximated: a generic instance may hand back memory it allocated
@@ -3933,7 +3174,7 @@ bool depthComesFromAlloc2(Checker *c, Expr *e, int hops) {
  * @param e  Expression; NULL returns 0.
  * @return   Depth of the value; 0 when there is no requirement.
  */
-int solvedDepth(Expr *e) {
+static int solvedDepth(Expr *e) {
     if (!e) return 0;
     switch (e->kind) {
     case EX_NEW: case EX_GENCALL:
@@ -4007,658 +3248,6 @@ int solvedDepth(Expr *e) {
     }
 }
 
-/* The level a requirement carries when there is none: a literal, a call result, or the
- * value of a binding this analysis has no level for. It must be a number rather than a
- * sentinel, because requirements are combined with `min`, and it must be large enough
- * that it can never win that comparison, because "no requirement" is not a requirement --
- * reading it as 0 would make every such value look as if it had to outlive the frame. */
-#define LEVEL_INF 1000000
-
-/* The level of every binding of the function being decided, and the only state the level
- * pass keeps between rounds.
- *
- * It is a table rather than a field of `Sym` because a level and the depth a `Sym` already
- * carries are different questions with opposite monotonicity -- a depth only grows, a
- * level only shrinks -- and the repository's iron rule is that one fact has one place.
- * `LEVEL_INF` means nothing has demanded anything of the binding yet. */
-typedef struct {
-    Sym *sym;
-    int  lv;
-} SymLevel;
-
-/* One entry of the cycle cut: a (value, level) pair that is on the walk right now.
- *
- * The walk follows a binding's publications, and a binding assigned from itself --
- * `s = s + x` inside a loop, which is what every fold looks like -- makes that graph
- * cyclic. The `hops` cap bounds the *depth* of the recursion but not the number of
- * *paths*: with a cycle and two edges per level there are 2^32 of them, and the compiler
- * simply did not return (no message, no position, flat memory). Measured on
- *
- *     fn acc<T>(a: T, b: T) -> T { var s: T = a  var i: i64 = 0
- *         while i < 3 { s = s + b  i = i + 1 }  return s }
- *
- * which is the shape of every generic fold (`sum<T>`, `max<T>`, `reduce<T>`).
- *
- * Cutting at a repeated pair is sound for what this walk is for: a level only ever gets
- * smaller, the pair carries the level being demanded, and the pass runs to a fixed point
- * over the publications -- so a demand this cut drops is applied by the next round,
- * starting from the state this one settled. */
-typedef struct {
-    Expr *val;
-    int   target;
-} LvlVisit;
-
-/* Work budget for one level pass, in visited pairs.
- *
- * A backstop, not the fix: the cut above is what bounds the walk on a cycle, but a value
- * graph of diamonds can still branch. Hitting the budget is reported loudly and once --
- * a compiler that hangs has no message and no position, which is strictly worse than an
- * error saying so. Measured cost of the whole corpus is far below this: the pass visits
- * tens of pairs per ordinary function. */
-#define LVL_STEP_BUDGET 4000000L
-
-typedef struct {
-    Vec      tbl;     /* SymLevel */
-    Vec      path;    /* LvlVisit: the (value, level) pairs on the walk right now */
-    long     steps;   /* pairs visited in this pass, against LVL_STEP_BUDGET */
-    bool     loud;    /* the budget was already reported */
-    FuncDef *fn;      /* the function being decided, for the diagnostic */
-    Checker *c;       /* the checker, for the `EXTC_DBG_FX` counters */
-    bool     fx;      /* `EXTC_DBG_FX`: count, or do not */
-} LvlState;
-
-static int  symLevel(LvlState *ls, Sym *sy);
-static bool setSymLevel(LvlState *ls, Sym *sy, int lv);
-static int  valueLevel(Checker *c, LvlState *ls, Expr *val, int hops);
-/* The carrier chain of a `dyn Trait(x)` continues into its payload: the payload is copied into
- * the pool, so it must live as long as this value must. */
-
-/* Walk a value's carrier chain and return the level the value itself has to live at.
- *
- * A level is a lower bound on lifetime: the smaller the number, the longer the storage
- * has to live, with 0 meaning "beyond this frame". The walk visits every allocation site
- * reachable through the value and lowers it to that level, and returns the smallest level
- * any part of the value carries.
- *
- * Params:
- *   c      - checker
- *   ls     - the levels of this function's bindings, as the pass currently knows them
- *   val    - the value to walk; may be NULL
- *   target - the level the value is being published at
- *   hops   - recursion guard (bindings may form cycles, as in `a = b  b = a`)
- *
- * Returns:
- *   The level the value has to live at, or `LEVEL_INF` when nothing about it demands a
- *   lifetime -- a literal, a call result, a binding with no level yet.
- *
- * Notes:
- *   - Only the forms that carry a value are followed. `*e` (the thing `e` points at),
- *     `&e` (the address of `e`) and `e[a:b]` (a view) are deliberately absent: following
- *     one is a false rejection rather than a missed promotion, because it
- *     pulls in the level of a value that has nothing to do with this one.
- *   - A binding is followed in both directions. Outwards, along what it holds, which is
- *     what reaches the allocation sites inside the value; inwards, to the binding's own
- *     level, which is where a demand that arrived from another publication enters. The
- *     descent uses the tighter of the two, because a binding that must outlive this frame
- *     cannot be holding storage that dies with it.
- *   - The answer is what travels along the edges between publications, which is why the
- *     pass that calls this runs to a fixed point over them. */
-static int levelOfValue2(Checker *c, LvlState *ls, Expr *val, int target, int hops);
-
-/**
- * @brief One step of the level solver from a value down to its allocation sites, with cycle cutting
- *        and a step budget.
- *
- * Every recursive edge inside the body goes through this wrapper, so the path it maintains is
- * exactly the chain being walked, and the budget counts every pair it reaches (reached pairs
- * included -- that is the reason cycle cutting exists).
- *
- * @param c       Checker.
- * @param ls      Level-solver state (path and step budget).
- * @param val     Value to solve.
- * @param target  Level required by the destination.
- * @param hops    Hops already followed; past 32 returns `LEVEL_INF`.
- * @return        Level the value must live to; `LEVEL_INF` when there is no requirement.
- */
-static int levelOfValue(Checker *c, LvlState *ls, Expr *val, int target, int hops) {
-    if (!val || hops > 32) return LEVEL_INF;
-    for (size_t i = 0; i < ls->path.len; i++) {
-        LvlVisit *v = (LvlVisit *)vecAt(&ls->path, i);
-        /* Already on this path, at this level: everything reachable from here was reached
-         * when it was entered, and whatever this visit could add is picked up by the next
-         * round of the fixed point. */
-        if (v->val == val && v->target == target) return LEVEL_INF;
-    }
-    if (++ls->steps > LVL_STEP_BUDGET && !ls->loud) {
-        ls->loud = true;
-        Ctx *cx = (ls->fn && ls->fn->ctx) ? ls->fn->ctx : c->ctx;
-        ctxError(cx, val->line, 1,
-                 "This is a limit of the compiler, not something wrong with the program;"
-                 " please report it together with the program that triggered it.",
-                 "internal: the level solver walked more than %ld steps and was stopped",
-                 (long)LVL_STEP_BUDGET);
-    }
-    LvlVisit *slot = (LvlVisit *)vecPush(&ls->path);
-    slot->val = val;
-    slot->target = target;
-    int r = levelOfValue2(c, ls, val, target, hops);
-    ls->path.len--;                       /* pop: the path is the current chain, not a set */
-    return r;
-}
-
-/**
- * @brief The main body of the level solver: follow one publication along carriers to the allocation
- *        sites it can reach.
- *
- * A publication `(value, at)` says "this value lands somewhere that lives `at` levels deep"; every
- * allocation site the value can reach is then also required to live to `at`. Followed relations: a
- * binding follows `Sym.origin`; `ref` / `*` / `!` follow the same storage; slice/deref/sign are part
- * of an object; fields and indexes live inside an object/array; an aggregate follows every element;
- * a call is not followed (what its callee publishes is the callee's business). This is a fold over
- * the data, independent of order.
- *
- * @param c       Checker.
- * @param ls      Level-solver state.
- * @param val     Published value.
- * @param target  Arena level of the destination; 0 = outside this frame.
- * @param hops    Recursion guard: bindings can form cycles (`a = b  b = a`).
- * @return        Level the value must live to.
- */
-static int levelOfValue2(Checker *c, LvlState *ls, Expr *val, int target, int hops) {
-    if (!val || hops > 32) return LEVEL_INF;
-    if (dbgOn("EXTC_DBG_LV"))
-        fprintf(stderr, "      [lv] kind=%-3d line=%-4d target=%-2d hops=%d\n",
-                (int)val->kind, val->line, target, hops);
-    switch (val->kind) {
-    case EX_NEW:
-    case EX_GENCALL:
-        /* The site this whole walk was looking for. */        if (target < LEVEL_INF && (anMinAt(val) < 0 || target < anMinAt(val))) {
-            anSetMinAt(val, target);
-        }
-        return target;
-    case EX_IDENT: {
-        Sym *sy = identBindOf(val);
-        /* Reaching an allocation through a *value* answers "where did this number come
-         * from", and only the three forms above, this one, and the containers below
-         * preserve that. The three forms deliberately absent from this switch -- `*e`,
-         * `&e` and `e[a:b]` -- do not: `*e` is the thing `e` points at, and `&e` is the
-         * address of `e`, so neither is the value the sub-expression holds.
-         * Following one anyway is a false rejection, not a missed
-         * promotion: in `examples/alloc-in-block`, `return total` is followed through
-         * `total = *q` into `q`, and from there into the allocation, so the `alloc` inside
-         * the block is told "must outlive this frame" although nothing outlives the
-         * block; the function has no home arena to give it, and the generated C references
-         * `__extc_home`, which does not exist there. */
-
-        if (dbgOn("EXTC_DBG_LV"))
-            fprintf(stderr, "      [lv] ident=%-5s sym=%s origin=%s target=%d\n",
-                    val->u.ident.name, sy ? "yes" : "NULL",
-                    (sy && sy->origin) ? "yes" : "NULL", target);
-        if (dbgOn("EXTC_DBG_LV") && sy && sy->origin)
-            fprintf(stderr, "      [lv]   -> origin kind=%d line=%d (sym %s)\n",
-                    (int)sy->origin->kind, sy->origin->line, sy->name ? sy->name : "?");
-        /* A binding's level is its own: what it holds now may have arrived from several
-         * statements, and `origin` remembers only one of them. It is computed by
-         * `levelPass` and read here, which is how the requirement crosses from one
-         * publication record to another. */
-        /* Two edges leave a binding, and both are followed: outwards along what the
-         * binding holds, which is what reaches the allocation sites inside the value, and
-         * inwards to the binding's own level, which is where a requirement that arrived
-         * from another publication enters. A binding's level is its own because what it
-         * holds may have arrived from several statements, and `origin` remembers only one
-         * of them. */
-        int fromSym = sy ? symLevel(ls, sy) : LEVEL_INF;
-        /* The level the value is being handed to also reaches the binding on the way, and
-         * this is the edge that carries a demand *through* a binding.
-         *
-         * `out = h` hands `h` to `out`, which is level 0, so whatever `h` holds has to
-         * reach level 0 as well -- otherwise the demand stops at the store and never
-         * arrives at the allocation behind `h`. Lowering a binding's own level is the safe
-         * direction: a binding that lives longer than it had to costs memory and cannot
-         * leave a reference dangling. */
-        if (sy && target < LEVEL_INF) setSymLevel(ls, sy, target);
-        /* And the other direction of the same edge: a binding that is already known to
-         * live longer than this walk demands tightens the walk.
-         *
-         * Without it the walk keeps carrying the level of the store it started from. `out`
-         * is at level 0 because it is returned, while the store `out = h` is recorded at
-         * level 1, and entering `out` at 1 leaves everything `out` holds one level too deep:
-         * the `alloc` behind `h` stays at the block level while the struct carrying it is
-         * returned to the caller. */
-        if (sy) {
-            int cur = symLevel(ls, sy);
-            if (cur < target) target = cur;
-        }
-        /* A binding is *not* descended into here.
-         *
-         * What a binding holds may have arrived from several assignments, and one
-         * expression field cannot describe a join over them: whatever it remembers is the
-         * last one written, which is one arm of an `if` chosen by source order. Measured on
-         * `tests/arena-promoted/C3_if_join_wholevalue`, where `h = g` is followed by
-         * `h = zero` and every walk of `h` therefore ended at the empty box in the other
-         * arm, never reaching the allocation inside `g`.
-         *
-         * The records already hold every assigned expression, so the walk descends into
-         * those instead -- `levelPass` walks the values recorded for a binding, which is
-         * the join done properly rather than a race between statements. All that is read
-         * here is the binding's own level.
-         */
-        /* Descend into the expression the binding was actually given, never into the
-         * flattened root of its origin chain: the root belongs to whichever binding the
-         * chain ended at, and `out = h` following `h = zero` therefore pointed at the
-         * literal that initializes `zero`.
-         *
-         * This is the chain of assignments, and the level asked of the value is the
-         * smaller of the binding's own level and the level being demanded here. */
-        /* The walk descends at the tighter of the binding's level and the level demanded
-         * of it: if the binding has to outlive the frame, so does the storage inside the
-         * value it holds. */
-        int inner = fromSym < target ? fromSym : target;
-        int best = fromSym;
-        /* Every expression ever assigned to the binding, not just the last one.
-         *
-         * What a binding holds at a control-flow merge is one of the values written to it,
-         * and a single field cannot describe that: `Sym.heldSrc` remembers the assignment
-         * that came last in source order, so `h = g` followed by `h = zero` made every walk
-         * of `h` end at the empty box and never reach the allocation inside `g`. The
-         * publications recorded while the body was checked are the authority -- they hold
-         * each assigned expression, and walking all of them is the merge done properly
-         * rather than a race between statements. */
-        bool viaRecords = false;
-        for (size_t i = c->storeBase; i < c->stores.len; i++) {
-            StoreSite *alt = *(StoreSite **)vecAt(&c->stores, i);
-            if (!alt || alt->fn != ls->fn) continue;
-            if (!alt->target || alt->target->kind != EX_IDENT) continue;
-            if (identBindOf(alt->target) != sy) continue;
-            viaRecords = true;
-            int v = levelOfValue(c, ls, alt->value, inner, hops + 1);
-            if (v < best) best = v;
-        }
-        /* A binding with no publication of its own -- only ever initialized, or written
-         * through a projection -- is still described by the expression it was given. */
-        if (!viaRecords) {
-            /* An identifier that never resolved has no binding to walk, and reaching
-             * `sy->heldSrc` with a NULL `sy` is a SIGSEGV, found by tools/fuzz.py from a
-             * three-line program (`fn make<T>(x: T) -> pair<T> { return { a: make, b: x } impl }`).
-             * `best` is the answer for a binding with no publication to follow, and this cannot
-             * hide an escape: an unresolved name is reported as an error, so no accepted program
-             * takes this path. */
-            if (!sy) return best;
-            Expr *held = sy->heldSrc ? sy->heldSrc : sy->origin;
-            if (!held) return fromSym;
-            int v = levelOfValue(c, ls, held, inner, hops + 1);
-            if (v < best) best = v;
-        }
-        return best;
-    }
-    /* The join node of an `if`: one value with two operands, either of which can be what
-     * the destination ends up holding. Both are walked at the same level, and the answer is
-     * the smaller of the two.
-     *
-     * Leaving this form out is the last thing keeping the whole-value if-join unsound.
-     * `out = h` stores a join node, so a walk without this case returns "no requirement"
-     * at the store itself and never reaches the allocation behind either arm -- on
-     * `tests/arena-promoted/C3_if_join_wholevalue`, the site would stay at the block
-     * level while the struct holding it was returned. */
-    case EX_BIN: {
-        int a = levelOfValue(c, ls, val->u.bin.left, target, hops + 1);
-        int b = levelOfValue(c, ls, val->u.bin.right, target, hops + 1);
-        /* The join takes the smaller of its arms, and that number belongs to the operands
-         * as well as to the join.
-         *
-         * Each arm is a value the destination can end up holding, so an arm's bindings are
-         * held to what the *other* arm needs: `h = g` in one arm and `h = zero` in the other
-         * means either one is what `h` holds. When both arms are reached through the join
-         * and neither is walked on its own, the binding inside the arm carrying the
-         * allocation never learns what the join learned, and the demand stops at the arm
-         * carrying nothing. Measured on `tests/arena-promoted/C3_if_join_wholevalue`. */
-        int r = a < b ? a : b;
-        /* Both arms are always revisited at the joined level. The first pass through them
-         * is what produced `a` and `b`, but a walk can stop at a binding before reaching the
-         * sites inside the value it holds, and then the level the join just settled on has
-         * not reached those sites yet. The revisit is a no-op once they agree, so the
-         * iteration still terminates. */
-        levelOfValue(c, ls, val->u.bin.left, r, hops + 1);
-        levelOfValue(c, ls, val->u.bin.right, r, hops + 1);
-        return r;
-    }
-    case EX_SIGN:  return levelOfValue(c, ls, val->u.sign.operand, target, hops + 1);
-    case EX_FIELD: return levelOfValue(c, ls, val->u.field.obj, target, hops + 1);
-    case EX_INDEX: return levelOfValue(c, ls, val->u.index.obj, target, hops + 1);
-    case EX_COALESCE: {
-        /* Both sides can become the result, so both are published, and either may be the
-         * one that carries the requirement. */
-        int a = levelOfValue(c, ls, val->u.coalesce.main, target, hops + 1);
-        int b = levelOfValue(c, ls, val->u.coalesce.fallback, target, hops + 1);
-        return a < b ? a : b;
-    }
-    case EX_MATCH: {
-        /* Every arm can become the result, so every arm is published and any of them may be the
-         * one that carries the requirement. */
-        int r = LEVEL_INF;
-        for (size_t i = 0; i < val->u.match_.arms.len; i++) {
-            Expr *av = matchArmValue(*(MatchArm **)vecAt(&val->u.match_.arms, i));
-            if (!av) continue;
-            int x = levelOfValue(c, ls, av, target, hops + 1);
-            if (x < r) r = x;
-        }
-        return r;
-    }
-    case EX_STRUCTLIT: {
-        int r = LEVEL_INF;
-        for (size_t i = 0; i < val->u.lit.inits.len; i++) {
-            int x = levelOfValue(c, ls, (*(FieldInit **)vecAt(&val->u.lit.inits, i))->value,
-                                 target, hops + 1);
-            if (x < r) r = x;
-        }
-        /* The literal is how a binding gets its fields, and the field table stores the
-         * expression that wrote each one. Reading it here covers the same fact from the
-         * other side: `{ p: null, q: x }` names `x` in the literal, while a later read of
-         * `g.q` is answered from the table, and the walk has to reach the allocation either
-         * way. */
-        for (size_t i = 0; i < c->allSyms.len; i++) {
-            Sym *sy = *(Sym **)vecAt(&c->allSyms, i);
-            if (sy && sy->origin == val) promoteFieldsAt(c, sy, target, hops + 1);
-        }
-        return r;
-    }
-    case EX_ARRAYLIT: {
-        int r = LEVEL_INF;
-        for (size_t i = 0; i < val->u.arraylit.elems.len; i++) {
-            int x = levelOfValue(c, ls, *(Expr **)vecAt(&val->u.arraylit.elems, i), target, hops + 1);
-            if (x < r) r = x;
-        }
-        return r;
-    }
-    case EX_ENUMVAL: {
-        int r = LEVEL_INF;
-        for (size_t i = 0; i < val->u.enumval.args.len; i++) {
-            int x = levelOfValue(c, ls, *(Expr **)vecAt(&val->u.enumval.args, i), target, hops + 1);
-            if (x < r) r = x;
-        }
-        return r;
-    }
-    default:
-        /* A scalar, a literal, a call result: nothing that reaches an allocation site
-         * through this value. A callee's own sites are settled by the callee's
-         * publications, and what it stores into a parameter is settled at the call site
-         * from the arguments. */
-        return LEVEL_INF;
-    }
-}
-
-/**
- * @brief Read the level a binding is currently known to need.
- *
- * A binding's level is not decided by a single statement: the value it holds now may come from
- * several statements, and where it is published may require a longer lifetime than the value itself.
- * Both are edges between publication records, and this table is where they meet.
- *
- * @param ls  Level-solver state.
- * @param sy  Binding.
- * @return    Level of that binding.
- */
-static int symLevel(LvlState *ls, Sym *sy) {
-    if (!ls || !sy) return LEVEL_INF;
-    if (ls->fx) ls->c->fxSymCalls++;
-    for (size_t i = 0; i < ls->tbl.len; i++) {
-        if (ls->fx) ls->c->fxSymCmp++;
-        SymLevel *e = (SymLevel *)vecAt(&ls->tbl, i);
-        if (e->sym == sy) return e->lv;
-    }
-    return LEVEL_INF;
-}
-
-/**
- * @brief Lower a binding's level, reporting whether it actually moved.
- *
- * There is only the lowering direction: a level is a requirement, and requirements only accumulate.
- *
- * @param ls  Level-solver state.
- * @param sy  Binding.
- * @param lv  New level.
- * @return    True when the level got smaller.
- */
-static bool setSymLevel(LvlState *ls, Sym *sy, int lv) {
-    if (!ls || !sy || lv >= LEVEL_INF) return false;
-    if (ls->fx) ls->c->fxSymCalls++;
-    for (size_t i = 0; i < ls->tbl.len; i++) {
-        if (ls->fx) ls->c->fxSymCmp++;
-        SymLevel *e = (SymLevel *)vecAt(&ls->tbl, i);
-        if (e->sym != sy) continue;
-        if (lv < e->lv) {
-            e->lv = lv; return true;
-        }
-        return false;
-    }
-    SymLevel *e = (SymLevel *)vecPush(&ls->tbl);
-    e->sym = sy;
-    e->lv  = lv;
-    return true;
-}
-
-/**
- * @brief Read the level a stored value brings from the binding it names.
- *
- * This is the other half of `levelOfValue`: that one walks a value down to the allocation sites
- * inside it, this one walks it up to the bindings that make it up; both are iterated together until
- * the numbers stop moving.
- *
- * @param c     Checker.
- * @param ls    Level-solver state.
- * @param val   Value expression.
- * @param hops  Recursion-guard hops.
- * @return      Level carried by the value; `LEVEL_INF` when there is no requirement.
- */
-static int valueLevel(Checker *c, LvlState *ls, Expr *val, int hops) {
-    if (!val || hops > 32) return LEVEL_INF;
-    /* `dest` is the level of the place this value is being handed to, and it takes part in
-     * every minimum below.
-     *
-     * Where two arms of an `if` write the same binding, the binding holds one value or the
-     * other and must live long enough for both. That value is a join node, and one arm of
-     * it can be a literal -- `h = g` in one arm and `h = zero` in the other leaves one arm
-     * with no level of its own at all. The destination is the number that covers the case
-     * the arm has nothing to say about, so leaving it out makes the join look like it
-     * demands nothing, and the site behind the other arm is never told it has to outlive
-     * the block. */
-    switch (val->kind) {
-    case EX_IDENT:  return symLevel(ls, identBindOf(val));
-    /* `dyn Trait(x)`: the carrier chain continues into the payload (it is copied into the pool,
-     * so it has to live as long as this value does). */
-    case EX_DYN:    return valueLevel(c, ls, val->u.dynv.payload, hops + 1);
-    /* The join node of an `if`: `h = g` in one arm and `h = zero` in the other is one
-     * value with two operands. Since either operand can be what the binding ends up
-     * holding, the requirement is the smaller of the two, compared with `dest` as well. */
-    case EX_BIN: {
-        int a = valueLevel(c, ls, val->u.bin.left, hops + 1);
-        int b = valueLevel(c, ls, val->u.bin.right, hops + 1);
-        return a < b ? a : b;
-    }
-    case EX_SIGN:   return valueLevel(c, ls, val->u.sign.operand, hops + 1);
-    case EX_FIELD:  return valueLevel(c, ls, val->u.field.obj, hops + 1);
-    case EX_INDEX:  return valueLevel(c, ls, val->u.index.obj, hops + 1);
-    case EX_COALESCE: {
-        int a = valueLevel(c, ls, val->u.coalesce.main, hops + 1);
-        int b = valueLevel(c, ls, val->u.coalesce.fallback, hops + 1);
-        return a < b ? a : b;
-    }
-    case EX_MATCH: {
-        int r = LEVEL_INF;
-        for (size_t i = 0; i < val->u.match_.arms.len; i++) {
-            Expr *av = matchArmValue(*(MatchArm **)vecAt(&val->u.match_.arms, i));
-            if (!av) continue;
-            int x = valueLevel(c, ls, av, hops + 1);
-            if (x < r) r = x;
-        }
-        return r;
-    }
-    case EX_STRUCTLIT: {
-        int r = LEVEL_INF;
-        for (size_t i = 0; i < val->u.lit.inits.len; i++) {
-            int x = valueLevel(c, ls, (*(FieldInit **)vecAt(&val->u.lit.inits, i))->value,
-                               hops + 1);
-            if (x < r) r = x;
-        }
-        return r;
-    }
-    case EX_ARRAYLIT: {
-        int r = LEVEL_INF;
-        for (size_t i = 0; i < val->u.arraylit.elems.len; i++) {
-            int x = valueLevel(c, ls, *(Expr **)vecAt(&val->u.arraylit.elems, i), hops + 1);
-            if (x < r) r = x;
-        }
-        return r;
-    }
-    case EX_ENUMVAL: {
-        int r = LEVEL_INF;
-        for (size_t i = 0; i < val->u.enumval.args.len; i++) {
-            int x = valueLevel(c, ls, *(Expr **)vecAt(&val->u.enumval.args, i), hops + 1);
-            if (x < r) r = x;
-        }
-        return r;
-    }
-    case EX_NEW:
-    case EX_GENCALL:
-        return anMinAt(val) >= 0 ? anMinAt(val) : anLexicalLevel(val);
-    default:
-        return LEVEL_INF;
-    }
-}
-
-/**
- * @brief Run the level pass: fold the publications recorded while checking function bodies.
- *
- * It does **not** take a data-flow fixed point: the level solver reads its own table (seeded by the
- * publications made during the body walk) and runs **before** the DFA's numbers are written back to
- * `Sym.refDepth`.
- *
- * @param c  Checker.
- * @param f  Function to run the level pass on.
- */
-static void levelPass(Checker *c, FuncDef *f) {
-    LvlState ls;
-    vecInit(&ls.tbl, c->arena, sizeof(SymLevel));
-    vecInit(&ls.path, c->arena, sizeof(LvlVisit));
-    ls.steps = 0;
-    ls.loud = false;
-    ls.fn = f;
-    ls.c  = c;
-    ls.fx = c->fxOn;
-    if (ls.fx) c->fxLvlPasses++;
-
-    /* Step one: how long does each binding have to live?
-     *
-     * A binding's level is the smallest level among the values stored into it and the
-     * stores that publish it onwards, and a value read from a binding depends on that level
-     * in turn, so this is a fixed point of its own. It converges before anything is
-     * decided, which is what keeps the decision independent of the order the records are
-     * visited in.
-     *
-     * Only the lowering direction exists, and a store only lowers the binding it names: a
-     * value that arrives from somewhere shallower makes the binding live longer, never
-     * shorter. */
-    for (int round = 0; round < 64; round++) {
-        bool moved = false;
-        if (ls.fx) c->fxLvlRounds1++;
-        for (size_t i = c->storeBase; i < c->stores.len; i++) {
-            StoreSite *st = *(StoreSite **)vecAt(&c->stores, i);
-            if (ls.fx) { c->fxStoresSeen++; if (st && st->fn == f) c->fxStoresOwn++; }
-            if (!st || st->fn != f) continue;   /* another body's publication */
-            if (!st->target || st->target->kind != EX_IDENT) continue;
-            Sym *d = identBindOf(st->target);
-            if (!d) continue;
-            int at = st->at;
-            int v  = valueLevel(c, &ls, st->value, 0);
-            if (v < at) at = v;
-            if (setSymLevel(&ls, d, at)) { moved = true; if (ls.fx) c->fxLvlMoved++; }
-        }
-        if (!moved) break;
-    }
-
-    /* Step two: how long does each allocation site have to live?
-     *
-     * For every publication, the level to reach is the tighter of the level the store was
-     * accounted at and the level of the destination -- the destination may be a binding
-     * found in step one to live longer than the block the store happened to sit in, and
-     * `out = h` recorded at level 1 with `out` returned at level 0 is exactly that case.
-     *
-     * When the destination is tighter, the requirement reaches everything the value was
-     * built from, which is what the walk below does. That extra step is deliberately
-     * narrow: a store into a place that does not outlive the store itself says nothing
-     * new about the value, and walking it anyway moves the `new` inside a
-     * loop from the loop arena to the frame arena, where it is not reclaimed each
-     * round -- the per-block refinement the arena tests exist to protect. */
-    for (int round = 0; round < 64; round++) {
-        bool moved = false;
-        if (ls.fx) c->fxLvlRounds2++;
-        for (size_t i = c->storeBase; i < c->stores.len; i++) {
-            StoreSite *st = *(StoreSite **)vecAt(&c->stores, i);
-            if (ls.fx) { c->fxStoresSeen++; if (st && st->fn == f) c->fxStoresOwn++; }
-            if (!st || st->fn != f) continue;   /* another body's publication */
-            int at = st->at;
-            Sym *dst = (st->target && st->target->kind == EX_IDENT)
-                       ? identBindOf(st->target) : NULL;
-            int dl = dst ? symLevel(&ls, dst) : LEVEL_INF;
-            if (dl < at) at = dl;
-            int v = valueLevel(c, &ls, st->value, 0);
-            if (v < at) at = v;
-            bool carrying = typeContainsRef(c->tt, tsub(c, st->value->type))
-                            || mentionsParam(st->value->type);
-            /* Numbers inside a value still name a place (`cell.value = n` reaches `cell`),
-             * so a walk of a value that carries no reference would drag bindings along with
-             * it for no reason. */            if (!carrying) continue;
-            levelOfValue(c, &ls, st->value, at, 0);
-            /* A binding can be assigned more than once, and it then holds one of those
-             * values. `Sy`->origin` remembers only the last assignment, so a walk that
-             * followed it would stop at whichever arm happened to be written last --
-             * on `C3_if_join_wholevalue`, `h = g` is followed by
-             * `h = zero`, so the origin names the empty box and the
-             * allocation behind `g` is unreachable from every later store of `h`.
-             *
-             * Every assigned value is in the record table, so walking them all is what
-             * covers "one of these". Each is walked at the destination's level, which is
-             * the level anything `h` holds has to reach. */            if (dst && dl < LEVEL_INF) {
-                for (size_t k = c->storeBase; k < c->stores.len; k++) {
-                    StoreSite *alt = *(StoreSite **)vecAt(&c->stores, k);
-                    if (ls.fx) { c->fxAliasWalks++; if (alt && alt->fn == f) c->fxStoresOwn++; }
-                    if (!alt || alt->fn != f) continue;
-                    if (alt == st || !alt->target) continue;
-                    if (alt->target->kind != EX_IDENT) continue;
-                    if (identBindOf(alt->target) != dst) continue;
-                    if (!typeContainsRef(c->tt, tsub(c, alt->value->type))
-                        && !mentionsParam(alt->value->type)) continue;
-                    /* The recorded value, not its origin. `originOf` flattens a chain of
-                     * bindings down to the expression at the root of the chain, and that
-                     * expression belongs to whichever binding the chain happened to end
-                     * at: `out = h` following `h = zero` flattened to the literal that
-                     * initializes `zero`, so descending through origins landed in an
-                     * unrelated binding's empty box. The record holds the expression that
-                     * was actually assigned, which is the arm itself. */
-                    levelOfValue(c, &ls, alt->value, dl, 0);
-                }
-            }
-            if (dst && dl < st->at && setSymLevel(&ls, dst, at)) { moved = true; if (ls.fx) c->fxLvlMoved++; }
-        }
-        if (!moved) break;
-    }
-    if (ls.fx) {
-        c->fxTblSum += (long)ls.tbl.len;
-        if ((long)ls.tbl.len > c->fxTblMax) c->fxTblMax = (long)ls.tbl.len;
-        for (size_t i = c->storeBase; i < c->stores.len; i++) {
-            StoreSite *st = *(StoreSite **)vecAt(&c->stores, i);
-            if (st && st->fn == f) c->fxTailRecords++;
-        }
-        if (dbgOn("EXTC_DBG_FX_VERBOSE"))
-            fprintf(stderr, "[fx] %-24s tbl=%-5zu seen=%-9ld own=%-9ld symCmp=%-12ld"
-                            " rounds=%ld/%ld moved=%ld\n",
-                    f->name ? f->name : "?", ls.tbl.len, c->fxStoresSeen, c->fxStoresOwn,
-                    c->fxSymCmp, c->fxLvlRounds1, c->fxLvlRounds2, c->fxLvlMoved);
-    }
-}
-
-
-
 /* ------------------------------------------------ opened and never closed (warn)
  *
  * A file descriptor is an operating-system resource, not memory: nothing closes it on
@@ -4690,6 +3279,9 @@ typedef struct {
     bool        releases;  /* the type has an `@drop` hook: leaving the scope closes it */
     Vec         aliases;   /* const char*: `let g = f` shares one obligation */
     SourceSpan span;
+    bool acquired, leftScope, inactive;
+    int exitLine;
+    SourceSpan exitSpan;
 } FdOblig;
 
 /**
@@ -4735,7 +3327,10 @@ static FdOblig *obligFind(Vec *obs, const char *cname) {
  * @param obs  Obligation table.
  */
 static void obligEscapeAll(Vec *obs) {
-    for (size_t i = 0; i < obs->len; i++) (*(FdOblig **)vecAt(obs, i))->escaped = true;
+    for (size_t i = 0; i < obs->len; i++) {
+        FdOblig *o = *(FdOblig **)vecAt(obs, i);
+        o->inactive = o->escaped = true;
+    }
 }
 
 /**
@@ -4751,27 +3346,202 @@ static void obligEscapeAll(Vec *obs) {
  */
 static void obligStmt(Checker *c, Stmt *s, Vec *obs);
 
+/** @brief Remember the first recoverable exit before any close or handoff.
+ * A successful unwrap dominates this edge. Unknown call and alias effects
+ * keep the existing conservative policy. Nothing is emitted at runtime. */
+static void obligExitAt(FdOblig *o, int line, SourceSpan span) {
+    if (!o->acquired || o->leftScope || o->inactive || o->releases || o->exitLine) return;
+    o->exitLine = line;
+    o->exitSpan = span;
+}
+
+/** @brief Record a function exit for every still-visible handle. */
+static void obligExit(Vec *obs, int line, SourceSpan span) {
+    for (size_t i = 0; i < obs->len; ++i)
+        obligExitAt(*(FdOblig **)vecAt(obs, i), line, span);
+}
+
+/* Preserve the ordinary never-closed summary (closed/escaped), but
+ * analyze each arm from the same definitely-open state. Sibling arms
+ * cannot discharge each other's obligations. A continuing arm can still
+ * witness an early exit unless every incoming edge released the handle. */
+typedef struct {
+    size_t tracked;
+    struct ObligationState { bool entry, open, continues; } *state;
+} ObligationFork;
+
+/** @brief Only handles that are still open need a branch snapshot. */
+static ObligationFork obligFork(Checker *c, Vec *obs) {
+    size_t n = obs->len;
+    while (n) {
+        FdOblig *o = *(FdOblig **)vecAt(obs, n-1);
+        if (o->acquired && !o->leftScope && !o->inactive && !o->releases && !o->exitLine) break;
+        --n;
+    }
+    ObligationFork fork = {0};
+    if (n) {
+        fork.tracked = n;
+        fork.state = arenaAllocZero(c->arena, n * sizeof *fork.state);
+        for (size_t i = 0; i < n; ++i)
+            fork.state[i].entry = (*(FdOblig **)vecAt(obs, i))->inactive;
+    }
+    return fork;
+}
+
+/** @brief A direct exit cannot contribute a closed state to the continuation. */
+static bool obligStops(Stmt *s) {
+    while (s && s->kind == ST_BLOCK && s->u.block.stmts.len)
+        s = *(Stmt **)vecAt(&s->u.block.stmts, s->u.block.stmts.len - 1);
+    return s && (s->kind == ST_RETURN || s->kind == ST_BREAK || s->kind == ST_CONTINUE || s->kind == ST_TRAP);
+}
+
+/** @brief Merge continuing arms, then restore the entry state for the next one. */
+static void obligJoin(Vec *obs, ObligationFork fork, Stmt *arm, bool last) {
+    bool stop = obligStops(arm);
+    for (size_t i = 0; i < fork.tracked; ++i) {
+        FdOblig *o = *(FdOblig **)vecAt(obs, i);
+        if (!stop) {
+            fork.state[i].continues = true;
+            if (!o->inactive) fork.state[i].open = true;
+        }
+        o->inactive = fork.state[i].entry || (last && (!fork.state[i].continues || !fork.state[i].open));
+    }
+}
+
+/* A checked wrapper can discharge the same obligation as a direct close.
+ * Only summarize an unconditional close on the original receiver. Reject
+ * prefixes that might return, suspend, or replace it. No call graph walk. */
+static bool closePrefixStmt(void *ctx, Stmt *s);
+/** @brief Skip a wrapper if propagation can precede its receiver close. */
+static bool closePrefixExpr(void *ctx, Expr *e) {
+    if (e->kind == EX_TRY || e->kind == EX_COALESCE) return false;
+    AstVisit v = { closePrefixExpr, closePrefixStmt, ctx };
+    return astWalkExprChildren(e, &v);
+}
+
+/** @brief Check nested statements before the receiver close for bypasses. */
+static bool closePrefixStmt(void *ctx, Stmt *s) {
+    if (s->kind == ST_RETURN || s->kind == ST_YIELD) return false;
+    if (s->kind == ST_ASSIGN) {
+        Expr *dst = s->u.assign.target;
+        /* A whole-object store through a reference can replace *self,
+         * including through a local alias. Field updates are fine. */
+        if (dst && dst->kind == EX_DEREF) return false;
+        if (dst && dst->kind == EX_IDENT && planCName(dst) &&
+            !strcmp(planCName(dst), (const char *)ctx)) return false;
+    }
+    AstVisit v = { closePrefixExpr, closePrefixStmt, ctx };
+    return astWalkStmtChildren(s, &v);
+}
+
+/** @brief Recognize direct close wrappers on the checked receiver binding. */
+static bool closesReceiver(FuncDef *f) {
+    if (!f || !f->body || !f->params.len || !funcIsMethod(f) ||
+        f->body->kind != ST_BLOCK) return false;
+    Param *self = *(Param **)vecAt(&f->params, 0);
+    if (!self->cname || !self->type || self->type->kind != TY_REF) return false;
+    Vec *stmts = &f->body->u.block.stmts;
+    for (size_t i = 0; i < stmts->len; ++i) {
+        Stmt *s = *(Stmt **)vecAt(stmts, i);
+        Expr *call = s->kind == ST_EXPR ? s->u.expr.expr :
+                     s->kind == ST_RETURN ? s->u.ret.value : NULL;
+        if (!call || call->kind != EX_METHOD || call->u.method.args.len ||
+            strcmp(call->u.method.name, "close")) continue;
+        Expr *recv = call->u.method.recv;
+        if (!recv || recv->kind != EX_IDENT || !planCName(recv) ||
+            strcmp(planCName(recv), self->cname)) continue;
+        for (size_t j = 0; j < i; ++j)
+            if (!closePrefixStmt((void *)self->cname, *(Stmt **)vecAt(stmts, j))) return false;
+        return true;
+    }
+    return false;
+}
+
+static void obligExpr(Checker *c, Expr *e, Vec *obs, bool escape);
+
+/** @brief Analyze the alternatives from the same entry, including an empty arm. */
+static void obligBranches(Checker *c, Vec *obs, Stmt *yes, Stmt *no) {
+    ObligationFork fork = obligFork(c, obs);
+    obligStmt(c, yes, obs);
+    obligJoin(obs, fork, yes, false);
+    obligStmt(c, no, obs);
+    obligJoin(obs, fork, no, true);
+}
+
+/** @brief Adjacent ifs on b and !b cover both paths. Skipping the first
+ * arm leaves the binding unchanged. If the first arm runs, require it
+ * to discharge the obligation on its own, even if it changes b. */
+static bool obligComplement(Stmt *first, Stmt *second) {
+    if (!second || second->kind != ST_IF || second->u.ifs.elseBody) return false;
+    Expr *a = first->u.ifs.cond, *b = second->u.ifs.cond;
+    if (!a || !b) return false;
+    if (a->kind == EX_UN) { Expr *t = a; a = b; b = t; }
+    if (a->kind != EX_IDENT || !a->type || !ttIs(a->type, "bool") ||
+        b->kind != EX_UN || b->prefix != PREFIX_NONE || strcmp(b->u.un.op, "!")) return false;
+    b = b->u.un.operand;
+    return b && b->kind == EX_IDENT && planCName(a) && planCName(b) &&
+           !strcmp(planCName(a), planCName(b));
+}
+
+/** @brief A short-circuited operand can witness an exit, but its close
+ * cannot discharge a handle on the path that skips the operand. */
+static void obligOptionalExpr(Checker *c, Expr *e, Vec *obs, bool escape) {
+    ObligationFork fork = obligFork(c, obs);
+    obligExpr(c, e, obs, escape);
+    obligJoin(obs, fork, NULL, false);
+    obligJoin(obs, fork, NULL, true);
+}
+
+/** @brief A block's tail can hand out a handle before its local scope ends. */
+static void obligBlock(Checker *c, Stmt *s, Expr *tail, Vec *obs, bool escape) {
+    if (!s || s->kind != ST_BLOCK) {
+        obligStmt(c, s, obs);
+        obligExpr(c, tail, obs, escape);
+        return;
+    }
+    size_t start = obs->len;
+    Vec *stmts = &s->u.block.stmts;
+    for (size_t i = 0; i < stmts->len; i++) {
+        Stmt *stmt = *(Stmt **)vecAt(stmts, i);
+        if (obs->len && stmt && stmt->kind == ST_IF && !stmt->u.ifs.elseBody && i + 1 < stmts->len) {
+            Stmt *next = *(Stmt **)vecAt(stmts, i + 1);
+            if (obligComplement(stmt, next)) {
+                obligBranches(c, obs, stmt->u.ifs.thenBody, next->u.ifs.thenBody);
+                ++i;
+                continue;
+            }
+        }
+        obligStmt(c, stmt, obs);
+    }
+    obligExpr(c, tail, obs, escape);
+    for (size_t i = start; i < obs->len; ++i) {
+        FdOblig *o = *(FdOblig **)vecAt(obs, i);
+        obligExitAt(o, s->line, s->span);
+        o->leftScope = true;
+    }
+}
+
 /** @brief Propagate obligations through expressions returning a value. */
 static void obligExpr(Checker *c, Expr *e, Vec *obs, bool escape) {
     if (!e) return;
     switch (e->kind) {
     case EX_IDENT: {
         FdOblig *o = obligFind(obs, planCName(e));
-        if (o && escape) o->escaped = true;
+        if (o && escape) o->inactive = o->escaped = true;
         return;
     }
     case EX_METHOD: {
         /* `f.close()` is the discharge. The receiver is not an escape: `f.put(x)` writes
          * through the handle and leaves the file exactly as open as it was. */
         Expr *recv = e->u.method.recv;
-        if (recv && recv->kind == EX_IDENT && e->u.method.name &&
-            strcmp(e->u.method.name, "close") == 0) {
-            FdOblig *o = obligFind(obs, planCName(recv));
-            if (o) o->closed = true;
-        }
         obligExpr(c, recv, obs, false);
         for (size_t i = 0; i < e->u.method.args.len; i++)
             obligExpr(c, *(Expr **)vecAt(&e->u.method.args, i), obs, true);
+        if (recv && recv->kind == EX_IDENT && e->u.method.name) {
+            FdOblig *o = obligFind(obs, planCName(recv));
+            if (o && (!strcmp(e->u.method.name, "close") || closesReceiver(planCallee(e))))
+                o->inactive = o->closed = true;
+        }
         return;
     }
     case EX_FIELD:
@@ -4821,35 +3591,64 @@ static void obligExpr(Checker *c, Expr *e, Vec *obs, bool escape) {
         obligExpr(c, e->u.slice.lo, obs, true);
         obligExpr(c, e->u.slice.hi, obs, true);
         return;
+    case EX_BIN: {
+        Expr *left = e->u.bin.left;
+        obligExpr(c, left, obs, escape);
+        bool andOp = !strcmp(e->u.bin.op, "&&");
+        if (andOp || !strcmp(e->u.bin.op, "||")) {
+            if (!left || left->kind != EX_BOOL) {
+                obligOptionalExpr(c, e->u.bin.right, obs, escape);
+                return;
+            }
+            if (left->u.bval != andOp) return;
+        }
+        obligExpr(c, e->u.bin.right, obs, escape);
+        return;
+    }
     /* The value passes straight through these, keeping whatever the position means. */
-    case EX_BIN:      obligExpr(c, e->u.bin.left, obs, escape);
-                      obligExpr(c, e->u.bin.right, obs, escape); return;
     case EX_UN:       obligExpr(c, e->u.un.operand, obs, escape); return;
     case EX_REF:      obligExpr(c, e->u.ref.operand, obs, escape); return;
     case EX_EXT: obligExpr(c, e->u.ext_.call, obs, escape); return;   /* `ext f(x)`: spawned call (cloned from EX_REF) */
     case EX_DEREF:    obligExpr(c, e->u.deref.operand, obs, escape); return;
     case EX_SPLICE: obligExpr(c, e->u.splice.value, obs, escape); return;
     case EX_SIGN:     obligExpr(c, e->u.sign.operand, obs, escape); return;
-    case EX_TRY:      obligExpr(c, e->u.try_.operand, obs, escape); return;
+    case EX_TRY:
+        obligExpr(c, e->u.try_.operand, obs, escape);
+        /* The entry point reports a failed step and terminates. Only a
+         * propagation edge can return a live handle to the caller's process. */
+        if (!c->curFunc || c->curFunc->owner || strcmp(c->curFunc->name, "main"))
+            obligExit(obs, e->line, e->focus.end ? e->focus : e->span);
+        return;
     case EX_CONV:     obligExpr(c, e->u.conv.operand, obs, escape); return;
     case EX_COALESCE: obligExpr(c, e->u.coalesce.main, obs, escape);
-                      obligExpr(c, e->u.coalesce.fallback, obs, escape); return;
+                      obligOptionalExpr(c, e->u.coalesce.fallback, obs, escape); return;
     case EX_BLOCK:
-        obligStmt(c, e->u.block_.body, obs);
-        obligExpr(c, e->u.block_.tail, obs, escape);
+        obligBlock(c, e->u.block_.body, e->u.block_.tail, obs, escape);
         return;
-    case EX_IF:
-        obligExpr(c, e->u.if_.cond, obs, false);
+    case EX_IF: {
+        Expr *cond = e->u.if_.cond;
+        obligExpr(c, cond, obs, false);
+        if (cond && cond->kind == EX_BOOL) {
+            obligExpr(c, cond->u.bval ? e->u.if_.thenValue : e->u.if_.elseValue, obs, escape);
+            return;
+        }
+        ObligationFork fork = obligFork(c, obs);
         obligExpr(c, e->u.if_.thenValue, obs, escape);
+        obligJoin(obs, fork, NULL, false);
         obligExpr(c, e->u.if_.elseValue, obs, escape);
+        obligJoin(obs, fork, NULL, true);
         return;
-    case EX_MATCH:
+    }
+    case EX_MATCH: {
         obligExpr(c, e->u.match_.scrutinee, obs, escape);
+        ObligationFork fork = obligFork(c, obs);
         for (size_t i = 0; i < e->u.match_.arms.len; i++) {
             Expr *av = matchArmValue(*(MatchArm **)vecAt(&e->u.match_.arms, i));
             if (av) obligExpr(c, av, obs, escape);
+            obligJoin(obs, fork, NULL, i + 1 == e->u.match_.arms.len);
         }
         return;
+    }
     case EX_NEW:      obligExpr(c, e->u.new_.count, obs, true); return;
     case EX_INT: case EX_FLOAT: case EX_BOOL: case EX_STR: case EX_NULL: return;
     default:          obligEscapeAll(obs); return;   /* an unknown shape: stay quiet */
@@ -4879,6 +3678,9 @@ static void obligStmt(Checker *c, Stmt *s, Vec *obs) {
         /* A local of a resource type is where the obligation is born. An initializer that
          * is another handle makes this one an alias: one `close` serves both, because
          * both name the same descriptor. */
+        /* The initializer may propagate failure before the handle exists. */
+        Expr *init = s->u.var.init;
+        obligExpr(c, init, obs, false);
         if (typeIsResource(s->type)) {
             const char *cn = planCName(s) ? planCName(s) : s->u.var.name;
             /* A `@drop` hook is a release point the compiler emits by itself, so the value is
@@ -4886,9 +3688,11 @@ static void obligStmt(Checker *c, Stmt *s, Vec *obs) {
             Type *bt = ttBase(s->type);
             StructDef *bsd = bt ? structOf(bt) : NULL;
             bool releases = bsd && bsd->releaseMethod != NULL;
-            Expr *init = s->u.var.init;
-            FdOblig *same = (init && init->kind == EX_IDENT)
-                          ? obligFind(obs, planCName(init)) : NULL;
+            Expr *source = init && init->kind == EX_UN && init->prefix == PREFIX_MOVE ?
+                           init->u.un.operand : init;
+            if (source && source->kind == EX_REF) source = source->u.ref.operand;
+            FdOblig *same = source && source->kind == EX_IDENT ? obligFind(obs, planCName(source)) : NULL;
+            if (!same && s->type->kind == TY_REF) return;
             if (same) {
                 *(const char **)vecPush(&same->aliases) = cn;
             } else {
@@ -4898,11 +3702,13 @@ static void obligStmt(Checker *c, Stmt *s, Vec *obs) {
                 o->line  = s->line;
                 o->span = init ? init->span : s->span;
                 o->releases = releases;
+                Expr *producer = !init ? NULL : init->kind == EX_TRY ? init->u.try_.operand :
+                                 init->kind == EX_SIGN ? init->u.sign.operand : NULL;
+                o->acquired = exprIsCallKind(producer) || (producer && producer->kind == EX_GENCALL);
                 vecInit(&o->aliases, c->arena, sizeof(const char *));
                 *(FdOblig **)vecPush(obs) = o;
             }
         }
-        obligExpr(c, s->u.var.init, obs, false);
         return;
     }
     case ST_ASSIGN: {
@@ -4911,7 +3717,7 @@ static void obligStmt(Checker *c, Stmt *s, Vec *obs) {
          * safe direction here is silence. The value being stored is out of our hands. */
         if (s->u.assign.target && s->u.assign.target->kind == EX_IDENT) {
             FdOblig *o = obligFind(obs, planCName(s->u.assign.target));
-            if (o) o->escaped = true;
+            if (o) o->inactive = o->escaped = true;
         }
         obligExpr(c, s->u.assign.value, obs, true);
         return;
@@ -4919,22 +3725,43 @@ static void obligStmt(Checker *c, Stmt *s, Vec *obs) {
     case ST_DOMAIN: obligExpr(c, s->u.domain_.callee, obs, false);
                     obligStmt(c, s->u.domain_.body, obs); return;
     case ST_NURSERY: obligStmt(c, s->u.nursery_.body, obs); return;
-    case ST_IF:    obligExpr(c, s->u.ifs.cond, obs, false);
-                   obligStmt(c, s->u.ifs.thenBody, obs);
-                   obligStmt(c, s->u.ifs.elseBody, obs); return;
-    case ST_WHILE: obligExpr(c, s->u.whiles.cond, obs, false);
-                   obligStmt(c, s->u.whiles.body, obs); return;
-    case ST_RETURN: obligExpr(c, s->u.ret.value, obs, true); return;   /* handed to the caller */
+    case ST_IF: {
+        Expr *cond = s->u.ifs.cond;
+        obligExpr(c, cond, obs, false);
+        if (cond && cond->kind == EX_BOOL) {
+            obligStmt(c, cond->u.bval ? s->u.ifs.thenBody : s->u.ifs.elseBody, obs);
+            return;
+        }
+        obligBranches(c, obs, s->u.ifs.thenBody, s->u.ifs.elseBody);
+        return;
+    }
+    case ST_WHILE: {
+        Expr *cond = s->u.whiles.cond;
+        obligExpr(c, cond, obs, false);
+        if (cond && cond->kind == EX_BOOL) {
+            if (cond->u.bval) obligStmt(c, s->u.whiles.body, obs);
+            return;
+        }
+        /* Before the first iteration the condition may already be false. */
+        obligBranches(c, obs, s->u.whiles.body, NULL);
+        return;
+    }
+    case ST_RETURN:
+        obligExpr(c, s->u.ret.value, obs, true);
+        obligExit(obs, s->line, s->span);
+        return;
     case ST_EXPR:  obligExpr(c, s->u.expr.expr, obs, false); return;
-    case ST_BLOCK:
-        for (size_t i = 0; i < s->u.block.stmts.len; i++)
-            obligStmt(c, *(Stmt **)vecAt(&s->u.block.stmts, i), obs);
-        return;
-    case ST_MATCH:
+    case ST_BLOCK: obligBlock(c, s, NULL, obs, false); return;
+    case ST_MATCH: {
         obligExpr(c, s->u.match.scrutinee, obs, true);
-        for (size_t i = 0; i < s->u.match.arms.len; i++)
-            obligStmt(c, (*(MatchArm **)vecAt(&s->u.match.arms, i))->body, obs);
+        ObligationFork fork = obligFork(c, obs);
+        for (size_t i = 0; i < s->u.match.arms.len; i++) {
+            Stmt *arm = (*(MatchArm **)vecAt(&s->u.match.arms, i))->body;
+            obligStmt(c, arm, obs);
+            obligJoin(obs, fork, arm, i + 1 == s->u.match.arms.len);
+        }
         return;
+    }
     case ST_BREAK: case ST_CONTINUE:
     default: return;
     }
@@ -4943,21 +3770,29 @@ static void obligStmt(Checker *c, Stmt *s, Vec *obs) {
 /**
  * @brief Warn about every descriptor opened in a function that is never closed.
  *
- * Deliberately flow-insensitive: any `close` anywhere in the function counts. Proving that a
- * **path** closes requires path-sensitive analysis, and rejecting a program that closes the file on
- * one of two paths would be a false report. A second `close` is a no-op in the library, so accepted
- * shapes really are closed at run time.
+ * For a handle acquired by a checked call we also have a local witness
+ * when an earlier exit can bypass a later close. This does not attempt
+ * to prove closure on arbitrary paths or through unknown aliases.
  *
  * @param c  Checker.
  * @param f  Function to check.
  */
 static void checkOpenHandles(Checker *c, FuncDef *f) {
-    if (!f || !f->body || f->isExtern) return;
+    if (c->ctx->noWarn || !f || !f->body || f->isExtern) return;
     Vec obs; vecInit(&obs, c->arena, sizeof(FdOblig *));
-    for (size_t i = 0; i < f->body->u.block.stmts.len; i++)
-        obligStmt(c, *(Stmt **)vecAt(&f->body->u.block.stmts, i), &obs);
+    obligBlock(c, f->body, NULL, &obs, false);
     for (size_t i = 0; i < obs.len; i++) {
         FdOblig *o = *(FdOblig **)vecAt(&obs, i);
+        if ((o->closed || o->escaped) && o->exitLine) {
+            DiagLabel *opened = arenaAlloc(c->arena, sizeof *opened);
+            *opened = (DiagLabel){.source=c->ctx,
+                .location={.line=o->line, .span=o->span, .msg="handle acquired here"}};
+            ctxReport(c->ctx, (Diag){.line=o->exitLine, .span=o->exitSpan, .related=opened,
+                .warning=true, .category="semantic", .code="W0201",
+                .msg=arenaPrintf(c->arena, "this exit can bypass the close of `%s`", o->name),
+                .note="Save the operation result, attempt close(), then propagate the operation error. "
+                      "For files, use std::fs::files and files::withFile."});
+        }
         if (o->closed || o->escaped || o->releases) continue;
         ckWarnAt(c, o->line, o->span,
                "This is a resource the operating system hands out, not memory: nothing gives it"
@@ -4970,85 +3805,47 @@ static void checkOpenHandles(Checker *c, FuncDef *f) {
     }
 }
 
-/* name -> symbols, built incrementally, for the sweep at the end of checkFunc.
- *
- * That sweep walks *every* symbol of the module for *every* function (the vecAt read histogram:
- * 21,102,050 reads, ~6,400 per function at N=3200 -- the checker's x4.3). Its effect is "each
- * symbol's refDepth = max(refDepth, dataflow depth of its name)", which can be produced the other
- * way round if the symbols of a name can be found quickly.
- *
- * The first attempt rebuilt a flat index per module and was 2.6x SLOWER: `allSyms` grows while
- * checking, so a length-guarded full rebuild turned the O(N) build into O(N^2). This one appends
- * only the symbols added since the last call (amortised O(1) each, arena-backed Vec), and falls
- * back to the original loop -- permanently, for the rest of the run -- the moment anything is not
- * exactly the list it indexed (table window full, list shrank, different arena/first symbol). */
-typedef struct { const char *name; Vec syms; int used; } SymBucket;
-static SymBucket *g_sb;
-static size_t g_sbCap, g_sbBuilt;
-static Arena *g_sbArena;
-static const Sym *g_sbFirst;
-static int g_sbBad;
+/** @brief Add one owned signature slot to a generated coroutine method. */
+static void addCoroParam(Checker *c, FuncDef *method, const char *name, Type *type) {
+    Param *p = arenaAllocZero(c->arena, sizeof *p);
+    p->name = p->cname = name;
+    p->line = method->line;
+    p->type = type;
+    *(Param **)vecPush(&method->params) = p;
+}
 
-/**
- * @brief Hash a C name with FNV-1a.
- *
- * @param p  NUL-terminated name.
- * @return   Hash value.
- */
-static size_t sgHash(const char *p) {
-    size_t h = 1469598103934665603u;
-    for (const char *q = p; *q; q++) { h ^= (unsigned char)*q; h *= 1099511628211u; }
-    return h;
+/** @brief Both handle discovery paths and the concrete frame share one signature
+ * builder. Only value() borrows immutably. send accepts the input type even
+ * when it differs from the output. Protocol numbers are consumed by MIR. */
+static void addCoroMethods(Checker *c, Type *receiver, Type *input, Type *output,
+                           bool handle, int line, const char *module) {
+    static const struct { const char *name; int frame, handle; } methods[] = {
+        {"next", 1, 3}, {"value", 2, 4}, {"send", 5, 6}
+    };
+    for (size_t i = 0; i < sizeof methods / sizeof *methods; ++i) {
+        FuncDef *m = arenaAllocZero(c->arena, sizeof *m);
+        m->name = methods[i].name;
+        m->owner = receiver->sdef;
+        m->modName = module;
+        m->line = line;
+        planSetCoroProto(m, handle ? methods[i].handle : methods[i].frame);
+        m->ret = i == 1 ? output : ttFromName(c->tt, "bool");
+        vecInit(&m->params, c->arena, sizeof(Param *));
+        Type *self = ttRef(c->tt, receiver);
+        self->mut = i != 1;
+        addCoroParam(c, m, "self", self);
+        if (i == 2) addCoroParam(c, m, "v", input);
+        *(FuncDef **)vecPush(&m->owner->methods) = m;
+    }
 }
-/**
- * @brief Find a bucket in the symbol index, creating one when needed.
- *
- * @param name    Generated name to find.
- * @param create  Whether to create it when missing.
- * @return        Bucket; NULL when no slot is free within 16 linear probes, and the caller falls
- *                back to a linear search.
- */
-static SymBucket *symBucket(const char *name, int create) {
-    size_t h = sgHash(name) & (g_sbCap - 1);
-    for (int step = 0; step < 16; step++, h = (h + 1) & (g_sbCap - 1)) {
-        SymBucket *b = &g_sb[h];
-        if (b->used) {
-            if (strcmp(b->name, name) == 0) return b;
-            continue;
-        }
-        if (!create) return NULL;
-        b->used = 1; b->name = name;
-        vecInit(&b->syms, g_sbArena, sizeof(Sym *));
-        return b;
-    }
-    return NULL;                                   /* window full: caller falls back */
-}
-/**
- * @brief Append symbols added since the last call to the symbol index.
- *
- * Append-only (amortized O(1) per symbol). As soon as the index is found to disagree with
- * `c->allSyms` (table window full, list shrank, different arena or first symbol), `g_sbBad` is set
- * and every later call falls back to the linear search for good.
- *
- * @param c  Checker.
- */
-static void symIdxSync(Checker *c) {
-    const Sym *first = c->allSyms.len ? *(Sym **)vecAt(&c->allSyms, 0) : NULL;
-    if (g_sbArena != c->arena || g_sbFirst != first || c->allSyms.len < g_sbBuilt) {
-        size_t cap = 4096;
-        g_sb = arenaAllocZero(c->arena, cap * sizeof *g_sb);
-        g_sbCap = cap; g_sbBuilt = 0; g_sbBad = 0;
-        g_sbArena = c->arena; g_sbFirst = first;
-    }
-    if (g_sbBad) return;
-    for (size_t i = g_sbBuilt; i < c->allSyms.len; i++) {
-        Sym *sy = *(Sym **)vecAt(&c->allSyms, i);
-        if (!sy || sy->line < 0 || !sy->cname) continue;
-        SymBucket *b = symBucket(sy->cname, 1);
-        if (!b) { g_sbBad = 1; return; }           /* incomplete: never use it again */
-        *(Sym **)vecPush(&b->syms) = sy;
-    }
-    g_sbBuilt = c->allSyms.len;
+
+/** @brief Append a field in the order consumed by coroutine lowering. */
+static void addFrameField(Checker *c, StructDef *frame, const char *name, Type *type, int line) {
+    FieldDef *field = arenaAllocZero(c->arena, sizeof *field);
+    field->name = name;
+    field->type = type;
+    field->line = line;
+    *(FieldDef **)vecPush(&frame->fields) = field;
 }
 
 /**
@@ -5122,35 +3919,7 @@ static void coroSetup(Checker *c, FuncDef *f) {
             vecInit(&hinst->targs, c->arena, sizeof(Type *));
             *(Type **)vecPush(&hinst->targs) = tpA;
             *(Type **)vecPush(&hinst->targs) = tpB;
-            const int hw[3] = { 3, 4, 6 };    /* next / value / send on the handle */
-            for (int hi = 0; hi < 3; hi++) {
-                const int which = hw[hi];
-                FuncDef *pm = arenaAllocZero(c->arena, sizeof *pm);
-                pm->name      = which == 3 ? "next" : which == 4 ? "value" : "send";
-                pm->owner     = hsd;
-                pm->modName   = f->modName;
-                pm->line      = f->line;
-                planSetCoroProto(pm, which);
-                pm->ret       = which == 4 ? tpB : ttFromName(c->tt, "bool");
-                vecInit(&pm->params, c->arena, sizeof(Param *));
-                Param *self = arenaAllocZero(c->arena, sizeof *self);
-                self->name = self->cname = "self";
-                self->line = f->line;
-                Type *rt = arenaAllocZero(c->arena, sizeof *rt);
-                rt->kind = TY_REF;
-                rt->inner = hinst;
-                rt->mut = which != 4;      /* only `value` is read-only */
-                self->type = rt;
-                *(Param **)vecPush(&pm->params) = self;
-                if (which == 6) {
-                    Param *vp = arenaAllocZero(c->arena, sizeof *vp);
-                    vp->name = vp->cname = "v";
-                    vp->type = tpA;            /* `send(v: A)`: what goes **into** the coroutine */
-                    vp->line = f->line;
-                    *(Param **)vecPush(&pm->params) = vp;
-                }
-                *(FuncDef **)vecPush(&hsd->methods) = pm;
-            }
+            addCoroMethods(c, hinst, tpA, tpB, true, f->line, f->modName);
         }
         /* A call to a coroutine produces **that coroutine's own frame**, a concrete value type the
          * compiler synthesizes here -- before the body is checked, so call sites and the callee
@@ -5175,42 +3944,21 @@ static void coroSetup(Checker *c, FuncDef *f) {
          * `value(self: ref F) -> T`. Driving a coroutine is then ordinary method resolution -- no
          * special case in the checker -- and `fn drive<C>(c: mut ref C)` works at instantiation
          * through the existing deferred-method machinery. Codegen emits the two inline. */
-        for (int which = 1; which <= 3; which++) {
-            FuncDef *pm = arenaAllocZero(c->arena, sizeof *pm);
-            pm->name     = which == 1 ? "next" : which == 2 ? "value" : "send";
-            pm->owner    = cfd;
-            pm->modName  = f->modName;
-            pm->line     = f->line;
-            planSetCoroProto(pm, which == 3 ? 5 : which);   /* 5 = `send` on the frame (the handle's is 6) */
-            pm->ret      = which == 2 ? planYieldType(f) : ttFromName(c->tt, "bool");
-            vecInit(&pm->params, c->arena, sizeof(Param *));
-            Param *self = arenaAllocZero(c->arena, sizeof *self);
-            self->name = self->cname = "self";
-            self->line = f->line;
-            Type *rt = arenaAllocZero(c->arena, sizeof *rt);
-            rt->kind = TY_REF;
-            rt->inner = cft;
-            rt->mut = which != 2;              /* `next`/`send` advance the state, `value` reads */
-            self->type = rt;
-            *(Param **)vecPush(&pm->params) = self;
-            if (which == 3) {
-                /* `send(self: mut ref F, v: T) -> bool`: hand a value to the next resume, which the
-                 * coroutine reads through a `var x = yield e` binding (the frame's `in` slot). */
-                Param *vp = arenaAllocZero(c->arena, sizeof *vp);
-                vp->name = vp->cname = "v";
-                /* `send(v: A)`: A is the marker's **first** type argument (`coroutine<A, B>`); the
-                 * one-argument shorthand leaves A = B = the yield type, which is why a corpus file
-                 * that only ever yielded keeps type-checking unchanged. */
-                vp->type = f->ret->targs.len > 0
-                    ? *(Type **)vecAt(&f->ret->targs, 0) : planYieldType(f);
-                vp->line = f->line;
-                *(Param **)vecPush(&pm->params) = vp;
-            }
-            *(FuncDef **)vecPush(&cfd->methods) = pm;
-        }
+        Type *input = f->ret->targs.len ? *(Type **)vecAt(&f->ret->targs, 0) : planYieldType(f);
+        addCoroMethods(c, cft, input, planYieldType(f), false, f->line, f->modName);
         planSetCoroFrameType(f, cft);
         f->ret = cft;
-    
+
+}
+
+/** @brief Show the precise foreign slot that needs a named representation. */
+static bool tupleAbiError(TypeTable *tt, Ctx *ctx, Type *t, int line, SourceSpan span,
+                          const char *name) {
+    const char *path = ttTupleCPath(tt, ctx, t);
+    if (!path) return false;
+    ctxErrorAt(ctx, line, span, "Use a named `@frozen` record with explicit fields at the C boundary.",
+               "tuple at `%s%s` has no stable C layout", name, path);
+    return true;
 }
 
 /**
@@ -5233,6 +3981,9 @@ static void checkFunc(Checker *c, FuncDef *f, Stmt *unexpanded) {
  * are rejected by the "not yet implemented" guard in check_expr. Only builtins are skipped, and
  * `extern` behavior is left unchanged. */
     if (f->isBuiltin && !f->body) return;
+    /* The decoder accepts only closed, fully typed scalar MIR. No source
+     * statements exist. Signature resolution and MIR verification still run. */
+    if (f->moduleProgram) return;
     /* A lambda's `call` method: its body was checked where the lambda was written, because that is
      * where the capture set comes from (check_expr.c, checkLambda). */
     if (c->tt->apply && f->body && !f->typeProcedure) ckCollectTypes(c, f);
@@ -5251,7 +4002,7 @@ static void checkFunc(Checker *c, FuncDef *f, Stmt *unexpanded) {
     /* Same for the task/channel protocols synthesized by `ckThreadsSetup`: `t.join()`,
      * `c.send(v)`, ... are ordinary method calls as far as resolution is concerned, and what
      * there is to check about them is the substituted signature at the call site. */
-    if (planTaskProto(f) || planChanProto(f) || planCellProto(f) || planSnapProto(f)) return;
+    if (planProvider(f)) return;
     /* More parameters than the effect summary has bits would silently lose the high ones. That is
      * exactly the failure mode seen before: the same store shape with 4 parameters was rejected while its
      * 40-parameter twin was accepted, because parameter 40's `addrMask` bit fell off the end of a
@@ -5292,7 +4043,7 @@ static void checkFunc(Checker *c, FuncDef *f, Stmt *unexpanded) {
      * summary comes from the signed clause, or is the worst case (see `collectEffects`
      * below). */
     if (f->isExtern || f->cBody) {
-        planSetMayUseArena(f, false);
+
         anSetNeedsHome(f, false);
         if (f->cBody) {
             /* A C body has no extC body for the passes below to read, so the declaration is all
@@ -5305,7 +4056,8 @@ static void checkFunc(Checker *c, FuncDef *f, Stmt *unexpanded) {
          * with its containing parameter before importing the declaration. */
         for (size_t i = 0; i < f->params.len; i++) {
             Param *p = *(Param **)vecAt(&f->params, i);
-            if (!ttCrossesC(c->tt, c->ctx, p->type, false))
+            if (!ttCrossesC(c->tt, c->ctx, p->type, false) &&
+                !tupleAbiError(c->tt, c->ctx, p->type, p->line, p->nameSpan, p->name))
                 ckErrorAt(c, p->line, p->nameSpan,
                         "A C argument is one machine word: a scalar, a pointer, or a function"
                         " pointer; a `slice<T>` becomes two C arguments (data + len), and a struct"
@@ -5327,7 +4079,8 @@ static void checkFunc(Checker *c, FuncDef *f, Stmt *unexpanded) {
                 ckErrorAt(c, f->line, f->nameSpan,
                         "A declaration has to say what it returns; `-> void` if it returns nothing.",
                         "`extern!` declaration `%s` has no return type", f->name);
-            else if (!ttCrossesC(c->tt, c->ctx, f->ret, true))
+            else if (!ttCrossesC(c->tt, c->ctx, f->ret, true) &&
+                     !tupleAbiError(c->tt, c->ctx, f->ret, f->line, f->nameSpan, "return"))
                 ckErrorAt(c, f->line, f->nameSpan,
                         "A C return value is one machine word -- a scalar, a pointer, or a function"
                         " pointer -- or a `@frozen` struct, whose layout the declaration promises.",
@@ -5428,22 +4181,12 @@ static void checkFunc(Checker *c, FuncDef *f, Stmt *unexpanded) {
     bool savedCt = c->inComptime;
     c->inComptime = f->isComptime;
     if (f->isComptime) ckCtFuncDecl(c, f);
-    /* Instances share their template's body, so the scope of a body's results is the
-     * template, not the instance: `wrap<i32>` and `wrap<i64>` write the same nodes. */
-    resultsEnterOwner(planTemplate(f) ? planTemplate(f) : f);
-    /* The publications of this body start here, and the level pass below folds exactly
-     * this slice of `c->stores` -- see `Checker.storeBase`. Nothing recorded before this
-     * point belongs to this body, so the pass does not even look at it; the owner field
-     * (`StoreSite.fn`) is the second half of the same filter, for the records a nested
-     * body appends inside this slice. */
-    size_t savedStoreBase = c->storeBase;
-    c->storeBase = c->stores.len;
-    /* The name-based escape set belongs to classic placement only. */
-    if (c->legacyPlacement) c->tt->collectEscapes(c, f, false);
+    /* Expanded syntax has its own plan slots. Only a truly shared body
+     * belongs to the template. Nested checks restore the actual owner. */
+    const FuncDef *savedOwner = resultsCurrentOwner();
+    FuncDef *tmpl = planTemplate(f);
+    resultsEnterOwner(tmpl && tmpl->body == f->body ? tmpl : f);
     c->curParams = funcTParams(f);
-    /* While walking the body, record every site whose arena is decided only after the
-     * analysis closes. */
-    vecInit(&c->curArenaSites, c->arena, sizeof(Expr *));
     pushScope(c);
     /* Each function gets its own set of C names, so an `a` in one function cannot affect
      * an `a` in another; they end up in different C function bodies anyway. Checking a
@@ -5457,6 +4200,7 @@ static void checkFunc(Checker *c, FuncDef *f, Stmt *unexpanded) {
         /* A parameter is mutable: it is a local copy handed over by the caller, as in C,
          * so `ref real` is allowed inside `fn f(real: Board)`. */
         Sym *sym = declare(c, p->name, p->type, true, false, p->line, 0);
+        if (c->ctx->editor) editorBinding(c->ctx,sym,p->nameSpan,EC_PARAM,NULL,f->body);
         sym->ownedInput = p->receives;
         p->cname = sym->cname;
         /* The storage a reference parameter points at is **the caller's** (a borrow): the destination of
@@ -5475,19 +4219,15 @@ static void checkFunc(Checker *c, FuncDef *f, Stmt *unexpanded) {
      * Shadowing a parameter with `let a = ...` is therefore only a new name, which is
      * legal and becomes `a__2` in the generated C, while `var a = ...` declares a second
      * piece of storage and is rejected (see `declare`). */
-    checkFuseFuncBody(c, f->body);
-    LiveViews live;
-    live.items = NULL;
-    live.len = 0;
-    live.cap = 0;
-    for (size_t i = 0; i < f->body->u.block.stmts.len; i++) {
-        checkHoistStatementTrys(c, &f->body->u.block.stmts, &i);
-        Stmt **slot = (Stmt **)vecAt(&f->body->u.block.stmts, i);
-        Stmt *lowered = arrayAssignLower(c, *slot);
-        if (lowered) *slot = lowered;
-        liveViewsStmtPre(c, &live, &f->body->u.block.stmts, i);
-        checkStmt(c, *slot);
-        liveViewsStmtPost(c, &live, *slot);
+    if (!c->tt->procedures || !ckReplayProcedure(c, f)) {
+        checkFuseFuncBody(c, f->body);
+        for (size_t i = 0; i < f->body->u.block.stmts.len; i++) {
+            Stmt **slot = (Stmt **)vecAt(&f->body->u.block.stmts, i);
+            Stmt *lowered = arrayAssignLower(c, *slot);
+            if (lowered) *slot = lowered;
+            checkStmt(c, *slot);
+        }
+        if (c->tt->procedures) ckRecordProcedure(c, f);
     }
 
     /* The types of the declarations are final by now, so this is where a coroutine's frame can be
@@ -5527,105 +4267,12 @@ static void checkFunc(Checker *c, FuncDef *f, Stmt *unexpanded) {
     }
 
     collectEffects(c, f);      /* compute the effect summary; it is only recorded here */
-    anSetArenaSites(f, c->curArenaSites);   /* handed to the pass that runs after the analysis closes */
-
-    /* Reference depths, recomputed as a monotone data-flow fixed point over the body.
-     *
-     * The checking walk above maintains a binding's depth by destructive assignment and
-     * has no join at control-flow merges, so at an `if` the arm visited last simply wins.
-     * That cannot produce the upper bound the escape check needs, and it is the reason a
-     * struct holding an allocation could come back pointing into a block arena. The walk
-     * below derives the same numbers from the whole control-flow structure instead:
-     * stores raise a depth, merges take the maximum, and loops are iterated to a fixed
-     * point. It reads the tree and writes only the depths, so every later reader sees a
-     * value that does not depend on the order branches were visited.
-     *
-     *3, item 3-a, and `src/check_dataflow.c`. */
-    if (c->legacyPlacement) {
-        DfResult dfr;
-        dfAnalyze(c, f, &dfr);
-        /* Publications recorded during this body settle the sites they reach. Running
-         * here, after the depth fixed point, is the point of the whole split: the
-         * decision sees the final depths instead of the numbers that happened to be
-         * true while the body was being walked. */
-        /* No `dfr`: the level solve reads its own table and runs before the write-back below (see
-         * the note on `levelPass`). `EXTC_NO_LEVELPASS=1` skips it -- and, as `--help` now says,
-         * that **changes the output**. */
-        if (!dbgOn("EXTC_NO_LEVELPASS")) levelPass(c, f);
-        /* Ask the same question again with the numbers the passes settled on. Reporting
-         * stays with the check; this is what makes the two answers comparable. */
-        if (dbgOn("EXTC_DBG_DEFER")) recheckLevelRejections(c);
-        if (dbgOn("EXTC_DBG_STORES")) {
-            int n0 = 0;
-            for (size_t i = 0; i < c->stores.len; i++) {
-                StoreSite *st = *(StoreSite **)vecAt(&c->stores, i);
-                fprintf(stderr, "[store] %s: line=%d at=%d kind=%d dst=%s\n",
-                        f->name ? f->name : "?", st->line, st->at, (int)st->value->kind,
-                        (st->target && st->target->kind == EX_IDENT) ? st->target->u.ident.name
-                                                                     : (st->target ? "?" : "none"));
-                n0++;
-            }
-            (void)n0;
-        }
-        if (dbgOn("EXTC_DBG_DFA")) {
-            fprintf(stderr, "[dfa] %s: %d vars%s\n", f->name ? f->name : "?",
-                    dfr.nvars, dfr.overflow ? " (OVERFLOW: result unused)" : "");
-            for (int i = 0; i < dfr.nvars; i++) {
-                fprintf(stderr, "       %-6s depth=%d", dfr.vars[i].cname, dfr.vars[i].depth);
-                for (int k = 0; k < dfr.vars[i].nfields; k++)
-                    fprintf(stderr, "  .%s=%d", dfr.vars[i].fields[k].name,
-                            dfr.vars[i].fields[k].depth);
-                fprintf(stderr, "\n");
-            }
-        }
-        /* When the DFA gives up (`dfr.overflow`: a fifth ref-carrying field of one binding, or its
-         * round cap) its **whole result is dropped** and the depths stay whatever the checking walk
-         * left behind -- the walk this file calls unsound at control-flow merges. So the fallback is
-         * real and it is weaker; what it is *not* is rare: `stdlib/stl/string.extc`'s own
-         * `string::create` trips it, so a per-function warning here would be ~100% noise and would
-         * break the "no false positives on the positive corpus" rule that `tests/warnings` enforces.
-         * It is therefore documented rather than announced; `EXTC_DBG_DFA=1` still prints
-         * "(OVERFLOW: result unused)" next to the body it happened in. */
-        if (!dfr.overflow) {
-            symIdxSync(c);
-            if (g_sbBad) {
-                for (size_t i = 0; i < c->allSyms.len; i++) {      /* exactly the old loop */
-                    Sym *sy = *(Sym **)vecAt(&c->allSyms, i);
-                    if (!sy || sy->line < 0) continue;
-                    int d = dfLookup(&dfr, sy->cname);
-                    if (d > anRefDepth(sy)) anSetRefDepth(sy, d);
-                }
-            } else {
-                for (int i = 0; i < dfr.nvars; i++) {
-                    const char *nm = dfr.vars[i].cname;
-                    int d = dfr.vars[i].depth;
-                    if (!nm || d < 0) continue;
-                    SymBucket *b = symBucket(nm, 0);
-                    if (!b) continue;
-                    for (size_t k = 0; k < b->syms.len; k++) {
-                        Sym *sy = *(Sym **)vecAt(&b->syms, k);
-                        if (sy && sy->line >= 0 && d > anRefDepth(sy)) anSetRefDepth(sy, d);
-                    }
-                }
-            }
-        }
-        /* The destination depth is fixed now: the DFA has written back, and `Sym.minPointee` has collected
- * every retarget during the walk. Re-judge the `(*cur).f = v` stores the walk deferred -- word order
- * does not affect the answer (the scope is still open, so `lookup` works). */
-        recheckPendingRefStores(c, !dfr.overflow);
-        /* Verification only (`EXTC_DBG_LVL=1`): derive a place level for every expression
-         * from the whole body and print where that answer disagrees with the per-site plan
-         * bits the check-time rules used. Reads the tree, prints to stderr, changes nothing;
-         * returns before doing any work when the variable is unset. */
-        lvlAnalyze(c, f);
-    }
     popScope(c);
     c->curFunc = savedFunc;
     c->inComptime = savedCt;
-    resultsEnterOwner(savedFunc);
+    resultsEnterOwner(savedOwner);
     c->curParams = savedParams;
     c->ctx = savedCtx;
-    c->storeBase = savedStoreBase;
 }
 
 /** @brief Capture one requesting site per concrete staged instance, without
@@ -5725,7 +4372,9 @@ static bool staticParts(Checker *c, Expr *e, StaticUse *use) {
     case EX_STRUCTLIT: {
         for (size_t i = 0; i < e->u.lit.inits.len; i++) {
             FieldInit *fi = *(FieldInit **)vecAt(&e->u.lit.inits, i);
-            if (fi && fi->value && !isConstInit(c, fi->value)) return false;
+            /* An update may run a field copy protocol. Only an explicit
+             * comptime initializer can execute that operation at build time. */
+            if (fi && (fi->update || (fi->value && !isConstInit(c, fi->value)))) return false;
         }
         return true;
     }
@@ -5797,6 +4446,18 @@ bool isConstInit(Checker *c, Expr *e) {
     return staticInitializer(c, e, NULL);
 }
 
+/** @brief A build expression already owns its body. Ignore pipelines in
+ * nested procedures, which belong to the procedure's own execution. */
+static bool pipelineFree(void *ctx, Expr *e) {
+    if (e->stageValue || e->kind == EX_LAMBDA) return true;
+    return !e->pipeStage && astWalkExprChildren(e, ctx);
+}
+
+/** @brief Scan nested statements in an expression initializer. */
+static bool pipelineFreeStmt(void *ctx, Stmt *s) {
+    return astWalkStmtChildren(s, ctx);
+}
+
 /**
  * @brief Check top-level `let` and `var` declarations.
  *
@@ -5815,15 +4476,17 @@ static void checkGlobals(Checker *c) {
         c->ctx = g->ctx ? g->ctx : entry;
         c->tt->curModName = g->modName;
         int buildBegin = planCtCount();
+        /* Inference belongs to the current check. Leave the written
+         * modifier intact and publish a materialized initializer in the plan. */
+        bool buildBinding = g->isComptime;
         bool needsRunner = false;
 
         /* A global may not share a name with another global or with a function. */
         for (size_t j = 0; j < c->globals.len; j++)
             if (strcmp((*(Sym **)vecAt(&c->globals, j))->name, g->name) == 0)
                 ckErrorAt(c, g->line, g->nameSpan, NULL, "`%s` is already a global", g->name);
-        for (size_t j = 0; j < m->funcs.len; j++)
-            if (strcmp((*(FuncDef **)vecAt(&m->funcs, j))->name, g->name) == 0)
-                ckErrorAt(c, g->line, g->nameSpan, NULL, "`%s` is already a function", g->name);
+        for (size_t j = ckFirstFunction(c, g->name); j != SIZE_MAX; j = ckNextFunction(c, j))
+            ckErrorAt(c, g->line, g->nameSpan, NULL, "`%s` is already a function", g->name);
 
         if (g->ann) g->ann = ttResolve(c->tt, c->ctx, g->ann, g->line, NULL);
         if (ttIsError(g->ann)) g->ann = NULL;
@@ -5858,7 +4521,11 @@ static void checkGlobals(Checker *c) {
              * `...`, its length: the declared type is the only source for both. The local
              * `var` path does the same before checking the initializer. */
             if (g->ann) adoptContextType(g->init, g->ann);
+            bool wasBuilding = c->inComptime;
+            AstVisit visit = {.expr = pipelineFree, .stmt = pipelineFreeStmt, .ctx = &visit};
+            if (g->isComptime && !pipelineFree(&visit, g->init)) c->inComptime = true;
             Type *it = checkValue(c, g->init);
+            c->inComptime = wasBuilding;
             Type *declT = g->ann ? g->ann : it;
             if (g->ann) checkAssignable(c, g->ann, it, g->init, "initializer");
 
@@ -5871,7 +4538,13 @@ static void checkGlobals(Checker *c) {
             int before = c->ctx->diagCount;
             bool constant = staticInitializer(c, g->init, integer ? &word : NULL);
             bool diagnosed = before != c->ctx->diagCount;
-            needsRunner = g->isComptime && !constant && !diagnosed;
+            /* A materialised call already requested the build phase. Do
+             * not require a second modifier on a containing initializer.
+             * All other leaves must still be static. */
+            if (!constant && !diagnosed && !g->isComptime &&
+                buildBegin < planCtCount() && ckCtConstInit(c, g->init))
+                buildBinding = true;
+            needsRunner = buildBinding && !constant && !diagnosed;
             if (needsRunner && !ckCtConstInit(c, g->init)) {
                 ckErrorAt(c, g->line, g->init->span,
                         "The initializer of a `@comptime` binding becomes a static object in the "
@@ -5884,7 +4557,7 @@ static void checkGlobals(Checker *c) {
             }
             if (diagnosed) {
                 g->ann = ckReportedError(c);
-            } else if (!g->isComptime && !constant) {
+            } else if (!buildBinding && !constant) {
                 ckErrorAt(c, g->line, g->init->span,
                         "A global exists before any function runs, so its initializer has to be "
                         "a constant (a literal, an enum constant, a struct or array literal of "
@@ -5906,11 +4579,11 @@ static void checkGlobals(Checker *c) {
         /* A global of a type with an `@drop` hook gets that hook run at process exit
          * (`atexit`, emitted by codegen). Mark it reachable here: the only other place that does
          * so is a `var` declaration, and a global is not checked through `ST_VAR` in a body. */
-        if (g->isComptime) {
+        if (buildBinding) {
             ckCtGlobal(c, g);
-            if (c->ctx->mirTransfers && needsRunner && planCtAddBinding(g, c->ctx->path) < 0)
+            if (needsRunner && planCtAddBinding(g, c->ctx->path) < 0)
                 ckErrorAt(c, g->line, g->nameSpan, NULL, "cannot record a build-time binding");
-            if (buildBegin < planCtCount() && c->ctx->mirTransfers) {
+            if (buildBegin < planCtCount()) {
                 const char *key = arenaPrintf(c->arena, "0:%020zu", i);
                 for (int id = buildBegin; id < planCtCount(); id++) planCtSetOrder(id, key);
             }
@@ -5925,9 +4598,8 @@ static void checkGlobals(Checker *c) {
         s->name  = g->name;
         s->type  = g->ann;
         s->mut   = g->mut;
-        if (g->init && planOutput(g->init) >= OUTPUT_COUT) s->outputGlobal = planOutput(g->init);
         s->declConst = g->isConst;
-        s->comptimeBind = g->isComptime;
+        s->comptimeBind = buildBinding;
         s->depth = 0;                     /* a global is depth 0 */
         s->line  = g->line;
         s->modName = g->modName;          /* the module that declared it, for qualified names */
@@ -6024,6 +4696,78 @@ static bool lengthInSignature(FuncDef *f, const char *name) {
     return false;
 }
 
+/** @brief Turn inferred dimensions into the same value arguments as explicit lengths. */
+void ckNormalizeLengths(Checker *c, FuncDef *tmpl, Vec *targs) {
+    /* A length is a value. The witness array's element type need not become
+     * part of the key when the only formal inferred from it was its length. */
+    if (tmpl->constParams.len && targs) {
+        for (size_t j = 0; j < targs->len && j < tmpl->typeParams.len; j++) {
+            const char *param = *(const char **)vecAt(&tmpl->typeParams, j);
+            Type **arg = vecAt(targs, j);
+            for (size_t k = 0; k < tmpl->constParams.len; k++) {
+                if (strcmp(param, *(const char **)vecAt(&tmpl->constParams, k))) continue;
+                if (*arg && (*arg)->kind == TY_ARRAY && (*arg)->asize >= 0)
+                    *arg = ttValueArg(c->tt, c->tI64, (*arg)->asize);
+                break;
+            }
+        }
+    }
+}
+
+/** @brief A specialization owns every writable signature slot. Default argument
+ * syntax is read-only and cloned at the call. Body expansion is separate,
+ * so ordinary generic calls do not pay for a recursive syntax copy. */
+static FuncDef *specializeSignature(Checker *c, FuncDef *source, Vec *formals, Vec *args) {
+    FuncDef *in = arenaAlloc(c->arena, sizeof *in);
+    *in = *source;
+    planSetTemplate(in, source);
+    vecInit(&in->params, c->arena, sizeof(Param *));
+    for (size_t i = 0; i < source->params.len; ++i) {
+        const Param *p = *(Param **)vecAt(&source->params, i);
+        bool expand = source->packName && i + 1 == source->params.len;
+        Type *shape = expand ? *(Type **)vecAt(args, source->packIndex) : NULL;
+        size_t count = expand ? shape->targs.len : 1;
+        for (size_t j = 0; j < count; ++j) {
+            Param *copy = arenaAlloc(c->arena, sizeof *copy);
+            *copy = *p;
+            Type *part = expand ? *(Type **)vecAt(&shape->targs, j) :
+                                 ttSubstitute(c->tt, p->type, formals, args);
+            copy->type = expand && source->packBorrow ? ttRef(c->tt, part) : part;
+            if (expand) copy->name = arenaPrintf(c->arena, "$pack%zu", j);
+            *(Param **)vecPush(&in->params) = copy;
+        }
+    }
+    if (source->ret) in->ret = ttSubstitute(c->tt, source->ret, formals, args);
+    return in;
+}
+
+/** @brief A bound on a pack quantifies over its elements. Other formal
+ * parameters still refer to the original shape, including for empty packs. */
+static bool instanceBounds(Checker *c, FuncDef *f, Vec *args, int line) {
+    if (!f->packName)
+        return ckCheckBounds(c->tt, c->ctx, f->bounds, &f->typeParams, args, FN(f), line);
+    if (ttArgsHaveParam(args)) return true;
+    Type *shape = *(Type **)vecAt(args, f->packIndex);
+    Vec inputs;
+    vecInit(&inputs, c->arena, sizeof(Type *));
+    for (size_t j = 0; j < args->len; ++j)
+        *(Type **)vecPush(&inputs) = *(Type **)vecAt(args, j);
+    for (TypeBound *b = f->bounds; b; b = b->next) {
+        TypeBound one = *b;
+        one.next = NULL;
+        if (b->position != f->packIndex) {
+            if (!ckCheckBounds(c->tt, c->ctx, &one, &f->typeParams, args, FN(f), line)) return false;
+            continue;
+        }
+        for (size_t j = 0; j < shape->targs.len; ++j) {
+            *(Type **)vecAt(&inputs, f->packIndex) = *(Type **)vecAt(&shape->targs, j);
+            const char *site = arenaPrintf(c->arena, "%s pack element %zu", FN(f), j + 1);
+            if (!ckCheckBounds(c->tt, c->ctx, &one, &f->typeParams, &inputs, site, line)) return false;
+        }
+    }
+    return true;
+}
+
 /**
  * @brief Create or find a concrete instance of a free generic function.
  *
@@ -6041,20 +4785,14 @@ static bool lengthInSignature(FuncDef *f, const char *name) {
  */
 FuncDef *funcInstance(Checker *c, FuncDef *tmpl, Vec *targs, int line) {
     if (!tmpl) return NULL;
-    /* A length is a value. The witness array's element type need not become
-     * part of the key when the only formal inferred from it was its length. */
-    if (c->ctx->mirTransfers && tmpl->constParams.len && targs) {
-        for (size_t j = 0; j < targs->len && j < tmpl->typeParams.len; j++) {
-            const char *param = *(const char **)vecAt(&tmpl->typeParams, j);
-            Type **arg = vecAt(targs, j);
-            for (size_t k = 0; k < tmpl->constParams.len; k++) {
-                if (strcmp(param, *(const char **)vecAt(&tmpl->constParams, k))) continue;
-                if (*arg && (*arg)->kind == TY_ARRAY && (*arg)->asize >= 0)
-                    *arg = ttValueArg(c->tt, c->tI64, (*arg)->asize);
-                break;
-            }
+    if (tmpl->packName) {
+        Type *shape = targs && tmpl->packIndex < targs->len ? *(Type **)vecAt(targs, tmpl->packIndex) : NULL;
+        if (!shape || (shape != c->tUnit && !ttIsTuple(shape))) {
+            ckError(c, line, NULL, "a pack requires a concrete argument shape");
+            return NULL;
         }
     }
+    ckNormalizeLengths(c, tmpl, targs);
     for (size_t j = 0; targs && j < targs->len; j++) {
         Type *arg = *(Type **)vecAt(targs, j);
         if (arg && arg->kind == TY_VALUE && arg->number <= 0 && j < tmpl->typeParams.len) {
@@ -6094,34 +4832,13 @@ FuncDef *funcInstance(Checker *c, FuncDef *tmpl, Vec *targs, int line) {
             if (!ttEquals(*(Type **)vecAt(&in->targs, j), *(Type **)vecAt(targs, j))) { same = false; break; }
         if (same) return in;
     }
-    if (tmpl->bounds && !ckCheckBounds(c->tt, c->ctx, tmpl->bounds, &tmpl->typeParams, targs, FN(tmpl), line))
+    if (tmpl->bounds && !instanceBounds(c, tmpl, targs, line))
         return NULL;
-    FuncDef *in = (FuncDef *)arenaAllocZero(c->arena, sizeof(FuncDef));
-    *in = *tmpl;                        /* shallow copy: shares the body (as method instances do) */
-    planSetTemplate(in, tmpl);          /* the back pointer lives in the plan, not on the node */
+    FuncDef *in = specializeSignature(c, tmpl, &tmpl->typeParams, targs);
     planSetUsed(in, false);
     vecInit(&in->targs, c->arena, sizeof(void *));
     for (size_t j = 0; j < targs->len; j++)
         *(Type **)vecPush(&in->targs) = *(Type **)vecAt(targs, j);
-    /* Substitute the parameter and return types.
-     *
-     * Each `Param` must be copied first: the pointers were shared with the template, so
-     * substituting in place changed the template too, and the second inference saw a
-     * template that already held concrete types. That silent corruption showed up as a
-     * segfault in testing. */
-    {
-        Vec newParams;
-        vecInit(&newParams, c->arena, sizeof(void *));
-        for (size_t j = 0; j < tmpl->params.len; j++) {
-            Param *src = *(Param **)vecAt(&tmpl->params, j);
-            Param *copy = (Param *)arenaAllocZero(c->arena, sizeof(Param));
-            *copy = *src;
-            copy->type = ttSubstitute(c->tt, src->type, &tmpl->typeParams, targs);
-            *(Param **)vecPush(&newParams) = copy;
-        }
-        in->params = newParams;
-    }
-    if (in->ret) in->ret = ttSubstitute(c->tt, in->ret, &tmpl->typeParams, targs);
     if (planCoroRetProto(tmpl)) {
         in->ret = ttSubstitute(c->tt, planCoroRetProto(tmpl), &tmpl->typeParams, targs);
         planSetCoroFrameType(in, NULL);
@@ -6139,7 +4856,7 @@ FuncDef *funcInstance(Checker *c, FuncDef *tmpl, Vec *targs, int line) {
     in->typeParams.len = 0;             /* an instance has no type parameters left */
     *(FuncDef **)vecPush(&c->funcInsts) = in;
     *(FuncDef **)vecPush(&c->m->funcs) = in;   /* codegen emits the definition from this list */
-    if (in->stagedBody && c->ctx->mirTransfers && !ttArgsHaveParam(&in->targs)) {
+    if (in->stagedBody && !ttArgsHaveParam(&in->targs)) {
         GenerationSite *g = arenaAlloc(c->arena, sizeof *g);
         CheckOrigin site = c->origin;
         if (!site.context || site.line != line)
@@ -6179,6 +4896,16 @@ bool unifyTParams(TypeTable *tt, Vec *tp, Vec *targs, Type *want, Type *got) {
     }
     if (want->kind == TY_REF && got->kind == TY_REF)
         return unifyTParams(tt, tp, targs, want->inner, got->inner);
+    /* A callback supplies witnesses in both halves of its signature.
+     * Reuse the same bindings so repeated parameters and explicit arguments
+     * must agree. The instantiated call still checks the exact fn type. */
+    if (want->kind == TY_FN && got->kind == TY_FN && ttHasParam(want)) {
+        if (want->params.len != got->params.len) return false;
+        for (size_t i = 0; i < want->params.len; i++)
+            if (!unifyTParams(tt, tp, targs, *(Type **)vecAt(&want->params, i),
+                              *(Type **)vecAt(&got->params, i))) return false;
+        return unifyTParams(tt, tp, targs, want->ret, got->ret);
+    }
     if (want->kind == TY_GENERIC && got->kind == TY_GENERIC) {
         if (want->sdef != got->sdef || want->targs.len != got->targs.len) return false;
         for (size_t i = 0; i < want->targs.len; i++)
@@ -6196,6 +4923,21 @@ bool unifyTParams(TypeTable *tt, Vec *tp, Vec *targs, Type *want, Type *got) {
                               *(Type **)vecAt(&got->targs, i))) return false;
         return true;
     }
+    /* An enum domain supplies a real type witness even if another enum
+     * or an ordinary integer array happens to have the same length. */
+    if (want->kind == TY_ARRAY && got->kind == TY_ARRAY && (ttArrayDomain(want) || ttArrayDomain(got)))
+        return ttArrayDomain(want) && ttArrayDomain(got) &&
+               unifyTParams(tt, tp, targs, ttArrayDomain(want), ttArrayDomain(got)) &&
+               unifyTParams(tt, tp, targs, want->inner, got->inner);
+    /* A member count cannot identify its owner. Infer only from the
+     * element here, then check the exact shape after substitution. */
+    if (want->kind == TY_ARRAY && want->bound && got->kind == TY_ARRAY)
+        return unifyTParams(tt, tp, targs, want->inner, got->inner);
+    /* A fixed length still permits a parameter in the element type,
+     * including inside a callback such as fn([2]T) -> T. */
+    if (want->kind == TY_ARRAY && got->kind == TY_ARRAY &&
+        want->asize >= 0 && ttHasParam(want->inner))
+        return want->asize == got->asize && unifyTParams(tt, tp, targs, want->inner, got->inner);
     /* `[N]T` against a concrete array: the `const` parameter's argument is the array type the
      * caller passed (that is where the length comes from), then the element types unify. */
     if (want->kind == TY_ARRAY && want->asize < 0 && want->param && got->kind == TY_ARRAY) {
@@ -6300,19 +5042,9 @@ static void checkMethodInstances(Checker *c) {
             if (!md->stagedBody || md->typeParams.len ||
                 (!md->resourceProtocol && !instBodyEmitted(md, t->name)) ||
                 ttStagedMethod(tt, md, t)) continue;
-            FuncDef *body = arenaAlloc(c->arena, sizeof *body);
-            *body = *md;
-            body->targs = t->targs;
-            planSetTemplate(body, md);
-            vecInit(&body->params, c->arena, sizeof(Param *));
             tt->curModName = md->modName;
-            for (size_t p = 0; p < md->params.len; p++) {
-                Param *arg = arenaAlloc(c->arena, sizeof *arg);
-                *arg = **(Param **)vecAt(&md->params, p);
-                arg->type = ttSubstitute(tt, arg->type, &sd->typeParams, &t->targs);
-                *(Param **)vecPush(&body->params) = arg;
-            }
-            if (md->ret) body->ret = ttSubstitute(tt, md->ret, &sd->typeParams, &t->targs);
+            FuncDef *body = specializeSignature(c, md, &sd->typeParams, &t->targs);
+            body->targs = t->targs;
             *(MethodInstance *)vecPush(&tt->stagedMethods) = (MethodInstance){md, t, body};
             if (ckExpandBody(c, body)) checkFunc(c, body, md->body);
         }
@@ -6425,7 +5157,7 @@ static void runOpCheckCore(Checker *c, OpCheck *ec, Vec *params, Vec *targs, con
      * every other type, so a `[1]i32 == i32` slips through and the emitted descriptor comparison
      * reads 8 bytes out of a 4-byte operand (ASan: stack-buffer-overflow in `extc_eq`, found by
      * tools/fuzz.py in a mutation of examples/generic-free-fn.extc). Let the authority decide. */
-    bool derived = c->ctx->mirTransfers && isEqualityOp(ec->op) && ttEquals(lt, rt2) &&
+    bool derived = isEqualityOp(ec->op) && ttEquals(lt, rt2) &&
                    typeSupportsDerivedEquality(tt, lt);
     if (!derived && !typeSupportsOp(tt, lt, ec->op, rt2)) {
         const char *op = ec->op;
@@ -6453,8 +5185,8 @@ static void runOpCheckCore(Checker *c, OpCheck *ec, Vec *params, Vec *targs, con
         Buf note;
         bufInit(&note, c->arena);
         bufPrintf(&note,
-                  "`%s` inside a generic is checked at instantiation, not on the template --"
-                  " the price of having no traits. Add a `fn %s` to that type.", op, op);
+                  "This generic operation uses `%s` on the concrete type. "
+                  "Define `fn %s` on that type or choose one that supports the operation.", op, op);
         ckErrorAt(c, ec->node->line, ec->node->focus, bufCstr(&note),
                 "`%s` needs `%s` to define `%s`", instName, typeStr(c, lt), op);
         return;
@@ -6563,12 +5295,7 @@ static void runMethodCheckCore(Checker *c, MethodCheck *mc, Vec *params, Vec *ta
      * through the pointer, not a method of the type. The template recorded the call as deferred
      * because `F` was opaque; the signature the call has to match is the pointer's own. */
     if (rb && rb->kind == TY_FN && mc->name && strcmp(mc->name, "call") == 0) {
-        if (mc->nargs != rb->params.len) {
-            ckErrorAt(c, mc->node->line, mc->node->focus, NULL,
-                    "`%s` takes %zu argument%s, but %zu %s written",
-                    mc->name, rb->params.len, rb->params.len == 1 ? "" : "s", mc->nargs,
-                    mc->nargs == 1 ? "was" : "were");
-        }
+        if (mc->nargs != rb->params.len) ckMethodArityError(c, mc->node, rb->params.len);
         return;
     }
     FuncDef *f = findMethod(rb, mc->name);
@@ -6576,18 +5303,15 @@ static void runMethodCheckCore(Checker *c, MethodCheck *mc, Vec *params, Vec *ta
         Buf note;
         bufInit(&note, c->arena);
         bufPrintf(&note,
-                  "`%s` inside a generic is checked at instantiation, not on the template --"
-                  " the price of having no traits. Add a `fn %s` to that type.",
-                  mc->name, mc->name);
+                  "This generic call needs a method on the concrete type. "
+                  "Define `fn %s` on that type or choose one that provides it.", mc->name);
         ckErrorAt(c, mc->node->line, mc->node->focus, bufCstr(&note),
                 "`%s` needs `%s` to define `%s`", instName, typeStr(c, rb), mc->name);
         return;
     }
     size_t want = f->params.len > 0 ? f->params.len - 1 : 0;     /* minus the receiver */
     if (mc->nargs != want) {
-        ckErrorAt(c, mc->node->line, mc->node->focus, NULL,
-                "`%s` takes %zu argument%s, but %zu %s written",
-                mc->name, want, want == 1 ? "" : "s", mc->nargs, mc->nargs == 1 ? "was" : "were");
+        ckMethodArityError(c, mc->node, want);
         return;
     }
     planSetUsed(f, true);
@@ -6679,62 +5403,6 @@ static void runRefCheck(Checker *c, RefCheck *rc, const char *instName) {
          * only `T`, so the decision is made here with the instance's type. This is what makes
          * `vector<vector<i64>>` a compile error instead of the silent use-after-free it was.
          */
-        /* Sixth kind: an owning value passed by value from inside a template body.
-         *
-         * The callee drops its by-value parameter, so a caller passing a place must pass a clone;
-         * a temporary is moved instead. Neither half can be decided on the template, where the
-         * parameter type is `T`. The *decision* is made per instance by the code generator
-         * (`argCopyNeedsClone`); this side only records the clone hook as used, because reachability
-         * pruning deletes any method instance nobody planned to use and the emitted C would then
-         * name a function with no definition. Recording the plan bit here instead would be wrong:
-         * a plan bit is shared by every instance of the template, so one instance that needs the
-         * clone would suppress the move marking in another instance that does not. */
-        if (rc->argClone) {
-            if (rc->func && !planInstUsed(rc->func, instName)) return;
-            Type *ct = tsub(c, rc->declType);
-            c->substParams = NULL;
-            c->substArgs   = NULL;
-            if (!ct || ct->kind == TY_REF || ttHasParam(ct)) return;
-            StructDef *csd = structOf(ttBase(ct));
-            if (!csd || !csd->legacyValueCopy || !csd->cloneMethod || csd->cloneMethod->params.len != 1) return;
-            Expr *ca = rc->val;
-            if (!ca) return;
-            bool cplace = ca->kind == EX_IDENT || ca->kind == EX_INDEX || ca->kind == EX_FIELD ||
-                          (ca->kind == EX_DEREF && ca->u.deref.operand && ca->u.deref.operand->type &&
-                           ca->u.deref.operand->type->kind == TY_REF);
-            if (!cplace) return;
-            planSetUsed(csd->cloneMethod, true);
-            ckNoteInstUse(csd->cloneMethod, ttBase(ct));
-            return;
-        }
-        /* Fifth kind: an owning value read out of storage the reader does not own. */
-        if (rc->ownRead) {
-            /* Only for the instance that actually calls this method: the template is used by
-             * another instantiation, which says nothing about this one. */
-            if (rc->func && !planInstUsed(rc->func, instName)) return;
-            Type *ot = tsub(c, rc->declType);
-            c->substParams = NULL;
-            c->substArgs   = NULL;
-            if (!ot || ot->kind == TY_REF || ttHasParam(ot)) return;
-            StructDef *osd = structOf(ttBase(ot));
-            StructDef *oblock = typeCopyBlocker(c->tt, ttBase(ot));
-            if (!oblock || !rc->val) return;
-            if (rc->val->kind != EX_INDEX && rc->val->kind != EX_DEREF && rc->val->kind != EX_FIELD)
-                return;
-            const char *omsg;
-            if (!osd || osd == oblock)
-                omsg = arenaPrintf(c->ctx->arena, "in instance `%s`: `%s` is `@noCopy`: it may not"
-                         " be copied by value", instName, osd ? DN(osd) : typeStr(c, ot));
-            else
-                omsg = arenaPrintf(c->ctx->arena, "in instance `%s`: `%s` may not be copied by value:"
-                         " it holds `%s`, which cannot be copied", instName, DN(osd),
-                         DN(oblock));
-            ctxError(rc->ctx ? rc->ctx : c->ctx, rc->line, 1,
-                     "An element, a field or a pointee hands back bytes that the aggregate still"
-                     " owns, so two names would free one storage. Read it through a method call on"
-                     " the view, or take it out with a move such as `pop`.", "%s", omsg);
-            return;
-        }
         if (rc->viewElem && !rc->viewMove && typeHasDrop(c, vt, 0)) {
             c->substParams = NULL;
             c->substArgs   = NULL;
@@ -6755,7 +5423,7 @@ static void runRefCheck(Checker *c, RefCheck *rc, const char *instName) {
         c->substArgs   = NULL;
         /* The instantiated MIR body owns lifetime diagnostics. Concrete
          * type, zero value and ownership checks above still apply. */
-        if ((c->ctx->mirTransfers && rc->func) || !typeContainsRef(tt, vt)) return;
+        if (rc->func || !typeContainsRef(tt, vt)) return;
 
         /* Recompute with the level the solver settled on: take the smaller value,
          * it can only get tighter. */
@@ -6891,2433 +5559,6 @@ static void resolveDeferredCall(Checker *c, CallCheck *cc, FuncDef *enclosing,
 }
 
 /**
- * @brief One round of the `makesPool` closure.
- *
- * The **template** round of a generic struct is deliberately skipped: template and instance share one
- * `FuncDef`, `k.hash()` cannot be resolved while the template is being checked, and marking true there
- * would be frozen in and the instance round could never take it back. An `extern` has no body to walk
- * -- `stmtMakesPool` finds the callee at the call site, and `extc_pool_new` is exactly that case.
- *
- * @param cx       Closure context.
- * @param k        Property (`REACH_POOL`).
- * @param changed  Set true when this round changed something.
- */
-void roundMakesPool(CloseCtx *cx, ReachKind k, bool *changed) {
-    Module *m = cx->m;
-    TypeTable *tt = cx->tt;
-
-    {
-        for (size_t i = 0; i < m->funcs.len; i++) {
-            FuncDef *f = *(FuncDef **)vecAt(&m->funcs, i);
-            if (getReach(f, k)) continue;
-            /* An extern has no body to walk; `stmtMakesPool` finds the callee at the call
-             * site (`extc_pool_new` itself is declared extern and is exactly that case). */
-            if (bodyReaches(f, k)) { setReach(f, k, true); *changed = true; }
-        }
-        /* **Skip the template round of generic structs**: template and instance **share the same FuncDefs**
- * (`template find` and `hashMap$hashMap.find` are the same pointer), and `k.hash()` cannot be resolved
- * in the template round ⇒ it can only be marked true conservatively, and once marked, the instance
- * round's `if (getReach(f, k)) continue` skips it forever, so precise resolution **never gets a chance**.
- * A generic struct's method bodies only run on instances anyway, so they are left to the round below,
- * which resolves per instance; when it cannot resolve that round stays conservative too
- * (`resolveOnInstance` returns NULL ⇒ treated as making a pool), and multiple instances are **OR-ed**
- * (any instance making a pool ⇒ the whole chain is conservatively marked true), which keeps the
- * direction safe. Non-generic structs have no such problem and go through the ordinary path. */
-        for (size_t i = 0; i < m->structs.len; i++) {
-            StructDef *sd = *(StructDef **)vecAt(&m->structs, i);
-            if (sd->typeParams.len > 0) continue;
-            for (size_t j = 0; j < sd->methods.len; j++) {
-                FuncDef *f = *(FuncDef **)vecAt(&sd->methods, j);
-                if (getReach(f, k)) continue;
-                if (bodyReaches(f, k)) { setReach(f, k, true); *changed = true; }
-            }
-        }
-        /* The instance round: an instance of a generic method is a shallow copy of the template (sharing its
- * body), so it is not in `m->structs` but in the type table's `tt->instances`. This round resolves
- * protocol methods **per instance**, substituting exactly as `runMethodCheck` does. */
-        for (size_t i = 0; i < tt->instances.len; i++) {
-            Type *inst = *(Type **)vecAt(&tt->instances, i);
-            StructDef *sd = inst ? inst->sdef : NULL;
-            if (!sd) continue;
-            for (size_t j = 0; j < sd->methods.len; j++) {
-                FuncDef *f = *(FuncDef **)vecAt(&sd->methods, j);
-                if (getReach(f, k)) continue;
-                instResTT = tt; instResParams = &sd->typeParams; instResTargs = &inst->targs;
-                setPoolCalleeResolver(resolveOnInstance);
-                bool mp = bodyReaches(f, k);
-                setPoolCalleeResolver(NULL);
-                instResTT = NULL;
-                if (mp) { setReach(f, k, true); *changed = true; }
-            }
-        }
-    }
-}
-
-
-/**
- * @brief Collect the function list the arena analysis walks: free functions, each struct's methods,
- *        and methods attached by `impl` blocks.
- *
- * `impl` groups are included even though an `impl` block usually lives in a module **different** from
- * the type it extends (`impl ostream` is in `stl::stringio`, the type in `std::io`): the module that
- * carries the block is the entry module. The list is spelled out only here.
- *
- * @param arena  Arena to allocate from.
- * @param m      Module.
- * @param out    Output: appended `FuncDef *`s.
- */
-void allFunctions(Arena *arena, Module *m, Vec *out) {
-    vecInit(out, arena, sizeof(FuncDef *));
-    for (size_t i = 0; i < m->funcs.len; i++)
-        *(FuncDef **)vecPush(out) = *(FuncDef **)vecAt(&m->funcs, i);
-    for (size_t i = 0; i < m->structs.len; i++) {
-        StructDef *sd = *(StructDef **)vecAt(&m->structs, i);
-        for (size_t j = 0; j < sd->methods.len; j++)
-            *(FuncDef **)vecPush(out) = *(FuncDef **)vecAt(&sd->methods, j);
-    }
-    for (size_t i = 0; i < m->impls.len; i++) {
-        ImplDef *im = *(ImplDef **)vecAt(&m->impls, i);
-        for (size_t j = 0; j < im->methods.len; j++)
-            *(FuncDef **)vecPush(out) = *(FuncDef **)vecAt(&im->methods, j);
-    }
-}
-
-/* ------------------------------------------------------------------
- * "This frame does not decrement": the **least fixed point** over the whole call graph
- * (`planRcNoDec`).
- *
- * Eliding the `inc` of a local reference binding (`var p = t`) is unsound in one case only: while `p`
- * is alive some `dec` drives the object's `hold` to 0 -- `reclaim.c`'s `freeSlot` frees on the spot and
- * `p` dangles. Every `dec` comes from a **store into a reference slot** (`storeRefOwned` / `storeRef` /
- * an overwriting assignment). Hence:
- *
- *     rcNoDec(F) = ¬writesRefSlot(F) ∧ ¬externOrUnknownCall(F) ∧ ¬concurrent(F)
- *                  ∧ ∀g∈callees(F): rcNoDec(g)
- *
- * This is a least fixed point (tightened down from "everything holds"): **a mutually recursive set of
- * pure-reading functions still holds** -- exactly the shape `bt`'s `check` needs (it only reads and
- * calls itself). A self-loop is no reason to be conservative here: as long as nobody in the cycle
- * writes a reference slot, the cycle contains no `dec`.
- *
- * Two things are never marked: generic templates/instances (one AST slot is shared by all instances, so
- * holding for one instance proves nothing for the next), and any function not marked at all (default
- * `false` = counted as usual, the safe direction).
- *
- * **One language rule it depends on (coroutines)**: this scan sees the AST only. Coroutine frame-field
- * initialization reruns on resume with **overwrite semantics** (`extc_rc_storeRef`, `dec` included), a
- * write the scan cannot see -- but it requires "a reference lives across a `yield`", which the compiler
- * **rejects** (`p lives across a yield and carries a reference`). So a coroutine frame field can hold
- * no reference ⇒ no invisible `dec` exists. No function in the repository corpus combines
- * `initRefNoHold` with an overwriting `storeRef`.
- * **If that language rule is ever relaxed, coroutine functions must be excluded here explicitly.**
- */
-/**
- * @brief Context of the `rcNoDec` scan: the checker plus a "definitely disqualified" flag.
- *
- * Read this typedef together with the two forward declarations below: `rcScanStmt` and `rcScanExpr`
- * are mutually recursive (a statement contains expressions, an expression contains statements), so at
- * least one forward declaration is needed.
- */
-typedef struct {
-    Checker *c;      /**< Checker (reads the type table and call-site resolutions). */
-    bool     bad;    /**< A "will decrement" source was already found ⇒ this function is not marked. */
-} RcScan;
-
-/**
- * @brief Statement callback: can this statement cause a `dec` (write a reference slot, a static
- *        reference slot, a concurrency domain)?
- *
- * @param ctx  Scan context (`RcScan *`).
- * @param s    Visited sub-statement.
- * @return     `false` stops the whole walk.
- */
-static bool rcScanStmt(void *ctx, Stmt *s);
-
-/**
- * @brief Expression callback: is there an unresolved callee, an `extern`, or a concurrency start here?
- *
- * @param ctx  Scan context (`RcScan *`).
- * @param e    Visited sub-expression.
- * @return     `false` stops the whole walk.
- */
-static bool rcScanExpr(void *ctx, Expr *e);
-
-/**
- * @brief Walk one level of children: statement children when given a statement, expression children
- *        when given an expression.
- *
- * @param s   Statement; when NULL, `e` is used instead.
- * @param e   Expression; ignored when `s` is non-NULL.
- * @param sc  Scan context (a hit sets `bad`).
- * @return    True when the walk finished; false when a callback stopped it early.
- */
-static bool rcScanChildren(Stmt *s, Expr *e, RcScan *sc) {
-    AstVisit v = { rcScanExpr, rcScanStmt, sc };
-    return s ? astWalkStmtChildren(s, &v) : astWalkExprChildren(e, &v);
-}
-
-/**
- * @brief Statement callback: can this statement cause a `dec` (write a reference slot, a static
- *        reference slot, a concurrency domain)?
- *
- * @param ctx  Scan context (`RcScan *`).
- * @param s    Visited sub-statement.
- * @return     `false` stops the whole walk (the function is already disqualified).
- */
-static bool rcScanStmt(void *ctx, Stmt *s) {
-    RcScan *sc = ctx;
-    if (!s) return true;
-    switch (s->kind) {
-    case ST_ASSIGN:
-        /* Writing a slot that may contain a reference = a possible dec (it overwrites the old value).
- * An unknown type counts as bad too. */
-        if (!s->u.assign.target || !s->u.assign.target->type
-            || typeContainsRef(sc->c->tt, s->u.assign.target->type))
-            sc->bad = true;
-        break;
-    case ST_VAR:
-        /* A reference slot in static storage: anything, callees included, can write it at any time
- * ⇒ conservatively bad. */
-        if (s->u.var.isGlobal && (!s->type || typeContainsRef(sc->c->tt, s->type)))
-            sc->bad = true;
-        break;
-    case ST_DOMAIN:
-        sc->bad = true;                       /* scheduling domain: concurrency / interleaving */
-        break;
-    case ST_NURSERY:
-        sc->bad = true;                       /* tasks run interleaved with this body */
-        break;
-    default:
-        break;
-    }
-    if (sc->bad) return false;
-    return rcScanChildren(s, NULL, sc);
-}
-
-/**
- * @brief Expression callback: is there an **unresolved** callee, an `extern`, or a concurrency start
- *        here?
- *
- * @param ctx  Scan context (`RcScan *`).
- * @param e    Visited sub-expression.
- * @return     `false` stops the whole walk.
- */
-static bool rcScanExpr(void *ctx, Expr *e) {
-    RcScan *sc = ctx;
-    if (!e) return true;
-    if (e->kind == EX_EXT) { sc->bad = true; return false; }      /* starts a concurrent task */
-    if (e->kind == EX_DYN) { sc->bad = true; return false; }      /* vtable dispatch: callee unresolved */
-    if (exprIsCallKind(e) || (exprCarriesCallee(e) && planCallee(e))) {
-        FuncDef *g = planCallee(e);
-        if (!g || g->isExtern) { sc->bad = true; return false; }  /* unknown / C black box */
-    }
-    return rcScanChildren(NULL, e, sc);
-}
-
-/**
- * @brief Compute the least fixed point of `rcNoDec` over the whole call graph and store the result on
- *        the plan side.
- *
- * Must be called **after all function bodies are checked**: `FuncDef.callees` is only filled in by
- * then. Generic templates/instances are never marked (one AST slot is shared by all instances, so
- * holding for one proves nothing for another); default `false` = counted as usual.
- *
- * @param c  Checker.
- */
-static void computeRcNoDec(Checker *c) {
-    Module *m = c->m;
-    if (!m || m->funcs.len == 0) return;
-        /* (1) Self-judgement: writes a reference slot / unknown call / concurrency / generic ⇒ not marked */
-    for (size_t i = 0; i < m->funcs.len; i++) {
-        FuncDef *f = *(FuncDef **)vecAt(&m->funcs, i);
-        bool ok = f && f->body && !planTemplate(f) && f->typeParams.len == 0 && !f->isExtern;
-        if (ok) {
-            RcScan sc = { c, false };
-            rcScanChildren(f->body, NULL, &sc);
-            ok = !sc.bad;
-        }
-        planSetRcNoDec(f, ok);
-    }
-        /* (2) A callee that does not hold makes the caller not hold either; iterate to the fixed point
-     * (mutual recursion converges on its own) */
-    for (bool changed = true; changed; ) {
-        changed = false;
-        for (size_t i = 0; i < m->funcs.len; i++) {
-            FuncDef *f = *(FuncDef **)vecAt(&m->funcs, i);
-            if (!planRcNoDec(f)) continue;
-            for (size_t k = 0; k < f->callees.len; k++) {
-                if (!planRcNoDec(*(FuncDef **)vecAt(&f->callees, k))) {
-                    planSetRcNoDec(f, false);
-                    changed = true;
-                    break;
-                }
-            }
-        }
-    }
-}
-
-/* ------------------------------------------------------------------
- * Region acyclicity: `planFnAcyclic` / `planFnRefsCounted` (two fixed points over the whole call
- * graph).
- *
- * Purpose: give "the event tier (counting) can replace sweeping" a **static premise**. Criterion v1
- * (soundness first: prefer conservative over a miss):
- *
- *   (i)   every store into a ref-typed field has a value that is an object **freshly allocated in this
- *         frame**: directly `new T` / `alloc<T>(n)`, or returned from one call whose callee is
- *         **acyclic** and whose return value is provably **freshly allocated** (`retFresh`);
- *   (ii)  the value is `null`;
- *   (iii) the value's level is **strictly greater** than its host's level (the value lives shorter ⇒
- *         this edge cannot be a back edge). Only shapes whose level lower bound is reliable get this
- *         conclusion (decided in `noteAcyclicStore`): using an over-large upper bound to let it through
- *         would be the criterion's opposite direction;
- *   (iv)  every place that can **drop a reference** is a **counted rc slot**: the function makes no
- *         non-declaration-initializing assignment to a reference-typed local or parameter (references
- *         live only in heap objects' ref fields), and it has no opaque call (an opaque call involving
- *         references ⇒ not qualified). This one is necessary -- with (i)(ii)(iii) but not (iv) a
- *         reference lives in a local, the object's `hold` never reaches zero, and the event tier frees
- *         nothing.
- *
- * The per-site classification of (i)(ii)(iii) happens during body checking (`noteAcyclicStore`: the
- * level comparison needs a scope); here only a syntax-level scan (finding (iv) violations, collecting
- * call dependencies) and the two fixed points are done:
- *   · `retFresh(F)`: every `return` in F hands out a freshly allocated object;
- *   · `acyc` / `iv` are tightened down the call graph (a mutually recursive set of functions can hold
- *     at the same time).
- * Generic templates and instances, externs and bodyless functions are never marked (default false =
- * keep sweeping, the safe direction).
- */
-
-/* One call dependency: the callee (NULL = unresolved) and its source line, for diagnostics. */
-typedef struct { FuncDef *fn; int line; } AcDep;
-
-/* What one function's scan produced in this pass. */
-typedef struct {
-    Arena      *a;
-    Vec         acycDeps;   /* AcDep*: SR_CALL sites ((i') needs the callee acyclic and returning fresh) */
-    Vec         ivDeps;     /* AcDep*: call sites whose body is visible ((iv) requires the callee to hold too) */
-    Vec         retDeps;    /* AcDep*: callees of `return <call>` (the retFresh closure) */
-    bool        acycBad;    /* A site that (i)(ii)(iii)(i') does not support was found */
-    bool        ivBad;      /* The local part of (iv) does not hold */
-    const char *acycWhy;    /* Reason for the first (i)(ii)(iii)(i') failure */
-    const char *ivWhy;      /* Reason for the first (iv) failure */
-    /* ---- (2) The other pass: "reclaim has nothing to do" (criteria (a)(b)(c)) --------------
- *
- * **Independent** of the two passes above: the acyclicity criterion asks "does the reference graph
- * have a back edge", this one asks "is a live reference dropped early". Neither implies the other
- * (see `idleNote`), so the facts are stored and judged separately. */
-    bool        idleBad;    /* A site that (a)(b)(c) does not support was found */
-    const char *idleWhy;    /* First reason (`EXTC_DBG_RCIDLE=1` prints it directly) */
-    Vec         idleFresh;  /* IdleFresh*: C name of `var x = new T` plus the allocation point's loop depth / arena level */
-    Vec         idleAsgn;   /* const char*: C name of an assigned identifier (the host must not be among them) */
-    Vec         idleAsgnLoop; /* int: parallel to idleAsgn -- the **innermost loop-body scope** of that assignment (0 = no loop) */
-    Vec         idleWrites; /* IdleWrite*: every write of a value into a reference slot -- the criterion's only source of facts */
-    Vec         idleBindLvl;   /* IdleLvl*: binding -> arena level of the storage it points to (the same-scale fact for (b')) */
-    Vec         idleFieldLvl;  /* IdleLvl*: field name -> arena level of the value written into that field (shallowest wins) */
-    Vec         idleFieldStores; /* IdleFieldStore*: raw values of field writes (input to the fixed-point solve) */
-    Vec         idleOrig;    /* IdleOrig*: every value of `name` is a projection of `origin` (flavor ii) */
-    Vec         idleKeep;    /* const char*: a kept root (objects held in earlier iterations are still reachable) */
-    Vec         idleFreshSet; /* const char*: bindings whose every value is freshly allocated in this frame (or null) */
-    int         idleSeq;    /* Statement number in the walk (from 1): decides "the allocation point precedes the site" */
-} AcInfo;
-
-/* The kinds of reference slot. The criterion looks only at these: no other shape has the
- * "overwrite drops a root" problem. */
-typedef enum {
-    IDLE_DEST_COMPOUND,     /* Compound assignment (`x += ...`): not an overwrite, but it drops a reference just the same */
-    IDLE_DEST_SLOT_NAMED,   /* A named ref slot on the stack (local in scope): deferred to the (b') conjunction */
-    IDLE_DEST_SLOT_OTHER,   /* Any other stack location (a field of a local aggregate, etc.): rejected outright */
-    IDLE_DEST_HEAP_FIELD,   /* A named field of a named object: the per-site criterion for (a) */
-} IdleDestKind;
-
-/* Normalized description of one "write a value into a reference slot" -- the criterion's **only**
- * input.
- *
- * The three slot kinds (named stack slot, other stack location, heap field) each had their own
- * structure and ledger; they are merged into one, so adding a rule changes the criterion in one place
- * instead of adding another ledger.
- *
- * The field name is `fname`, not `field`: `field` is an AST node member name, and the AST-freeze
- * check is a text scan that would mistake this descriptor member assignment for "writing the AST
- * outside the parser".
- *
- * `host` is dual-purpose: for `HEAP_FIELD` it is the host name, for `SLOT_NAMED` the slot name (both
- * are compared by name in the criterion). `isAssign` separates "assignment site" from "declaration
- * initializer": the (b') conjunction looks at both, but candidate sites take only the assignment
- * half. `allocDepth` is meaningful only on heap-field sites (the arena level of the host's `new`,
- * for diagnostics). */
-typedef struct {
-    IdleDestKind kind;
-    Expr        *value;
-    const char  *host;       /* HEAP_FIELD: host name; SLOT_NAMED: slot name */
-    const char  *fname;      /* HEAP_FIELD: field name */
-    int          line;
-    int          depth;      /* Loop depth of the site */
-    int          allocDepth; /* Arena level of the host's `new` (for diagnostics) */
-    int          loopScope;  /* Innermost loop-body scope level (threshold for (b')) */
-    int          seq;        /* Walk sequence number (decides "the allocation point precedes the site") */
-    int          condDepth;  /* How many conditional statements enclose this write (0 = it always runs this iteration) */
-    bool         seqElem;    /* The outermost level is an element slot, and the index is an identifier assigned in this loop body */
-    bool         isAssign;   /* This is an assignment site (not a declaration initializer) */
-} IdleWrite;
-
-/* The criterion's verdict: `IDLE_DEFER` = cannot answer at this stage (the facts are not complete
- * yet), judge again in the next stage. */
-typedef enum { IDLE_ACC, IDLE_REJ, IDLE_DEFER } IdleJudgment;
-
-/* The criterion's two stages: the walk stage (only syntax and declarations seen so far) and the
- * post-processing stage (the ledgers and the fixed point are complete). */
-enum { IDLE_STAGE_WALK = 0, IDLE_STAGE_POST = 1 };
-
-/* Ledger of "a local newly created in this frame": the candidate host for (a), and the basis for
- * (a')'s "the host is new this iteration".
- *
- * `depth` is the allocation point's loop depth + 1 (from 1: 0 is reserved for "not in the ledger");
- * `arenaLevel` is the arena level the storage of that `new` **finally lands in**
- * (`arenaDepthOf(planArenaLevel)`, after escape promotion). Both must be >= the site's loop depth:
- * (a) asks "at most one write per object", so loop nesting (`depth`) is the primary criterion; the
- * arena level narrows it (a host promoted to a longer-lived level is more conservative). `seq`
- * ensures the allocation precedes the site. */
-typedef struct { const char *name; int depth; int arenaLevel; int seq; } IdleFresh;
-
-/* Ledger of "which arena level the storage a name points to falls in" (refines (b')'s "same-scale
- * fact").
- *
- * The level number uses the **same scale** as `arenaDepthOf(planArenaLevel(new))` on the (a') side
- * (smaller = lives longer; 0 = this frame's home region / undecidable). When one name has several
- * entries, the **shallowest** (longest-lived) one wins, which is the conservative direction. `null`
- * never enters the ledger: it points at no object, so overwriting it loses nothing (see
- * `IDLE_LVL_NULL`). */
-typedef struct { const char *name; int lvl; } IdleLvl;
-
-/* One "write a reference into a named object's field": field reads (`p.next`) take from it "which
- * level this field may hold". One field name takes the shallowest (longest-lived) level, the
- * conservative direction. `seq` is the walk sequence number: refinement P must ask whether this field
- * write happens **before** the slot overwrite and nobody touched that slot in between. */
-typedef struct { const char *fname; const char *host; Expr *value; int seq; } IdleFieldStore;
-
-/* Sentinel level for "what this write drops is null (no object)": it is "longer-lived" than any real
- * arena level, yet by semantics it drops no object, so `idleStoreQualified` treats it as qualified
- * outright. */
-#define IDLE_LVL_NULL 0x3fffffff
-
-/* Walk context of pass (2): it carries the **loop nesting depth**, the **scope depth** and the
- * **scope level of the innermost loop body**.
- *
- * `depth` is the lexical state for criteria (a)/(a'): when a site is in a loop of depth d, only a
- * host created in this iteration satisfies "at most one write per object". `scope` is block nesting
- * depth (function body 1, +1 per block entered, including the loop body's block) -- the same scale as
- * arena levels (both are the checker's scope-stack depth). `minLoopScope` is **the shallowest scope
- * level among the loop bodies currently enclosing the site** (b' uses it as the threshold for "dies
- * with which release this iteration"); 0 = not inside any loop. The statement callback only receives
- * the child node, so all three numbers are passed down by the callbacks themselves. */
-typedef struct { Checker *c; AcInfo *ac; int depth; int scope; int minLoopScope; int condDepth; } IdleWalk;
-
-/* Scan context: the checker (type table) and this function's record. */
-typedef struct { Checker *c; AcInfo *ac; } AcScan;
-
-static bool acScanStmt(void *ctx, Stmt *s);
-static bool acScanExpr(void *ctx, Expr *e);
-static bool idleWalkStmtCb(void *ctx, Stmt *s);
-static bool idleWalkExprCb(void *ctx, Expr *e);
-static bool idleWalkStmt(Checker *c, AcInfo *ac, Stmt *s, int depth, int scope, int minLoopScope, int condDepth);
-static bool idleWalkExpr(Checker *c, AcInfo *ac, Expr *e, int depth, int minLoopScope);
-static bool idleWalkExprFlag(Checker *c, AcInfo *ac, Expr *e, int depth, bool bound, int minLoopScope);
-
-
-/**
- * @brief Can this function yield a region-acyclicity verdict (it has a body, is not a generic body or
- *        instance, is not an extern)?
- *
- * A generic body (including methods whose **owner struct has type parameters**, such as
- * `vector<T>::grow`) is never marked: one AST slot is shared by all instances, and the template's
- * types are opaque here. "Cannot decide" is not "rejected": the call site applies the
- * parameter-sensitive rule (an argument carrying no reference ⇒ it cannot get our reference).
- *
- * @param g  Function definition.
- * @return   True when a verdict can be computed.
- */
-static bool acAnalyzable(const FuncDef *g) {
-    if (!g || !g->body || g->isExtern || planTemplate(g)) return false;
-    if (g->typeParams.len > 0) return false;
-    if (g->owner && g->owner->typeParams.len > 0) return false;
-    return true;
-}
-
-/**
- * @brief Is this function a method of some `impl Trait for T` (codegen emits it for the vtable)?
- *
- * The mirror of `inTraitTable` in codegen: a method may be emitted because it appears in an
- * `impl Trait` even when nothing calls it by name, so `unitAllAcyclic` requires it to be judged. A
- * diagnostic must explain "why it did not take effect", so "which functions get emitted" is computed
- * from the same table.
- *
- * @param m  Module.
- * @param f  Function definition.
- * @return   True when it is in the trait table.
- */
-static bool acTraitTable(const Module *m, const FuncDef *f) {
-    if (!f || !f->owner) return false;
-    for (size_t i = 0; i < m->impls.len; i++) {
-        ImplDef *im = *(ImplDef **)vecAt((Vec *)&m->impls, i);
-        if (!planImplTrait(im) || !planImplTarget(im)) continue;
-        for (size_t j = 0; j < im->methods.len; j++) {
-            FuncDef *mth = *(FuncDef **)vecAt(&im->methods, j);
-            if (mth == f) return true;
-            if (mth->name && f->name && strcmp(mth->name, f->name) == 0) return true;
-        }
-    }
-    return false;
-}
-
-/**
- * @brief Will the code generator emit this function (the `collectEmitted` rule, so diagnostics line
- *        up with `unitAllAcyclic`)?
- *
- * `unitAllAcyclic` asks that **every emitted function** satisfy `planFnAcyclic`, and "emitted" is
- * wider than "called": extern declarations (a declaration in `planUsed` is emitted) and `impl Trait`
- * methods both count. A generic template is not emitted (its `T` is still a parameter, the generated
- * C would not compile); a template method of a generic struct counts only when one of its
- * **instances** is emitted.
- *
- * @param m  Module.
- * @param f  Function definition.
- * @return   True when it gets emitted.
- */
-static bool acRequired(const Module *m, const FuncDef *f) {
-    if (!f) return false;
-    bool isMain = f->name && strcmp(f->name, "main") == 0;
-    if (!planUsed(f) && !isMain && !f->isExport && !acTraitTable(m, f)) return false;
-    if (f->typeParams.len > 0) return false;                 /* template: not emitted */
-    if (!planTemplate(f) && f->owner && f->owner->typeParams.len > 0) return false;  /* template method of a generic struct */
-    return true;
-}
-
-/**
- * @brief Why an emitted function has no recorded acyclicity verdict (the `unproven` line).
- *
- * @param g  Function definition.
- * @return   Static reason string.
- */
-static const char *acUnprovenWhy(const FuncDef *g) {
-    if (planTemplate(g)) return "a generic instance (not analysed)";
-    if (g->isExtern) return "extern: emitted, but it has no body to analyse";
-    if (!g->body) return "no body (a declaration only)";
-    return "not analysed";
-}
-
-
-/**
- * @brief Does a **stack slot** (local, parameter, field of a local aggregate) hold a counted rc
- *        reference?
- *
- * Any `ref` counts: `ref i64` may point at a `new i64` rc object, and a local that drops it leaves
- * the object uncounted. A view handle does not count (`typeHoldsCountedRef`).
- *
- * @param c  Checker (type table).
- * @param t  Slot type; NULL counts as not holding.
- * @return   True when it holds one.
- */
-static bool acSlotHoldsCountedRef(Checker *c, Type *t) {
-    if (!t) return false;
-    if (mentionsParam(t)) return true;
-    return typeHoldsCountedRef(c->tt, tsub(c, t));
-}
-
-/**
- * @brief Does an **argument or receiver** hand a reference to a black box (black-box test only, one
- *        notch wider than the slot test)?
- *
- * Only a reference that can "hold" an rc object counts: `ref X` where `X` itself can hold references
- * (the black box may store it into a heap slot, and that object may hold further objects). A
- * reference to a scalar such as `ref i64` / `ref bool` does **not** count -- the call-site escape rule
- * already forbids the black box from keeping it, and it holds no rc object; I/O helpers such as
- * `fill(buf)` / `flush()` have exactly these in their signatures (`mut slice<u8>` + `mut ref i64`),
- * and judging them as failure would pin the whole program as cyclic.
- *
- * @param c  Checker (type table).
- * @param t  Argument or receiver type; NULL counts as carrying no reference.
- * @return   True when it may hand an rc reference to a black box.
- */
-static bool acTypeMaybeRef(Checker *c, Type *t) {
-    if (!t) return false;
-    if (mentionsParam(t)) return true;
-    Type *b = tsub(c, t);
-    if (b && b->kind == TY_REF) return typeHoldsCountedRef(c->tt, b->inner);
-    return typeHoldsCountedRef(c->tt, b);
-}
-
-/**
- * @brief Does a projection's base expression name a **heap object**?
- *
- * Judged from syntax and the node's type only (the later pass has no scope and cannot `lookup`): a
- * reference-typed binding as base ⇒ the host is the referent; a dereference ⇒ the host is the
- * referent; a plain binding as base ⇒ the host is on the stack. Criterion (iv) asks exactly "is the
- * slot on the heap".
- *
- * @param c    Checker (type table).
- * @param obj  Base expression of the projection.
- * @return     True when the base is a heap object.
- */
-static bool acBaseIsHeap(Checker *c, Expr *obj) {
-    if (!obj) return false;
-    switch (obj->kind) {
-    case EX_DEREF: return true;
-    case EX_IDENT: {
-        Type *t = obj->type ? tsub(c, obj->type) : NULL;
-        return t && t->kind == TY_REF;
-    }
-    case EX_FIELD: return acBaseIsHeap(c, obj->u.field.obj);
-    case EX_INDEX: return acBaseIsHeap(c, obj->u.index.obj);
-    case EX_SLICE: return acBaseIsHeap(c, obj->u.slice.obj);
-    default:       return false;
-    }
-}
-
-/**
- * @brief Does the reference slot named by an assignment's destination live in a heap object?
- *
- * `EX_IDENT` (retargeting a binding of this frame) and "a projection whose root is a plain binding"
- * are both on the stack: the column where criterion (iv) fails.
- *
- * @param c  Checker (type table).
- * @param t  Write target.
- * @return   True when the slot lives in a heap object.
- */
-static bool acTargetSlotIsHeap(Checker *c, Expr *t) {
-    if (!t) return false;
-    switch (t->kind) {
-    case EX_DEREF: return true;
-    case EX_FIELD: return acBaseIsHeap(c, t->u.field.obj);
-    case EX_INDEX: return acBaseIsHeap(c, t->u.index.obj);
-    case EX_SLICE: return acBaseIsHeap(c, t->u.slice.obj);
-    default:       return false;
-    }
-}
-
-/**
- * @brief Can a call site send a reference into a black box (an unanalyzable callee)?
- *
- * The call counts as "touching a reference" when an argument or the receiver may carry one: the
- * black box may store it anywhere, so "references live only in counted heap slots" does not hold.
- *
- * @param c  Checker (type table).
- * @param e  Call expression.
- * @return   True when a reference is involved.
- */
-static bool acCallTouchesRef(Checker *c, Expr *e) {
-    switch (e->kind) {
-    case EX_METHOD:
-        if (e->u.method.recv && acTypeMaybeRef(c, e->u.method.recv->type)) return true;
-        for (size_t i = 0; i < e->u.method.args.len; i++)
-            if (acTypeMaybeRef(c, (*(Expr **)vecAt(&e->u.method.args, i))->type)) return true;
-        return false;
-    case EX_CALL:
-        for (size_t i = 0; i < e->u.call.args.len; i++)
-            if (acTypeMaybeRef(c, (*(Expr **)vecAt(&e->u.call.args, i))->type)) return true;
-        return false;
-    case EX_ASSOC:
-        for (size_t i = 0; i < e->u.assoc.args.len; i++)
-            if (acTypeMaybeRef(c, (*(Expr **)vecAt(&e->u.assoc.args, i))->type)) return true;
-        return false;
-    default: return false;
-    }
-}
-
-/* ---- (2) "Reclaim has nothing to do": per-site scan for criteria (a)(b)(c) --------------
- *
- * Purpose: a static premise for not emitting the rc runtime at all. A **region** (= one arena level)
- * needs no reclaim iff no object inside it can **lose its last root while it is still alive**. Three
- * statically decidable conditions:
- *
- *   (a) each ref field of each heap object is **written at most once per object** (an initialization,
- *       not an overwrite). Judged by shape: the site's host is a local from `var x = new T` in this
- *       frame, that binding is never reassigned anywhere in the body, the site is **not inside any
- *       loop**, and the same (host declaration, field) has only **one** site in this function. The
- *       first two pin the host object to that `new` (each recursive activation has its own `x`, hence
- *       its own dynamic object); the third guarantees that site runs once per object.
- *   (b) a **local or parameter of reference type is not reassigned**: an assignment writing a
- *       reference into a stack slot (an identifier, a field of a local aggregate) drops a reference.
- *       **Declaring** a ref local in a nested block does not count -- its objects are freed wholesale
- *       with the block's arena (the `let t = bottomUp(d)` in `bt` is this case).
- *   (c) no operation drops a reference: `@overwrite` reuses the same slot, `domain` blocks, `ext` /
- *       `dyn` (unanalyzable concurrency and dispatch), and an **unanalyzable callee** carrying a
- *       reference (a black box may drop it). An analyzable callee is not followed here -- the verdict
- *       is conjoined over the whole unit (codegen's `unitReclaimIdle`), and each callee is judged on
- *       its own.
- *
- * **Relation to the acyclicity criteria (i)(ii)(iii)(iv)**: neither implies the other. (2) allows back
- * edges (`a.next = b  b.next = a` -- each site satisfies (a) on its own), while acyclicity allows
- * reference drops other than "one write per object" (the counts absorb them). The two criteria serve
- * two different mechanisms: acyclic → the event tier (counts replace sweeping); (2) → rc is never
- * emitted at all. (2)'s safety net is **bounded peak RSS** (a wrong verdict reclaims less ⇒ memory
- * grows, it does not dangle).
- *
- * **Failure direction**: any one condition failing ⇒ the function is rejected ⇒ the unit is rejected
- * ⇒ rc is emitted as usual (conservative).
- */
-
-/** @brief Record (2)'s first rejection reason (only the first, same convention as (iv)). */
-static void idleNote(AcInfo *ac, const char *why) {
-    if (ac->idleBad) return;
-    ac->idleBad = true;
-    ac->idleWhy = why;
-}
-
-/** @brief The preferred spelling of `planCName`: fall back to the source name when it has no answer. */
-static const char *idleBindName(const void *node, const char *fallback) {
-    const char *n = planCName(node);
-    return n ? n : fallback;
-}
-
-/**
- * @brief Does a type contain a **reclaim-managed reference slot** (the "aggregate carrying references"
- *        question of (2))?
- *
- * Same rule as `rcScanType` in codegen: a **view** (`slice<T>`, including nested in struct fields) is
- * not an rc object -- it points into arena/slab memory, dropping it frees no rc object; an enum
- * payload cannot be expanded statically ⇒ conservative; a generic argument containing a reference
- * slot ⇒ cannot enumerate ⇒ conservative; an unknown kind may hide references ⇒ conservative.
- *
- * `typeHoldsCountedRef` is not used directly: at the **struct field recursion** level it does not
- * apply the view rule, so value types that hold only a view, such as `reader` / `writer`, would be
- * misjudged as carrying references (that rejected stdlib's `readerOf` / `writerOf` / `inSync`, and
- * then the whole unit). The rule must match the rc accounting side: only slots that get **recorded by
- * `storeRef*`** count.
- *
- * @param tt     Type table.
- * @param t      Type to ask about; NULL is conservatively "yes".
- * @param depth  Recursion depth, guards type cycles.
- * @return       True when it has one (or cannot be expanded).
- */
-static bool idleCarriesRef(TypeTable *tt, Type *t, int depth) {
-    if (!t || depth > 16) return true;                       /* conservative */
-    if (ttIsViewType(t)) return false;                       /* a view is not an rc object */
-    switch (t->kind) {
-    case TY_REF: return true;
-    case TY_VALUE: case TY_NEVER: case TY_VOID: case TY_BUILTIN: case TY_FN: case TY_DYN:
-    case TY_PARAM: case TY_ERROR: case TY_UNRESOLVED:
-        return false;
-    /* An `any` owns a copy of its bytes in the arena, never a counted object: dropping the slot
-     * releases nothing, so it does not make this function non-idle. (`rcScanType` answers the
-     * *other* question -- can a root table be enumerated -- and says "conservative" for `any`.) */
-    case TY_ANY: return false;
-    case TY_ENUM:
-                /* Look at variant payloads one by one: **the question here is "does dropping this value
-         * release an rc object"**, so answer per payload (the `rcScanType` side needs "can root
-         * tables be enumerated", which forces conservatism). */
-        if (!t->edef) return true;
-        for (size_t v = 0; v < t->edef->variants.len; v++) {
-            Variant *va = *(Variant **)vecAt(&t->edef->variants, v);
-            for (size_t i = 0; i < va->types.len; i++)
-                if (idleCarriesRef(tt, payloadType(tt, t, va, i), depth + 1)) return true;
-        }
-        return false;
-    case TY_ARRAY: return idleCarriesRef(tt, t->inner, depth + 1);
-    case TY_STRUCT: {
-        StructDef *sd = structOf(t);
-        if (!sd) return true;
-        for (size_t i = 0; i < sd->fields.len; i++)
-            if (idleCarriesRef(tt, (*(FieldDef **)vecAt(&sd->fields, i))->type, depth + 1))
-                return true;
-        return false;
-    }
-    case TY_GENERIC: {
-        if (!t->sdef) return true;
-        for (size_t i = 0; i < t->targs.len; i++)
-            if (idleCarriesRef(tt, *(Type **)vecAt(&t->targs, i), depth + 1)) return true;
-        StructDef *sd = t->sdef;
-        Vec *sp = (t->targs.len == sd->typeParams.len) ? &sd->typeParams : NULL;
-        Vec *sa = sp ? &t->targs : NULL;
-        for (size_t i = 0; i < sd->fields.len; i++)
-            if (idleCarriesRef(tt, ttSubstitute(tt, (*(FieldDef **)vecAt(&sd->fields, i))->type, sp, sa),
-                               depth + 1))
-                return true;
-        return false;
-    }
-    default: return true;                                    /* an unknown kind may hide references */
-    }
-}
-
-/** @brief Is the name in that vector (small vector, linear search)? */
-static bool idleNameIn(Vec *v, const char *nm) {
-    if (!nm) return false;
-    for (size_t i = 0; i < v->len; i++)
-        if (strcmp(*(const char **)vecAt(v, i), nm) == 0) return true;
-    return false;
-}
-
-/**
- * @brief Outermost host binding of a write target (`t.f` / `(*p).f` / `h.a.f` / `(*p).a.f` → `t` /
- *        `p` / `h` / `p`).
- *
- * Walk outward along the **named** path only: a field takes its base, a dereference takes its operand
- * (which must be an identifier). An element, a slice, or a call result as base all answer NULL ⇒ the
- * site is rejected (conservative). Criterion (a) asks exactly "which `new` created this object", so
- * the host must be a binding.
- *
- * @param t  Write-target expression.
- * @return   Binding expression (`EX_IDENT`), or NULL.
- */
-static Expr *idleHostIdent(Expr *t) {
-    if (!t) return NULL;
-    switch (t->kind) {
-    case EX_FIELD: return idleHostIdent(t->u.field.obj);
-    case EX_INDEX: return idleHostIdent(t->u.index.obj);
-    case EX_DEREF: {
-        Expr *o = t->u.deref.operand;
-        return (o && o->kind == EX_IDENT) ? o : NULL;
-    }
-    case EX_IDENT: return t;
-    default:       return NULL;
-    }
-}
-
-/**
- * @brief Is the statement a **loop** (loop depth increments)?
- *
- * All four loop spellings of extC (`while`, `loop`, `for (init; cond; step)`, `for x in …`) become
- * `ST_WHILE` in the parser (see `parseFor` / `parseWhile`), and `StmtKind` has no `ST_FOR` ⇒ only
- * this one kind has to be recognized here. It is a function so that "which kinds are loops" has a
- * single source.
- *
- * @param s  Statement.
- * @return   True when it is a loop.
- */
-static bool idleLoopStmt(Stmt *s) {
-    return s && s->kind == ST_WHILE;
-}
-
-/**
- * @brief Does the statement **open a new lexical scope** (scope depth increments)?
- *
- * Blocks only. A loop body is an `ST_BLOCK` in extC, so this covers it; no separate case is needed.
- *
- * @param s  Statement.
- * @return   True when it is a block.
- */
-static bool idleScopedStmt(Stmt *s) {
-    return s && s->kind == ST_BLOCK;
-}
-
-/**
- * @brief Refinement E: is this name assigned **inside the current loop body**?
- *
- * Element-slot sequences (`(*root)[i] = …`) are allowed because each iteration writes a **different
- * leaf slot**. That only holds when the index **advances with the loop**, so the index binding must be
- * assigned **in this loop body** (`i = i + 1`); an index fixed once outside the loop (`j = 0` then
- * `arr[j] = x`) is rejected here -- that is the case where the same slot is rewritten every iteration.
- *
- * @param ac           (2)'s facts for the current function.
- * @param name         C name of the index binding.
- * @param minLoopScope Innermost loop-body scope of the site.
- * @return             True when the name is assigned in that loop body.
- */
-static bool idleNameAssignedInLoop(AcInfo *ac, const char *name, int minLoopScope) {
-    if (!name || minLoopScope == 0) return false;
-    for (size_t j = 0; j < ac->idleAsgn.len && j < ac->idleAsgnLoop.len; j++) {
-        const char *nm = *(const char **)vecAt(&ac->idleAsgn, j);
-        int sc = *(int *)vecAt(&ac->idleAsgnLoop, j);
-        if (nm && strcmp(nm, name) == 0 && sc >= minLoopScope) return true;
-    }
-    return false;
-}
-
-/**
- * @brief Refinement A: does the overwritten old value have **another root**?
- *
- * When the same (host, leaf path) is written at two sites, the base rule rejects outright (fearing the
- * old value becomes garbage). But if the old value is **a projection of a parameter** (`prev.l` /
- * `*p` / `q[i]`) and this frame **writes no field of that host** (which could change that root), the
- * old value **stays reachable through that parameter** after the overwrite ⇒ the overwrite drops no
- * root, allow it.
- *
- * Where it is narrow: only "a projection of a parameter + this frame does not write that host"; not
- * "the two writes are mutually exclusive" (a separate rule, none in the corpus), nor a general proof
- * that "the old value is still alive" -- that needs interprocedural/alias analysis, which this frame
- * cannot provide.
- *
- * @param ac  (2)'s facts for the current function.
- * @param v   Value expression written by the overwritten site.
- * @return    True = the old value has another root (allow); false = cannot be proven (still reject).
- */
-static bool idleValueOtherRoot(AcInfo *ac, Expr *v) {
-    int guard = 0;
-    while (v && (v->kind == EX_FIELD || v->kind == EX_DEREF || v->kind == EX_INDEX) && guard++ < 16)
-        v = v->kind == EX_FIELD ? v->u.field.obj
-          : (v->kind == EX_DEREF ? v->u.deref.operand : v->u.index.obj);
-    if (!v || v->kind != EX_IDENT) return false;
-    Sym *b = identBindOf(v);
-    if (!b || b->depth != 0) return false;      /* parameters only (depth 0) */
-    for (size_t j = 0; j < ac->idleFieldStores.len; j++) {
-        IdleFieldStore *fs = *(IdleFieldStore **)vecAt(&ac->idleFieldStores, j);
-        if (fs->host && strcmp(fs->host, v->u.ident.name) == 0) return false;
-    }
-    return true;
-}
-
-/**
- * @brief Refinement B: the **leaf path** of a write destination (`s.kids[0]` → `kids[0]`,
- *        `(*root)[i]` → `[i]`).
- *
- * The B rule recognizes `EX_FIELD` (a named field of a named object). Here the destination is
- * evaluated **once** and recorded leaf by leaf: the path is the site key, and an index is accepted
- * only as an **integer literal** (`kids[0]` and `kids[1]` are different leaf slots); **non-literal
- * indices are accepted too** (the key is recorded as `base[]`) because two writes to the same leaf
- * slot are still judged by A (including refinement A) -- accepting an index does not let "the same
- * slot written twice" through.
- *
- * **A field at the root uses the bare field name** (`(*p).f` → `f`): the read side of the field
- * ledger (the `EX_FIELD` arm of `idleValueLvl`) looks up `field.name`, so the key must match; a
- * leading dot would not match and would reject the already-idle `rebuild` family.
- *
- * @param a  Arena for the path string.
- * @param t  Write-target expression.
- * @return   The path; NULL when the leaf slot cannot be determined (a base with a call, a slice, …)
- *           (the caller rejects).
- */
-static const char *idleDestPath(Arena *a, Expr *t) {
-    if (!t) return NULL;
-    switch (t->kind) {
-    case EX_IDENT: return "";
-    case EX_FIELD: {
-        const char *base = idleDestPath(a, t->u.field.obj);
-        if (!base) return NULL;
-        return *base ? arenaPrintf(a, "%s.%s", base, t->u.field.name) : t->u.field.name;
-    }
-    case EX_INDEX: {
-        const char *base = idleDestPath(a, t->u.index.obj);
-        Expr *ix = t->u.index.index;
-        if (!base || !ix) return NULL;
-        if (ix->kind != EX_INT) return arenaPrintf(a, "%s[]", base);
-        return arenaPrintf(a, "%s[%lld]", base, (long long)ix->u.ival);
-    }
-    case EX_DEREF: {
-        Expr *o = t->u.deref.operand;
-        return (o && o->kind == EX_IDENT) ? "" : NULL;
-    }
-    default: return NULL;
-    }
-}
-
-/**
- * @brief Statement callback: continue down through the children at the current depths.
- *
- * The `astWalkStmtChildren` callback sees the **child** nodes, and the two depths are passed down by
- * the callback itself: entering a loop body increments loop depth (`idleLoopStmt`), entering a block
- * increments scope depth (`idleScopedStmt`).
- *
- * @param ctx  `IdleWalk *`; its `depth` / `scope` are the depths of the **child** node.
- * @param s    Child statement being visited.
- * @return     Always true.
- */
-static bool idleWalkStmtCb(void *ctx, Stmt *s) {
-    IdleWalk *w = ctx;
-    return idleWalkStmt(w->c, w->ac, s, w->depth, w->scope, w->minLoopScope, w->condDepth);
-}
-
-/** @brief Expression callback: expressions do not change loop depth, descend unchanged. */
-static bool idleWalkExprCb(void *ctx, Expr *e) {
-    IdleWalk *w = ctx;
-    return idleWalkExpr(w->c, w->ac, e, w->depth, w->minLoopScope);
-}
-
-/**
- * @brief Find a name in the "new locals of this frame" ledger (the candidate host for (a)).
- *
- * The ledger is a function-level linear list, and one name may have several entries (same-name
- * bindings in different branches are distinguished by their C names). `seq` guarantees the allocation
- * is **before** the site (a write cannot precede the `new` of its host). For one name take the entry
- * with the **deepest loop** (the most favorable one), but it must still satisfy the ordering itself.
- * Returns NULL when absent.
- *
- * @param ac    This function's record.
- * @param name  C name of the host.
- * @param seq   Walk sequence number of the site.
- * @return      The most favorable ledger entry, or NULL.
- */
-static IdleFresh *idleFreshAt(AcInfo *ac, const char *name, int seq) {
-    if (!name) return NULL;
-    IdleFresh *best = NULL;
-    for (size_t i = 0; i < ac->idleFresh.len; i++) {
-        IdleFresh *fr = *(IdleFresh **)vecAt(&ac->idleFresh, i);
-        if (strcmp(fr->name, name) != 0) continue;
-        if (fr->seq >= seq) continue;                  /* the allocation must precede the site */
-        if (!best || fr->depth > best->depth) best = fr;
-    }
-    return best;
-}
-
-/**
- * @brief Arena level recorded for a name (several entries for one name take the **shallowest** =
- *        longest-lived one, the conservative direction).
- *
- * @param v     Ledger (a vector of `IdleLvl *`).
- * @param name  Name.
- * @return      Level number; -1 when unrecorded or unknown.
- */
-static int idleLvlName(Vec *v, const char *name) {
-    if (!name) return -1;
-    int best = -1;
-    for (size_t i = 0; i < v->len; i++) {
-        IdleLvl *e = *(IdleLvl **)vecAt(v, i);
-        if (strcmp(e->name, name) != 0) continue;
-        if (e->lvl < 0) return -1;                 /* unknown wins (conservative) */
-        if (best < 0 || e->lvl < best) best = e->lvl;
-    }
-    return best;
-}
-
-/**
- * @brief Merge one "the storage this name points to is at that level" entry into the ledger.
- *        Several entries for one name take the shallowest; any unknown ⇒ unknown.
- *
- * `null` (`IDLE_LVL_NULL`) never enters the ledger: it points at no object.
- *
- * @param v     Ledger.
- * @param a     Arena for allocation.
- * @param name  Name.
- * @param lvl   Level (-1 = unknown).
- */
-static void idleLvlMerge(Vec *v, Arena *a, const char *name, int lvl) {
-    if (!name) return;
-    if (lvl == IDLE_LVL_NULL) return;
-    for (size_t i = 0; i < v->len; i++) {
-        IdleLvl *e = *(IdleLvl **)vecAt(v, i);
-        if (strcmp(e->name, name) != 0) continue;
-        if (lvl < 0) { e->lvl = -1; return; }
-        if (e->lvl < 0) return;                    /* unknown wins */
-        if (lvl < e->lvl) e->lvl = lvl;
-        return;
-    }
-    IdleLvl *e = arenaAllocZero(a, sizeof *e);
-    e->name = name;
-    e->lvl  = lvl;
-    *(IdleLvl **)vecPush(v) = e;
-}
-
-/**
- * @brief Which arena level the written reference value lands in (the same-scale fact for refinement
- *        (b')).
- *
- * One scale only: `arenaDepthOf(planArenaLevel(...))` -- the same number as on the (a') side and as
- * the escape analysis' own placement (smaller = lives longer, 0 = this frame's home region /
- * undecidable).
- *   · `null`: `IDLE_LVL_NULL` (points at no object);
- *   · `new`/`alloc`: the level that allocation site finally lands in (after escape promotion);
- *   · identifier: look up the **binding ledger** (computed by `idleSolveLvls` from all writes in
- *     this function);
- *   · field read: look up the **field ledger** (the shallowest level among all values written into
- *     that field in this function).
- * Other shapes (call results, `*p`, indices, aggregate literals, …) answer -1 ⇒ the caller rejects.
- *
- * **Not used**: `anRefDepth` / `Sym.fields[].depth` / lexical nesting counts / `lookup()->depth` --
- * those scales disagree with arena levels (for `rebuild`'s `h = c` they would give 1 / 3 / 6 / 4
- * while the arena level is 3).
- *
- * @param bind   Binding ledger.
- * @param field  Field ledger.
- * @param v      Written value.
- * @return       Level number (`IDLE_LVL_NULL` for null); -1 when undecidable.
- */
-static int idleValueLvl(Vec *bind, Vec *field, Expr *v) {
-    if (!v) return -1;
-    if (v->kind == EX_NULL) return IDLE_LVL_NULL;
-    if (v->kind == EX_NEW || v->kind == EX_GENCALL)
-        return arenaDepthOf(planArenaLevel(v));
-    if (v->kind == EX_IDENT)
-        return idleLvlName(bind, idleBindName(v, v->u.ident.name));
-    if (v->kind == EX_FIELD)
-        return idleLvlName(field, v->u.field.name);
-    return -1;
-}
-
-/**
- * @brief Does one write's "dropped thing" **die with this iteration's arena** (the only threshold of
- *        refinement (b'))?
- *
- * The real condition: what is written is `null` (drops no object), or its storage level is not
- * longer-lived than **the innermost loop body containing this write** (`lvl >= loopScope`). The latter
- * says "this object's arena is freed in or at this iteration", so overwriting the slot later just
- * loses one root and accumulates no garbage whose bound grows with the iteration count. Outside any
- * loop (`loopScope == 0`) or an undecidable level (`lvl < 0`) ⇒ reject (conservative).
- *
- * @param lvl        Arena level of the written value.
- * @param loopScope  Innermost loop-body scope level of the write site.
- * @return           True when qualified.
- */
-static bool idleStoreQualified(int lvl, int loopScope) {
-    if (lvl == IDLE_LVL_NULL) return true;
-    if (lvl < 0) return false;
-    return loopScope > 0 && lvl >= loopScope;
-}
-
-/** @brief Are two ledgers identical entry by entry (name + level)? Used for fixed-point convergence. */
-static bool idleLvlSame(Vec *x, Vec *y) {
-    if (x->len != y->len) return false;
-    for (size_t i = 0; i < x->len; i++) {
-        IdleLvl *a = *(IdleLvl **)vecAt(x, i);
-        IdleLvl *b = *(IdleLvl **)vecAt(y, i);
-        if (strcmp(a->name, b->name) != 0 || a->lvl != b->lvl) return false;
-    }
-    return true;
-}
-
-/**
- * @brief Compute the **least fixed point** of "which arena level the storage a binding/field points
- *        to falls in" (the facts behind refinement (b')).
- *
- * Why iterate: a written value may depend on the levels of other bindings/fields, and the walk order
- * does not guarantee "defined before used" -- `rebuild`'s `c.next = h` comes **before** `h = c`, and
- * `p = p.next` comes after two loops. Recording once in walk order would yield "undecidable" and
- * reject an idle shape.
- *
- * How: each round recomputes from the **previous** round's ledgers (`idleValueLvl` reads only the
- * previous round), until the ledgers match entry by entry or the round limit is reached. The direction
- * is monotone: undecidable can only become known, and a known level only takes smaller values ⇒ only
- * more conservative. The limit is 8 rounds (an ordinary chain converges in two or three); still
- * undecidable at the limit ⇒ the reading side answers -1 ⇒ reject.
- *
- * @param ac  This function's record; results are written back to `idleBindLvl` / `idleFieldLvl`.
- */
-static void idleSolveLvls(AcInfo *ac) {
-    for (int round = 0; round < 8; round++) {
-        Vec nb, nf;
-        vecInit(&nb, ac->a, sizeof(void *));
-        vecInit(&nf, ac->a, sizeof(void *));
-        for (size_t i = 0; i < ac->idleWrites.len; i++) {
-            IdleWrite *w = *(IdleWrite **)vecAt(&ac->idleWrites, i);
-            if (w->kind != IDLE_DEST_SLOT_NAMED) continue;
-            idleLvlMerge(&nb, ac->a, w->host,
-                         idleValueLvl(&ac->idleBindLvl, &ac->idleFieldLvl, w->value));
-        }
-        for (size_t i = 0; i < ac->idleFieldStores.len; i++) {
-            IdleFieldStore *fs = *(IdleFieldStore **)vecAt(&ac->idleFieldStores, i);
-            idleLvlMerge(&nf, ac->a, fs->fname,
-                         idleValueLvl(&ac->idleBindLvl, &ac->idleFieldLvl, fs->value));
-        }
-        if (idleLvlSame(&nb, &ac->idleBindLvl) && idleLvlSame(&nf, &ac->idleFieldLvl)) break;
-        ac->idleBindLvl  = nb;
-        ac->idleFieldLvl = nf;
-    }
-}
-
-/* Source fact of flavor (ii): every value of `name` is a projection of `origin` along **stable
- * fields**. Solved as a greatest fixed point (deletion only): all pairs start in the table, and only
- * those refuted by "one of the writes is not a projection" are removed. */
-typedef struct { const char *name; const char *origin; } IdleOrig;
-
-/** @brief Declaration of refinement P (flavor i) (defined below). */
-static bool idleLinksOld(AcInfo *ac, const IdleWrite *w);
-
-/**
- * @brief Refinement P (flavor ii): this slot overwrite **drops no root** -- every value the slot can
- *        hold is a projection of some "kept root".
- *
- * Semantics: cursors such as `cur = (*cur).next`. The old value is not dropped: it is still a node of
- * `head` (or another kept root) along the `next` chain, which is **only initialized, never
- * retargeted**. Three things must hold:
- *
- *   1. **every value in the slot is a projection of the same root `origin`** (table `ac->idleOrig`,
- *      computed by greatest fixed point over "every write of this name is a projection of `origin`");
- *   2. `origin` is a **kept root** (`ac->idleKeep`: the objects it has held over all iterations are
- *      still reachable -- every non-null write either gets chained by the new value (refinement P), or
- *      is its own projection, or is the single `new` initialization that is never assigned again);
- *   3. the fields along the projection are **stable fields** (`idleFieldStable`: every host writing
- *      one is a fresh allocation of this frame ⇒ it can only be created, never retargeted).
- *
- * The three together: the old value is still reachable from `origin` along a path that is never cut ⇒
- * overwriting this slot drops no root. Conservative direction: failing any one ⇒ does not hold
- * (reject).
- *
- * @param ac  This function's record.
- * @param w   This slot write.
- * @return    True when it holds.
- */
-static bool idleProjRetained(AcInfo *ac, const IdleWrite *w) {
-    if (!w->host) return false;
-    for (size_t i = 0; i < ac->idleOrig.len; i++) {
-        IdleOrig *o = *(IdleOrig **)vecAt(&ac->idleOrig, i);
-        if (!o->name || strcmp(o->name, w->host) != 0) continue;
-        for (size_t j = 0; j < ac->idleKeep.len; j++) {
-            const char *k = *(const char **)vecAt(&ac->idleKeep, j);
-            if (k && strcmp(k, o->origin) == 0) return true;
-        }
-    }
-    return false;
-}
-
-
-/** @brief Does the table contain this (name, origin) projection pair? */
-static bool idleOrigHas(Vec *orig, const char *name, const char *origin) {
-    for (size_t i = 0; i < orig->len; i++) {
-        IdleOrig *o = *(IdleOrig **)vecAt(orig, i);
-        if (o->name && o->origin && strcmp(o->name, name) == 0 && strcmp(o->origin, origin) == 0)
-            return true;
-    }
-    return false;
-}
-
-/** @brief Is the name in the kept-root set? */
-static bool idleKeepHas(Vec *keep, const char *name) {
-    for (size_t i = 0; i < keep->len; i++) {
-        const char *k = *(const char **)vecAt(keep, i);
-        if (k && strcmp(k, name) == 0) return true;
-    }
-    return false;
-}
-
-
-/** @brief The host was **advanced** in the loop of the site: one write happens at the same loop depth
- *  or deeper and stores an object newly allocated in this frame. Without it, "the host object is new"
- *  only means it was created once **outside** the loop -- the loop then keeps writing the **same**
- *  object (`fixed_slot_overwrite`: peak RSS grows with the iteration count). */
-static bool idleAdvancesInLoop(AcInfo *ac, const IdleWrite *w) {
-    if (!w->host) return false;
-    for (size_t i = 0; i < ac->idleWrites.len; i++) {
-        IdleWrite *o = *(IdleWrite **)vecAt(&ac->idleWrites, i);
-        if (o->kind != IDLE_DEST_SLOT_NAMED || !o->host || strcmp(o->host, w->host) != 0) continue;
-        if (o->depth < w->depth) continue;                       /* must be in the same loop or deeper */
-        if (!o->value) continue;
-        if (o->value->kind == EX_NEW && !o->value->u.new_.count) return true;
-        if (o->value->kind == EX_IDENT) {
-            const char *vn = idleBindName(o->value, o->value->u.ident.name);
-            if (vn && idleNameIn(&ac->idleFreshSet, vn)) return true;
-        }
-    }
-    return false;
-}
-
-/** @brief This field name has only one write site in this function.
- *  The host facts of refinement P need it: two cursors with **different names** (`tail` / `prev2`) may
- *  be the same object, which "same (host, field) at two sites" (rule A) cannot see by name. */
-static bool idleLoneFieldSite(AcInfo *ac, const char *fname) {
-    if (!fname) return false;
-    size_t n = 0;
-    for (size_t i = 0; i < ac->idleFieldStores.len; i++) {
-        IdleFieldStore *fs = *(IdleFieldStore **)vecAt(&ac->idleFieldStores, i);
-        if (fs->fname && strcmp(fs->fname, fname) == 0) n++;
-    }
-    return n == 1;
-}
-
-/** @brief Is the field stable: every host object writing it is **freshly allocated in this frame**
- *  (it can only be created, never retargeted). "The host object is new" uses the **same fact** as the
- *  E/C/B host clauses (see `idleHostFresh`). */
-static bool idleFieldStable(AcInfo *ac, const char *fname) {
-    if (!fname) return false;
-    for (size_t i = 0; i < ac->idleFieldStores.len; i++) {
-        IdleFieldStore *fs = *(IdleFieldStore **)vecAt(&ac->idleFieldStores, i);
-        if (!fs->fname || strcmp(fs->fname, fname) != 0) continue;
-        if (idleFreshAt(ac, fs->host, fs->seq)) continue;
-        if (idleNameIn(&ac->idleFreshSet, fs->host) && idleLoneFieldSite(ac, fs->fname)) continue;
-        return false;
-    }
-    return true;
-}
-
-/** @brief L1 "linked into the structure": is the object `vname` points to **linked into `origin`'s
- *  structure** by some field write.
- *
- * The transitivity rule from the formal specification `3: for `h.f := v`, if `h` is a projection of
- * `origin` and field `f` is stable ⇒ the object `v` is reachable from `origin` ⇒ it becomes a
- * projection of `origin`. Without it the fixed point is smaller than `A*` (`rg_grow_tail`'s
- * `tail = p` is this rule). */
-static bool idleLinkedInto(AcInfo *ac, Vec *orig, const char *vname, const char *origin,
-                           int seq) {
-    for (size_t i = 0; i < ac->idleFieldStores.len; i++) {
-        IdleFieldStore *fs = *(IdleFieldStore **)vecAt(&ac->idleFieldStores, i);
-        if (!fs->value || fs->value->kind != EX_IDENT) continue;
-        const char *vn = idleBindName(fs->value, fs->value->u.ident.name);
-        if (!vn || strcmp(vn, vname) != 0) continue;
-        if (seq > 0 && fs->seq >= seq) continue;                 /* the link happens before this write */
-        if (!idleFieldStable(ac, fs->fname)) continue;
-        if (fs->host && idleOrigHas(orig, fs->host, origin)) return true;
-    }
-    return false;
-}
-
-
-/** @brief Is `v` a projection of `origin` along stable fields (a self reference is assumed to hold,
- *  for the greatest fixed point)? `seq` = walk sequence number of this write (for L1's "the link
- *  happens first"; 0 = no ordering required). */
-static bool idleProjOf(AcInfo *ac, Vec *orig, Vec *keep, Expr *v, const char *origin,
-                       const char *self, int seq) {
-    if (!v) return false;
-    if (v->kind == EX_NULL) return true;                    /* points at no object ⇒ breaks no projection invariant */
-    if (v->kind == EX_IDENT) {
-        const char *n = idleBindName(v, v->u.ident.name);
-        if (!n) return false;
-        if (strcmp(n, origin) == 0) return idleKeepHas(keep, origin);
-        if (self && strcmp(n, self) == 0) return true;      /* self reference: assume it holds */
-        if (idleOrigHas(orig, n, origin)) return true;
-        return idleLinkedInto(ac, orig, n, origin, seq);     /* L1: linked into origin's structure */
-    }
-    if (v->kind == EX_FIELD || v->kind == EX_DEREF) {
-        Expr *base = (v->kind == EX_FIELD) ? v->u.field.obj : v->u.deref.operand;
-        const char *fld = (v->kind == EX_FIELD) ? v->u.field.name : "[]";
-        if (!idleFieldStable(ac, fld)) return false;
-        return idleProjOf(ac, orig, keep, base, origin, self, seq);
-    }
-    return false;                                           /* `new`/call result/index: a projection of nothing */
-}
-
-
-/** @brief Is `r` a kept root (the objects it has held over all iterations are still reachable)? */
-static bool idleRetains(AcInfo *ac, Vec *orig, Vec *keep, const char *r) {
-    size_t nonzero = 0;
-    bool loneNew = false;
-    int declDepth = 0;
-    for (size_t i = 0; i < ac->idleWrites.len; i++) {
-        IdleWrite *o = *(IdleWrite **)vecAt(&ac->idleWrites, i);
-        if (o->kind != IDLE_DEST_SLOT_NAMED || !o->host || strcmp(o->host, r) != 0) continue;
-        if (!o->value || o->value->kind == EX_NULL) continue;
-        nonzero++;
-        loneNew = (nonzero == 1) && (o->value->kind == EX_NEW) && !o->isAssign;
-        declDepth = o->depth;
-    }
-    if (nonzero == 0) return false;                         /* never assigned: not a dependable root */
-    /* Only one `new` declaration initializer ⇒ the object it holds always has a root. **But it must not
- * be in any loop**: a binding created per iteration leaves the old instance held by nobody after its
- * scope exits (its storage may even be promoted) ⇒ it accumulates. */
-    if (nonzero == 1 && loneNew && declDepth == 0) return true;
-    for (size_t i = 0; i < ac->idleWrites.len; i++) {
-        IdleWrite *o = *(IdleWrite **)vecAt(&ac->idleWrites, i);
-        if (o->kind != IDLE_DEST_SLOT_NAMED || !o->host || strcmp(o->host, r) != 0) continue;
-        if (!o->value || o->value->kind == EX_NULL) continue;
-        if (idleLinksOld(ac, o)) continue;                  /* chained by the new value ⇒ the old value is still reachable */
-        if (idleProjOf(ac, orig, keep, o->value, r, r, o->seq)) continue;   /* still on its own structure */
-        return false;
-    }
-    return true;
-}
-
-/**
- * @brief Compute the **greatest fixed point** of flavor (ii)'s two tables (`idleOrig` / `idleKeep`).
- *
- * Monotone tightening (deletion only): all candidate pairs and candidate roots start in place, then
- * each round removes pairs refuted by some write and roots that are not retained, until the
- * fixed point is reached. Round limit 8 (an ordinary chain converges in two or three). The tables are
- * built from `idleWrites` and `idleFieldStores` at function scale (names × names); nothing is
- * extrapolated across functions.
- *
- * @param ac  This function's record; results are written back to `idleOrig` / `idleKeep`.
- */
-static void idleSolveProj(AcInfo *ac) {
-    Vec names;
-    vecInit(&names, ac->a, sizeof(const char *));
-    for (size_t i = 0; i < ac->idleWrites.len; i++) {
-        IdleWrite *w = *(IdleWrite **)vecAt(&ac->idleWrites, i);
-        if (w->kind != IDLE_DEST_SLOT_NAMED || !w->host) continue;
-        if (!idleKeepHas(&names, w->host)) *(const char **)vecPush(&names) = w->host;
-    }
-    for (size_t i = 0; i < ac->idleFresh.len; i++) {
-        IdleFresh *fr = *(IdleFresh **)vecAt(&ac->idleFresh, i);
-        if (fr->name && !idleKeepHas(&names, fr->name))
-            *(const char **)vecPush(&names) = fr->name;
-    }
-    for (size_t i = 0; i < names.len; i++) {
-        const char *n = *(const char **)vecAt(&names, i);
-        for (size_t j = 0; j < names.len; j++) {
-            const char *o = *(const char **)vecAt(&names, j);
-            IdleOrig *p = arenaAllocZero(ac->a, sizeof *p);
-            p->name = n;
-            p->origin = o;
-            *(IdleOrig **)vecPush(&ac->idleOrig) = p;
-        }
-        *(const char **)vecPush(&ac->idleKeep) = n;
-    }
-    for (int round = 0; round < 8; round++) {
-        bool changed = false;
-        Vec next, keep;
-        vecInit(&next, ac->a, sizeof(void *));
-        vecInit(&keep, ac->a, sizeof(void *));
-        for (size_t i = 0; i < ac->idleOrig.len; i++) {
-            IdleOrig *p = *(IdleOrig **)vecAt(&ac->idleOrig, i);
-            bool ok = true;
-            for (size_t j = 0; ok && j < ac->idleWrites.len; j++) {
-                IdleWrite *w = *(IdleWrite **)vecAt(&ac->idleWrites, j);
-                if (w->kind != IDLE_DEST_SLOT_NAMED || !w->host) continue;
-                if (strcmp(w->host, p->name) != 0) continue;
-                if (!idleProjOf(ac, &ac->idleOrig, &ac->idleKeep, w->value, p->origin, p->name, w->seq))
-                    ok = false;
-            }
-            if (ok) *(IdleOrig **)vecPush(&next) = p;
-            else changed = true;
-        }
-        for (size_t i = 0; i < ac->idleKeep.len; i++) {
-            const char *k = *(const char **)vecAt(&ac->idleKeep, i);
-            if (idleRetains(ac, &next, &ac->idleKeep, k)) *(const char **)vecPush(&keep) = k;
-            else changed = true;
-        }
-        ac->idleOrig = next;
-        ac->idleKeep = keep;
-        if (!changed) break;
-    }
-}
-
-/**
- * @brief Refinement P (flavor i): this slot overwrite **drops no root** -- the new value written in
- *        already chains the old one.
- *
- * Shape (head insert / tail insert / bucket insert): `v.f = <the value the slot holds right now>`
- * happens first, then `slot = v`. The old value is reachable via `v.f` and `v` is written into the
- * slot ⇒ the overwrite cuts no path. Independent of the slot kind (it holds for stack slots and field
- * writes) and an **independent** qualification path from (b')'s "the value dies with this iteration".
- *
- * **The B dimension is required** (omitting it makes the rule unsound): this store must **always run
- * in this iteration** (`condDepth == 0`). Otherwise there are shapes where "only some iterations
- * store the new value" -- `scale_growth`'s `if i == n-1 { saved = p }`: the instances not stored are
- * promoted to the home region and dropped when the scope exits, so peak RSS grows with the iteration
- * count. **The A dimension (the old value still has a root) cannot replace the B dimension.**
- *
- * Other conditions: the written thing is an **identifier** `v` (not a field read, a call result, or
- * another unclear source); the ledger has a field write whose host is `v` and whose value is **this
- * same slot name**; that field write precedes the overwrite; and the slot was not written in between
- * (otherwise what got chained is an earlier value, not the one this overwrite drops).
- *
- * @param ac  This function's record.
- * @param w   This slot write.
- * @return    True when it holds.
- */
-static bool idleLinksOld(AcInfo *ac, const IdleWrite *w) {
-    if (w->condDepth != 0) return false;
-    if (!w->value || w->value->kind != EX_IDENT || !w->host) return false;
-    const char *v = idleBindName(w->value, w->value->u.ident.name);
-    if (!v) return false;
-    for (size_t i = 0; i < ac->idleFieldStores.len; i++) {
-        IdleFieldStore *fs = *(IdleFieldStore **)vecAt(&ac->idleFieldStores, i);
-        if (!fs->host || strcmp(fs->host, v) != 0) continue;      /* the host is that new value */
-        if (fs->seq >= w->seq) continue;                          /* the field write precedes the overwrite */
-        if (!fs->value || fs->value->kind != EX_IDENT) continue;
-        const char *held = idleBindName(fs->value, fs->value->u.ident.name);
-        if (!held || strcmp(held, w->host) != 0) continue;        /* exactly this slot is chained */
-        bool clean = true;                                        /* nobody wrote this slot in between */
-        for (size_t j = 0; j < ac->idleWrites.len && clean; j++) {
-            IdleWrite *o = *(IdleWrite **)vecAt(&ac->idleWrites, j);
-            if (o->kind != IDLE_DEST_SLOT_NAMED || !o->host) continue;
-            if (strcmp(o->host, w->host) != 0) continue;
-            if (o->seq > fs->seq && o->seq < w->seq) clean = false;
-        }
-        if (clean) return true;
-    }
-    return false;
-}
-
-/**
- * @brief Compute the greatest fixed point of "every value of which bindings is **freshly allocated in
- *        this frame** (or `null`)".
- *
- * This is refinement P's **host fact**: the E/C/B host clauses and "field stable" all ask the same
- * question -- "is the object this write stores one just created in this frame". A field that was
- * never written ⇒ writing it drops no root and leaves no old value either.
- *
- * The relation is transitive (`prev2 = tail`, and every value of `tail` is a fresh allocation) ⇒
- * iterate to the fixed point. Deletion only: all candidates start in place, and only names refuted by
- * some write are removed. Candidates = names ever written as a named slot ∪ names fresh in this
- * frame. Round limit 8 (same convention as the other ledgers).
- *
- * @param ac  This function's record; results are written back to `idleFreshSet`.
- */
-static void idleSolveFreshSet(AcInfo *ac) {
-    Vec cand;
-    vecInit(&cand, ac->a, sizeof(const char *));
-    for (size_t i = 0; i < ac->idleWrites.len; i++) {
-        IdleWrite *w = *(IdleWrite **)vecAt(&ac->idleWrites, i);
-        if (w->kind != IDLE_DEST_SLOT_NAMED || !w->host) continue;
-        if (!idleNameIn(&cand, w->host)) *(const char **)vecPush(&cand) = w->host;
-    }
-    for (size_t i = 0; i < ac->idleFresh.len; i++) {
-        IdleFresh *fr = *(IdleFresh **)vecAt(&ac->idleFresh, i);
-        if (fr->name && !idleNameIn(&cand, fr->name)) *(const char **)vecPush(&cand) = fr->name;
-    }
-    ac->idleFreshSet = cand;
-    for (int round = 0; round < 8; round++) {
-        Vec next;
-        vecInit(&next, ac->a, sizeof(void *));
-        bool changed = false;
-        for (size_t i = 0; i < ac->idleFreshSet.len; i++) {
-            const char *n = *(const char **)vecAt(&ac->idleFreshSet, i);
-            bool ok = true, any = false;
-            for (size_t j = 0; ok && j < ac->idleWrites.len; j++) {
-                IdleWrite *o = *(IdleWrite **)vecAt(&ac->idleWrites, j);
-                if (o->kind != IDLE_DEST_SLOT_NAMED || !o->host || strcmp(o->host, n) != 0) continue;
-                any = true;
-                if (!o->value || o->value->kind == EX_NULL) continue;
-                if (o->value->kind == EX_GENCALL) continue;
-                if (o->value->kind == EX_NEW) {
-                    if (o->value->u.new_.count) { ok = false; break; }   /* with a count = view/array */
-                    continue;
-                }
-                if (o->value->kind == EX_IDENT) {
-                    const char *vn = idleBindName(o->value, o->value->u.ident.name);
-                    if (vn && (strcmp(vn, n) == 0 || idleNameIn(&ac->idleFreshSet, vn)
-                               || idleFreshAt(ac, vn, o->seq)))
-                        continue;
-                }
-                ok = false;
-            }
-            if (ok && any) *(const char **)vecPush(&next) = n;
-            else changed = true;
-        }
-        ac->idleFreshSet = next;
-        if (!changed) break;
-    }
-}
-
-
-/**
- * @brief (2)'s **single criterion**: does writing a value into a reference slot here make garbage
- *        unbounded?
- *
- * **The criterion has two dimensions** (a negative result for flavor (i) pins this down: judging only
- * the first dimension rejects accumulation in shapes such as `if i == n-1 { slot = p }`):
- *
- *   · **dimension A (drops no root)** -- overwriting a slot drops no root iff the old value is still
- *     reachable from **another** live root;
- *   · **dimension B (does not accumulate)** -- the **storage** of the value written into the slot or
- *     of the overwritten value is not left ownerless in later iterations.
- *
- * The rules below are a sound sufficient approximation of the two dimensions, judged in order -- the
- * order is the "first matching reason", so the order is part of the behavior.
- *
- * Walk stage (`IDLE_STAGE_WALK`, only syntax and declarations seen so far):
- *   1. compound assignment ⇒ reject (**A**: the old value is rewritten in place);
- *   2. named stack slot ⇒ defer: (b') wants "**every** value written into this slot qualifies", which
- *      is only fully visible once the whole walk is done;
- *   3. another stack location ⇒ reject (**A**: a reference is written into an untracked stack
- *      location);
- *   4. heap field: the target is not "a named field of a named object" ⇒ reject;
- *   5. heap field: the site is in a loop and the host is not created in this iteration and is not an
- *      element slot assigned in this loop body ⇒ reject (refinement E; **B**: a host from an earlier
- *      iteration gets overwritten repeatedly);
- *   6. another heap field ⇒ defer to post-processing (the per-site part of (a)).
- * Post-processing stage (`IDLE_STAGE_POST`, the ledgers and fixed points are complete):
- *   7. heap-field site: the host is not a `new` of this frame ⇒ reject (**B**: writing into another
- *      object accumulates); the host is reassigned ⇒ reject (**B**: the host may be swapped for
- *      another object, defeating the "one write per object" argument); an **earlier** site for the
- *      same (host, field) exists and the old value has no other root ⇒ reject (refinement A; **A**:
- *      the old value was overwritten a second time);
- *   8. named-stack-slot site: the (b') conjunction -- every value written into this slot (including
- *      the declaration initializer) must qualify (**B**: the value dies with this iteration's arena ⇒
- *      nothing accumulates).
- *
- * Failure direction: any rejection ⇒ the function is rejected ⇒ the unit is rejected ⇒ the reclaim
- * runtime is emitted as usual (conservative).
- *
- * @param ac     This function's record (the only source of facts for the criterion).
- * @param w      Normalized description of this write.
- * @param idx    Index of `w` in `ac->idleWrites` (for "earlier site" in post-processing; 0 in the
- *               walk stage).
- * @param why    Rejection reason. The wording is fixed: the blocker-classification tool keys rules
- *               off it.
- * @param stage  `IDLE_STAGE_WALK` / `IDLE_STAGE_POST`.
- * @return       `IDLE_ACC` qualifies; `IDLE_REJ` rejected (`*why` filled); `IDLE_DEFER` judge in the
- *               other stage.
- */
-static IdleJudgment idleWriteOk(AcInfo *ac, const IdleWrite *w, size_t idx,
-                                const char **why, int stage) {
-    if (stage == IDLE_STAGE_WALK) {
-        if (w->kind == IDLE_DEST_COMPOUND) {
-            *why = arenaPrintf(ac->a,
-                "line %d: a compound assignment to a reference slot overwrites it", w->line);
-            return IDLE_REJ;
-        }
-        if (w->kind == IDLE_DEST_SLOT_NAMED) return IDLE_DEFER;
-        if (w->kind == IDLE_DEST_SLOT_OTHER) {
-            *why = arenaPrintf(ac->a,
-                "line %d: a reference is assigned to a stack slot (a local/parameter, or a field of one)",
-                w->line);
-            return IDLE_REJ;
-        }
-        if (!w->host || !w->fname || !*w->fname) {
-            *why = arenaPrintf(ac->a,
-                "line %d: the destination is not a named field of a named object", w->line);
-            return IDLE_REJ;
-        }
-                /* Whether the host is "an object created in this frame" is only fully decidable after the
-         * whole walk (`idleFreshSet` is a fixed point) ⇒ only syntax is filtered here; E (a field
-         * write inside a loop) and C (the host is not created in this frame) are deferred to
-         * post-processing and judged from the same fact. */
-        return IDLE_DEFER;
-    }
-    if (w->kind == IDLE_DEST_SLOT_NAMED) {
-                /* (b'): **every** value written into this slot must qualify -- one name may have several
-         * writes, and one bad write rejects every overwrite of this slot (conservative). Two
-         * **independent** qualification paths: the value dies with this iteration ((b'), dimension B),
-         * or this overwrite is chained by the new value and always runs in this iteration
-         * (refinement P / flavor i, dimensions A + B). */
-        if (idleStoreQualified(idleValueLvl(&ac->idleBindLvl, &ac->idleFieldLvl, w->value),
-                               w->loopScope)
-            || idleLinksOld(ac, w)) {
-            bool ok = true;
-            for (size_t j = 0; ok && j < ac->idleWrites.len; j++) {
-                IdleWrite *o = *(IdleWrite **)vecAt(&ac->idleWrites, j);
-                if (o->kind != IDLE_DEST_SLOT_NAMED) continue;
-                if (!o->host || !w->host || strcmp(o->host, w->host) != 0) continue;
-                if (!idleStoreQualified(idleValueLvl(&ac->idleBindLvl, &ac->idleFieldLvl, o->value),
-                                        o->loopScope)
-                    && !idleLinksOld(ac, o)) ok = false;
-            }
-            if (ok) return IDLE_ACC;
-        }
-        if (idleProjRetained(ac, w)) return IDLE_ACC;   /* flavor (ii): every slot value is a projection of a kept root */
-        *why = arenaPrintf(ac->a,
-            "line %d: a reference is assigned to a stack slot (a local/parameter, or a field of one)",
-            w->line);
-        return IDLE_REJ;
-    }
-        /* Post-processing of a heap-field site: (E)/(C)/(B)/(A). All four questions rest on the **same
-     * fact** -- "is the host object of this write one just created in this frame" (`idleHostFresh`):
-     *   · E: (a') -- created in **this iteration** (allocation depth and arena level both); the host
-     *     fact of refinement P adds another path (every value of the host binding is fresh in this
-     *     frame + this field has a single site);
-     *   · C: relaxed to "this frame" (the name is in the ledger, or the host fact of refinement P);
-     *   · B: the host binding is reassigned ⇒ "one write per object" does not hold by name alone;
-     *     but if the refinement-P path applies (the host object is new every time), the reassignment
-     *     itself is not a problem.
-     * Rule A only looks at **earlier** sites, so this is judged in record order. */
-    IdleFresh *fr = idleFreshAt(ac, w->host, w->seq);
-    bool hostThisIter = fr && fr->depth - 1 >= w->depth && fr->arenaLevel >= w->depth;
-    bool hostCursor = idleNameIn(&ac->idleFreshSet, w->host) && idleLoneFieldSite(ac, w->fname)
-                      && idleAdvancesInLoop(ac, w);
-    if (w->depth > 0 && !hostThisIter && !hostCursor && !w->seqElem) {
-        *why = arenaPrintf(ac->a,
-            "line %d: a reference field is written inside a loop, so one object can be overwritten",
-            w->line);
-        return IDLE_REJ;
-    }
-    if (!idleFreshAt(ac, w->host, w->seq) && !hostCursor && !w->seqElem) {
-        *why = arenaPrintf(ac->a,
-            "line %d: the host object is not a local created by `new` in this frame", w->line);
-        return IDLE_REJ;
-    }
-    if (idleNameIn(&ac->idleAsgn, w->host) && !hostCursor) {
-        *why = arenaPrintf(ac->a,
-            "line %d: the host binding is reassigned in this function", w->line);
-        return IDLE_REJ;
-    }
-    for (size_t j = 0; j < idx; j++) {
-        IdleWrite *o = *(IdleWrite **)vecAt(&ac->idleWrites, j);
-        if (o->kind != IDLE_DEST_HEAP_FIELD) continue;
-        if (o->host == w->host && o->fname && w->fname && strcmp(o->fname, w->fname) == 0) {
-                        /* refinement A: the old value has another root ⇒ the overwrite drops no root ⇒ no conflict */
-            if (!(o->value && idleValueOtherRoot(ac, o->value))) {
-                *why = arenaPrintf(ac->a,
-                    "line %d: the same field of the same host is written at two sites", w->line);
-                return IDLE_REJ;
-            }
-            break;
-        }
-    }
-    return IDLE_ACC;
-}
-
-/**
- * @brief (2)'s statement visit: judge the statement half of criteria (a)(b)(c) and collect the local
- *        facts (a) needs.
- *
- * There is deliberately **no** `switch (s->kind)` here: this is not a hand-written kind traversal (the
- * walker ratchet targets exactly those), descent always goes through `astWalkStmtChildren`, so there is
- * no blind spot for a new kind.
- *
- * @param c            Checker (type table).
- * @param ac           This function's record.
- * @param s            Current statement.
- * @param depth        Current loop nesting depth (0 = not in any loop).
- * @param scope        Current scope depth (function body 1, +1 per block entered).
- * @param minLoopScope The **shallowest scope level** among all loop bodies enclosing this point
- *                     (0 = not in any loop); refinement (b') uses it as the threshold for "what this
- *                     write drops dies with this iteration".
- * @param condDepth    How many conditional statements enclose this statement.
- * @return             Always true.
- */
-static bool idleWalkStmt(Checker *c, AcInfo *ac, Stmt *s, int depth, int scope, int minLoopScope,
-                         int condDepth) {
-    if (!s) return true;
-    ac->idleSeq++;
-    if (s->kind == ST_DOMAIN)
-        idleNote(ac, "a domain block: the interleaving of reference drops is unprovable");
-    if (s->kind == ST_VAR && s->u.var.overwrite) {
-        idleNote(ac, arenaPrintf(ac->a,
-            "line %d: `@overwrite` reuses one piece of storage, so the previous object is dropped",
-            s->line));
-    }
-    if (s->kind == ST_VAR && !s->u.var.overwrite) {
-        Expr *ini = s->u.var.init;
-                /* Candidate host for (a): a local initialized by a **single** `new T` (no count; a count
-         * makes it a view). Record the allocation point's loop depth and arena level (for refinement
-         * (a')). Whether it is "never reassigned" is only known after the whole walk (an assignment
-         * may follow the declaration or sit in a branch). */
-        if (ini && ini->kind == EX_NEW && !ini->u.new_.count) {
-            const char *nm = idleBindName(s, NULL);
-            if (nm) {
-                IdleFresh *fr = arenaAllocZero(ac->a, sizeof *fr);
-                fr->name = nm;
-                fr->depth = depth + 1;   /* from 1: 0 is reserved for "not in the ledger" */
-                fr->arenaLevel = arenaDepthOf(planArenaLevel(ini));
-                fr->seq = ac->idleSeq;
-                *(IdleFresh **)vecPush(&ac->idleFresh) = fr;
-            }
-        }
-    }
-    if (s->kind == ST_ASSIGN) {
-        Expr *t = s->u.assign.target;
-        if (t && t->type && acSlotHoldsCountedRef(c, t->type)) {
-                        /* Normalize this write into a case and hand it to the **single criterion**. The facts
-             * (which names are fresh, which are reassigned, each value's arena level) are collected
-             * in place during the walk; the criterion only looks at the case. */
-            IdleWrite w;
-            memset(&w, 0, sizeof w);
-            w.value     = s->u.assign.value;
-            w.line      = s->line;
-            w.depth     = depth;
-            w.loopScope = minLoopScope;
-            w.seq       = ac->idleSeq;
-            w.isAssign  = true;
-            w.condDepth = condDepth;
-            if (s->u.assign.op) {
-                w.kind = IDLE_DEST_COMPOUND;
-            } else if (!acTargetSlotIsHeap(c, t)) {
-                                /* (b): a reference is written into a stack slot (a local/parameter, or a field of
-                 * one) -- that drops a reference.
-                 * Refinement (b'): a **ref identifier slot** may be overwritten as long as **every**
-                 * value written into it dies with this iteration's arena (`idleStoreQualified`);
-                 * `null` also qualifies (it drops no object).
-                 * Parameters go through the same criterion: a value stored into a parameter must
-                 * outlive this call ⇒ escape analysis places it in the home region (level 0) ⇒ the
-                 * level test rejects naturally. Fields of local aggregates and other destinations are
-                 * not this case and are still rejected. */
-                w.kind = (t->kind == EX_IDENT) ? IDLE_DEST_SLOT_NAMED : IDLE_DEST_SLOT_OTHER;
-                if (t->kind == EX_IDENT) w.host = idleBindName(t, t->u.ident.name);
-            } else {
-                Expr *host = idleHostIdent(t);
-                w.kind  = IDLE_DEST_HEAP_FIELD;
-                w.fname = idleDestPath(ac->a, t);
-                                /* refinement E: the outermost level is an **element slot** and its index is an identifier assigned in this loop body */
-                if (t->kind == EX_INDEX && t->u.index.index
-                    && t->u.index.index->kind == EX_IDENT)
-                    w.seqElem = idleNameAssignedInLoop(ac, idleBindName(t->u.index.index,
-                                                    t->u.index.index->u.ident.name), minLoopScope);
-                if (host) w.host = idleBindName(host, host->u.ident.name);
-            }
-            const char *why = NULL;
-            IdleJudgment v = idleWriteOk(ac, &w, 0, &why, IDLE_STAGE_WALK);
-            if (v == IDLE_REJ) {
-                idleNote(ac, why);
-            } else if (v == IDLE_DEFER) {
-                if (w.kind == IDLE_DEST_HEAP_FIELD) {
-                                        /* Record field writes with their raw value: (b')'s "a field read takes along the
-                     * root" is computed by `idleSolveLvls`'s fixed point -- the written value may
-                     * depend on another binding (`c.next = h` comes before `h = c`). */
-                    IdleFieldStore *fs = arenaAllocZero(ac->a, sizeof *fs);
-                    fs->fname = w.fname;
-                    fs->host  = w.host;
-                    fs->value = w.value;
-                    fs->seq   = w.seq;
-                    *(IdleFieldStore **)vecPush(&ac->idleFieldStores) = fs;
-                    w.allocDepth = idleFreshAt(ac, w.host, w.seq)
-                                 ? idleFreshAt(ac, w.host, w.seq)->arenaLevel : -1;
-                }
-                IdleWrite *rec = arenaAllocZero(ac->a, sizeof *rec);
-                *rec = w;
-                *(IdleWrite **)vecPush(&ac->idleWrites) = rec;
-            }
-        }
-        if (t && t->kind == EX_IDENT) {
-                        /* the flip side of the host candidates: this name is assigned somewhere in this function */
-            const char *nm = idleBindName(t, t->u.ident.name);
-            if (nm) {
-                *(const char **)vecPush(&ac->idleAsgn) = nm;
-                *(int *)vecPush(&ac->idleAsgnLoop) = minLoopScope;
-            }
-        }
-    }
-        /* A declaration initializer is the **bounded** branch: the value lands in a named slot whose
-     * arena level is given by its block depth; so the root itself is not judged as a temporary (see
-     * `bound` in `idleWalkExprFlag`). Its subexpressions are judged as usual. `ST_VAR`'s only child is
-     * the initializer, so this replaces the generic child traversal.
-     *
-     * It also records "the value written into this ref slot" (a declaration initializer counts as one
-     * write) -- (b')'s conjunction needs it. */
-    if (s->kind == ST_VAR) {
-        const char *nm = idleBindName(s, NULL);
-        if (!s->u.var.overwrite) {
-            Type *dt = s->type ? s->type : (s->u.var.init ? s->u.var.init->type : NULL);
-            if (dt && acSlotHoldsCountedRef(c, dt)) {
-                IdleWrite w;
-                memset(&w, 0, sizeof w);
-                w.kind      = IDLE_DEST_SLOT_NAMED;
-                w.host      = nm;
-                w.line      = s->line;
-                w.loopScope = minLoopScope;
-                w.value     = s->u.var.init;
-                w.seq       = ac->idleSeq;
-                w.condDepth = condDepth;
-                w.depth     = depth;
-                const char *why = NULL;
-                if (idleWriteOk(ac, &w, 0, &why, IDLE_STAGE_WALK) == IDLE_DEFER) {
-                    IdleWrite *rec = arenaAllocZero(ac->a, sizeof *rec);
-                    *rec = w;
-                    *(IdleWrite **)vecPush(&ac->idleWrites) = rec;
-                }
-            }
-        }
-        return idleWalkExprFlag(c, ac, s->u.var.init, depth, true, minLoopScope);
-    }
-        /* Entering a loop body: that block's scope level is the "this iteration's arena" level; take the
-     * shallowest among all loops in the context. `condDepth` **resets** inside a loop body: the
-     * question is "does this store happen in this round of the iteration", and whether an enclosing
-     * condition covers the loop has nothing to do with "stores every round". */
-    IdleWalk inner = { c, ac, depth + (idleLoopStmt(s) ? 1 : 0),
-                       scope + (idleScopedStmt(s) ? 1 : 0), minLoopScope,
-                       idleLoopStmt(s) ? 0
-                                       : condDepth + ((s->kind == ST_IF || s->kind == ST_MATCH) ? 1 : 0) };
-    if (idleLoopStmt(s)) {
-        int bodyScope = scope + 1;                  /* a loop body is always a block in extC */
-        if (inner.minLoopScope == 0 || bodyScope < inner.minLoopScope)
-            inner.minLoopScope = bodyScope;
-    }
-    AstVisit v = { idleWalkExprCb, idleWalkStmtCb, &inner };
-    return astWalkStmtChildren(s, &v);
-}
-
-/**
- * @brief (2)'s expression visit: judge the (c) half (concurrency, dispatch, an unanalyzable callee
- *        carrying a reference).
- *
- * @param c            Checker (type table).
- * @param ac           This function's record.
- * @param e            Current expression.
- * @param depth        Current loop nesting depth (expressions do not change it; passed down).
- * @param bound        This expression is a declaration initializer (its value lands in a bounded slot).
- * @param minLoopScope Innermost loop-body scope of the site.
- * @return             Always true.
- */
-static bool idleWalkExprFlag(Checker *c, AcInfo *ac, Expr *e, int depth, bool bound, int minLoopScope) {
-    if (!e) return true;
-    if (e->kind == EX_EXT)
-        idleNote(ac, "a spawned task (`ext`): the callee frame's drops are not visible");
-    if (e->kind == EX_DYN)
-        idleNote(ac, "a `dyn` call: the callee is not resolved");
-        /* (c): a **value aggregate carrying references** (a struct, array, enum payload, or a by-value
-     * call result) produced as a **temporary** loses that root the moment it dies -- and which arena
-     * level the temporary's storage belongs to is decided by escape analysis; the possible shape is
-     * "this frame's home region" (longer-lived than the block) ⇒ the bound grows with iteration count.
-     *
-     * `bound` true means this expression is **a declaration initializer**: the value lands in a named
-     * slot whose arena level is given by its block depth (declared in a loop body ⇒ freed wholesale
-     * every iteration) ⇒ bounded, not judged as a temporary. Its **sub**expressions are still judged
-     * as usual (`mk(i)` inside `wrap { n: mk(i) }` is still a temporary that gets dropped).
-     *
-     * `ref T` is not itself an aggregate and is not this case (the value of
-     * `t.left = bottomUp(...)` is `?ref tree`).
-     *
-     * **Refinement F**: allow when the site is **not inside any loop** (`minLoopScope == 0`). The
-     * reason is the failure direction: (2)'s bad shape is "**every iteration** drops one copy that
-     * accumulates in an arena longer-lived than the iteration", while a temporary outside a loop is
-     * produced and dropped once per call, and its storage falls at worst in the **caller's current
-     * block** (`arenaArg` defaults to the call site's block) -- the caller's block is reclaimed every
-     * iteration when the caller is in a loop, and outside a loop it is dropped once. The path that
-     * would really turn it into "home-region garbage" (storing the aggregate into a slot longer-lived
-     * than the iteration) is blocked by the (a)/(b) criteria (`byval_temp`'s `take(mk(i))` is inside
-     * a **loop** and is still rejected; `struct_copy_ret_home`'s site is inside `mk`, outside loops,
-     * and goes idle with memory flat over 4N iterations). */
-    if (!bound && e->type && e->kind != EX_IDENT && e->kind != EX_FIELD && e->kind != EX_INDEX
-        && e->kind != EX_DEREF && e->kind != EX_SLICE && e->kind != EX_NEW
-        && e->kind != EX_REF) {
-        Type *et = tsub(c, e->type);
-        if (et && et->kind != TY_REF && idleCarriesRef(c->tt, e->type, 0) && minLoopScope != 0)
-            idleNote(ac, arenaPrintf(ac->a,
-                "line %d: a reference-carrying aggregate is produced as a temporary value;"
-                " its references lose this root when it dies", e->line));
-    }
-    if (exprIsCallKind(e)) {
-        FuncDef *g = planCallee(e);
-                /* An analyzable callee is not judged locally: the unit-wide conjunction judges it (see the
-         * section note). An unanalyzable one is handled **parameter-sensitively** -- when neither the
-         * receiver nor any argument carries an rc reference, it cannot receive our reference and is
-         * not a counterexample. */
-        if ((!acAnalyzable(g) || planCallViaFn(e)) && acCallTouchesRef(c, e)) {
-            const char *nm = (g && g->name) ? g->name
-                           : (e->kind == EX_METHOD ? e->u.method.name
-                                                   : (e->u.call.callee && e->u.call.callee->kind == EX_IDENT
-                                                          ? e->u.call.callee->u.ident.name : "?"));
-            idleNote(ac, arenaPrintf(ac->a,
-                "line %d: a call to '%s' (whose body is not analysed) carries a reference",
-                e->line, nm ? nm : "?"));
-        }
-    }
-        /* The expression walk does not change the three depths: the 0 passed here only keeps aggregate
-     * initialization complete (expressions never reach the `idleWalkStmt` branches that use them;
-     * descending further would only be more conservative). */
-    IdleWalk inner = { c, ac, depth, 0, minLoopScope, 1 };
-    AstVisit v = { idleWalkExprCb, idleWalkStmtCb, &inner };
-    return astWalkExprChildren(e, &v);
-}
-
-/** @brief Expression visit in a general position (does not exempt the "value aggregate carrying references" rule). */
-static bool idleWalkExpr(Checker *c, AcInfo *ac, Expr *e, int depth, int minLoopScope) {
-    return idleWalkExprFlag(c, ac, e, depth, false, minLoopScope);
-}
-
-/**
- * @brief Record one call dependency into a vector (`AcDep *`, arena-allocated).
- *
- * @param dep   Dependency vector.
- * @param f     Callee; NULL is recorded too ("cannot resolve" is a dependency, and the closure treats
- *              it as not holding).
- * @param line  Call-site line.
- * @param a     Arena for the allocation.
- */
-static void acPushDep(Vec *dep, FuncDef *f, int line, Arena *a) {
-    AcDep *d = arenaAllocZero(a, sizeof *d);
-    d->fn = f;
-    d->line = line;
-    *(AcDep **)vecPush(dep) = d;
-}
-
-/**
- * @brief Expression callback: collect (iv)'s call dependencies, black-box calls, and concurrency
- *        forms.
- *
- * @param ctx  Scan context (`AcScan *`).
- * @param e    Child expression being visited.
- * @return     Always true (walk the whole body; only the first reason is kept).
- */
-static bool acScanExpr(void *ctx, Expr *e) {
-    AcScan *sc = ctx;
-    AcInfo *ac = sc->ac;
-    if (!e) return true;
-    switch (e->kind) {
-    case EX_EXT:
-        if (!ac->ivBad) { ac->ivBad = true; ac->ivWhy = "a spawned task (`ext`)"; }
-        break;
-    case EX_DYN:
-        if (!ac->ivBad) { ac->ivBad = true; ac->ivWhy = "a `dyn` call: the callee is not resolved"; }
-        break;
-    case EX_GENCALL: {
-        /* (iv) cannot see a **bulk byte move**. `copyInto<T>` is one `memmove` that duplicates
-         * every reference leaf of the element into the destination. The premise of the event tier
-         * -- every drop of a reference goes through a counted slot -- therefore does not hold for
-         * such a unit: a later overwrite of the source slot decrements the only count and frees
-         * an object the copied block still points at (shape G13,
-         * `tests/gc-p0/src/uaf_bulk_copy.extc`). Mark the local part of (iv) false, which keeps
-         * the unit on the sweep tier (the conservative direction); the program is not rejected,
-         * and a pure-data instantiation (`copyInto<i64>`) passes unchanged. */
-        const char *nm = e->u.gencall.name;
-        if (!ac->ivBad && isCopyIntoName(nm) && e->u.gencall.targs.len > 0) {
-            Type *et = tsub(sc->c, *(Type **)vecAt(&e->u.gencall.targs, 0));
-            if (et && (mentionsParam(et) || typeHoldsCountedRef(sc->c->tt, et))) {
-                ac->ivBad = true;
-                ac->ivWhy = arenaPrintf(ac->a,
-                    "line %d: `%s` moves a block of elements containing references; the acyclic"
-                    " analysis cannot see the byte move", e->line, nm);
-            }
-        }
-        break;
-    }
-    case EX_CALL: case EX_METHOD: case EX_ASSOC: {
-        FuncDef *g = planCallee(e);
-                /* An analyzable callee goes through the call-graph closure ((iv) must hold for it too); an
-         * unanalyzable one (black box / extern / generic body) is handled **parameter-sensitively**:
-         * when neither the arguments nor the receiver carry an rc object reference, it cannot receive
-         * our reference and is no counterexample to (iv). A reference to a scalar such as `ref i64`
-         * does not count either (see `acTypeMaybeRef`). */
-        if (!acAnalyzable(g) || planCallViaFn(e)) {
-            if (!ac->ivBad && acCallTouchesRef(sc->c, e)) {
-                const char *nm = g && g->name ? g->name
-                               : (e->kind == EX_METHOD ? e->u.method.name
-                                                       : (e->kind == EX_CALL && e->u.call.callee
-                                                              && e->u.call.callee->kind == EX_IDENT
-                                                          ? e->u.call.callee->u.ident.name : "?"));
-                ac->ivBad = true;
-                ac->ivWhy = arenaPrintf(ac->a,
-                    "a call to '%s' (whose body is not analysed) carries a reference",
-                    nm ? nm : "?");
-            }
-        } else {
-            acPushDep(&ac->ivDeps, g, e->line, ac->a);
-        }
-        break;
-    }
-    default: break;
-    }
-    AstVisit v = { acScanExpr, acScanStmt, sc };
-    return astWalkExprChildren(e, &v);
-}
-
-/**
- * @brief Statement callback: find (iv) violations and (i') dependencies.
- *
- * @param ctx  Scan context (`AcScan *`).
- * @param s    Child statement being visited.
- * @return     Always true (walk the whole body; only the first reason is kept).
- */
-static bool acScanStmt(void *ctx, Stmt *s) {
-    AcScan *sc = ctx;
-    AcInfo *ac = sc->ac;
-    if (!s) return true;
-    if (s->kind == ST_DOMAIN && !ac->ivBad) {
-        ac->ivBad = true;
-        ac->ivWhy = "a domain block: the interleaving of reference drops is unprovable";
-    }
-    if (s->kind == ST_VAR && anStoreRefKind(s) == SR_LOCAL && !ac->ivBad) {
-                /* Marked by the checker while the scope is still alive: a reference-typed local in a nested
-         * block drops its reference at block exit without settling the count. */
-        ac->ivBad = true;
-        ac->ivWhy = arenaPrintf(ac->a,
-            "line %d: a reference local is declared in a nested block; its reference is dropped without a counted slot",
-            s->line);
-    }
-    if (s->kind == ST_ASSIGN) {
-        Expr *t = s->u.assign.target;
-                /* Type-aware: it counts as a reference-slot store only when the slot holds a **counted**
-         * reference. `i = i + 1` is not one, and neither is a view handle (`s = otherSlice`). */
-        if (t && t->type && acSlotHoldsCountedRef(sc->c, t->type)) {
-            if (!acTargetSlotIsHeap(sc->c, t)) {
-                                /* (iv): a reference is written into a stack slot (a local/parameter, or a field of one), not a counted rc slot. */
-                if (!ac->ivBad) {
-                    ac->ivBad = true;
-                    ac->ivWhy = arenaPrintf(ac->a,
-                        "line %d: a reference is assigned to a stack slot (a local/parameter, or a field of one); references must live in counted heap slots",
-                        s->line);
-                }
-            } else {
-                int kind = anStoreRefKind(s);
-                if (kind == SR_NONE || kind == SR_BAD) {
-                    if (!ac->acycBad) {
-                        ac->acycBad = true;
-                        ac->acycWhy = arenaPrintf(ac->a,
-                            "line %d: a reference field is written with a value that is neither null, nor a fresh allocation, nor a strictly younger layer, and whose type can reach the host type (so the store may close a cycle)",
-                            s->line);
-                    }
-                } else if (kind == SR_CALL) {
-                    acPushDep(&ac->acycDeps, planCallee(s->u.assign.value), s->line, ac->a);
-                }
-            }
-        }
-    }
-    AstVisit v = { acScanExpr, acScanStmt, sc };
-    return astWalkStmtChildren(s, &v);
-}
-
-/* ---- `retFresh`: does every `return` of this function deliver a newly allocated object? ----
- *
- * Criterion (i') allows "a value returned by one call". For that to be **sound**, the callee being
- * acyclic is not enough: it may return a parameter unchanged (`fn id(p: ref T) -> ref T { return p }`),
- * and then what gets stored is an object older than the host. So ask a second question: does every
- * `return` of F deliver a fresh allocation -- a direct `new`, a call to another `retFresh` function,
- * or a local binding that is **initialized exactly once and never reassigned, with its address never
- * taken** (`var n = new T; return n`). Names are matched as "declared exactly once in the whole body"
- * so shadowing cannot mix them up.
- */
-typedef struct { const char *name; Expr *init; } AcDecl;
-
-typedef struct {
-    Checker *c;
-    AcInfo  *ac;
-    Vec      rets;      /* Expr*: non-void `return` values */
-    Vec      decls;     /* AcDecl*: `ST_VAR` declarations */
-    Vec      mutated;   /* const char*: names directly on the left of `=` */
-    Vec      addressed; /* const char*: names appearing in `ref x` */
-} FreshScan;
-
-static bool freshStmt(void *ctx, Stmt *s);
-static bool freshExpr(void *ctx, Expr *e);
-
-/**
- * @brief Does an expression deliver a newly allocated object (the recursive test of `retFresh`)?
- *
- * @param fs  Scan result (declaration table, mutated/addressed name tables).
- * @param e   Delivered value.
- * @return    True when it provably is a fresh allocation.
- */
-static bool freshValue(FreshScan *fs, Expr *e) {
-    if (!e) return false;
-    switch (e->kind) {
-    case EX_NEW: case EX_GENCALL:
-        return true;
-    case EX_SIGN: return freshValue(fs, e->u.sign.operand);
-    case EX_TRY:  return freshValue(fs, e->u.try_.operand);
-    case EX_CONV: return freshValue(fs, e->u.conv.operand);
-    case EX_CALL: case EX_METHOD: case EX_ASSOC: {
-        FuncDef *g = planCallee(e);
-        if (!g || g->isExtern || planCallViaFn(e)) return false;
-        acPushDep(&fs->ac->retDeps, g, e->line, fs->ac->a);
-        return true;                      /* the dependency is tightened by the fixed point */
-    }
-    case EX_IDENT: {
-        const char *nm = e->u.ident.name;
-        if (!nm) return false;
-        AcDecl *d = NULL;
-        int count = 0;
-        for (size_t i = 0; i < fs->decls.len; i++) {
-            AcDecl *cand = *(AcDecl **)vecAt(&fs->decls, i);
-            if (cand->name && strcmp(cand->name, nm) == 0) { d = cand; count++; }
-        }
-        if (count != 1 || !d || !d->init) return false;
-        for (size_t i = 0; i < fs->mutated.len; i++)
-            if (strcmp(*(const char **)vecAt(&fs->mutated, i), nm) == 0) return false;
-        for (size_t i = 0; i < fs->addressed.len; i++)
-            if (strcmp(*(const char **)vecAt(&fs->addressed, i), nm) == 0) return false;
-        return freshValue(fs, d->init);
-    }
-    default: return false;
-    }
-}
-
-/**
- * @brief Statement callback: collect `return` values, declarations, and names that were mutated or
- *        had their address taken.
- *
- * @param ctx  Scan context (`FreshScan *`).
- * @param s    Child statement being visited.
- * @return     Always true.
- */
-static bool freshStmt(void *ctx, Stmt *s) {
-    FreshScan *fs = ctx;
-    if (!s) return true;
-    if (s->kind == ST_VAR && s->u.var.name) {
-        AcDecl *d = arenaAllocZero(fs->ac->a, sizeof *d);
-        d->name = s->u.var.name;
-        d->init = s->u.var.init;
-        *(AcDecl **)vecPush(&fs->decls) = d;
-    }
-    if (s->kind == ST_ASSIGN && s->u.assign.target
-        && s->u.assign.target->kind == EX_IDENT && s->u.assign.target->u.ident.name)
-        *(const char **)vecPush(&fs->mutated) = s->u.assign.target->u.ident.name;
-    if (s->kind == ST_RETURN && s->u.ret.value)
-        *(Expr **)vecPush(&fs->rets) = s->u.ret.value;
-    AstVisit v = { freshExpr, freshStmt, fs };
-    return astWalkStmtChildren(s, &v);
-}
-
-/**
- * @brief Expression callback: record names that had their address taken (an alias through `ref x` may
- *        modify that binding).
- *
- * @param ctx  Scan context (`FreshScan *`).
- * @param e    Child expression being visited.
- * @return     Always true.
- */
-static bool freshExpr(void *ctx, Expr *e) {
-    FreshScan *fs = ctx;
-    if (!e) return true;
-    if (e->kind == EX_REF && e->u.ref.operand && e->u.ref.operand->kind == EX_IDENT
-        && e->u.ref.operand->u.ident.name)
-        *(const char **)vecPush(&fs->addressed) = e->u.ref.operand->u.ident.name;
-    AstVisit v = { freshExpr, freshStmt, fs };
-    return astWalkExprChildren(e, &v);
-}
-
-/**
- * @brief Static test (ignoring callees): "every `return` of F delivers a freshly allocated object".
- *
- * @param f   Function (with a body).
- * @param c   Checker (arena and type table).
- * @param ac  Record (`retDeps` is collected here).
- * @return    True when the static part holds; false when there is no `return` value (a void function).
- */
-static bool retFreshLocal(FuncDef *f, Checker *c, AcInfo *ac) {
-    FreshScan fs;
-    memset(&fs, 0, sizeof fs);
-    fs.c = c;
-    fs.ac = ac;
-    vecInit(&fs.rets, c->arena, sizeof(void *));
-    vecInit(&fs.decls, c->arena, sizeof(void *));
-    vecInit(&fs.mutated, c->arena, sizeof(void *));
-    vecInit(&fs.addressed, c->arena, sizeof(void *));
-    AstVisit v = { freshExpr, freshStmt, &fs };
-    astWalkStmtChildren(f->body, &v);
-    if (fs.rets.len == 0) return false;
-    for (size_t i = 0; i < fs.rets.len; i++)
-        if (!freshValue(&fs, *(Expr **)vecAt(&fs.rets, i))) return false;
-    return true;
-}
-
-/**
- * @brief Index of a function in the list.
- *
- * @param all  Function list (`FuncDef *`).
- * @param g    Function to find.
- * @return     Index; -1 when absent (including NULL).
- */
-static long acIndex(Vec *all, FuncDef *g) {
-    if (!g) return -1;
-    for (size_t i = 0; i < all->len; i++)
-        if (*(FuncDef **)vecAt(all, i) == g) return (long)i;
-    return -1;
-}
-
-/**
- * @brief Is the callee "judged and true"?
- *
- * @param all         Function list.
- * @param considered  Whether each index was judged.
- * @param flags       Conclusion array.
- * @param g           Callee.
- * @return            True when judged and true.
- */
-static bool acFlagAt(Vec *all, const bool *considered, const bool *flags, FuncDef *g) {
-    long i = acIndex(all, g);
-    return i >= 0 && considered[i] && flags[i];
-}
-
-/**
- * @brief Compute `planFnAcyclic` / `planFnRefsCounted`: two fixed points over the whole call graph.
- *
- * Must run after every body is checked and every deferred call site is resolved (`planCallee` is only
- * complete then). Diagnostic `EXTC_DBG_ACYCLIC=1`: one line per used function plus one program-level
- * summary.
- *
- * @param c  Checker.
- */
-void computeFnAcyclic(Checker *c) {
-    Module *m = c->m;
-    Arena *a = c->arena;
-    if (!m) return;
-    Vec all;
-    allFunctions(a, m, &all);
-    size_t n = all.len;
-    if (n == 0) return;
-    AcInfo *info = arenaAllocZero(a, n * sizeof *info);
-    bool *considered = arenaAllocZero(a, n * sizeof(bool));
-    bool *rf = arenaAllocZero(a, n * sizeof(bool));
-    bool *acb = arenaAllocZero(a, n * sizeof(bool));
-    bool *ivb = arenaAllocZero(a, n * sizeof(bool));
-    const char **acWhy = arenaAllocZero(a, n * sizeof(const char *));
-    const char **ivWhy = arenaAllocZero(a, n * sizeof(const char *));
-
-    for (size_t i = 0; i < n; i++) {
-        FuncDef *f = *(FuncDef **)vecAt(&all, i);
-        considered[i] = acAnalyzable(f);
-        if (!considered[i]) continue;
-        info[i].a = a;
-        vecInit(&info[i].acycDeps, a, sizeof(void *));
-        vecInit(&info[i].ivDeps, a, sizeof(void *));
-        vecInit(&info[i].retDeps, a, sizeof(void *));
-        AcScan sc = { c, &info[i] };
-        AstVisit v = { acScanExpr, acScanStmt, &sc };
-        astWalkStmtChildren(f->body, &v);
-        rf[i] = retFreshLocal(f, c, &info[i]);
-        acb[i] = !info[i].acycBad;
-        ivb[i] = !info[i].ivBad;
-        acWhy[i] = info[i].acycWhy;
-        ivWhy[i] = info[i].ivWhy;
-
-                /* ---- (2) "reclaim has nothing to do": the local half of criteria (a)(b)(c) (see `idleWalkStmt`) ---- */
-        vecInit(&info[i].idleFresh, a, sizeof(void *));
-        vecInit(&info[i].idleAsgn, a, sizeof(void *));
-        vecInit(&info[i].idleAsgnLoop, a, sizeof(int));
-        vecInit(&info[i].idleWrites, a, sizeof(void *));
-        vecInit(&info[i].idleBindLvl, a, sizeof(void *));
-        vecInit(&info[i].idleFieldLvl, a, sizeof(void *));
-        vecInit(&info[i].idleFieldStores, a, sizeof(void *));
-        vecInit(&info[i].idleOrig, a, sizeof(void *));
-        vecInit(&info[i].idleKeep, a, sizeof(void *));
-        vecInit(&info[i].idleFreshSet, a, sizeof(void *));
-        IdleWalk iw = { c, &info[i], 0, 1, 0, 0 };
-        AstVisit iv = { idleWalkExprCb, idleWalkStmtCb, &iw };
-        astWalkStmtChildren(f->body, &iv);
-        idleSolveLvls(&info[i]);
-        idleSolveFreshSet(&info[i]);   /* refinement P, host facts: which bindings hold only fresh values */
-        idleSolveProj(&info[i]);       /* the two tables of flavor (ii) (greatest fixed point) */
-        /* The remaining halves of (a)/(a') plus refinement A form the **post-walk** stage of the
-         * criteria: the walk only filtered out "a write to a host that is not this iteration's";
-         * the full ledger decides C/B/A here. Site order is record order, and refinement A only
-         * looks at earlier sites. */
-        for (size_t k = 0; k < info[i].idleWrites.len && !info[i].idleBad; k++) {
-            IdleWrite *w = *(IdleWrite **)vecAt(&info[i].idleWrites, k);
-            if (w->kind != IDLE_DEST_HEAP_FIELD) continue;
-            const char *why = NULL;
-            if (idleWriteOk(&info[i], w, k, &why, IDLE_STAGE_POST) == IDLE_REJ)
-                idleNote(&info[i], why);
-        }
-        /* Refinement (b'): assignments into an on-stack ref slot are judged here. The condition
-         * is "**every** value written into this slot dies with this iteration's arena"
-         * (`idleStoreQualified`). One name can be written at several sites, so only the whole walk
-         * sees them all; if any one site fails, every overwrite of that slot is rejected
-         * (conservative). */
-        for (size_t k = 0; k < info[i].idleWrites.len && !info[i].idleBad; k++) {
-            IdleWrite *w = *(IdleWrite **)vecAt(&info[i].idleWrites, k);
-            if (w->kind != IDLE_DEST_SLOT_NAMED || !w->isAssign) continue;
-            const char *why = NULL;
-            if (idleWriteOk(&info[i], w, k, &why, IDLE_STAGE_POST) == IDLE_REJ)
-                idleNote(&info[i], why);
-        }
-    }
-
-    /* retFresh closure: if the callee does not hold, neither does the caller. */
-    for (bool changed = true; changed; ) {
-        changed = false;
-        for (size_t i = 0; i < n; i++) {
-            if (!rf[i]) continue;
-            for (size_t k = 0; k < info[i].retDeps.len; k++) {
-                AcDep *d = *(AcDep **)vecAt(&info[i].retDeps, k);
-                if (!acFlagAt(&all, considered, rf, d->fn)) { rf[i] = false; changed = true; break; }
-            }
-        }
-    }
-    /* acyclic closure: every site of (i') requires the callee to be **both** acyclic and to
-     * return a fresh allocation. */
-    for (bool changed = true; changed; ) {
-        changed = false;
-        for (size_t i = 0; i < n; i++) {
-            if (!acb[i]) continue;
-            for (size_t k = 0; k < info[i].acycDeps.len; k++) {
-                AcDep *d = *(AcDep **)vecAt(&info[i].acycDeps, k);
-                long gi = acIndex(&all, d->fn);
-                const char *why = NULL;
-                if (!d->fn) {
-                    why = "the callee of a stored call result is not resolved";
-                } else if (gi < 0 || !considered[gi] || !acb[gi]) {
-                    why = arenaPrintf(a, "the callee '%s' is not proved acyclic",
-                                      d->fn->name ? d->fn->name : "?");
-                } else if (!rf[gi]) {
-                    why = arenaPrintf(a, "the callee '%s' does not provably return a fresh allocation",
-                                      d->fn->name ? d->fn->name : "?");
-                }
-                if (why) {
-                    acb[i] = false;
-                    acWhy[i] = arenaPrintf(a, "line %d: %s", d->line, why);
-                    changed = true;
-                    break;
-                }
-            }
-        }
-    }
-    /* iv closure: every callee in sight must hold too (references live only in counted heap
-     * slots). */
-    for (bool changed = true; changed; ) {
-        changed = false;
-        for (size_t i = 0; i < n; i++) {
-            if (!ivb[i]) continue;
-            for (size_t k = 0; k < info[i].ivDeps.len; k++) {
-                AcDep *d = *(AcDep **)vecAt(&info[i].ivDeps, k);
-                if (!acFlagAt(&all, considered, ivb, d->fn)) {
-                    ivb[i] = false;
-                    ivWhy[i] = arenaPrintf(a,
-                        "line %d: it calls '%s', which may drop references outside counted heap slots",
-                        d->line, (d->fn && d->fn->name) ? d->fn->name : "?");
-                    changed = true;
-                    break;
-                }
-            }
-        }
-    }
-
-    /* Write the plan side back: `fnAcyclic` is the conjunction of (i)(ii)(iii)(i') and (iv),
-     * `fnRefsCounted` carries (iv) alone, and `fnReclaimIdle` is the separate criteria (a)(b)(c)
-     * (see `idleWalkStmt`: neither implies the other). */
-    for (size_t i = 0; i < n; i++) {
-        if (!considered[i]) continue;
-        FuncDef *f = *(FuncDef **)vecAt(&all, i);
-        bool ok = acb[i] && ivb[i];
-        planSetFnAcyclic(f, ok);
-        planSetFnRefsCounted(f, ivb[i]);
-        planSetFnReclaimIdle(f, !info[i].idleBad);
-        if (dbgOn("EXTC_DBG_RCIDLE"))
-            fprintf(stderr, "[rcidle] %s idle=%d reason=%s\n", f->name ? f->name : "?",
-                    (int)!info[i].idleBad,
-                    info[i].idleBad ? (info[i].idleWhy ? info[i].idleWhy : "not computed") : "ok");
-        if (ok) { anSetAcyclicWhy(f, NULL); continue; }
-        if (!acb[i])
-            anSetAcyclicWhy(f, arenaPrintf(a, "i-iii:%s",
-                acWhy[i] ? acWhy[i] : "a reference store is not provably acyclic"));
-        else
-            anSetAcyclicWhy(f, arenaPrintf(a, "iv:%s",
-                ivWhy[i] ? ivWhy[i] : "references do not live only in counted heap slots"));
-    }
-
-    /* `EXTC_DBG_ACYCLIC=1`: one `[acyclic] <name> fn=<0|1> reason=<...>` line per considered
-     * function that is used; every function not considered gets one line, either `skipped` (an
-     * extern or a declaration only, which the backend does not need) or `unproven` (a generic
-     * body, which blocks the sweep while it is used); the last line is the program-level
-     * summary. */
-    if (dbgOn("EXTC_DBG_ACYCLIC")) {
-        size_t nf = 0, na = 0, nskip = 0, nunproof = 0;
-        bool hasMain = false;
-        for (size_t i = 0; i < n; i++) {
-            FuncDef *f = *(FuncDef **)vecAt(&all, i);
-            if (f && f->name && strcmp(f->name, "main") == 0) hasMain = true;
-        }
-        for (size_t i = 0; i < n; i++) {
-            FuncDef *f = *(FuncDef **)vecAt(&all, i);
-            if (!f) continue;
-            if (!acRequired(c->m, f)) {
-                /* Not emitted (a generic template, or a template method of a generic struct),
-                 * so it does not block "sweep off"; it only counts. A program can hold dozens of
-                 * template methods, and printing each one would bury the real reason. */
-                if (planUsed(f) || (f->name && strcmp(f->name, "main") == 0)) nskip++;
-                continue;
-            }
-            if (!considered[i]) {
-                /* Emitted, but the checker has no verdict (an extern, or a generic instance),
-                 * so `planFnAcyclic` is always false and `unitAllAcyclic` refuses. Listed so that
-                 * "why did it not apply" is visible at a glance. */
-                nunproof++;
-                fprintf(stderr, "[acyclic] unproven %s (%s)\n",
-                        f->name ? f->name : "?", acUnprovenWhy(f));
-                continue;
-            }
-            nf++;
-            if (planFnAcyclic(f)) {
-                na++;
-                fprintf(stderr, "[acyclic] %s fn=1 reason=ok\n", f->name ? f->name : "?");
-                continue;
-            }
-            const char *why = anAcyclicWhy(f);
-            fprintf(stderr, "[acyclic] %s fn=0 reason=%s\n",
-                    f->name ? f->name : "?", why ? why : "not computed");
-        }
-        /* The program-level summary prints once: the module that defines `main` is the program
-         * itself, and modules pulled in by `use` print their own function lines without repeating
-         * the "program" summary.
-         *
-         * `all=1` means **usable for turning the sweep off**: every function `unitAllAcyclic`
-         * emits has a true verdict (considered ones through `acyclic/funcs`, unconsidered ones
-         * through `unproven`, which blocks outright). `skipped` (generic templates) does not
-         * block, because a template is not emitted. Approximation: `unitAllAcyclic` also requires
-         * the template methods of instantiated types, and instances are built lazily by codegen,
-         * invisible to the checker, so `skipped` template methods are undercounted there. */
-        if (hasMain) {
-            if (nskip)
-                fprintf(stderr, "[acyclic] skipped %zu generic template method(s) (not emitted)\n", nskip);
-            fprintf(stderr, "[acyclic] program: funcs=%zu acyclic=%zu skipped=%zu unproven=%zu all=%d\n",
-                    nf, na, nskip, nunproof, (int)(nf == na && nunproof == 0));
-        }
-    }
-}
-
-/**
- * @brief How shallow a call site's destination is; the arena and zone paths share this.
- *
- * The result is a **depth**, and a smaller number lives longer. A caller that sees `<= 0` uses
- * its own HOME. `rec->overflow` (arguments not all recorded) counts as longest-lived (-1); an
- * argument at depth 0 counts as 0; an argument in the escape set counts as -1.
- *
- * @param c    The checker.
- * @param rec  Recorded call-site information.
- * @return     The destination depth.
- */
-
-int callSiteMinDestDepth(Checker *c, EArenaSite *rec) {
-    if (rec->overflow) return -1;
-    bool seen = false;
-    int nd = 0;
-    for (int k = 0; k < rec->n; k++) {
-        int d = rec->argDepth[k];        /* 0 = parameter/global: outside this frame */
-        /* Only the depths whose argument is local to this frame consult the escape set; an
-         * argument at depth 0 already forces the home arena. */
-        if (d != 0 && rec->argRoot[k] && isEscapeeName(c, rec->argRoot[k])) d = -1;
-        if (!seen || d < nd) { nd = d; seen = true; }
-    }
-    EXTC_DBG_ASSERT(seen || rec->n == 0);
-    return nd;
-}
-
-/**
  * @brief The function whose body a deferred check was written in, when that body is a lambda's.
  *
  * A check recorded inside a lambda body carries the lambda's synthesized `call` method, because the
@@ -9448,15 +5689,6 @@ static void replayRefRecord(Checker *c, void *rec, Vec *params, Vec *targs, cons
 
 /** @brief Report fact-table sizes and pass visit counts when checker work tracing is enabled. */
 static void reportCheckWork(const Checker *c, Module *m) {
-    /* `EXTC_DBG_FX=1`: what the analysis cost, in the quantities that can grow.
-     *
-     * The point of the split is that a scaling table can be read off it: `stores`/`lvlFacts`
-     * are the **sizes** of the two fact tables, `storesSeen`/`symCmp`/`reachVisits` are what
-     * the passes **walked** to fold them. A pass that is linear shows walked ~= size; the
-     * front end being superlinear shows up as walked growing faster than size -- and which
-     * of the three walked quantities it is tells which pass to look at. `own` is the share
-     * of the walked records that belongs to the body being solved, so `seen/own` is the
-     * ratio a per-body slice would remove. */
     if (c->fxOn) {
         size_t nBodies = 0, nEdges = 0;
         for (size_t i = 0; i < m->funcs.len; i++) {
@@ -9474,21 +5706,9 @@ static void reportCheckWork(const Checker *c, Module *m) {
                 nEdges += f->callees.len;
             }
         }
-        fprintf(stderr, "[fx] sizes: bodies=%zu stores=%zu ownRecords=%ld lvlFacts=%zu"
-                        " calleeEdges=%zu\n",
-                nBodies, c->stores.len, c->fxTailRecords, c->lvlFacts.len, nEdges);
-        fprintf(stderr, "[fx] levelpass: passes=%ld seen=%ld own=%ld altScan=%ld tblSum=%ld"
-                        " tblMax=%ld\n",
-                c->fxLvlPasses, c->fxStoresSeen, c->fxStoresOwn, c->fxAliasWalks,
-                c->fxTblSum, c->fxTblMax);
-        fprintf(stderr, "[fx] levelpass: rounds=%ld/%ld moved=%ld symCalls=%ld symCmp=%ld\n",
-                c->fxLvlRounds1, c->fxLvlRounds2, c->fxLvlMoved, c->fxSymCalls, c->fxSymCmp);
+        fprintf(stderr, "[fx] sizes: bodies=%zu calleeEdges=%zu\n", nBodies, nEdges);
         fprintf(stderr, "[fx] effects: calls=%ld cached=%ld edges=%ld\n",
                 c->fxEffCalls, c->fxEffCached, c->fxEffEdges);
-        fprintf(stderr, "[fx] reach: rounds=%ld visits=%ld replay=%ld rounds/%ld facts\n",
-                c->fxReachRounds, c->fxReachVisits, c->fxReplayRounds, c->fxReplayFacts);
-        fprintf(stderr, "[fx] stores: dedupSteps=%ld preBody=%ld\n",
-                c->fxDedupSteps, c->fxPreBodyStores);
     }
 }
 
@@ -9496,7 +5716,6 @@ static void reportCheckWork(const Checker *c, Module *m) {
  * analysis results stay in the compilation arena for the remaining passes. */
 static bool finishChecker(Checker *c, bool ok) {
     free(c->gsymSlots);
-    free(c->escSlots);
     free(c->bmemo);
     return ok;
 }
@@ -9521,12 +5740,11 @@ static bool finishChecker(Checker *c, bool ok) {
  * @param arena  Arena used for this pass's allocations.
  * @param tt     Type table.
  * @param m      Module to check.
- * @param legacyPlacement  Solve classic storage for C generation or a diagnostic comparison.
  * @return       true when the module has no errors.
  */
-bool checkModule(Ctx *ctx, Arena *arena, TypeTable *tt, Module *m, bool legacyPlacement) {
+bool checkModule(Ctx *ctx, Arena *arena, TypeTable *tt, Module *m) {
     /* The phase is explicit state (the phase contract). */
-
+    if (!expandModuleMacros(m)) return false;
     double tB0=0,tB1=0,tB2=0,tB3=0,tB4=0,tB5=0,tB6=0,tB7=0,tB8=0;
     Checker c;    memset(&c, 0, sizeof c);
     vecInit(&c.funcInsts, arena, sizeof(void *));   /* free function instances */
@@ -9534,27 +5752,9 @@ bool checkModule(Ctx *ctx, Arena *arena, TypeTable *tt, Module *m, bool legacyPl
     c.arena = arena;
     c.tt = tt;
     c.m = m;
-    /* The type graph answers the store rule's criterion (v) while the bodies are checked
-     * (`noteAcyclicStore` in `check_stmt.c`), so the table is registered before the first body is
-     * walked. It is queried lazily -- generic instances are still being built here -- so this only
-     * records the table; nothing is indexed.
-     *
-     * `EXTC_NO_TYPE_ACYCLIC=1` leaves the graph unregistered, which makes every query answer "may
-     * reach" -- that is the pre-change acceptance exactly, and it is the red-injection lever of
-     * `tests/reclaim-acyclic/gate.sh`: the same fixture must fall back to the sweep tier. */
-    planTypeGraphInit(dbgOn("EXTC_NO_TYPE_ACYCLIC") ? NULL : tt);
     /* `-fallow-c` is the driver escape hatch for the compiler fixtures; it arrives on the root
      * context, and the checker reads it from there. */
     c.allowC = ctx->allowC;
-    if (legacyPlacement && (!tt->collectEscapes || !tt->finishPlacement)) {
-        ctxError(ctx, 1, 1, NULL, "placement analysis unavailable in this build");
-        return finishChecker(&c, false);
-    }
-    c.legacyPlacement = legacyPlacement;
-    /* `EXTC_DBG_FX=1`: the growth counters, read once here so the loops below never call
-     * `dbgOn` per element. `EXTC_DBG_FX_VERBOSE=1` adds one line per body (`levelPass`),
-     * which is what tells "a few huge passes" from "many small ones"; the summary at the
-     * end of this function is what a scaling table is read from. */
     c.fxOn = dbgOn("EXTC_DBG_FX");
     vecInit(&c.scopes, arena, sizeof(void *));
     vecInit(&c.opChecks, arena, sizeof(void *));
@@ -9562,19 +5762,11 @@ bool checkModule(Ctx *ctx, Arena *arena, TypeTable *tt, Module *m, bool legacyPl
     vecInit(&c.deferredUses, arena, sizeof(void *));
     vecInit(&c.explicitTargs, arena, sizeof(void *));  /* `f<i32>(...)`: handed to inference */   /* #79: uses of a deferred call's result */
     vecInit(&c.globals, arena, sizeof(void *));
-    vecInit(&c.allSyms, arena, sizeof(void *));     /* kept for the EXTC_SELFCHECK invariant scan */
     vecInit(&c.nameUses, arena, sizeof(void *));
     vecInit(&c.narrow, arena, sizeof(void *));
     vecInit(&c.refChecks, arena, sizeof(void *));
-    vecInit(&c.lvlRejects, arena, sizeof(void *));
-    vecInit(&c.pendingRefStores, arena, sizeof(void *));   /* deferred `(*cur).f = v` verdicts */
-    vecInit(&c.borrowSettled, arena, sizeof(void *));      /* borrow results whose storage moved */
-    vecInit(&c.lendRestore, arena, sizeof(CkLend));        /* values lent to the nursery being checked */
-    vecInit(&c.cycleMerges, arena, sizeof(void *));        /* regions merged as candidates for writes that may close a cycle */
     vecInit(&c.callChecks, arena, sizeof(void *));   /* deferred call sites */
     vecInit(&c.narrowMarks, arena, sizeof(size_t));
-    if (c.legacyPlacement) vecInit(&c.eSites, arena, sizeof(EArenaSite *));   /* arena decisions that depend on escapes */
-    vecInit(&c.lvlFacts, arena, sizeof(LvlFact *));
 
     /* The C body rules that need the whole module: two bodies may not share a C symbol, and a
      * file-level C block follows the same standard-library rule as a function body. */
@@ -9610,48 +5802,8 @@ bool checkModule(Ctx *ctx, Arena *arena, TypeTable *tt, Module *m, bool legacyPl
         vecInit(&hinst->targs, cc->arena, sizeof(Type *));
         *(Type **)vecPush(&hinst->targs) = tpA;
         *(Type **)vecPush(&hinst->targs) = tpB;
-        const int hw[3] = { 3, 4, 6 };                  /* next / value / send on the handle */
-        for (int k = 0; k < 3; k++) {
-            const int which = hw[k];
-            FuncDef *pm = arenaAllocZero(cc->arena, sizeof *pm);
-            pm->name      = which == 3 ? "next" : which == 4 ? "value" : "send";
-            pm->owner     = hsd;
-            pm->line      = hsd->line;
-            planSetCoroProto(pm, which);
-            pm->ret       = which == 4 ? tpB : ttFromName(cc->tt, "bool");
-            vecInit(&pm->params, cc->arena, sizeof(Param *));
-            Param *self = arenaAllocZero(cc->arena, sizeof *self);
-            self->name = self->cname = "self";
-            self->line = hsd->line;
-            Type *rt = arenaAllocZero(cc->arena, sizeof *rt);
-            rt->kind = TY_REF;
-            rt->inner = hinst;
-            rt->mut = which != 4;                       /* `next`/`send` advance, `value` reads */
-            self->type = rt;
-            *(Param **)vecPush(&pm->params) = self;
-            if (which == 6) {
-                Param *vp = arenaAllocZero(cc->arena, sizeof *vp);
-                vp->name = vp->cname = "v";
-                vp->type = tpA;   /* `send(v: A)` */
-                vp->line = hsd->line;
-                *(Param **)vecPush(&pm->params) = vp;
-            }
-            *(FuncDef **)vecPush(&hsd->methods) = pm;
-        }
+        addCoroMethods(cc, hinst, tpA, tpB, true, hsd->line, NULL);
     }
-    vecInit(&c.stores, arena, sizeof(StoreSite *));    /* long-running: "stored at level k" facts */
-    /* Verification-only place-level data flow (`check_lvl.c`): the switch is read once, and
-     * an unset variable makes every recording site and the analysis itself a no-op. */
-    c.lvlOn = getenv("EXTC_DBG_LVL") != NULL;
-    vecInit(&c.lvlSites, arena, sizeof(LvlSite *));
-    /* Must be initialized here, before any pass.
-     *
-     * `checkGlobals` runs before the first `checkFunc`, so initializing `curArenaSites` inside
-     * `checkFunc` alone is too late: a top-level initializer with a `new` (`var G = new i32`) or a
-     * call to a function that needs a home arena (`let G = helper()`) pushes onto an uninitialized
-     * Vec, so `vecGrow` reaches `arenaAlloc(NULL)` and the compiler dies with SIGSEGV instead of
-     * reporting "a global can only be initialized with a constant". */
-    vecInit(&c.curArenaSites, arena, sizeof(Expr *));
 
     c.tI32  = ttFromName(tt, "i32");
     c.tI64  = ttFromName(tt, "i64");
@@ -9686,7 +5838,7 @@ bool checkModule(Ctx *ctx, Arena *arena, TypeTable *tt, Module *m, bool legacyPl
      * markers whose methods the checker synthesizes (see check_threads.c). Doing it after the
      * interning loop is what makes `ttFromName` resolve both markers; doing it before any body is
      * checked is what makes a call site find the methods. */
-    if (ctx->mirTransfers) ckTypeProcedures(&c);
+    ckTypeProcedures(&c);
     ckThreadsSetup(&c);
     /* Attach every `impl` block to its target type.
      *
@@ -9714,6 +5866,12 @@ bool checkModule(Ctx *ctx, Arena *arena, TypeTable *tt, Module *m, bool legacyPl
     for (size_t i = 0; i < m->impls.len; i++) {
         ImplDef *im = *(ImplDef **)vecAt(&m->impls, i);
         tt->curModName = im->modName;
+        if (ttAliasDefinition(tt, im->typeName)) {
+            ctxErrorAt(im->ctx ? im->ctx : ctx, im->line, im->targetSpan,
+                       "Declare the implementation on the original type.",
+                       "a transparent alias cannot own an `impl` block");
+            continue;
+        }
         if (dbgOn("EXTC_DBG_IMPL"))
             fprintf(stderr, "[impl]   target `%s` with %zu method(s)\n", im->typeName, im->methods.len);
         /* `impl Trait for Type` asks three questions, and all three are about the **pair**, which
@@ -9956,7 +6114,8 @@ bool checkModule(Ctx *ctx, Arena *arena, TypeTable *tt, Module *m, bool legacyPl
                        "cannot derive unary %s for %s", op->name, typeStr(&c, t));
     }
     tt->curModName = NULL;
-    if (ctx->mirTransfers && !ckBindTypeSets(&c)) return finishChecker(&c, false);
+    if (!ckBindTypeSets(&c)) return finishChecker(&c, false);
+    if (!ttBindAliases(tt, ctx)) return finishChecker(&c, false);
     if (tt->apply) ckCollectSignatures(&c);
     /* First pass: resolve the type names in every signature and field. */
     /* Enum payload types are resolved here as well (`| circle(f64) | rect(f64, f64)`). */
@@ -9965,6 +6124,14 @@ bool checkModule(Ctx *ctx, Arena *arena, TypeTable *tt, Module *m, bool legacyPl
     for (size_t i = 0; i < m->types.len; i++) {
         TypeDef *td = *(TypeDef **)vecAt(&m->types, i);
         tt->curModName = td->modName;
+        if (td->aliasParent) {
+            /* The classifier needed just the head. Check even arguments
+             * discarded by a transparent alias before accepting the parent. */
+            Ctx *owner = td->ctx ? td->ctx : ctx;
+            Type *parent = ttResolve(tt, owner, td->aliasParent, td->line, &td->typeParams);
+            if (!ttIsError(parent) && !ttEquals(parent, td->type->scalarParent))
+                ctxErrorAt(owner, td->line, td->nameSpan, NULL, "inconsistent scalar parent for `%s`", DN(td));
+        }
         for (size_t j = 0; j < td->variants.len; j++) {
             Variant *v = *(Variant **)vecAt(&td->variants, j);
             for (size_t k = 0; k < v->types.len; k++)
@@ -9981,18 +6148,34 @@ bool checkModule(Ctx *ctx, Arena *arena, TypeTable *tt, Module *m, bool legacyPl
             fd->type = ttResolve(tt, ctx, fd->type, fd->line, &sd->typeParams);
             if (sd->derived && (fd->type->kind == TY_VOID || fd->type->kind == TY_NEVER ||
                 isProtoType(fd->type, "coroutine", 1) || isProtoType(fd->type, "coroutine", 2))) {
-                ctxError(sd->ctx ? sd->ctx : ctx, fd->line, 0,
-                         "Use a concrete value with a transferable representation.",
-                         "cannot derive '%s' from this representation", DN(sd));
+                ctxErrorAt(sd->ctx ? sd->ctx : ctx, sd->derived->line, sd->derived->nameSpan,
+                           "Use a concrete value with a transferable representation.",
+                           "cannot derive '%s' from this representation", DN(sd));
             }
             /* A `task<T>` field would hold a handle after its nursery is gone; a `chan<X>`
              * field is allowed (a handle may be stored) but its element type still has to be
              * sendable. */
-            ckValidateThreadType(&c, fd->type, fd->line);        }
+            ckValidateThreadType(&c, fd->type, fd->line);
+        }
+    }
+    /* Methods can reach dependent fields of a later record through self. */
+    for (size_t i = 0; i < m->structs.len; i++) {
+        StructDef *sd = *(StructDef **)vecAt(&m->structs, i);
+        tt->curModName = sd->modName;
         for (size_t j = 0; j < sd->methods.len; j++)
             resolveSignature(&c, *(FuncDef **)vecAt(&sd->methods, j));
     }
-    if (ctx->mirTransfers && !ctx->hasError && !ttFiniteDeclarations(tt, ctx, m)) return finishChecker(&c, false);
+    if (!ctx->hasError && !ttFiniteDeclarations(tt, ctx, m)) return finishChecker(&c, false);
+    /* @frozen promises the layout even if the type is never passed to an
+     * extern in this program. Check after resolving all forward references. */
+    if (tt->tuples.len && !ctx->hasError) {
+        for (size_t i = 0; i < m->structs.len; ++i) {
+            StructDef *sd = *(StructDef **)vecAt(&m->structs, i);
+            if (sd->frozen && tupleAbiError(tt, sd->ctx ? sd->ctx : ctx, sd->type,
+                                            sd->line, sd->nameSpan, DN(sd)))
+                return finishChecker(&c, false);
+        }
+    }
     ctPhase("ckB2", tB2); tB3 = ctNow();
     for (size_t i = 0; i < m->funcs.len; i++)
         resolveSignature(&c, *(FuncDef **)vecAt(&m->funcs, i));
@@ -10001,7 +6184,7 @@ bool checkModule(Ctx *ctx, Arena *arena, TypeTable *tt, Module *m, bool legacyPl
     /* `@export`: the function is called **from C**, so C has to be able to write its signature down.
      * The predicate is the one `extern!` obeys (`ttCrossesC`), asked in the other direction -- one
      * spelling and two callers, which is what keeps the two halves of the boundary from drifting.
-     * One more thing can break the promise (a hidden arena/zone parameter) and is refused in codegen,
+     * One more thing can break the promise (a hidden arena/zone parameter) and is refused by MIR validation,
      * where that transitive closure is final. */
     for (size_t i = 0; i < m->funcs.len; i++) {
         FuncDef *f = *(FuncDef **)vecAt(&m->funcs, i);
@@ -10029,6 +6212,7 @@ bool checkModule(Ctx *ctx, Arena *arena, TypeTable *tt, Module *m, bool legacyPl
         for (size_t j = 0; j < f->params.len; j++) {
             Param *p = *(Param **)vecAt(&f->params, j);
             if (ttCrossesC(tt, source, p->type, false)) continue;
+            if (tupleAbiError(tt, source, p->type, p->line, p->nameSpan, p->name)) continue;
             ctxErrorAt(source, p->line ? p->line : f->line, p->nameSpan,
                      "A function C calls must take what C can pass: one machine word per parameter"
                      " -- a scalar, a pointer, a function pointer, or a `@frozen` struct. A"
@@ -10037,7 +6221,8 @@ bool checkModule(Ctx *ctx, Arena *arena, TypeTable *tt, Module *m, bool legacyPl
                      j + 1, typeStr(&c, p->type));
         }
         Type *rt = f->ret ? f->ret : ttVoid(tt);
-        if (!ttCrossesC(tt, source, rt, true))
+        if (!ttCrossesC(tt, source, rt, true) &&
+            !tupleAbiError(tt, source, rt, f->line, f->nameSpan, "return"))
             ctxErrorAt(source, f->line, f->nameSpan,
                      "A function C calls must return what C can return: `void`, one machine word, or"
                      " a `@frozen` struct.",
@@ -10056,8 +6241,10 @@ bool checkModule(Ctx *ctx, Arena *arena, TypeTable *tt, Module *m, bool legacyPl
     }
 
 
+    ckIndexFunctions(&c);
     checkGlobals(&c);
     tt->curModName = NULL;
+    ckIndexFunctions(&c); /* global initializers may have instantiated functions */
     checkDeclarations(&c);
 
     ctPhase("ckB4", tB4); tB5 = ctNow();
@@ -10083,6 +6270,7 @@ bool checkModule(Ctx *ctx, Arena *arena, TypeTable *tt, Module *m, bool legacyPl
             tt->curModName = mth->modName;
             if (mth->stagedBody) {
                 if (mth->typeParams.len) {
+                    if (funcIsMethod(mth)) continue;
                     ckError(&c, mth->line, NULL, "staged methods use the receiver's type parameters");
                     continue;
                 }
@@ -10132,27 +6320,12 @@ bool checkModule(Ctx *ctx, Arena *arena, TypeTable *tt, Module *m, bool legacyPl
             *(FuncDef **)vecPush(&blkDone) = fx;
             tt->curModName = fx->modName;
             checkFunc(&c, fx, NULL);
-            /* Now that the body has types, run the same walk a `spawn` of a named function takes:
-             * only the function's own parameters and locals, and only calls signed `Thread=0`.
-             * The spawn site cannot do it, because the captures that become these parameters are
-             * what the site itself fills in. */
-            const char *why = c.ctx->mirTransfers ? NULL : ckThreadSafeProblem(&c, fx, 0);
-            if (why)
-                ckError(&c, fx->line,
-                        "A task body may touch only its own parameters and locals -- not a module-level"
-                        " variable, and not a call that is not itself signed `Thread=0`.",
-                        "this function cannot run on a task: %s", why);
             grew = true;
             break;      /* the check may have readied more blocks: start the sweep again */
         }
     }
 
     tt->curModName = NULL;
-
-    /* Call-graph fixpoint: it runs **after every function body is checked** (`callees` is only
-     * filled by then) and before the batches below rewrite call sites -- none of them adds a new
-     * source of "writes a reference slot". */
-    computeRcNoDec(&c);
 
     /* This batch has to run **before** the requirement batches below.
      *
@@ -10286,7 +6459,7 @@ bool checkModule(Ctx *ctx, Arena *arena, TypeTable *tt, Module *m, bool legacyPl
          * substitution. Check each newly concrete staged body once and let
          * the next round see its calls, too. No partially checked instance
          * may enter the ordinary closure. */
-        if (c.ctx->mirTransfers) checkMethodInstances(&c);
+        checkMethodInstances(&c);
         if (checkedFunctions < m->funcs.len) {
             c.phase = PHASE_BODIES;
             while (checkedFunctions < m->funcs.len) {
@@ -10304,9 +6477,8 @@ bool checkModule(Ctx *ctx, Arena *arena, TypeTable *tt, Module *m, bool legacyPl
             break;   /* fixpoint: nothing grew, so nothing is left to do */
     }
 
-    /* Deferred operator checks: re-check each recorded use for every concrete instance.
-     * This is the price of having no traits. The error surfaces late, here, so the
-     * message has to name the instance it came from. */
+    /* Recheck each deferred operator for each concrete instance. The diagnostic
+     * must name the instance that required the operation. */
     for (size_t i = 0; i < c.opChecks.len; i++) {
         OpCheck *ec = *(OpCheck **)vecAt(&c.opChecks, i);
         /* The function holding the operator is never called, so none of its instances can
@@ -10444,6 +6616,11 @@ bool checkModule(Ctx *ctx, Arena *arena, TypeTable *tt, Module *m, bool legacyPl
     for (size_t i = 0; i < tt->instances.len; i++) {
         Type *inst = *(Type **)vecAt(&tt->instances, i);
         if (!inst->sdef) continue;
+        /* A generic frozen record may acquire a tuple only after substitution. */
+        StructDef *sd = inst->sdef;
+        if (sd->frozen && tupleAbiError(tt, sd->ctx ? sd->ctx : ctx, inst,
+                                        sd->line, sd->nameSpan, DN(sd)))
+            return finishChecker(&c, false);
         for (size_t j = 0; j < inst->sdef->fields.len; j++) {
             FieldDef *fd = *(FieldDef **)vecAt(&inst->sdef->fields, j);
             (void)ttSubstitute(tt, fd->type, &inst->sdef->typeParams, &inst->targs);
@@ -10507,7 +6684,7 @@ bool checkModule(Ctx *ctx, Arena *arena, TypeTable *tt, Module *m, bool legacyPl
      * while `T = slice<u8>` still sets it. Safety rests on the latter case.
      *
      * The `mentionsParam` clause cannot be deleted in place of this recompute: without it,
-     * `tests/errors/generic_borrowed_store.extc` goes from rejected to
+     * `generic borrowed store case` goes from rejected to
      * accepted, with a real dangling reference. That clause plugs a hole; it is not
      * redundant conservatism.
      *
@@ -10612,208 +6789,22 @@ bool checkModule(Ctx *ctx, Arena *arena, TypeTable *tt, Module *m, bool legacyPl
             FuncDef *f = *(FuncDef **)vecAt(&inl, i);
             if (!f || !f->isInline || !f->body) continue;
             if (!funcReachesItself(f, &work, &seen)) continue;
-            ckError(&c, f->line,
+            Ctx *savedCtx = c.ctx;
+            if (f->ctx) c.ctx = f->ctx;
+            ckErrorAt(&c, f->line, f->nameSpan,
                     "Inlining is a requirement here, not a hint: the generated C asks the C"
                     " compiler for it, and a function that calls itself cannot be inlined."
                     " Make it a loop, or drop `@inline`.",
                     "`@inline` cannot be honoured: `%s` reaches itself, and a recursive"
                     " function cannot be inlined", f->name ? f->name : "?");
+            c.ctx = savedCtx;
         }
     }
 
-    /* ------------------------------- transitive closure of `needsHome`
-     * Calling a function that needs a home arena (the arena the caller passes) means the caller
-     * must have something to pass (`__extc_home`, or `&__extc_a[current block]`), so the caller
-     * needs a home arena of its own. The rule and the iteration are `closeReach`; what is spelled
-     * here is only which functions a round visits. */
-    CloseCtx closeCtx = { m, tt, &c };
-    if (!c.legacyPlacement) {
-        /* A suspended local may depend on storage created by a callee.
-         * Preserve this diagnostic independently of home and zone layout. */
-        if (c.coroDeferred.len) {
-            closeReach(&closeCtx, REACH_POOL, roundMakesPool);
-            coroCheckDeferred(&c, m);
-        }
-        ckCheckTypeInstances(&c);
-        reportCheckWork(&c, m);
-        return finishChecker(&c, !ctx->hasError);
-    }
-    tt->finishPlacement(&c, m);
-
+    ckCheckTypeInstances(&c);
     reportCheckWork(&c, m);
 
-    /* Region-acyclicity decision: must run after all function bodies and deferred call sites have
-     * settled, because `planCallee` is complete only then. Prints its own diagnostics under
-     * `EXTC_DBG_ACYCLIC=1`. */
-    computeFnAcyclic(&c);
-
     return finishChecker(&c, !ctx->hasError);
-}
-
-static bool stmtCallsAllocator(Checker *c, Stmt *s);   /* defined below; mutually recursive */
-static bool allocInStmt(void *ctx, Stmt *s);
-/**
- * @brief Does a function allocate, directly or through its callees?
- *
- * This is the same question as the `needsHome` transitive closure, but it must be answered lazily:
- * the closure only runs after every function has been checked, while a caller checking its own body
- * already needs to know whether a call in front of it can put new storage into a container
- * (`vector::push` does not allocate itself, its `grow` does). Results are cached in
- * `FuncDef.allocState`; a function currently being computed counts as allocating -- that is the
- * conservative direction and also how cycles are broken.
- *
- * @param c  Checker.
- * @param f  Function to classify; NULL means unknown.
- * @return   True when the body contains a `new` or a callee allocates.
- */
-static bool funcAllocates(Checker *c, FuncDef *f) {
-    if (!f) return true;                     /* unknown, so assume it allocates */
-    if (f->isExtern) return false;           /* an extern function does not touch our arenas */
-    if (anAllocState(f) == 1) return true;
-    if (anAllocState(f) == 2) return false;
-    if (anAllocState(f) == 3) return true;     /* on the cycle being computed => conservative */
-    anSetAllocState(f, 3);
-    /* The same per-node criterion the closures use (`bodyReaches`), plus the callee half that only
-     * this lazy path can afford to ask: it runs while a body is being checked, before the closures
-     * exist, and it counts a function already on the stack as allocating, which is the
-     * conservative direction for a question asked mid-check. */
-    bool r = bodyReaches(f, REACH_ALLOC) || stmtCallsAllocator(c, f->body);
-    anSetAllocState(f, r ? 1 : 2);
-    return r;
-}
-
-typedef struct { Checker *c; } AllocCtx;
-
-/**
- * @brief Does evaluating this expression reach the allocator?
- *
- * `alloc<T>(n)` allocates like `new`; a call counts by whether its callee may allocate
- * (`funcAllocates`, memoized because it recurses through the call graph); everything else is left to
- * the child nodes. Traversal goes through `astWalkExprChildren`.
- *
- * @param ctx  `AllocCtx *`, carrying the checker.
- * @param e    Expression.
- * @return     Callback semantics: false stops the traversal (found), true continues.
- */
-static bool allocInExpr(void *ctx, Expr *e) {
-    AllocCtx *a = (AllocCtx *)ctx;
-    if (exprIsCallKind(e) && (!planCallee(e) || funcAllocates(a->c, planCallee(e)))) return false;   /* found */
-    if (e->kind == EX_NEW || e->kind == EX_GENCALL) return false;   /* found */
-    AstVisit v = { allocInExpr, allocInStmt, ctx };
-    return astWalkExprChildren(e, &v);
-}
-
-/**
- * @brief Statement callback for the `allocInExpr` traversal.
- *
- * @param ctx  `AllocCtx *`, carrying the checker.
- * @param s    Statement.
- * @return     Callback semantics: false stops the traversal (found), true continues.
- */
-static bool allocInStmt(void *ctx, Stmt *s) {
-    AstVisit v = { allocInExpr, allocInStmt, ctx };
-    return astWalkStmtChildren(s, &v);
-}
-
-/**
- * @brief Does any call in this statement possibly reach the allocator?
- *
- * The two traversal functions recurse into each other and share the per-function cache, so the answer
- * is only meaningful after the callee has been checked.
- *
- * @param c  Checker.
- * @param s  Statement; NULL returns false.
- * @return   True when something allocates.
- */
-static bool stmtCallsAllocator(Checker *c, Stmt *s) {
-    if (!s) return false;
-    AllocCtx a = { c };
-    return !allocInStmt(&a, s);
-}
-
-/**
- * @brief Finish coroutine handling: decide which coroutines need their own place, and reject locals
- *        that outlive a `yield` while carrying external storage.
- *
- * `coroNeedsZone` must be computed for templates and instances alike: an instance shares the
- * template's body, so missing it makes a generic coroutine's allocations land in the **caller's** zone
- * and the task is never freed.
- *
- * @param c  Checker.
- * @param m  Module.
- */
-void coroCheckDeferred(Checker *c, Module *m) {
-    for (size_t i = 0; i < m->funcs.len; i++) {
-        FuncDef *cf = *(FuncDef **)vecAt(&m->funcs, i);
-        if (!cf || !planIsCoro(cf) || planTemplate(cf)) continue;
-        /* A boxed coroutine always has a task: its frame lives in that task's place. */
-        planSetCoroNeedsZone(cf, planMakesPool(cf) || planCoroBoxed(cf));
-    }
-    /* **Instances** need the same answer, so the loop below repeats the computation for them:
-     * skipping them leaves a generic coroutine without a place, so allocations made inside it land
-     * in the *caller's* zone, and nothing ever releases the task (`live=20000` after 20000 finished
-     * tasks; the same omission as `coroNeedsZone` not being computed for an instance).
-     * An instance shares its template's body, so the template's freshly computed answer is the
-     * right one -- and a coercion records `coroBoxed` on whichever function owns the frame. */
-    for (size_t i = 0; i < m->funcs.len; i++) {
-        FuncDef *cf = *(FuncDef **)vecAt(&m->funcs, i);
-        if (!cf || !planIsCoro(cf) || !planTemplate(cf)) continue;
-        planSetCoroNeedsZone(cf, planCoroNeedsZone(planTemplate(cf)) || planCoroBoxed(cf));
-    }
-    for (size_t i = 0; i < c->coroDeferred.len; i++) {
-        CoroDeferred *d = *(CoroDeferred **)vecAt(&c->coroDeferred, i);
-        /* Three shapes a reference may legally outlive a suspension in:
-         *   - a value whose **type owns the storage it points at**: a `buf<T>` or `vector<T>` keeps
-         *     its views inside the extent it owns, and the value itself lives in the frame, so a
-         *     resume finds it intact. `typeOwnsStorage` answers from the declared type alone (the
-         *     pool-era version of this exception asked whether the initializer built a pooled
-         *     container; containers own their storage themselves now);
-         *   - a `new` written **in this coroutine's own body**: its storage is the frame's block arena
-         *     (`arenaRefAt` puts every block level in the frame), which lives as long as the task does;
-         *   - storage that **provably outlives every frame**: a global, an `effects Ret=0` result and a
-         *     **string literal** (static storage) -- `exprOutOfFrame` answers that question.
-         * Everything else -- a parameter, a `ref` into the caller, a view handed in -- still gets the
-         * error below, because that storage really is gone when the step returns. */
-        if (d->init && (exprMakesPool(d->init, true) || (d->type && typeOwnsStorage(c->tt, d->type)) ||
-                        d->init->kind == EX_NEW || d->outOfFrame ||
-                        exprOutOfFrame(c, d->init))) continue;
-        ckError(c, d->line,
-                "A local that lives across a `yield` may not point at someone else's storage: the C"
-                " stack of this call is gone when the coroutine yields. Two fixes: allocate it"
-                " yourself in this body (`new` lands in the frame's own arena), or keep the offset and"
-                " take the view again after the resume"
-                "",
-                "`%s` lives across a `yield` and carries a reference", d->cname);
-    }
-    c->coroDeferred.len = 0;
-}
-
-/**
- * @brief Will codegen wrap this statement in a place boundary
- *        (`zoneEnter`/`zoneLeaveTo` + `arena_release`)?
- *
- * The checker needs a **conservative superset**: answering "no" for a block that codegen does wrap
- * would let a `yield` land in an already-reclaimed block, so it only asks the two predicates it
- * already has; codegen's own decision is finer, and being finer here is safe.
- *
- * @param s       Statement; NULL returns false.
- * @param inCoro  True when the statement is inside a coroutine body, which always returns false.
- * @return        True when a place boundary is needed.
- */
-bool stmtNeedsPlaceBoundary(Stmt *s, bool inCoro) {
-    if (!s) return false;
-    /* A coroutine body has no place boundary, for two reasons:
-     *   - block arenas live **in the frame** (`arenaRefAt`), so an allocating block survives a
-     *     suspension and its own exit still reclaims it;
-     *   - a pool's storage is the **task's place**, not the block's -- `tests/coro/coro_pool.extc`
-     *     has been creating a vector at body level, growing it across three suspensions and staying
-     *     ASan-clean since before this rule existed; the zone leave in a step goes through the
-     *     "current top" fallback, so the stack-local mark is never read after a resume.
-     * So `placeBoundaryDepth` stays 0 inside a coroutine and the check in the `ST_YIELD` case cannot
-     * fire there. It stays in the code because it is the invariant that would have to come back the
-     * day a suspension can sit somewhere its storage does not survive. */
-    if (inCoro) return false;
-    return stmtHasNew(s) || stmtMakesPool(s, true);
 }
 
 /* ---- the frame of a coroutine -------------------------------
@@ -11037,27 +7028,14 @@ static void coroFrameLay(Checker *c, FuncDef *f) {
     for (size_t i = 0; i < s.decls.len; i++) {
         const CoroDecl *d = (const CoroDecl *)vecAt(&s.decls, i);
         bool live = false;
-        int line = f->body->line;
         for (size_t k = 0; k < s.yields.len && !live; k++) {
             const CoroYield *y = (const CoroYield *)vecAt(&s.yields, k);
-            if (d->index < y->index && coroLiveAcross(&s, d, y)) { live = true; line = y->line; }
+            if (d->index < y->index && coroLiveAcross(&s, d, y)) { live = true; }
         }
         if (!live) continue;                        /* stays an ordinary C local ✓ */
         if (d->st && d->st->u.var.isGlobal) continue;   /* `global`: storage is already out of frame ✓ */
         /* MIR keeps addressed storage in the activation and proves borrowed
          * inputs against the handle's lifetime at construction. */
-        if (!c->ctx->mirTransfers && typeContainsRef(c->tt, d->type)) {
-            /* Safe or not depends on who owns the storage, which the pool fixpoint only settles
-             * later; the decision is made in `coroCheckDeferred`. **No `continue`**: the local still
-             * belongs in the frame (a resume jumps past its declaration). */
-            if (!c->coroDeferred.arena)
-                vecInit(&c->coroDeferred, c->arena, sizeof(CoroDeferred *));
-            CoroDeferred *dl = arenaAllocZero(c->arena, sizeof *dl);
-            dl->cname = d->cname; dl->init = d->init; dl->line = line;
-            dl->outOfFrame = d->st ? planVarInitOutOfFrame(d->st) : false;
-            dl->type = d->type;
-            *(CoroDeferred **)vecPush(&c->coroDeferred) = dl;
-        }
         Param *p = (Param *)vecPush(&f->coroFrame);
         p->name = d->cname;
         p->cname = d->cname;
@@ -11080,27 +7058,13 @@ static void coroFrameLay(Checker *c, FuncDef *f) {
         if (fsd) {
             if (!fsd->fields.arena) vecInit(&fsd->fields, c->arena, sizeof(FieldDef *));
             Type *i64t = ttFromName(c->tt, "i64");
-            FieldDef *fd = arenaAllocZero(c->arena, sizeof *fd);
-            fd->name = "pc"; fd->type = i64t; fd->line = f->line;
-            *(FieldDef **)vecPush(&fsd->fields) = fd;
-            fd = arenaAllocZero(c->arena, sizeof *fd);
-            fd->name = "ret"; fd->type = planYieldType(f); fd->line = f->line;
-            *(FieldDef **)vecPush(&fsd->fields) = fd;
-            fd = arenaAllocZero(c->arena, sizeof *fd);
-            fd->name = "zone"; fd->type = i64t; fd->line = f->line;
-            *(FieldDef **)vecPush(&fsd->fields) = fd;
-            /* The task id: the table owns the place, and the step reads the zone beside it rather
-             * than re-deriving it (rule 1). See src/support/coroutine.c. */
-            fd = arenaAllocZero(c->arena, sizeof *fd);
-            fd->name = "task"; fd->type = i64t; fd->line = f->line;
-            *(FieldDef **)vecPush(&fsd->fields) = fd;
-            /* The **incoming slot**: what a resume hands the coroutine, read by a `yield` binding. */
-            fd = arenaAllocZero(c->arena, sizeof *fd);
-            fd->name = "in";
+            /* Field order is part of the lowering contract in coroutine.inc. */
+            addFrameField(c, fsd, "pc", i64t, f->line);
+            addFrameField(c, fsd, "ret", planYieldType(f), f->line);
+            addFrameField(c, fsd, "zone", i64t, f->line);
+            addFrameField(c, fsd, "task", i64t, f->line);
             Type *proto = planCoroRetProto(f);
-            fd->type = *(Type **)vecAt(&proto->targs, 0);
-            fd->line = f->line;
-            *(FieldDef **)vecPush(&fsd->fields) = fd;
+            addFrameField(c, fsd, "in", *(Type **)vecAt(&proto->targs, 0), f->line);
             /* The block arenas, one per block level. A step has no C-stack arena array, and a block in
              * a coroutine can span a suspension (`new` ... `yield` ... use), so the arena lives here
              * and the block's release point still reclaims it. `cType` renders the synthesized field
@@ -11111,11 +7075,7 @@ static void coroFrameLay(Checker *c, FuncDef *f) {
                     Type *at = arenaAllocZero(c->arena, sizeof *at);
                     at->kind = TY_STRUCT;
                     at->name = "extc_arena";
-                    FieldDef *af = arenaAllocZero(c->arena, sizeof *af);
-                    af->name = arenaPrintf(c->arena, "arena%d", lv);
-                    af->type = at;
-                    af->line = f->line;
-                    *(FieldDef **)vecPush(&fsd->fields) = af;
+                    addFrameField(c, fsd, arenaPrintf(c->arena, "arena%d", lv), at, f->line);
                 }
             }
             /* `yield` bindings recorded while the body was checked: frame locals like any other. */
@@ -11136,9 +7096,7 @@ static void coroFrameLay(Checker *c, FuncDef *f) {
             }
             for (size_t k = 0; k < f->coroFrame.len; k++) {
                 const Param *p = (const Param *)vecAt(&f->coroFrame, k);
-                fd = arenaAllocZero(c->arena, sizeof *fd);
-                fd->name = p->name; fd->type = p->type; fd->line = f->line;
-                *(FieldDef **)vecPush(&fsd->fields) = fd;
+                addFrameField(c, fsd, p->name, p->type, f->line);
             }
             if (!fsd->type) fsd->type = planCoroFrameType(f);
         }
@@ -11155,245 +7113,6 @@ static void coroFrameLay(Checker *c, FuncDef *f) {
                 f->coroFrame.len, f->params.len, f->params.len == 1 ? "" : "s",
                 f->coroFrame.len - f->params.len,
                 f->coroFrame.len - f->params.len == 1 ? "" : "s");
-    }
-}
-
-/* The pool questions, shared with code generation.
- *
- * `stmtMakesPool` / `exprMakesPool` walk a tree asking "can this reach `extc_pool_new`?" --
- * codegen asks the block-local form to decide whether a block needs a zone bracket, the
- * checker asks the transitive form for the `makesPool` closure. One spelling, two askers
- * (review F11).
- *
- * **The resolver hook is the checker's extension point, and it is the reason this is not in
- * `typelayer.c`**: a generic body's protocol method on a *type parameter* deliberately has
- * no callee recorded (one template body, many instances), so the pure AST answer is "no",
- * while the conservative answer is "yes". The checker installs a resolver that substitutes
- * the instance's type arguments; codegen gets the resolved callee from `planCallee`. With no
- * resolver installed the answer stays conservative. */
-/* The resolver hook; there is none by default, which keeps the verdict conservative. */
-static FuncDef *(*poolCalleeResolve)(Expr *e) = NULL;
-/**
- * @brief Install a callee resolver so the pool-creation verdict can name the real callee of a
- *        template instance.
- *
- * The checker cannot answer "which concrete method is this instance's". One template body with
- * several instances leaves the pure AST answer at "no" while the conservative answer is "yes". With
- * a resolver installed the answer is substituted through the instance's type arguments; without one
- * it stays conservative.
- *
- * @param fn  Resolver; `NULL` restores the conservative behaviour.
- */
-void setPoolCalleeResolver(FuncDef *(*fn)(Expr *e)) { poolCalleeResolve = fn; }
-
-/**
- * @brief Can this call reach a place site?
- *
- * It is not the question `calleeMakesPool` asks: that one asks whether the result may live in a
- * place (escape and promotion), while the block-level zone hook
- * only needs "may this call create a place". An unresolved callee returns false: what stays
- * unresolved is an `extern!` helper, a builtin primitive, or an associated function on a type
- * parameter, and none of them can build a place (the sites are `dyn` values, which the AST answers
- * by itself, and task tables, which are scanned separately).
- *
- * @param f  Callee; NULL (unresolved) returns false.
- * @return   true when the call may create a place.
- */
-bool calleeCreatesPool(FuncDef *f) {
-    /* An unresolved callee is not a place site: the sites are `dyn` values and task places, and
-     * both are visible in the AST (`EX_DYN` answers true by itself, the task table is a scan of its
-     * own). What stays unresolved here is an `extern!` C helper, a builtin primitive, or an
-     * associated function on a type parameter -- none of them can build a place, and treating them
-     * as if they could spread the place runtime over every program that touches the library. */
-    if (!f) return false;
-    if (planMakesPool(f)) return true;
-    return anIsAssoc(f) && f->owner && anMakesPoolAny(f->owner);
-}
-
-
-static bool exprMakesPool(Expr *e, bool descendBlocks);   /* defined with the place questions at the end */
-
-/**
- * @brief Does any expression in this statement possibly create a pool?
- *
- * @param s              Statement; NULL returns false.
- * @param descendBlocks  Whether to descend into nested blocks and domains: they are places of
- *                       their own with their own zone, so the block-level question stops there.
- * @return               true when a pool may be created.
- */
-bool stmtMakesPool(Stmt *s, bool descendBlocks) {
-    if (!s) return false;
-    switch (s->kind) {
-    case ST_YIELD:  return exprMakesPool(s->u.yield_.value, descendBlocks);
-    case ST_TRAP:   return exprMakesPool(s->u.trap_.explanation, descendBlocks);
-    case ST_DROP:   return false;   /* the target is a place, never an allocation */
-    case ST_VAR:    return exprMakesPool(s->u.var.init, descendBlocks);
-    case ST_ASSIGN: return exprMakesPool(s->u.assign.value, descendBlocks) ||
-                           exprMakesPool(s->u.assign.target, descendBlocks);
-    case ST_IF:     return exprMakesPool(s->u.ifs.cond, descendBlocks) ||
-                           stmtMakesPool(s->u.ifs.thenBody, descendBlocks) ||
-                           stmtMakesPool(s->u.ifs.elseBody, descendBlocks);
-    case ST_DOMAIN:
-        /* A domain block is a place of its own, exactly like a block: what happens inside is that
-         * block's business, and the transitive question walks in. */
-        if (!descendBlocks) return false;
-        return exprMakesPool(s->u.domain_.callee, descendBlocks) ||
-               stmtMakesPool(s->u.domain_.body, descendBlocks);
-    case ST_NURSERY:
-        /* A nursery is a place of its own, exactly like a block: what happens inside is that
-         * block's business, and the transitive question walks in. */
-        if (!descendBlocks) return false;
-        return stmtMakesPool(s->u.nursery_.body, descendBlocks);
-    case ST_WHILE:  return exprMakesPool(s->u.whiles.cond, descendBlocks) ||
-                           stmtMakesPool(s->u.whiles.body, descendBlocks);
-    case ST_RETURN: return exprMakesPool(s->u.ret.value, descendBlocks);
-    case ST_EXPR:   return exprMakesPool(s->u.expr.expr, descendBlocks);
-    case ST_BLOCK:
-        /* A block is a `place` of its own with its own zone, so the block-local question
-         * stops here: whatever happens inside is that block's business. The transitive
-         * question walks in. */
-        if (!descendBlocks) return false;
-        for (size_t i = 0; i < s->u.block.stmts.len; i++)
-            if (stmtMakesPool(*(Stmt **)vecAt(&s->u.block.stmts, i), descendBlocks)) return true;
-        return false;
-    case ST_MATCH:
-        if (exprMakesPool(s->u.match.scrutinee, descendBlocks)) return true;
-        for (size_t i = 0; i < s->u.match.arms.len; i++)
-            if (stmtMakesPool((*(MatchArm **)vecAt(&s->u.match.arms, i))->body, descendBlocks)) return true;
-        return false;
-    default: return false;
-    }
-}
-
-/**
- * @brief May this expression create a pool?
- *
- * All three resolved call shapes are checked, `EX_ASSOC` included. `flush` / `print` / `println`
- * are builtins dispatched by name, and the checker resolves no callee for them, so they have to be
- * named here; otherwise the conservative branch spreads `makesPool` over half the library.
- *
- * @param e              Expression; NULL returns false.
- * @param descendBlocks  Whether to descend into nested blocks and domains.
- * @return               true when a pool may be created.
- */
-static bool exprMakesPool(Expr *e, bool descendBlocks) {
-    if (!e) return false;
-    /* The three shapes a resolved call takes. `EX_ASSOC` belongs here for the reason its
-     * counterpart in `exprCallsNeedsHome` documents: an associated function records its
-     * callee through `planCallee` too, and leaving it out is how a summary quietly becomes wrong. */
-    if (exprIsCallKind(e)) {
-        bool builtinPrint = e->kind == EX_CALL && planOutput(e) != OUTPUT_NONE;
-        /* The builtin creates no pool itself, but its **arguments** may (`println(f"...")` runs a
-         * value f-string, which calls `string::from` / `+`, and those need a zone). An earlier
-         * version returned false here without looking at the arguments, so a frame holding such a
-         * `println` was not marked makePool and emitted no `extc_place_enter()`, while the call
-         * site still passed the fallback `extc_placeTop` for the zone parameter -- giving the runtime
-         * error `the view has no storage`. */
-        if (!builtinPrint) {
-        /* The question here is "**may this call reach `extc_pool_new`**" (the zone decision, and
-         * the `makesPool` closure itself), not "may the result live in a pool" -- that is
-         * `calleeMakesPool`'s question (escape and promotion use it), and `calleeCreatesPool`
-         * documents the difference.
-         *
-         * A protocol method on a **type parameter** inside a generic body (`k.hash()`) has
-         * **deliberately no func** recorded on the node, so this side also asks the resolver hook,
-         * which codegen and the closure's instance round install. */
-            FuncDef *cf = planCallee(e);
-            if (!cf && e->kind == EX_METHOD && poolCalleeResolve) cf = poolCalleeResolve(e);
-            if (calleeCreatesPool(cf)) return true;
-        }
-    }
-    switch (e->kind) {
-    case EX_BIN: return exprMakesPool(e->u.bin.left, descendBlocks) ||
-                       exprMakesPool(e->u.bin.right, descendBlocks);
-    case EX_UN:  return exprMakesPool(e->u.un.operand, descendBlocks);
-    case EX_REF: return exprMakesPool(e->u.ref.operand, descendBlocks);
-    case EX_EXT: return exprMakesPool(e->u.ext_.call, descendBlocks);   /* `ext f(x)`: spawned call (cloned from EX_REF) */
-    case EX_DEREF: return exprMakesPool(e->u.deref.operand, descendBlocks);
-    case EX_SPLICE: return exprMakesPool(e->u.splice.value, descendBlocks);
-    case EX_SIGN:  return exprMakesPool(e->u.sign.operand, descendBlocks);
-    case EX_CONV:  return exprMakesPool(e->u.conv.operand, descendBlocks);
-    case EX_TRY:   return exprMakesPool(e->u.try_.operand, descendBlocks);
-    case EX_INDEX: return exprMakesPool(e->u.index.obj, descendBlocks) ||
-                          exprMakesPool(e->u.index.index, descendBlocks);
-    /* The bounds are expressions too, and every walker in this file that forgot them had a
-     * real defect (see the note on `exprUsesCname`); a call in a bound can create a pool. */
-    case EX_SLICE: return exprMakesPool(e->u.slice.obj, descendBlocks) ||
-                          exprMakesPool(e->u.slice.lo, descendBlocks) ||
-                          exprMakesPool(e->u.slice.hi, descendBlocks);
-    case EX_FIELD: return exprMakesPool(e->u.field.obj, descendBlocks);
-    case EX_COALESCE:
-        return exprMakesPool(e->u.coalesce.main, descendBlocks) ||
-               exprMakesPool(e->u.coalesce.fallback, descendBlocks);
-    case EX_BLOCK:
-        return stmtMakesPool(e->u.block_.body, descendBlocks) || exprMakesPool(e->u.block_.tail, descendBlocks);
-    case EX_IF:
-        return exprMakesPool(e->u.if_.cond, descendBlocks) || exprMakesPool(e->u.if_.thenValue, descendBlocks) ||
-               exprMakesPool(e->u.if_.elseValue, descendBlocks);
-    case EX_MATCH: {
-        if (exprMakesPool(e->u.match_.scrutinee, descendBlocks)) return true;
-        for (size_t i = 0; i < e->u.match_.arms.len; i++) {
-            Expr *av = matchArmValue(*(MatchArm **)vecAt(&e->u.match_.arms, i));
-            if (av && exprMakesPool(av, descendBlocks)) return true;
-        }
-        return false;
-    }
-    case EX_METHOD: {
-        if (exprMakesPool(e->u.method.recv, descendBlocks)) return true;
-        for (size_t i = 0; i < e->u.method.args.len; i++)
-            if (exprMakesPool(*(Expr **)vecAt(&e->u.method.args, i), descendBlocks)) return true;
-        return false;
-    }
-    case EX_CALL: {
-        /* The callee as well: `f()()` is not legal today, but the walk costs nothing and a
-         * shape left out is exactly how a summary goes wrong. */
-        if (exprMakesPool(e->u.call.callee, descendBlocks)) return true;
-        for (size_t i = 0; i < e->u.call.args.len; i++)
-            if (exprMakesPool(*(Expr **)vecAt(&e->u.call.args, i), descendBlocks)) return true;
-        return false;
-    }
-    case EX_ASSOC: {
-        for (size_t i = 0; i < e->u.assoc.args.len; i++)
-            if (exprMakesPool(*(Expr **)vecAt(&e->u.assoc.args, i), descendBlocks)) return true;
-        return false;
-    }
-    case EX_NEW:
-        /* Reserving storage is not a pool site: the view over a `buf` extent is registered with the
-         * substrate that owns the extent, and the columns of a `block` are plain slabs. Only the count
-         * can reach a pool site. */
-        return exprMakesPool(e->u.new_.count, descendBlocks);
-    case EX_STRUCTLIT:
-        for (size_t i = 0; i < e->u.lit.inits.len; i++)
-            if (exprMakesPool((*(FieldInit **)vecAt(&e->u.lit.inits, i))->value, descendBlocks)) return true;
-        return false;
-    /* A lambda's value is its environment: the field values are the reads that happen here;
-     * the body belongs to the generated `call` method and is analysed there. */
-    case EX_LAMBDA:
-        for (size_t i = 0; i < e->u.lambda.inits.len; i++)
-            if (exprMakesPool((*(FieldInit **)vecAt(&e->u.lambda.inits, i))->value,
-                              descendBlocks)) return true;
-        return false;
-    case EX_ARRAYLIT:
-        for (size_t i = 0; i < e->u.arraylit.elems.len; i++)
-            if (exprMakesPool(*(Expr **)vecAt(&e->u.arraylit.elems, i), descendBlocks)) return true;
-        return false;
-    case EX_ENUMVAL:
-        for (size_t i = 0; i < e->u.enumval.args.len; i++)
-            if (exprMakesPool(*(Expr **)vecAt(&e->u.enumval.args, i), descendBlocks)) return true;
-        return false;
-    case EX_GENCALL:
-        for (size_t i = 0; i < e->u.gencall.args.len; i++)
-            if (exprMakesPool(*(Expr **)vecAt(&e->u.gencall.args, i), descendBlocks)) return true;
-        return false;
-    /* `dyn Trait(x)` **is** a pool site: `extc_dyn_put` lazily builds an object table in the zone it
-     * is handed, and that table holds the copied payload. So the block that constructs a `dyn` value
-     * needs a zone of its own -- otherwise the table (and every payload in it) hangs off the enclosing
-     * function's zone and cannot be dropped at the end of the block or of the iteration.
-     *
-     * The payload walk is subsumed by `true`: whatever the payload builds, the enclosing block needs a
-     * zone for this value anyway. */
-    case EX_DYN: return true;
-    default: return false;
     }
 }
 

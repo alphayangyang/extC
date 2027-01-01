@@ -5,13 +5,14 @@ static bool leafCallback(MirModule *m, const MirDecl *d) {
     MirBody *body = vecAt(&m->bodies,d->bodyId);
     for (size_t k = 0; k < body->blocks.len; ++k) {
         MirBlock *b = *(MirBlock **)vecAt(&body->blocks,k);
-        if (b->term == MIR_SUSPEND) return false;
+        if (mirResumableReturn(b)) return false;
         for (size_t n = 0; n < b->code.len; ++n) {
             MirInst *i = *(MirInst **)vecAt(&b->code,n);
+            if (mirScopeDrain(i)) return false;
             switch (i->opcode) {
             case MIR_INT: case MIR_FLOAT: case MIR_BOOL: case MIR_NULL:
             case MIR_BINARY: case MIR_UNARY: case MIR_IS_VARIANT:
-            case MIR_ARENA_ENTER: case MIR_ARENA_EXIT: break;
+            case MIR_SCOPE_EVENT: break;
             case MIR_LOAD:
                 if (i->place.kind == MP_GLOBAL) return false;
                 break;
@@ -96,7 +97,7 @@ static const MirDecl *callbackTarget(MirModule *m, MirInst *v, MirInst *call) {
     for (size_t x = 0; x < call->inputs.len; x++) {
         MirTypeId param = ((const MirTypeId *)next->parameterTypes.data)[x];
         if (sig->argIds[x] != param ||
-            !mirAssignable(m, param, *(MirInst **)vecAt(&call->inputs, x))) return NULL;
+            !mirAssignable(m, param, call->inputs.data[x])) return NULL;
     }
     return next;
 }
@@ -131,7 +132,7 @@ static const MirDecl *uniqueCallback(MirModule *m, Vec *tables, MirBody *fn, Mir
                     !strcmp(i->place.key,load->place.key)) return NULL;
                 if (i->opcode != MIR_CALL || mirCallSite(m,i)->declId != d->id) continue;
                 if (mirCallee(m,i) != fn->id || arg >= i->inputs.len) return NULL;
-                MirInst *v = *(MirInst **)vecAt(&i->inputs,arg);
+                MirInst *v = i->inputs.data[arg];
                 const MirDecl *next = callbackTarget(m, callbackSource(m, tables, caller, v), call);
                 if (!next) return NULL;
                 multiple |= target && next != target;

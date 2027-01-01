@@ -6,8 +6,7 @@ static MirInst *scalarBits(Builder *b, MirInst *v, int line) {
         MirInst *raw = emit(b, MIR_CAST, line, NULL);
         raw->typeId = id;
         raw->data.nominalBoundary = true;
-        vecInit(&raw->inputs, b->arena, sizeof(MirInst *));
-        *(MirInst **)vecPush(&raw->inputs) = v;
+        mirAppendInput(b->arena, &raw->inputs, v);
         v = raw;
     }
     return v;
@@ -59,8 +58,7 @@ static MirInst *optionValue(Builder *b, MirTypeId result, MirTypeId target, MirI
         MirInst *cast = emit(b, MIR_CAST, line, NULL);
         cast->typeId = target;
         cast->data.nominalBoundary = true;
-        vecInit(&cast->inputs, b->arena, sizeof(MirInst *));
-        *(MirInst **)vecPush(&cast->inputs) = v;
+        mirAppendInput(b->arena, &cast->inputs, v);
         *(MirInst **)vecPush(&args) = cast;
     }
     return variantValue(b, result, v ? "some" : "none", args, line);
@@ -69,7 +67,7 @@ static MirInst *optionValue(Builder *b, MirTypeId result, MirTypeId target, MirI
 static MirInst *constructOption(Builder *b, Expr *e, const Construction *p) {
     int line = e->line;
     if (requiresValue(b, p->scalar, e, DERIVE_PACK))
-        return emit(b, MIR_UNKNOWN, line, "private-representation-construction");
+        return emit(b, MIR_GAP, line, "private-representation-construction");
     MirInst *v = expr(b, *(Expr **)vecAt(&e->u.assoc.args, 0));
     if (!v || !b->current) return NULL;
     MirTypeId result = lowerType(b->moduleIR, b->instance, e->type);

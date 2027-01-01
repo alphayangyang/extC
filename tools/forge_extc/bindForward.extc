@@ -1,0 +1,76 @@
+// A function-like macro has no type of its own. Admit only a syntactic alias
+// of one checked declaration. Never expand the macro to generate executable
+// code, and never silently change the result when CC and Clang disagree.
+use bindRun as run
+use bindTree as tree
+use bindUtil as b
+use std::text::ops
+
+fn alias(body:slice<u8>)->?slice<u8> {
+    let open=body.stripPrefix("(")?
+    let parts=open.splitOnce(")")?
+    let names=parts.before
+    let call=parts.after.trim().splitOnce("(")?
+    let target=call.before.trim()
+    let values=call.after.trim().stripSuffix(")")?
+    if !b::ident(target) {return none}
+    if names.trim()=="" && values.trim()=="" {return some(target)}
+    var rest=values
+    var seen=b::words()
+    for raw in names.pieces(",") {
+        let name=raw.trim()
+        if !b::ident(name) || name==target || b::has(seen.values(),name) {return none}
+        seen.push(name)
+        let arg=rest.before(",") ?? rest
+        let word=arg.trim()
+        if word!=name {
+            let paren=word.stripPrefix("(")?
+            let value=paren.stripSuffix(")")?
+            if value.trim()!=name {return none}
+        }
+        if let some(more)=rest.after(",") {
+            if more.trim()=="" {return none}
+            rest=more
+        } else {rest=""}
+    }
+    return if rest=="" {some(target)} else {none}
+}
+fn arity(body:slice<u8>)->i64 {
+    let names=body[1..].before(")") ?? return -1
+    return if names.trim()=="" {i64(0)} else {names.count(",")+1}
+}
+
+// Ask the actual target preprocessor once, only when an explicitly selected
+// macro has the right shape. No target code is linked or executed.
+fn targets(h:ref tree::header,wanted:slice<slice<u8>>)->?b::index<slice<u8>> {
+    var out=b::table<slice<u8>>()
+    var selected=b::words()
+    for name in wanted {
+        let e=h.item(name)
+        if e.kind!="macro" || !e.body.startsWith("(") {continue}
+        let target=alias(e.body) ?? continue
+        let n=tree::prototype(h,target) ?? continue
+        if tree::params(n).len()==arity(e.body) {selected.push(name)}
+    }
+    if selected.n==0 {return some(out)}
+    let flags=["-E","-dM","-x","c","-"]
+    let argv=b::both(h.cc[..h.cc.len()-4],flags[..])
+    let listing=run::run(h.root,argv,h.source)?
+    var macros=b::table<slice<u8>>()
+    for line in listing.pieces("\n") {
+        let def=line.stripPrefix("#define ") ?? continue
+        var i:i64=0
+        while i<def.len() && b::part(def[i]) {i+=1}
+        if i>0 {macros.put(def[..i],def[i..])}
+    }
+    for name in selected.values() {
+        let body=macros.get(name) ?? continue
+        let target=alias(body) ?? continue
+        let observed=h.item(name).body
+        let expected=alias(observed) ?? continue
+        if expected==target && arity(observed)==arity(body) && !macros.has(target) {
+            out.put(name,target)
+        }
+    }
+    return some(out)
+}

@@ -48,11 +48,11 @@ struct reader {
     /* 0..255 is one byte, -1 adds a whole class, -2 is a syntax error. */
     fn unit(self: mut ref reader, dest: mut ref byteSet) -> i64 {
         let s = self.s
-        if self.at == s.len { return -2 }
+        if self.at == s.len() { return -2 }
         let c = s[self.at]
         self.at += 1
         if c != '\\' { return i64(c) }
-        if self.at == s.len { return -2 }
+        if self.at == s.len() { return -2 }
         let e = s[self.at]
         self.at += 1
         match e {
@@ -63,7 +63,7 @@ struct reader {
             'v' => { return 11 }
             '0' => { return 0 }
             'x' => {
-                if s.len - self.at < 2 { return -2 }
+                if s.len() - self.at < 2 { return -2 }
                 let hi = hex(s[self.at])
                 let lo = hex(s[self.at + 1])
                 if lo < 0 || hi < 0 { return -2 }
@@ -97,20 +97,20 @@ struct reader {
 
     fn bracket(self: mut ref reader, dest: mut ref byteSet) -> bool {
         let s = self.s
-        let negate = self.at < s.len && s[self.at] == '^'
+        let negate = self.at < s.len() && s[self.at] == '^'
         if negate { self.at += 1 }
         let first = self.at
-        while self.at < s.len && s[self.at] != ']' {
+        while self.at < s.len() && s[self.at] != ']' {
             let lo = self.unit(dest)
             if lo == -2 { return false }
-            if self.at + 1 < s.len && s[self.at] == '-' && s[self.at + 1] != ']' {
+            if self.at + 1 < s.len() && s[self.at] == '-' && s[self.at + 1] != ']' {
                 self.at += 1
                 let hi = self.unit(dest)
                 if lo < 0 || hi < lo { return false }
                 dest.add(lo, hi)
             } else if lo >= 0 { dest.add(lo, lo) }
         }
-        if self.at == first || self.at == s.len { return false }
+        if self.at == first || self.at == s.len() { return false }
         self.at += 1
         if negate { dest.invert() }
         return true
@@ -172,14 +172,14 @@ struct graph {
 
     fn parse(self: mut ref graph, s: slice<u8>) -> bool {
         var input = reader{s: s, at: 0}
-        var stack = new frame[s.len + 1]
+        var stack = new frame[s.len() + 1]
         var depth: i64 = 0
         var top: frame
-        if s.len == 0 {
+        if s.len() == 0 {
             top.run = self.pair()
             self.nodes[top.run.first].next = top.run.last
         }
-        while input.at < s.len {
+        while input.at < s.len() {
             let c = s[input.at]
             input.at += 1
             var atom: fragment
@@ -218,7 +218,7 @@ struct graph {
                 }
                 self.nodes[atom.first] = edge
             }
-            if input.at < s.len {
+            if input.at < s.len() {
                 let op = s[input.at]
                 if op == '*' || op == '+' || op == '?' {
                     if c == '^' || c == '$' { return false }
@@ -297,7 +297,7 @@ struct walk {
         self.generation += 1
         self.count = 0
         var i: i64 = 0
-        while i < self.bits.len {
+        while i < self.bits.len() {
             self.bits[i] = 0
             i += 1
         }
@@ -356,7 +356,7 @@ struct walk {
     fn step(self: mut ref walk, g: ref graph, src: slice<u64>, x: i64) {
         self.reset()
         var i: i64 = 0
-        while i < src.len {
+        while i < src.len() {
             var bits = src[i]
             if i == 0 { bits = bits & ~u64(3) }
             while bits != 0 {
@@ -395,7 +395,7 @@ struct states {
             i += 1
         }
         hash = hash ^ (hash >> 32)
-        var slot = i64((hash ^ (hash >> 16) ^ (hash >> 8)) & u64(self.index.len - 1))
+        var slot = i64((hash ^ (hash >> 16) ^ (hash >> 8)) & u64(self.index.len() - 1))
         self.work += self.words
         while self.index[slot] != 0 {
             let row = i64(self.index[slot]) - 1
@@ -404,14 +404,14 @@ struct states {
             if i == self.words { return row }
             self.work += i + 1
             if self.work > MAX_WORK { return -1 }
-            slot = (slot + 1) & (self.index.len - 1)
+            slot = (slot + 1) & (self.index.len() - 1)
         }
         if self.count == MAX_ROWS { return -1 }
-        if self.count * self.words == self.sets.len {
-            var sets = new u64[2 * self.sets.len]
-            var steps = new u16[2 * self.steps.len]
-            copyInto<u64>(sets, self.sets, self.sets.len)
-            copyInto<u16>(steps, self.steps, self.steps.len)
+        if self.count * self.words == self.sets.len() {
+            var sets = new u64[2 * self.sets.len()]
+            var steps = new u16[2 * self.steps.len()]
+            copyInto<u64>(sets, self.sets, self.sets.len())
+            copyInto<u16>(steps, self.steps, self.steps.len())
             self.sets = sets
             self.steps = steps
         }
@@ -486,8 +486,8 @@ struct states {
 
 /** @brief 将模式编译成可复用的跳转表，语法错误或超过构建预算时返回 none。 */
 fn compile(pattern: slice<u8>) -> ?regex {
-    if pattern.len > MAX_SOURCE { return none }
-    var g = graph{nodes: new node[2 * pattern.len + 6], size: 2}
+    if pattern.len() > MAX_SOURCE { return none }
+    var g = graph{nodes: new node[2 * pattern.len() + 6], size: 2}
     if !g.parse(pattern) { return none }
     var a: alphabet
     a.partition(ref g)
@@ -508,7 +508,7 @@ fn scan(full: bool, search: bool, wide: bool)(table: slice<u8>, s: slice<u8>) ->
     if search { at += stride }
     var best: i64 = -1
     var i: i64 = 0
-    while i < s.len {
+    while i < s.len() {
         if !full && (table[at] & 1) != 0 {
             if search { return i }
             best = i
@@ -525,7 +525,7 @@ fn scan(full: bool, search: bool, wide: bool)(table: slice<u8>, s: slice<u8>) ->
         at = HEADER + id * stride
         i += 1
     }
-    if (table[at] & 2) != 0 { return s.len }
+    if (table[at] & 2) != 0 { return s.len() }
     return best
 }
 

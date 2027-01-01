@@ -43,6 +43,12 @@
 #endif
 #include <stdlib.h>
 #include <stdint.h>
+/* Also embedded by Legacy and included directly by standalone probes. */
+#ifndef EXTC_RT_STORAGE
+#define extc_rt_malloc malloc
+#define extc_rt_calloc calloc
+#define extc_rt_free free
+#endif
 #ifndef EXTC_VM_H
 #include "platform/memory.h"
 #endif
@@ -90,16 +96,16 @@ EXTC_VM_INLINE void extc_pool_destroy(ExtcBufPool *pool) {
         ExtcDirect *d = pool->direct;
         pool->direct = d->next;
         extc_vm_release(d->mapping, d->bytes + q);
-        free(d);
+        extc_rt_free(d);
     }
     while (pool->count) {
         ExtcBufArena *a = &pool->arenas[--pool->count];
         extc_vm_release(a->mapping, (q << EXTC_BUF_ORD) + q);
-        free(a->nextQ);
-        free(a->prevQ);
-        free(a->startQ);
-        free(a->ordQ);
-        free(a->smlq);
+        extc_rt_free(a->nextQ);
+        extc_rt_free(a->prevQ);
+        extc_rt_free(a->startQ);
+        extc_rt_free(a->ordQ);
+        extc_rt_free(a->smlq);
     }
     *pool = (ExtcBufPool){0};
 }
@@ -119,7 +125,7 @@ __attribute__((unused)) static void extc_buf_lockRel(void) {
  * an allocation are O(1) in the size of the arena: the twin leaves its list by a pointer splice,
  * and a split writes two marks instead of marking every quantum of the block as interior. The
  * first version scanned the list and painted the interior, which cost 0.76 s for the 100k
- * short-lived buffers of bench/buf s2 -- three orders of magnitude over the 7 ns a carve was
+ * short-lived buffers of a streaming workload -- three orders of magnitude over the 7 ns a carve was
  * accounted for, and invisible on any workload whose buffers grow instead of churning. */
 __attribute__((unused)) static void extc_buf_flPush(ExtcBufArena *a, int32_t b, int k) {
     a->nextQ[b] = a->fl[k];
@@ -148,18 +154,18 @@ __attribute__((unused)) static int extc_buf_arenaNew(void) {
     if (!raw) return 0;
     base = (char *)(((uintptr_t)raw + (q - 1)) & ~(uintptr_t)(q - 1));   /* at most 2 MiB of head stays mapped: harmless, and it is the only way without MAP_FIXED */
     a = &extc_pool->arenas[extc_pool->count];
-    a->nextQ = (int32_t *)calloc((size_t)1 << EXTC_BUF_ORD, sizeof(int32_t));
-    a->prevQ = (int32_t *)calloc((size_t)1 << EXTC_BUF_ORD, sizeof(int32_t));
-    a->startQ = (uint8_t *)calloc((size_t)1 << EXTC_BUF_ORD, sizeof(uint8_t));
-    a->ordQ = (uint8_t *)calloc((size_t)1 << EXTC_BUF_ORD, sizeof(uint8_t));
-    a->smlq = (uint8_t *)calloc((size_t)1 << EXTC_BUF_ORD, sizeof(uint8_t));
+    a->nextQ = (int32_t *)extc_rt_calloc((size_t)1 << EXTC_BUF_ORD, sizeof(int32_t));
+    a->prevQ = (int32_t *)extc_rt_calloc((size_t)1 << EXTC_BUF_ORD, sizeof(int32_t));
+    a->startQ = (uint8_t *)extc_rt_calloc((size_t)1 << EXTC_BUF_ORD, sizeof(uint8_t));
+    a->ordQ = (uint8_t *)extc_rt_calloc((size_t)1 << EXTC_BUF_ORD, sizeof(uint8_t));
+    a->smlq = (uint8_t *)extc_rt_calloc((size_t)1 << EXTC_BUF_ORD, sizeof(uint8_t));
     if (!a->nextQ || !a->prevQ || !a->startQ || !a->ordQ || !a->smlq) {
         extc_vm_release(raw, span + q);
-        free(a->nextQ);
-        free(a->prevQ);
-        free(a->startQ);
-        free(a->ordQ);
-        free(a->smlq);
+        extc_rt_free(a->nextQ);
+        extc_rt_free(a->prevQ);
+        extc_rt_free(a->startQ);
+        extc_rt_free(a->ordQ);
+        extc_rt_free(a->smlq);
         a->nextQ = (int32_t *)0;
         a->prevQ = (int32_t *)0;
         a->startQ = (uint8_t *)0;
@@ -584,7 +590,7 @@ uint8_t *extc_buf_reserve(uint64_t bytes) {
     }
     char *p = extc_buf_carve(n);
     if (!p) {
-        ExtcDirect *d = malloc(sizeof *d);
+        ExtcDirect *d = extc_rt_malloc(sizeof *d);
         if (d) {
             d->mapping = extc_vm_pool_reserve(n + q);
             d->data = (void *)(((uintptr_t)d->mapping + q - 1) & ~(uintptr_t)(q - 1));
@@ -596,7 +602,7 @@ uint8_t *extc_buf_reserve(uint64_t bytes) {
                 extc_pool->live += (long long)n;
             } else {
                 if (d->mapping) extc_vm_release(d->mapping, n + q);
-                free(d);
+                extc_rt_free(d);
             }
         }
     }
@@ -616,7 +622,7 @@ int32_t extc_buf_release(uint8_t *at, uint64_t bytes) {
         if (d && extc_vm_release(d->mapping, d->bytes + ((size_t)1 << EXTC_BUF_QSHIFT))) {
             *link = d->next;
             extc_pool->live -= (long long)d->bytes;
-            free(d);
+            extc_rt_free(d);
             ok = 1;
         }
     }

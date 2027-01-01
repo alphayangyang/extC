@@ -5,12 +5,8 @@
 //
 // Types written here are available without an import.
 //
-// NOTE: `slice` is a reserved definition: a user cannot redefine it (a duplicate name is an
-//    error), and extC has no impl blocks: methods live inside the struct body, so there is no
-//    way to add a method to an existing type -- which is exactly what prevents confusion.
-//
-// NOTE: the compiler only knows the protocol of this type -- `data` + `len` -- because `s[i]`
-//    is syntax. Field names cannot change; methods are free.
+// The slice descriptor is also the ABI for indexing. Its two words are
+// read-only, including on a mutable slice. Use len() to query the extent.
 
 // ---------------------------------------------------------------------------
 // The empty payload: the "succeeded, but there is no value for you" case of `result<unit, E>`
@@ -84,8 +80,7 @@ type result<T, E> = | failure(E) | success(T)
 // Why pcg32 and not mt19937: 16 bytes of state vs 2.5KB, about 20 lines vs about 60, and the
 //    statistical quality is top-tier either way (passes the whole TestU01 BigCrush suite) -- OK
 //
-// NOTE: every value is `u64` (in 0 .. 2^32-1). extC widens automatically, narrowing needs an
-//    explicit conversion that does not exist yet -- so no i64/f64 interface here -- OK.
+// next() returns one 32-bit word widened to u64. Wider bounded draws use two words.
 // ---------------------------------------------------------------------------
 
 struct pcg32 {
@@ -115,15 +110,27 @@ struct pcg32 {
         return pcg32::withStream(seed, 54)
     }
 
-    // 0 .. bound-1, no modulo bias (rejection sampling drops the prefix that would skew it).
+    // A zero bound returns zero without advancing. Reject a prefix of size
+    // 2^width % bound, so each remainder has equally many accepted inputs.
+    // Replay changes from the old threshold only when a word falls between
+    // the two cutoffs, or for bounds above 2^32 which now consume word pairs.
     fn nextBounded(self: mut ref pcg32, bound: u64) -> u64 {
         if bound == 0 { return 0 }
-        var threshold: u64 = (0 - bound) % bound
-        var x: u64 = self.next()
-        while x < threshold {
-            x = self.next()
+        let width = u64(1) << 32
+        if bound <= width {
+            let cutoff = width % bound
+            var x = self.next()
+            while x < cutoff { x = self.next() }
+            return x % bound
         }
-        return x % bound
+        // Unsigned wrap gives (2^64 - bound) % bound. Draw high word first.
+        let cutoff = (u64(0) - bound) % bound
+        while true {
+            let hi = self.next()
+            let lo = self.next()
+            let x = (hi << 32) | lo
+            if x >= cutoff { return x % bound }
+        }
     }
 
     // 0.0 .. 1.0 (the top 53 bits; enough for a double) -- an explicit conversion exists now -- OK
@@ -138,7 +145,7 @@ struct pcg32 {
     // fixed at `i32` because a method cannot declare type parameters of its own yet (a type-level
     // one would have to come from the owner), and the name does not encode the element type.
     fn shuffle(self: mut ref pcg32, a: mut slice<i32>) {
-        var i: i64 = a.len - 1
+        var i: i64 = a.len() - 1
         while i > 0 {
             var j: i64 = i64(self.nextBounded(u64(i + 1)))
             var t: i32 = a[i]
@@ -157,12 +164,15 @@ struct slice<T> {
     data: ref T
     len: i64
 
+    /** @brief Number of elements. The checker projects the descriptor directly. */
+    fn len(self: ref slice<T>) -> i64 { return self.len }
+
     fn isEmpty(self: ref slice<T>) -> bool {
-        return self.len == 0
+        return self.len() == 0
     }
 
     fn hasAt(self: ref slice<T>, i: i64) -> bool {
-        return i >= 0 && i < self.len
+        return i >= 0 && i < self.len()
     }
 
     // Read element i. An out-of-range index traps, with a source position; to handle that
@@ -175,11 +185,11 @@ struct slice<T> {
     // Compare by content. `!=` is its negation (the language derives it).
     // Whether elements can be compared is checked at instantiation -- the price of no traits.
     fn ==(self: ref slice<T>, other: slice<T>) -> bool {
-        if self.len != other.len {
+        if self.len() != other.len() {
             return false
         }
         var i: i64 = 0
-        while i < self.len {
+        while i < self.len() {
             if self[i] != other[i] {
                 return false
             }
@@ -190,34 +200,45 @@ struct slice<T> {
 
     // Find a sub-slice. `none` when there is no match; the lexer's core is this function.
     fn find(self: ref slice<T>, needle: slice<T>) -> ?i64 {
-        if needle.len > self.len {
+        // Decide once per specialization. User-defined element equality
+        // remains observable and never goes through byte comparison.
+        @comptime if T == u8 {
+            if needle.len() == 0 { return some(0) }
+            if needle.len() > self.len() { return none }
+            let hay = self[..]
+            let at = extc_preludeFind(hay.data, hay.len(), needle.data, needle.len())
+            if at < 0 { return none }
+            return some(at)
+        } else {
+            if needle.len() > self.len() {
+                return none
+            }
+            var i: i64 = 0
+            while i <= self.len() - needle.len() {
+                var j: i64 = 0
+                var same: bool = true
+                while j < needle.len() {
+                    if self[i + j] != needle[j] {
+                        same = false
+                        break
+                    }
+                    j = j + 1
+                }
+                if same {
+                    return some(i)
+                }
+                i = i + 1
+            }
             return none
         }
-        var i: i64 = 0
-        while i + needle.len <= self.len {
-            var j: i64 = 0
-            var same: bool = true
-            while j < needle.len {
-                if self[i + j] != needle[j] {
-                    same = false
-                    break
-                }
-                j = j + 1
-            }
-            if same {
-                return some(i)
-            }
-            i = i + 1
-        }
-        return none
     }
 
     fn startsWith(self: ref slice<T>, prefix: slice<T>) -> bool {
-        if prefix.len > self.len {
+        if prefix.len() > self.len() {
             return false
         }
         var i: i64 = 0
-        while i < prefix.len {
+        while i < prefix.len() {
             if self[i] != prefix[i] {
                 return false
             }
@@ -227,25 +248,25 @@ struct slice<T> {
     }
 }
 
-/* 域的**接口标记**：与 `coroutine<A, B>`（第 46 行）同级 —— 语言级特殊对象，形状在这里、
- * 方法由编译器合成。库侧在 `std/sys/domain.extc`。
+/* `domain` 是 `ext` 注册时检查的域标记。
+ * 它依赖本前言的声明身份，同名结构或相同字段布局不能替代。
  *
- * 为什么特殊对象而不是注解或按名字特判：`ext` 只能交给一个域，"谁是域"必须由**类型**说了算 ——
- * 注解无法验证（谁都能自称域 ⇒ 信任漏洞），按名字特判则会随改名悄悄失效。
+ * `std/sys/domain.extc` 提供域接口。
+ * `std/coro/events.extc` 组合事件过程和词法作用域。
  *
- * 它是**新增声明**，所以每个产物都会变（产物里带一份由 prelude 派生的痕迹）：这是一次有意
- * 的全量重打基线，不是意外。 */
+ * 生成代码按需使用 `std/sys/domain.inc` 中的原生实现。
+ * 域退出前，所有已注册过程均须结束或关闭。 */
 struct domain { unit: bool }
 
-/* 任务并行的两个**语言级特殊对象**，与 `domain` 同级：形状在这里，方法由编译器合成。
- * 设计见文档仓的并发设计页。
+/* 任务和通道句柄的可见声明。`std/sys/process.extabi` 提供原生布局与权限，
+ * 定义构造、调用及完成协议。
  *
- * - `task<T>`：`spawn f(x)` 的值。`join()` 等它跑完并取回 `T`；句柄不能离开 `nursery`。
- * - `chan<T>`：任务之间**唯一**的共享类型。句柄可复制，内部自带同步；`send` 把值连同它的
- *   arena 一起交给另一个任务，`recv` 取回来。`T` 必须能跨线程搬运。
+ * - `task<T>` 随 `spawn f(x)` 产生。`join()` 等待并领取结果。
+ *   票据受所属组约束，封装进结构也不能带出组外。
+ * - `chan<T>` 可复制并自带同步。`send` 移交独立消息及其存储，
+ *   `recv` 领取消息。指向原调用栈的视图不能随消息传递。
  *
- * 两者都是新增声明，和 `domain` 一样会改变每个产物（产物里带 prelude 的痕迹）：有意为之的
- * 全量重打基线。 */
+ * 组退出先等本组工作结束，再释放尚未领取的结果。 */
 struct task<T> { unit: bool }
 struct chan<T> { unit: bool }
 
@@ -258,8 +279,8 @@ struct chan<T> { unit: bool }
  * - `release()` 是提前离开：还掉引用并把句柄清空（再还、再读都是确定的空操作或 trap）；
  *   `clone()` 给同一份快照再加一个主人，两个句柄各自负责还自己那一份。
  *
- * 与 `task`/`chan` 一样是语言级特殊对象：形状在这里，方法由编译器合成（发布与快照要真的
- * 读写共享存储，库函数写不出来）。设计见文档仓的并发设计页。 */
+ * 发布与读取的原生实现位于 `std/sys/shared.h`。
+ * 快照通过显式复制或转移管理引用，保存的元素须满足独立复制约束。 */
 struct shared<T> { unit: bool }
 @noCopy
 struct snapshot<T> { unit: bool }
@@ -484,3 +505,8 @@ impl f64 {
         return v
     }
 }
+
+// Keep the unchecked pointer/length boundary private to this source.
+@private
+extern!("extc-mem") fn extc_preludeFind(hay: ref u8, hayLen: i64, needle: ref u8, needleLen: i64) -> i64
+    effects Addr=0 Cont=0

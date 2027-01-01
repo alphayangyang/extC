@@ -1,0 +1,113 @@
+// Only the board knows which addresses designate registers. These operations
+// require an already valid, naturally aligned, typed reference. Volatile does
+// not give memory ordering. Atomic operations are for coherent normal memory.
+
+fn read8(p: ref u8) -> u8 effects Addr=0 Cont=0 Trap=0 {
+    inline_c {
+        return *(const volatile uint8_t *)p;
+    }
+}
+
+fn write8(p: mut ref u8, value: u8) -> void effects Addr=0 Cont=0 Trap=0 {
+    inline_c {
+        *(volatile uint8_t *)p = value;
+    }
+}
+
+fn read16(p: ref u16) -> u16 effects Addr=0 Cont=0 Trap=0 {
+    inline_c {
+        return *(const volatile uint16_t *)p;
+    }
+}
+
+fn write16(p: mut ref u16, value: u16) -> void effects Addr=0 Cont=0 Trap=0 {
+    inline_c {
+        *(volatile uint16_t *)p = value;
+    }
+}
+
+fn read32(p: ref u32) -> u32 effects Addr=0 Cont=0 Trap=0 {
+    inline_c {
+        return *(const volatile uint32_t *)p;
+    }
+}
+
+fn write32(p: mut ref u32, value: u32) -> void effects Addr=0 Cont=0 Trap=0 {
+    inline_c {
+        *(volatile uint32_t *)p = value;
+    }
+}
+
+fn read64(p: ref u64) -> u64 effects Addr=0 Cont=0 Trap=0 {
+    inline_c {
+        return *(const volatile uint64_t *)p;
+    }
+}
+
+fn write64(p: mut ref u64, value: u64) -> void effects Addr=0 Cont=0 Trap=0 {
+    inline_c {
+        *(volatile uint64_t *)p = value;
+    }
+}
+
+fn loadAcquire32(p: ref u32) -> u32 effects Addr=0 Cont=0 Trap=0 {
+    inline_c {
+        _Static_assert(__atomic_always_lock_free(4, 0), "target needs lock-free 32-bit atomics");
+        return __atomic_load_n(p, __ATOMIC_ACQUIRE);
+    }
+}
+
+fn storeRelease32(p: mut ref u32, value: u32) -> void effects Addr=0 Cont=0 Trap=0 {
+    inline_c {
+        _Static_assert(__atomic_always_lock_free(4, 0), "target needs lock-free 32-bit atomics");
+        __atomic_store_n(p, value, __ATOMIC_RELEASE);
+    }
+}
+
+fn fetchAdd32(p: mut ref u32, delta: u32) -> u32 effects Addr=0 Cont=0 Trap=0 {
+    inline_c {
+        _Static_assert(__atomic_always_lock_free(4, 0), "target needs lock-free 32-bit atomics");
+        return __atomic_fetch_add(p, delta, __ATOMIC_ACQ_REL);
+    }
+}
+
+fn compareExchange32(p: mut ref u32, expected: u32, desired: u32) -> bool effects Addr=0 Cont=0 Trap=0 {
+    inline_c {
+        _Static_assert(__atomic_always_lock_free(4, 0), "target needs lock-free 32-bit atomics");
+        return __atomic_compare_exchange_n(p, &expected, desired, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    }
+}
+
+fn loadAcquire64(p: ref u64) -> u64 effects Addr=0 Cont=0 Trap=0 {
+    inline_c {
+        _Static_assert(__atomic_always_lock_free(8, 0), "target needs lock-free 64-bit atomics");
+        return __atomic_load_n(p, __ATOMIC_ACQUIRE);
+    }
+}
+
+fn storeRelease64(p: mut ref u64, value: u64) -> void effects Addr=0 Cont=0 Trap=0 {
+    inline_c {
+        _Static_assert(__atomic_always_lock_free(8, 0), "target needs lock-free 64-bit atomics");
+        __atomic_store_n(p, value, __ATOMIC_RELEASE);
+    }
+}
+
+fn fetchAdd64(p: mut ref u64, delta: u64) -> u64 effects Addr=0 Cont=0 Trap=0 {
+    inline_c {
+        _Static_assert(__atomic_always_lock_free(8, 0), "target needs lock-free 64-bit atomics");
+        return __atomic_fetch_add(p, delta, __ATOMIC_ACQ_REL);
+    }
+}
+
+fn compareExchange64(p: mut ref u64, expected: u64, desired: u64) -> bool effects Addr=0 Cont=0 Trap=0 {
+    inline_c {
+        _Static_assert(__atomic_always_lock_free(8, 0), "target needs lock-free 64-bit atomics");
+        return __atomic_compare_exchange_n(p, &expected, desired, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    }
+}
+
+fn fence() -> void effects Addr=0 Cont=0 Trap=0 {
+    inline_c {
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    }
+}

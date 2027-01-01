@@ -20,8 +20,8 @@ static int scan(MirBlock *b, size_t end, const char *local, const char *key) {
                 base->place.kind != MP_LOCAL) return -1;
             if (!strcmp(local,base->place.key) && !strcmp(key,i->place.key))
                 return i->value->opcode == MIR_NULL ? 1 : -1;
-        } else if (i->opcode == MIR_CALL || i->opcode == MIR_UNKNOWN || i->opcode == MIR_SYNC ||
-                   i->opcode == MIR_AWAIT || i->opcode == MIR_QUIESCE || i->opcode == MIR_RESERVE)
+        } else if (i->opcode == MIR_CALL || i->opcode == MIR_GAP ||
+                   mirScopeDrain(i) || i->opcode == MIR_RESERVE)
             return -1;
     }
     return 0;

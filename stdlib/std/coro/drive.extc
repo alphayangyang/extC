@@ -1,0 +1,20 @@
+/* A caller drives a mutable cursor, without choosing an executor.
+ * Visit each publication once. Stopping early leaves the cursor on that
+ * value. Its owner can resume later or release it by leaving the scope. */
+@inline
+fn visit<P,F>(cursor:mut ref P, accept:F) -> bool {
+    while cursor.next() {
+        if !accept(cursor.value()) { return false }
+    }
+    return true
+}
+
+/* Feed one request back for each output. First entry needs no request. */
+@inline
+fn exchange<P,F>(cursor:mut ref P, reply:F) {
+    var more = cursor.next()
+    while more {
+        let request = reply(cursor.value())
+        more = cursor.send(request)
+    }
+}

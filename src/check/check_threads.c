@@ -1,8 +1,8 @@
 /* ============================================================================
  * check_threads.c -- the checker half of generic concurrency.
  *
- * The classic path checks lexical task lifetime, read-only lending and
- * message ownership here. In MIR, execution.c checks worker effects and
+ * Check lexical task structure and message types here. MIR checks
+ * worker effects, message transfer, read-only lending and
  * exclusive loans over backing storage. A snapshot may travel by explicit
  * handoff while the shared cell itself remains a synchronized handle.
  *
@@ -10,19 +10,12 @@
  * too: it is the same protocol arrangement, and the safety question it answers -- what may be
  * copied into a snapshot's own storage -- is the channel rule applied again.
  *
- * The marker types `task<T>` and `chan<T>` are declared in the prelude (`stdlib/prelude.extc`),
- * exactly like `domain`: the shape is a contract, and the operations on it are *synthesized*
- * here (once per program) rather than written as library functions. A synthesized method is
- * indistinguishable from a declared one for every later pass, so `t.join()` and `c.send(v)` are
- * ordinary method calls -- method resolution, arity checks, substitution and diagnostics all
- * come for free -- while code generation recognises the method by the protocol number recorded
- * on it (see `planSetTaskProto` / `planSetChanProto`). That is the same arrangement the coroutine
- * protocol uses (`coroSetup`), which is what keeps the two special objects from growing a second
- * mechanism each.
+ * Method signatures come from the trusted prelude bindings. User methods
+ * with the same spelling have no associated provider identity.
  * ========================================================================== */
 
 #include "check_internal.h"
-#include "plan.h"          /* synthesized protocol numbers: planSetTaskProto / planSetChanProto */
+#include "plan.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -138,199 +131,56 @@ Type *ckOptionOf(Checker *c, Type *elem) {
 
 /* ------------------------------------------------------------- the protocol ---- */
 
-/**
- * @brief Synthesize the `task`/`chan` method sets once per program.
- *
- * Called from `checkModule` after every struct has been interned (the markers have to resolve by
- * name) and before any body is checked (a call site has to find the methods). Guarded on
- * `c->taskDef`, so a second call is a no-op; there is only one program-wide marker, unlike the
- * per-function coroutine protocol.
- *
- * The protocol, and why each parameter has the shape it has:
- *
- *   task<T>::join(self: ref task<T>) -> T        -- read the finished result; idempotent
- *   chan<T>::withCap(capacity: i64) -> chan<T>   -- the constructor; no `self` (associated call)
- *   chan<T>::send(self: mut ref chan<T>, v: T) -> bool   -- false means the channel is closed
- *   chan<T>::recv(self: mut ref chan<T>) -> option<T>    -- blocks; none = closed and empty
- *   chan<T>::tryRecv(self: mut ref chan<T>) -> option<T> -- never blocks
- *   chan<T>::close(self: mut ref chan<T>)                -- no more sends; receivers drain
- *   chan<T>::fd(self: ref chan<T>) -> i64                -- the handle a `coro::loop` waits on
- *
- * `join` takes `self: ref` rather than consuming the handle: a reference is what the method
- * syntax can express on a `let` binding, and an idempotent join is the friendlier rule -- a
- * second join returns the same finished value instead of being a use-after-move. `send`/`recv`
- * take `mut ref` because they change the channel's state and the binding has to be `var`.
- *
- * @param c  Checker.
- */
+/** @brief Register native families by canonical definitions once per program.
+ * Imported modules share the prelude and its synthesized methods. */
 void ckThreadsSetup(Checker *c) {
-    if (c->taskDef && c->taskDef->methods.len > 0) return;
-    Type *unitT = ttFromName(c->tt, "unit");
-    Type *taskT = ttFromName(c->tt, "task");
-    Type *chanT = ttFromName(c->tt, "chan");
-    Type *cellT = ttFromName(c->tt, "shared");
-    Type *snapT = ttFromName(c->tt, "snapshot");
-    bool ok = unitT && unitT->kind == TY_STRUCT && unitT->sdef &&
-              taskT && taskT->kind == TY_STRUCT && taskT->sdef &&
-              chanT && chanT->kind == TY_STRUCT && chanT->sdef &&
-              cellT && cellT->kind == TY_STRUCT && cellT->sdef &&
-              snapT && snapT->kind == TY_STRUCT && snapT->sdef;
-    if (!ok) {
-        ckError(c, 1,
-                "The marker types are part of the language contract, the same way `domain` is: their"
-                " shape lives in stdlib/prelude.extc and their methods are synthesized by the"
-                " compiler.",
-                "the prelude (stdlib/prelude.extc) must declare `task<T>`, `chan<T>`, `shared<T>`"
-                " and `snapshot<T>`");
+    if (c->completionType && c->completionType->methods.len) return;
+    Type *unit = ttFromName(c->tt, "unit");
+    if (!unit || unit->kind != TY_STRUCT || !unit->sdef) {
+        ckError(c, 1, "Use the compiler's standard prelude.", "missing prelude unit type");
         return;
     }
-    c->tUnit   = unitT;
-    c->taskDef = taskT->sdef;
-    c->chanDef = chanT->sdef;
-    c->cellDef = cellT->sdef;
-    c->snapDef = snapT->sdef;
-    /* Types are interned in one table for the whole program, so the *second* module checked finds
-     * the same `task` struct the first one already gave a protocol to; the methods are the one
-     * thing that must not be pushed twice. */
-    if (c->taskDef->methods.len > 0) return;
-
-    const char *pn = c->taskDef->typeParams.len > 0
-        ? *(const char **)vecAt(&c->taskDef->typeParams, 0) : "T";
-    Type *tp      = ckParamType(c, pn);
-    Type *taskIns = ckInstance(c, c->taskDef, tp);
-    Type *chanIns = ckInstance(c, c->chanDef, tp);
-    Type *tbool   = ttFromName(c->tt, "bool");
-    Type *ti64    = ttFromName(c->tt, "i64");
-
-    /* `task<T>::join` */
-    {
-        int line = c->taskDef->line;
-        FuncDef *pm = ckMethod(c, c->taskDef, "join", tp, line);
-        planSetTaskProto(pm, 1);
-        *(Param **)vecPush(&pm->params) = ckParam(c, "self", ckRefType(c, taskIns, false), line);
-        *(FuncDef **)vecPush(&c->taskDef->methods) = pm;
-    }
-    /* `chan<T>` protocol. Every method is recognized by its own number, so a renamed method cannot
-     * silently turn into another operation. */
-    {
-        int line = c->chanDef->line;
-        Type *mutc = ckRefType(c, chanIns, true);
-        Type *ro   = ckRefType(c, chanIns, false);
-        Type *opto = ckOptionOf(c, tp);
-
-        FuncDef *pm = ckMethod(c, c->chanDef, "withCap", chanIns, line);
-        planSetChanProto(pm, 1);
-        *(Param **)vecPush(&pm->params) = ckParam(c, "capacity", ti64, line);
-        *(FuncDef **)vecPush(&c->chanDef->methods) = pm;
-
-        pm = ckMethod(c, c->chanDef, "send", tbool, line);
-        planSetChanProto(pm, 2);
-        *(Param **)vecPush(&pm->params) = ckParam(c, "self", mutc, line);
-        *(Param **)vecPush(&pm->params) = ckParam(c, "v", tp, line);
-        *(FuncDef **)vecPush(&c->chanDef->methods) = pm;
-
-        pm = ckMethod(c, c->chanDef, "recv", opto, line);
-        planSetChanProto(pm, 3);
-        *(Param **)vecPush(&pm->params) = ckParam(c, "self", mutc, line);
-        *(FuncDef **)vecPush(&c->chanDef->methods) = pm;
-
-        pm = ckMethod(c, c->chanDef, "tryRecv", opto, line);
-        planSetChanProto(pm, 4);
-        *(Param **)vecPush(&pm->params) = ckParam(c, "self", mutc, line);
-        *(FuncDef **)vecPush(&c->chanDef->methods) = pm;
-
-        pm = ckMethod(c, c->chanDef, "close", NULL, line);
-        planSetChanProto(pm, 5);
-        *(Param **)vecPush(&pm->params) = ckParam(c, "self", mutc, line);
-        *(FuncDef **)vecPush(&c->chanDef->methods) = pm;
-
-        pm = ckMethod(c, c->chanDef, "fd", ti64, line);
-        planSetChanProto(pm, 6);
-        *(Param **)vecPush(&pm->params) = ckParam(c, "self", ro, line);
-        *(FuncDef **)vecPush(&c->chanDef->methods) = pm;
-    }
-    /* `shared<T>` / `snapshot<T>`: the shared-read half. The protocol is
-     *
-     *   shared<T>::new() -> shared<T>                            -- the one constructor; associated call
-     *   shared<T>::publish(self: mut ref shared<T>, v: slice<T>) -- copy n elements in, swap, release
-     *   shared<T>::snapshot(self: ref shared<T>) -> snapshot<T>      -- take the current one, count a reader
-     *   shared<T>::generation(self: ref shared<T>) -> i64        -- how many publishes so far
-     *   snapshot<T>::len(self: ref snapshot<T>) -> i64
-     *   snapshot<T>::at(self: ref snapshot<T>, i: i64) -> T
-     *   snapshot<T>::release(self: mut ref snapshot<T>)              -- leave early; clears the handle
-     *   snapshot<T>::clone(self: ref snapshot<T>) -> snapshot<T>     -- a second owner of one view
-     *
-     * `snapshot` takes the cell by `ref`: the reader does not change the cell, it only counts
-     * itself on the snapshot the cell currently holds. `release` takes `mut ref` because it
-     * gives the count back and writes NULL over the handle; that is what makes a second release
-     * and the block-end release harmless. The handle is `@noCopy` (one owner), so `clone` is the
-     * only way to get a second one. The element type is the cell rule applied again: what may be
-     * copied in is exactly what may cross a channel (R7). */
-    {
-        Type *cellIns = ckInstance(c, c->cellDef, tp);
-        Type *snapIns = ckInstance(c, c->snapDef, tp);
-        Type *mutc    = ckRefType(c, cellIns, true);
-        Type *roc     = ckRefType(c, cellIns, false);
-        Type *ros     = ckRefType(c, snapIns, false);
-        Type *muts    = ckRefType(c, snapIns, true);
-        Type *sliceBase = ttFromName(c->tt, "slice");
-        Type *sliceT  = (sliceBase && sliceBase->sdef) ? ckInstance(c, sliceBase->sdef, tp) : tp;
-        int line      = c->cellDef->line;
-
-        FuncDef *pm = ckMethod(c, c->cellDef, "new", cellIns, line);
-        planSetCellProto(pm, 1);
-        *(FuncDef **)vecPush(&c->cellDef->methods) = pm;
-
-        pm = ckMethod(c, c->cellDef, "publish", NULL, line);
-        planSetCellProto(pm, 2);
-        *(Param **)vecPush(&pm->params) = ckParam(c, "self", mutc, line);
-        *(Param **)vecPush(&pm->params) = ckParam(c, "v", sliceT, line);
-        *(FuncDef **)vecPush(&c->cellDef->methods) = pm;
-
-        pm = ckMethod(c, c->cellDef, "snapshot", snapIns, line);
-        planSetCellProto(pm, 3);
-        *(Param **)vecPush(&pm->params) = ckParam(c, "self", roc, line);
-        *(FuncDef **)vecPush(&c->cellDef->methods) = pm;
-
-        pm = ckMethod(c, c->cellDef, "generation", ti64, line);
-        planSetCellProto(pm, 4);
-        *(Param **)vecPush(&pm->params) = ckParam(c, "self", roc, line);
-        *(FuncDef **)vecPush(&c->cellDef->methods) = pm;
-
-        if (c->ctx->mirTransfers) {
-            pm = ckMethod(c, c->cellDef, "read", tp, line);
-            planSetCellProto(pm, 5);
-            *(Param **)vecPush(&pm->params) = ckParam(c, "self", roc, line);
-            *(Param **)vecPush(&pm->params) = ckParam(c, "i", ti64, line);
-            *(FuncDef **)vecPush(&c->cellDef->methods) = pm;
-
-            pm = ckMethod(c, c->cellDef, "adopt", NULL, line);
-            planSetCellProto(pm, 6);
-            *(Param **)vecPush(&pm->params) = ckParam(c, "self", mutc, line);
-            *(Param **)vecPush(&pm->params) = ckParam(c, "version", snapIns, line);
-            *(FuncDef **)vecPush(&c->cellDef->methods) = pm;
+    c->tUnit = unit;
+    ProviderCatalog *catalog = c->tt->providers;
+    if (!catalog) return;
+    c->providers = arenaAllocZero(c->arena, sizeof *c->providers * catalog->families.len);
+    for (size_t n = 0; n < catalog->families.len; n++) {
+        ProviderFamily layout = *(ProviderFamily *)vecAt(&catalog->families, n);
+        Type *t = ttFromName(c->tt, layout->typeName);
+        if (!t || t->kind != TY_STRUCT || !t->sdef || t->sdef->typeParams.len != 1) {
+            ckError(c, 1, "Use the compiler's standard prelude.",
+                    "missing native prelude type `%s<T>`", layout->typeName);
+            return;
         }
-
-        pm = ckMethod(c, c->snapDef, "len", ti64, line);
-        planSetSnapProto(pm, 1);
-        *(Param **)vecPush(&pm->params) = ckParam(c, "self", ros, line);
-        *(FuncDef **)vecPush(&c->snapDef->methods) = pm;
-
-        pm = ckMethod(c, c->snapDef, "at", tp, line);
-        planSetSnapProto(pm, 2);
-        *(Param **)vecPush(&pm->params) = ckParam(c, "self", ros, line);
-        *(Param **)vecPush(&pm->params) = ckParam(c, "i", ti64, line);
-        *(FuncDef **)vecPush(&c->snapDef->methods) = pm;
-
-        pm = ckMethod(c, c->snapDef, "release", NULL, line);
-        planSetSnapProto(pm, 3);
-        *(Param **)vecPush(&pm->params) = ckParam(c, "self", muts, line);
-        *(FuncDef **)vecPush(&c->snapDef->methods) = pm;
-
-        pm = ckMethod(c, c->snapDef, "clone", snapIns, line);
-        planSetSnapProto(pm, 4);
-        *(Param **)vecPush(&pm->params) = ckParam(c, "self", ros, line);
-        *(FuncDef **)vecPush(&c->snapDef->methods) = pm;
+        c->providers[n] = t->sdef;
+        if (layout->flags & PF_COMPLETION) c->completionType = t->sdef;
+    }
+    if (!c->completionType || c->completionType->methods.len) return;
+    Type *tp = ckParamType(c, *(const char **)vecAt(&c->completionType->typeParams, 0));
+    Type *slice = ttFromName(c->tt, "slice");
+    Type *types[] = {
+        [PT_VOID] = NULL, [PT_ITEM] = tp, [PT_OPTION] = ckOptionOf(c, tp),
+        [PT_BOOL] = ttFromName(c->tt, "bool"), [PT_INT] = ttFromName(c->tt, "i64"),
+        [PT_VIEW] = slice && slice->sdef ? ckInstance(c, slice->sdef, tp) : tp,
+        [PT_RELATED] = NULL
+    };
+    for (size_t n = 0; n < catalog->methods.len; n++) {
+        ProviderId method = *(ProviderId *)vecAt(&catalog->methods, n);
+        StructDef *owner = c->providers[method->role->index];
+        int line = owner->line;
+        Type *self = ckInstance(c, owner, tp);
+        types[PT_SELF] = self;
+        if (method->result == PT_RELATED || method->param == PT_RELATED) {
+            ProviderFamily peer = providerLayout(method->role)->related;
+            types[PT_RELATED] = ckInstance(c, c->providers[peer->index], tp);
+        }
+        FuncDef *pm = ckMethod(c, owner, method->member, types[method->result], line);
+        planSetProvider(pm, method);
+        if (method->hook != PH_CREATE)
+            *(Param **)vecPush(&pm->params) = ckParam(c, "self", ckRefType(c, self, method->mutableSelf), line);
+        if (method->arg)
+            *(Param **)vecPush(&pm->params) = ckParam(c, method->arg, types[method->param], line);
+        *(FuncDef **)vecPush(&owner->methods) = pm;
     }
 }
 
@@ -342,8 +192,8 @@ void ckThreadsSetup(Checker *c) {
  * @return      The interned `task<elem>`.
  */
 Type *ckTaskType(Checker *c, Type *elem) {
-    if (!c->taskDef) return ttError(c->tt);
-    return ckInstance(c, c->taskDef, elem ? elem : c->tUnit);
+    if (!c->completionType) return ttError(c->tt);
+    return ckInstance(c, c->completionType, elem ? elem : c->tUnit);
 }
 
 /* -------------------------------------------------------- what may be sent ---- */
@@ -469,10 +319,8 @@ static bool ckTransferableAt(Checker *c, Type *t, int depth, bool allowView) {
         if (ttIsViewType(g)) return allowView;
         StructDef *sd = g->sdef;
         if (!sd) return false;
-        if (sd == c->taskDef) return false;      /* a handle names one nursery; it does not travel */
-        if (sd == c->chanDef) return true;       /* the one shareable handle: internally synchronized */
-        if (sd == c->cellDef) return true;       /* sharing the cell is what a snapshot is for */
-        if (sd == c->snapDef) return false;      /* one reader's handle: a copy would release twice */
+        ProviderFamily role = ckProviderRole(c, sd);
+        if (role != PROVIDER_DATA) return providerHas(role, PF_STATE);
         /* A coroutine handle (or a coroutine frame) is a resumable control flow; it has no meaning
          * on another thread in v1. */
         if (sd->name && strcmp(sd->name, "coroutine") == 0) return false;
@@ -535,16 +383,16 @@ static void ckValidateTypeAt(Checker *c, Type *t, int line, int depth) {
     case TY_STRUCT:
     case TY_GENERIC: {
         StructDef *sd = t->sdef;
-        if (sd == c->taskDef && c->nurseryDepth == 0) {
+        ProviderFamily role = ckProviderRole(c, sd);
+        if (providerHas(role, PF_COMPLETION) && c->nurseryDepth == 0) {
             ckError(c, line,
-                    "A task handle names a running task inside one nursery block. Letting the type"
-                    " out -- a parameter, a return type, a field, a variable outside the block --"
-                    " would let code join it after the nursery has left, or leave with the task"
-                    " still running.",
+                    "A task handle belongs to its nursery. Keep it local or pass it directly"
+                    " to a synchronous MIR helper. It cannot be returned or stored outside"
+                    " the nursery.",
                     "task handle escapes its nursery");
             return;
         }
-        if (sd == c->chanDef && t->targs.len > 0) {
+        if (providerHas(role, PF_TRANSFER) && t->targs.len > 0) {
             Type *elem = *(Type **)vecAt(&t->targs, 0);
             if (!ckTransferable(c, elem)) {
                 ckError(c, line,
@@ -554,7 +402,8 @@ static void ckValidateTypeAt(Checker *c, Type *t, int line, int depth) {
                         "`%s` cannot cross a channel", typeStr(c, elem));
             }
         }
-        if ((sd == c->cellDef || sd == c->snapDef) && t->targs.len > 0) {
+        if (role != PROVIDER_DATA && !providerHas(role, PF_TRANSFER) &&
+            !providerHas(role, PF_COMPLETION) && t->targs.len > 0) {
             Type *elem = *(Type **)vecAt(&t->targs, 0);
             if (!ckTransferable(c, elem)) {
                 ckError(c, line,
@@ -603,129 +452,10 @@ static void ckValidateTypeAt(Checker *c, Type *t, int line, int depth) {
  * @param line  Source line for the diagnostic.
  */
 void ckValidateThreadType(Checker *c, Type *t, int line) {
-    if (!c->taskDef || !t || ttIsError(t)) return;
+    if (!c->completionType || !t || ttIsError(t)) return;
     ckValidateTypeAt(c, t, line, 0);
 }
 
-/* -------------------------------------------------------------- the nursery ---- */
-
-/** @brief The lend stack is a stack: a nursery records its mark and unwinds to it. */
-size_t ckLendMark(Checker *c) { return c->lendRestore.len; }
-
-/**
- * @brief Follow a lent value back to the binding its storage lives in (R3).
- *
- * The walk starts with `placeRoot`, the same walk the write checks use, so "the binding the
- * argument came from" means one thing in both places; it then crosses the shapes that only
- * wrap the same storage (a field, an element, a range slice, a `view()` family receiver). The
- * freeze has to follow the **storage**, not the view expression: writing through the container
- * (`v[0] = 1` after `spawn sum(v.view())`) reaches the same bytes the task reads.
- *
- * @param c  Checker.
- * @param e  Expression whose borrowed storage is wanted.
- * @return   The binding the storage hangs on, or NULL when no name reaches it (a call result,
- *           a temporary `new` block, a dereference, or a hop budget of 16).
- */
-static Sym *ckLendRoot(Checker *c, Expr *e) {
-    for (int hops = 0; e && hops < 16; hops++) {
-        Sym *root = placeRoot(c, e);
-        if (root) return root;
-        switch (e->kind) {
-        case EX_SLICE: e = e->u.slice.obj; continue;
-        case EX_INDEX: e = e->u.index.obj; continue;
-        case EX_FIELD: e = e->u.field.obj; continue;
-        case EX_SIGN:  e = e->u.sign.operand; continue;
-        case EX_TRY:   e = e->u.try_.operand; continue;
-        case EX_METHOD:
-            /* The explicit view spellings borrow the receiver's storage (custom containers use
-             * the same names; tests/ops/lend_custom.extc is the shape); any other call is treated
-             * as returning new storage and has no root to freeze. */
-            if (e->u.method.recv && e->u.method.name &&
-                (strcmp(e->u.method.name, "view") == 0 ||
-                 strcmp(e->u.method.name, "viewMut") == 0 ||
-                 strcmp(e->u.method.name, "asSlice") == 0 ||
-                 strcmp(e->u.method.name, "asMutSlice") == 0))
-                { e = e->u.method.recv; continue; }
-            return NULL;
-        default: return NULL;
-        }
-    }
-    return NULL;
-}
-
-/**
- * @brief Follow a view binding to the storage it was borrowed from (R3).
- *
- * `let s = v.view()` stages the same storage under a second name, and the parent can still write
- * it through the container. Freezing only `s` would leave those bytes writable while the task
- * reads them (tests/threads/neg_lend_view_alias.extc), so the freeze continues from the binding's
- * recorded initializer to the storage root. Every step moves to an earlier expression, so the
- * chain is finite; the depth cap is belt and braces.
- *
- * @param c      Checker.
- * @param e      Expression whose borrowed storage is wanted.
- * @param depth  Recursion depth so far.
- * @return       The storage root, or NULL when no name reaches it.
- */
-static Sym *ckLendViewRoot(Checker *c, Expr *e, int depth) {
-    Sym *root = ckLendRoot(c, e);
-    if (root && root->viewSrc && depth < 8) {
-        Sym *outer = ckLendViewRoot(c, root->viewSrc, depth + 1);
-        if (outer) return outer;
-    }
-    return root;
-}
-
-/** @brief Freeze one binding for the nursery opened at @p line. */
-static void ckLendFreeze(Checker *c, Sym *root, int line) {
-    CkLend *l = (CkLend *)vecPush(&c->lendRestore);
-    l->root = root;
-    l->prevLine = root->lentLine;
-    root->lentLine = line;
-}
-
-/**
- * @brief Freeze the bindings a read-only lent value is rooted at (R3).
- *
- * A borrow the freeze cannot follow to a binding is refused here: accepting it would hand the
- * task bytes the parent can still write through a name the freeze never saw.
- *
- * @param c      Checker.
- * @param arg    Argument expression, already checked.
- * @param ptype  Callee parameter type; NULL falls back to the argument's own type.
- * @param line   Line of the `spawn`.
- */
-void ckLendArg(Checker *c, Expr *arg, Type *ptype, int line) {
-    if (!arg) return;
-    Type *t = ptype ? ptype : arg->type;
-    if (!t) return;
-    bool ro = (ttIsViewType(t) && !t->mut) || (t->kind == TY_REF && !t->mut);
-    if (!ro) return;
-    Sym *root = ckLendViewRoot(c, arg, 0);
-    if (!root) {
-        ckError(c, arg->line,
-                "A read-only borrow handed to a task is frozen until the nursery ends, and the"
-                " freeze follows the binding the borrowed storage lives in. This borrow is over"
-                " storage no binding names, so the task and the parent could touch the same bytes:"
-                " bind the storage first, or hand the task its own copy.",
-                "cannot lend a value to a task: the borrowed storage has no binding to freeze");
-        return;
-    }
-    /* Freeze the storage root and, when the argument reaches it through a staged name, that name
-     * too: `drop s` while the task reads through `s` stays refused. */
-    Sym *named = placeRoot(c, arg);
-    ckLendFreeze(c, root, line);
-    if (named && named != root) ckLendFreeze(c, named, line);
-}
-
-/** @brief Pop the lends recorded inside this nursery, restoring the previous freeze state. */
-void ckLendUnwind(Checker *c, size_t mark) {
-    while (c->lendRestore.len > mark) {
-        CkLend *l = (CkLend *)vecAt(&c->lendRestore, c->lendRestore.len - 1);
-        l->root->lentLine = l->prevLine;
-        c->lendRestore.len--;
-    }
-}
 /* ------------------------------------------------------- block tasks (spawn { ... }) ---- */
 
 /**
@@ -796,7 +526,7 @@ static bool ckBlkUseStmt(void *ctx, Stmt *s) {
  * @brief Record one name the block task's body reads from its surroundings as a capture.
  *
  * The value is handed over at the spawn site, so it is the ordinary `spawn` argument rules that
- * judge it (R2 at the call, R3's freeze through `ckLendArg`); this walk only decides
+ * judge it (R2 at the call, loans in MIR); this walk only decides
  * *what* is captured and refuses the two things that have no value to hand over.
  *
  * @param ctx  The `CkBlockQ` owning the tables.
@@ -806,7 +536,7 @@ static bool ckBlkUseStmt(void *ctx, Stmt *s) {
 static bool ckBlkUseExpr(void *ctx, Expr *e) {
     CkBlockQ *q = (CkBlockQ *)ctx;
     if (e->kind == EX_LAMBDA) {
-        ckError(q->c, e->line,
+        ckErrorAt(q->c, e->line, e->span,
                 "A lambda carries a pointer to the frame it was written in, so handing it to a"
                 " task would hand over a stack the task does not own. Call a top-level function"
                 " instead, or send the value the lambda would have read.",
@@ -819,7 +549,7 @@ static bool ckBlkUseExpr(void *ctx, Expr *e) {
         /* An unknown name is the ordinary check's diagnostic ("unknown name"), with a better
          * message than this walk could give; leave it to that pass. */
         if (ckStaticStorage(sym) && (!sym->declConst || sym->mut)) {
-            ckError(q->c, e->line,
+            ckErrorAt(q->c, e->line, e->span,
                     "A task runs on another thread, so a module-level binding is storage shared"
                     " with every thread rather than a value to copy -- that is exactly what the"
                     " concurrency model keeps out of a task body. Pass the value in at the spawn"
@@ -908,17 +638,9 @@ void ckCheckNursery(Checker *c, Stmt *s) {
     }
     int savedLoop = c->nurseryLoopDepth;
     c->nurseryLoopDepth = 0;
-    /* The nursery's close merges each task's arena into the frame's home arena, so the frame
-     * needs one: this is what makes `__extc_home` exist in the generated function. */
-    planSetUsesHome(c->curFunc, true);
-    /* R3: a read-only value handed to a task stays frozen until this block ends. The mark is
-     * taken before the body, so every lend recorded while checking it is undone on the way
-     * out -- including the ones a nested nursery already undid inside. */
-    size_t lends = ckLendMark(c);
     c->nurseryDepth++;
     checkStmt(c, s->u.nursery_.body);
     c->nurseryDepth--;
-    ckLendUnwind(c, lends);
     c->nurseryLoopDepth = savedLoop;
 }
 

@@ -24,7 +24,7 @@
 #ifndef EXTC_RC_EXT_ARENAS
 #define EXTC_RC_EXT_ARENAS 8   /* 512 GiB of address space in total, allocated lazily one arena at a time */
 #endif
-#if (EXTC_RC_EXT > 0) && (defined(__linux__) || defined(__APPLE__))
+#if !defined(EXTC_CUSTOM_STORAGE) && (EXTC_RC_EXT > 0) && (defined(__linux__) || defined(__APPLE__))
 #define EXTC_RC_EXT_OK 1
 #else
 #define EXTC_RC_EXT_OK 0
@@ -72,11 +72,11 @@ __attribute__((unused)) static int extc_rc_extArenaNew(void) {
     if (!raw || raw == (char *)-1) return 0;   /* skip:ext-no-mmap */
     char *base = (char *)(((uintptr_t)raw + (q - 1)) & ~(uintptr_t)(q - 1));   /* the head of the unaligned mapping stays leaked: at most 2 MiB */
     ExtcRcExtArena *a = &extc_rc_extArena[extc_rc_extNArena];
-    a->nextQ = (int32_t *)calloc(nq, sizeof(int32_t));
-    a->ordQ = (uint8_t *)calloc(nq, sizeof(uint8_t));
+    a->nextQ = (int32_t *)extc_rt_calloc(nq, sizeof(int32_t));
+    a->ordQ = (uint8_t *)extc_rt_calloc(nq, sizeof(uint8_t));
     if (!a->nextQ || !a->ordQ) {
-        free(a->nextQ);
-        free(a->ordQ);
+        extc_rt_free(a->nextQ);
+        extc_rt_free(a->ordQ);
         a->nextQ = (int32_t *)0;
         a->ordQ = (uint8_t *)0;
         return 0;
@@ -199,7 +199,7 @@ __attribute__((unused)) static int extc_rc_extBind(char *p, ExtcRcSlab *s) {
         int32_t b = (int32_t)(off >> EXTC_RC_EXT_QSHIFT);
         if (a->ordQ[b] & 0x80) break;   /* skip:ext-bind-free: a free block has no owner */
         if (!a->ownQ) {
-            a->ownQ = (ExtcRcSlab **)calloc((size_t)1 << EXTC_RC_EXT_ORD, sizeof(ExtcRcSlab *));
+            a->ownQ = (ExtcRcSlab **)extc_rt_calloc((size_t)1 << EXTC_RC_EXT_ORD, sizeof(ExtcRcSlab *));
             if (!a->ownQ) break;   /* skip:ext-bind-nomem: without the table the payload keeps the conservative path */
         }
         int k = (int)(a->ordQ[b] & 0x7F);
@@ -225,7 +225,7 @@ __attribute__((unused)) static ExtcRcSlab *extc_rc_extLookup(const void *p) {
     return (ExtcRcSlab *)0;   /* skip:ext-lookup-miss */
 }
 #else   /* EXTC_RC_EXT_OK */
-/* The substrate is off or the platform has no mmap: the counters stay zero and the two entry points refuse, so the payload path falls back to a mapping of its own. */
+/* No extent pool. The payload path acquires each block separately. */
 static long long extc_rc_extVaBytes, extc_rc_extLive, extc_rc_extCalls, extc_rc_extFails;
 __attribute__((unused)) static char *extc_rc_extAlloc(size_t com, size_t max, size_t *outCom) {
     (void)max;
@@ -237,7 +237,31 @@ __attribute__((unused)) static int extc_rc_extRelease(char *p) {
     return 0;
 }
 __attribute__((unused)) static int extc_rc_extBind(char *p, ExtcRcSlab *s) { (void)p; (void)s; return 0; }
-__attribute__((unused)) static ExtcRcSlab *extc_rc_extLookup(const void *p) { (void)p; return (ExtcRcSlab *)0; }
+__attribute__((unused)) static ExtcRcSlab *extc_rc_extLookup(const void *p) {
+#ifdef EXTC_CUSTOM_STORAGE
+    /* There is no page directory. A slow path for interior writes still
+     * needs the owner of a huge payload, including its cross-region bitmap.
+     * The caller holds a live reference to the containing object. */
+    if (__atomic_load_n(&extc_rc_bigCur, __ATOMIC_ACQUIRE) == &extc_rc_bigReg0)
+        return NULL;   /* skip:ext-lookup-empty */
+    uintptr_t at = (uintptr_t)p;
+    ExtcRcSlab *result = NULL;
+    extc_rc_regLockAcq();
+    ExtcRcReg *rg = extc_rc_bigCur;
+    for (size_t i = 0; rg->n && i < rg->cap; ++i) {
+        ExtcRcSlab *s = rg->tab[i];
+        if (s && at - (uintptr_t)s->data < s->ss) {
+            result = s;
+            break;
+        }
+    }
+    extc_rc_regUnlock();
+    return result;
+#else
+    (void)p;
+    return (ExtcRcSlab *)0;
+#endif
+}
 #endif   /* EXTC_RC_EXT_OK */
 
 __attribute__((unused)) static size_t extc_rc_bigRound(size_t n) { return (n + 4095) & ~(size_t)4095; }

@@ -1,0 +1,115 @@
+// The document owns the parser arena. Node pointers stay private.
+@private extern!("resource") fn extcTomlParse(p: ?ref u8, n: i64) -> ?mut ref void effects Addr=0 Cont=0 Ret=0
+@private extern!("resource") fn extcTomlFree(p: mut ref void) -> void effects Addr=0 Cont=0 Trap=0
+@private extern!("resource") fn extcTomlRoot(p: mut ref void) -> mut ref void effects Addr=0 Cont=0 Ret=1
+@private extern!("resource") fn extcTomlStep(p: mut ref void, k: ?ref u8, n: i64) -> ?mut ref void effects Addr=0 Cont=0 Ret=1
+@private extern!("resource") fn extcTomlSize(p: ref void) -> i64 effects Addr=0 Cont=0
+@private extern!("resource") fn extcTomlText(p: ref void, index: i64, out: ?mut ref u8, cap: i64) -> i64 effects Addr=0 Cont=0
+@private extern!("resource") fn extcTomlInteger(p: ref void, v: mut ref i64) -> i32 effects Addr=0 Cont=0
+@private extern!("resource") fn extcTomlReal(p: ref void, v: mut ref f64) -> i32 effects Addr=0 Cont=0
+@private extern!("resource") fn extcTomlBoolean(p: ref void) -> i32 effects Addr=0 Cont=0
+@private extern!("resource") fn extcTomlStamp(p: ref void, out: mut ref i32) -> i32 effects Addr=0 Cont=0
+
+type stampKind = | date | time | local | offset
+struct stamp {
+    kind: stampKind
+    year: i32
+    month: i32
+    day: i32
+    hour: i32
+    minute: i32
+    second: i32
+    micros: i32
+    offsetMinutes: i32
+}
+
+@private
+fn copyText(p: ref void, index: i64) -> ?slice<u8> {
+    let n = extcTomlText(p, index, null, 0)
+    if n < 0 { return none }
+    if n == 0 { return some("") }
+    var bytes: mut slice<u8> = new u8[n]
+    if extcTomlText(p, index, bytes.data, n) != n { return none }
+    return some(bytes[..])
+}
+
+@noCopy
+struct document {
+    @private handle: mut ref void
+
+    @private @release(now)
+    fn dispose(self: mut ref document) { extcTomlFree(self.handle) }
+
+    @private
+    fn node(self: ref document, path: slice<slice<u8>>) -> ?mut ref void {
+        var p = extcTomlRoot(self.handle)
+        for k in path {
+            var next = extcTomlStep(p, k.data, k.len())
+            if next == null { return null }
+            p = next
+        }
+        return p
+    }
+
+    fn size(self: ref document, path: slice<slice<u8>>) -> ?i64 {
+        let p = self.node(path)
+        if p == null { return none }
+        let n = extcTomlSize(p)
+        if n < 0 { return none }
+        return some(n)
+    }
+
+    fn keyAt(self: ref document, path: slice<slice<u8>>, index: i64) -> ?slice<u8> {
+        let p = self.node(path)
+        if index < 0 { return none }
+        if p == null { return none }
+        return copyText(p, index)
+    }
+
+    fn text(self: ref document, path: slice<slice<u8>>) -> ?slice<u8> {
+        let p = self.node(path)
+        if p == null { return none }
+        return copyText(p, -1)
+    }
+
+    fn integer(self: ref document, path: slice<slice<u8>>) -> ?i64 {
+        let p = self.node(path)
+        if p == null { return none }
+        var v: i64 = 0
+        if extcTomlInteger(p, ref v) == 0 { return none }
+        return some(v)
+    }
+
+    fn real(self: ref document, path: slice<slice<u8>>) -> ?f64 {
+        let p = self.node(path)
+        if p == null { return none }
+        var v: f64 = 0.0
+        if extcTomlReal(p, ref v) == 0 { return none }
+        return some(v)
+    }
+
+    fn boolean(self: ref document, path: slice<slice<u8>>) -> ?bool {
+        let p = self.node(path)
+        if p == null { return none }
+        let v = extcTomlBoolean(p)
+        if v < 0 { return none }
+        return some(v != 0)
+    }
+
+    fn timestamp(self: ref document, path: slice<slice<u8>>) -> ?stamp {
+        let p = self.node(path)
+        if p == null { return none }
+        var v: [8]i32
+        let tag = extcTomlStamp(p, ref v[0])
+        if tag == 0 { return none }
+        let k = match tag { 1 => stampKind.date, 2 => stampKind.time, 3 => stampKind.local, _ => stampKind.offset }
+        return some(stamp{kind:k, year:v[0], month:v[1], day:v[2], hour:v[3],
+            minute:v[4], second:v[5], micros:v[6], offsetMinutes:v[7]})
+    }
+}
+
+fn parse(input: slice<u8>) -> ?document {
+    var p = extcTomlParse(input.data, input.len())
+    if p == null { return none }
+    return some(document{handle:p})
+}

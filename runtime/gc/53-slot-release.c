@@ -46,13 +46,13 @@ __attribute__((unused)) static long long extc_rc_cqDrainCore(long long maxSlabs,
             extc_rc_cqHead = r->cqNext;
             if (!extc_rc_cqHead) extc_rc_cqTail = 0;
             for (uint32_t b = 0; b < EXTC_RC_CLS_BUCKETS; b++) {
-                while (r->clsBkt[b]) { ExtcRcClass *c = r->clsBkt[b]; r->clsBkt[b] = c->next; free(c); }
+                while (r->clsBkt[b]) { ExtcRcClass *c = r->clsBkt[b]; r->clsBkt[b] = c->next; extc_rt_free(c); }
             }
-            free(r->mstk);
+            extc_rt_free(r->mstk);
 #if !EXTC_RC_NOCOUNT
-            free(r->cstk);
+            extc_rt_free(r->cstk);
 #endif
-            free(r);
+            extc_rt_free(r);
             extc_rc_cqN--;
         }
     }

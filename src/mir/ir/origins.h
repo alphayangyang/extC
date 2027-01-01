@@ -2,9 +2,6 @@
 #define EXTC_ORIGINS_H
 #include "mir.h"
 
-/* Immutable inputs copied when lowering the checked module. Index by
- * body id or module-wide instruction id, never by AST pointer. */
-enum { MIR_HOME = -1 };
 /* Only user-visible stores are transfer sites. Compiler temporaries carry
  * the original expression form across splits without introducing new copies. */
 typedef enum {
@@ -16,6 +13,7 @@ typedef struct {
     MirUseKind store;
     MirSourceForm form;
     bool swapPosition; /* address passed to a declared or derived swap */
+    bool checkBorrow; /* MIR_END must prove each borrow ends at its call */
 } MirUseOrigin;
 
 typedef struct {
@@ -23,6 +21,8 @@ typedef struct {
     const char *key, *spelling;
 } MirBindingOrigin;
 
+/* Immutable inputs copied when lowering the checked module. Index by
+ * body id or module-wide instruction id, never by AST pointer. */
 typedef struct {
     Vec bindings; /* sparse MirBindingOrigin for generated local names */
     Vec uses; /* MirUseOrigin by instruction uid */
@@ -30,19 +30,11 @@ typedef struct {
     Vec lines;  /* int */
     Vec spans;  /* SourceSpan per instruction, including synthetic operations */
     Vec declarations; /* SourceSpan per body, in the file named by files */
-    bool comparePlan; /* diagnostic observations only, never allocation inputs */
-    Vec levels; /* empty outside comparison mode, otherwise int by uid */
+    size_t *runnerSites; /* one-based request starting at each host entry block, or zero */
+    Vec queryNames; /* optional source names indexed by body id, editor only */
 } MirOrigins;
 
 static inline int mirLine(MirOrigins *o, size_t uid) {
     return uid < o->lines.len ? *(int *)vecAt(&o->lines, uid) : 0;
 }
-
-static inline int mirLevel(MirOrigins *o, size_t uid) {
-    return o->comparePlan && uid < o->levels.len ? *(int *)vecAt(&o->levels, uid) : 0;
-}
-
-/** @brief Resolve the selected arena for an allocation or call. Zero names the
- * supplied home and SIZE_MAX means the input plan has no usable answer. */
-size_t mirArenaOperand(MirBody *fn, MirOrigins *o, size_t scope, size_t uid);
 #endif

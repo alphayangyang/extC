@@ -1,0 +1,134 @@
+// Output is incremental. On failure earlier spans may already be visible.
+use std::io
+use std::text::string
+use std::num::real
+
+@private
+type unsigned = {u8 | u16 | u32 | u64}
+
+@private
+@inline
+fn label<W>(out: mut ref W, comptime prefix: slice<u8>, comptime sep: slice<u8>,
+            comptime name: slice<u8>) -> result<i64, io::ioError> {
+    return io::send(out, prefix.staticConcat(sep, name, ": "))
+}
+
+// The receiver chooses the destination. The value type chooses how to
+// encode one item. User types may implement display(out) for their sinks.
+@inline
+fn value(W: type, T: type)(out: mut ref W, v: ref T) -> result<i64, io::ioError> {
+    comptime if T == type(slice<u8>) || T == type(mut slice<u8>) {
+        return io::send(out, *v)
+    } else if T == type(string::string) {
+        return io::send(out, v.view())
+    } else if T == bool {
+        if *v { return io::send(out, "true") }
+        return io::send(out, "false")
+    } else if T.kind == "int" {
+        var tmp: [20]u8
+        comptime if T in unsigned { return io::send(out, string::decimalU64(u64(*v), ref tmp)) }
+        else { return io::send(out, string::decimalI64(i64(*v), ref tmp)) }
+    } else if T == f64 || T == f32 {
+        var tmp: [32]u8
+        comptime if T == f64 {
+            let n = real::write64(*v, tmp[..]) ?? return failure(io::ioError.notANumber)
+            return io::send(out, tmp[..n])
+        } else {
+            let n = real::write32(*v, tmp[..]) ?? return failure(io::ioError.notANumber)
+            return io::send(out, tmp[..n])
+        }
+    } else if T.hasMethod("display") {
+        return v.display(out)
+    } else if T.kind == "array" || T.kind == "view" {
+        var n = io::send(out, "[")?
+        for i in 0..v.len() {
+            if i != 0 { n += io::send(out, ", ")? }
+            comptime if T.kind == "view" {
+                comptime assert(T.element.caps.plainCopy, "view display requires plain elements")
+                let item = v[i]
+                n += value(W, T.element)(out, item)?
+            } else {
+                n += value(W, T.element)(out, v[i])?
+            }
+        }
+        return success(n + io::send(out, "]")?)
+    } else if T.kind == "enum" {
+        match *v {
+            comptime for arm in T.variants => { return io::send(out, arm.name) }
+        }
+    } else if T.kind == "struct" {
+        var n:i64 = 0
+        comptime if T.fields.len == 0 {
+            n += io::send(out, T.name)?
+            n += io::send(out, " { ")?
+        }
+        comptime for f in T.fields {
+            comptime if f.index == 0 { n += label(out, T.name, " { ", f.name)? }
+            else { n += label(out, ", ", "", f.name)? }
+            comptime if f.type.kind == "ref" {
+                n += io::send(out, "<ref>")?
+            } else {
+                n += value(W, f.type)(out, v.(f))?
+            }
+        }
+        return success(n + io::send(out, " }")?)
+    } else if T.kind == "tuple" {
+        var n = io::send(out, "(")?
+        comptime for f in T.fields {
+            comptime if f.index != 0 { n += io::send(out, ", ")? }
+            comptime if (f.type.kind == "ref") {
+                n += value(W, f.type.element)(out, v.(f))?
+            } else {
+                n += value(W, f.type)(out, v.(f))?
+            }
+        }
+        return success(n + io::send(out, ")")?)
+    } else {
+        return v.display(out)
+    }
+}
+
+@inline
+fn print<W, A>(out: mut ref W, ...args: A) -> result<i64, io::ioError> {
+    var sent: i64 = 0
+    comptime for f in A.fields {
+        comptime if f.type == type(slice<u8>) || f.type == type(mut slice<u8>) {
+            sent += io::send(out, args.(f))?
+        } else if (f.type.kind == "ref") {
+            sent += value(W, f.type.element)(out, args.(f))?
+        } else {
+            sent += value(W, f.type)(out, args.(f))?
+        }
+    }
+    return success(sent)
+}
+
+@inline
+fn println<W, A>(out: mut ref W, ...args: A) -> result<i64, io::ioError> {
+    let n = print(out, ...args)?
+    return success(n + io::send(out, "\n")?)
+}
+
+@inline
+fn write<W, A>(out: mut ref W, comptime pattern: slice<u8>, ...args: A) -> result<i64, io::ioError> {
+    comptime assert(pattern.staticCount("{}") == A.fields.len, "expected one {} per argument")
+    comptime assert(pattern.staticCount("{") == A.fields.len &&
+                    pattern.staticCount("}") == A.fields.len, "only {} placeholders are supported")
+    var sent: i64 = 0
+    comptime for f in A.fields {
+        comptime if pattern.staticPart("{}", f.index) != "" {
+            sent += io::send(out, pattern.staticPart("{}", f.index))?
+        }
+        comptime if f.type == type(slice<u8>) || f.type == type(mut slice<u8>) {
+            sent += io::send(out, args.(f))?
+        } else if (f.type.kind == "ref") {
+            sent += value(W, f.type.element)(out, args.(f))?
+        } else {
+            sent += value(W, f.type)(out, args.(f))?
+        }
+    }
+    comptime if pattern.staticPart("{}", A.fields.len) != "" {
+        sent += io::send(out, pattern.staticPart("{}", A.fields.len))?
+    }
+    return success(sent)
+}

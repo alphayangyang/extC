@@ -19,13 +19,6 @@
 #include "ast.h"
 #include "base.h"
 
-/* One imported `const` usable as a fixed array's length: the lookup key is
- * `<full import path>::<name>`, e.g. `board::N` for `use board::{N}`. */
-typedef struct {
-    const char *key;
-    long long   value;
-} ConstVal;
-
 /** A staged method is specialized by both source declaration and concrete receiver. */
 typedef struct {
     FuncDef *method;
@@ -43,7 +36,6 @@ typedef struct {
 } TypeSelection;
 
 typedef enum { CAP_UNKNOWN, CAP_UNRESOLVED, CAP_NO, CAP_YES } CapabilityAnswer;
-struct Checker;
 /* Results belong to this target and this compilation. The optional C
  * assertions keep a separately compiled --emit-mir-c product honest. */
 typedef struct DataLayout {
@@ -56,31 +48,42 @@ typedef struct DataLayout {
     struct DataLayout *next;
 } DataLayout;
 
+typedef struct SdkProof {
+    struct SdkProof *next;
+    const FuncDef *function;
+    unsigned char key[32];
+} SdkProof;
+
 typedef struct TypeTable {
+    struct ProviderCatalog *providers; /* frozen per-invocation native contracts */
     Module *contracts; /* module whose declared impls form the static environment */
     size_t declaredImpls;
     bool (*checkTypeBounds)(struct TypeTable *, Ctx *, Type *, int);
     bool (*measure)(struct TypeTable *, Ctx *, DataLayout *);
+    struct NativeTools *native; /* private context for layout and native evaluation callbacks */
     DataLayout *layouts;
     void *applications;
+    SdkProof *sdkProofs; /* sparse per-request checker-to-lowering evidence */
+    struct ProcedureCache *procedures; /* optional, one Forge invocation */
     Type *(*apply)(void *, Ctx *, Type *);
-    /* Optional extra placement passes supplied by the selected driver. */
-    void (*collectEscapes)(struct Checker *, FuncDef *, bool);
-    void (*finishPlacement)(struct Checker *, Module *);
     CapabilityAnswer (*queryCapability)(struct TypeTable *, Ctx *, void **, Type *, const char *);
     bool (*selectTypes)(struct TypeTable *, Ctx *, Vec *);
     bool cacheTypes;
     struct KeyTable *keys;
     struct PendingPatterns *patterns; /* awaiting validated build-time keys */
     const struct ValueDomain *integerSpaces[9]; /* i/u8..64, bool, shared by all proofs */
+    bool hasDependentBounds; /* generic arrays require concrete lengths during checking */
     bool hasValueDomains;
     bool hasRestrictedValues; /* skip recursive publication checks for ordinary programs */
     Vec stagedMethods;   /* MethodInstance */
     Arena *arena;       /* arena that owns this table and every type in it */
     Vec    builtins;    /* Type* - the built-in types; interned */
     Vec    structs;     /* StructDef* - every registered struct */
+    Vec    tuples;      /* StructDef* - one private product constructor per used arity */
     struct SetBinding **setBindings; /* private lexical bindings of type-set roots */
     Vec    sets;         /* TypeDef* - compile-time sets, never storage types */
+    Vec    transparent;  /* TypeDef* - alias declarations with no layout of their own */
+    unsigned aliasDepth;
     Vec    enums;       /* TypeDef* - every registered enum declaration */
     /* One entry per module declaration whose name had to be prefixed to stay unique:
      * the source name and the name it was given (`pair` -> `liba$pair`). The type
@@ -88,12 +91,7 @@ typedef struct TypeTable {
      * export the same name produce two entries, which is what lets the resolver count
      * the matches and refuse the ambiguity instead of picking one. */
     Vec    aliases;     /* Alias* */
-    /* Values of `const`s imported from other modules, keyed `<use path>::<name>`.
-     * A fixed array's length has to be known while its type is resolved, and an imported
-     * `const` lives in another file: the parser records the key it saw (`[board::N]`, or
-     * `[N]` when an import brought `N` into scope) on the array node, and `ttResolve` looks
-     * the value up here. The loader fills this table after parsing, before the checker runs. */
-    Vec    consts;      /* ConstVal* */
+    struct LengthTable *lengths; /* merged names of typed, earlier integer constants */
     /* The module whose declaration is being checked right now, or NULL when the checker
      * is not inside a module (the entry file, the prelude, and every pass outside the
      * checker). A module body sees its own declarations and what it imported, never a
@@ -126,6 +124,8 @@ typedef struct TypeTable {
     Type  *tError;      /* the error type; every failed resolution returns it, and
                          * widening to or from it succeeds, so one bad type does not
                          * produce a cascade of follow-up errors */
+    struct MirLowerCache *lowerCache; /* optional checked proof channel for one Forge target */
+    void (*lowerChecked)(struct TypeTable *, FuncDef *, const unsigned char *, const char *, size_t, bool);
 } TypeTable;
 
 /**
@@ -178,6 +178,10 @@ Type *ttFromNameScoped(TypeTable *tt, const char *name);
 const char *ttTypeAlias(TypeTable *tt, const char *name, int *matches);
 /** @brief Look up a named type set independently of value types. */
 TypeDef *ttSetDefinition(TypeTable *tt, const char *name);
+/** @brief Look up the visible transparent declaration, respecting ordinary type precedence. */
+TypeDef *ttAliasDefinition(TypeTable *tt, const char *name);
+/** @brief Check every alias, including unused declarations, and cache its resolved target. */
+bool ttBindAliases(TypeTable *tt, Ctx *ctx);
 /** @brief Retrieve a checked body selected by the method's receiver. */
 FuncDef *ttStagedMethod(TypeTable *tt, FuncDef *method, Type *receiver);
 
@@ -257,6 +261,12 @@ Type *ttResolveArguments(TypeTable *tt, Ctx *ctx, Type *t, Vec *params);
  *              the same pointer.
  */
 Type *ttGeneric(TypeTable *tt, StructDef *sd, Vec *args);
+
+/** @brief Intern a nonempty ordered product of resolved value types. */
+Type *ttTuple(TypeTable *tt, Vec *args);
+
+/** @brief Identify a positional product, including a provisional generic one. */
+bool ttIsTuple(Type *t);
 
 /**
  * @brief Build (or reuse) a generic enum instance `td<args...>` (`option<i64>`).
@@ -361,6 +371,10 @@ Type *ttViewReadonly(TypeTable *tt, Type *t);
  * @return      The interned array type: equal length and element type yield the same pointer.
  */
 Type *ttArray(TypeTable *tt, int64_t n, Type *elem);
+/** @brief A named enum index is part of the type, independent of the physical length. */
+Type *ttArrayDomain(Type *array);
+/** @brief Intern a fixed array with the validated enum index domain, if any. */
+Type *ttDomainArray(TypeTable *tt, int64_t n, Type *elem, Type *domain);
 /** @brief Typed non-type generic argument. */
 Type *ttValueArg(TypeTable *tt, Type *base, int64_t value);
 /** @brief Resolve a member requested before the declaration pass reaches it. */
@@ -383,42 +397,10 @@ bool ttFiniteDeclarations(TypeTable *tt, Ctx *ctx, Module *m);
  */
 Type *ttArraySym(TypeTable *tt, const char *lenParam, Type *elem);
 
-/**
- * @brief Record one imported `const`'s value, for a fixed array's length.
- *
- * The layer split is the reason this table exists: the parser sees a `use` but not the
- * imported file, and the loader sees the file but not the type. The loader registers the
- * value under the key the parser will write on the array node, and `ttResolve` joins the
- * two. Re-registering the same key and value is expected (several files may import the
- * same module) and has no effect.
- *
- * @param tt     Type table.
- * @param key    `<full import path>::<name>`, e.g. `board::N`.
- * @param value  The `const`'s integer value, as written in its initializer.
- */
-void ttConstRegister(TypeTable *tt, const char *key, long long value);
-
-/**
- * @brief Look up one imported `const` by its exact key.
- *
- * @param tt   Type table.
- * @param key  `<full import path>::<name>`.
- * @return     A pointer to the value, or `NULL` when no such `const` was registered.
- */
-const long long *ttConstFind(TypeTable *tt, const char *key);
-
-/**
- * @brief Look up an imported `const` by name alone, when the module was not written.
- *
- * Used for a length written as a plain name while several `use mod::*` imports could each
- * supply it: every registered key ending in `::<name>` is a match.
- *
- * @param tt     Type table.
- * @param name   The bare name, e.g. `N`.
- * @param value  Receives the value of the first match.
- * @return       How many imported `const`s carry this name: 0, 1, or more (ambiguous).
- */
-size_t ttConstFindByName(TypeTable *tt, const char *name, long long *value);
+/** @brief Index integer constants and fold structural queries after module registration. */
+void ttBindLengths(TypeTable *tt, Module *m);
+/** @brief Evaluate a deferred dimension in the lexical module of its declaration. */
+Type *ttResolveBound(TypeTable *tt, Type *array, Type *item, Vec *params, Vec *args);
 
 /**
  * @brief Tell whether a type mentions a type parameter at any depth.
@@ -444,6 +426,9 @@ bool ttArgsHaveParam(Vec *args);
 /** @brief Check one external C slot, including any embedded callback
  * signatures. Internal MIR calls do not use the external layout rules. */
 bool ttCrossesC(TypeTable *tt, Ctx *ctx, Type *t, bool isReturn);
+
+/** @brief First inline tuple in a C layout or callback, as a path suffix. NULL if absent. */
+const char *ttTupleCPath(TypeTable *tt, Ctx *ctx, Type *t);
 
 /**
  * @brief Substitute concrete types for the type parameters in `t`.

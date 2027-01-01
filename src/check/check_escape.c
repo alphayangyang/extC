@@ -1,11 +1,10 @@
 /**
  * @file check_escape.c
- * @brief Escape and lifetime analysis: whether a borrow may outlive the storage it points at,
- *        and which arena an allocation has to live in.
+ * @brief Source-level borrow checks, mutability and reference-depth facts.
  *
- * The pass is driven by the one reference rule and by the per-expression depth recorded for every
- * value. Depth 0 means the value lives outside this frame (a parameter, a global, static
- * storage); every nested block adds 1, so a smaller depth means a longer life.
+ * Depth zero means storage outside this frame. Each nested block adds one.
+ * MIR determines concrete storage and validates ownership transfers after
+ * the type checker has resolved the declarations and expressions.
  */
 
 #include "dbg.h"
@@ -16,46 +15,16 @@
 #include <stdio.h>
 #include <string.h>
 
-/* Defined further down, but the value-position rule that calls it comes first. */
-static bool rejectNoCopy(Checker *c, Expr *e, Type *t);
-void warnSharedCopy(Checker *c, Expr *e, Type *t);
-
-/* Hop limit for one promotion walk. It is only the **backstop for cycles**: the real cycle
- * guard is `Checker.fsChain`, which stops a given binding precisely (one binding is walked once
- * per walk). The number therefore has to fit legitimate long chains -- one binding takes
- * `EX_IDENT` + `promoteFieldsAt` + the carrier steps of its origin expression, and 32 is not
- * enough for a program with dozens of bindings; hitting the limit goes through
- * `EXTC_DBG_FALLBACK`, and an assertion build reports red immediately. */
-#define EXTC_PROMOTE_MAX_HOPS 512
-
-/* --------------------------------------------------------------- escape checks
- *
- * The one reference rule: if a reference `r` points at a value `v`, then
- * depth(r) >= depth(v). In words: a reference may not outlive what it points at.
- *
- * Depth is purely lexical: a parameter is depth 0, a function body is depth 1, and
- * every nested block adds 1. Comparing two integers is therefore enough, and no
- * lifetime annotations are needed from the user.
- *
- * Three obligations are checked here; a fourth is deliberately left out:
- *   1. A returned reference or view must point at a parameter or at static data
- *     (depth 0).
- *   2. A local variable may not be initialized with a reference to something deeper
- *     than the variable itself.
- *   3. A field or element store (`o.f = v`) may not store a reference to something
- *     deeper than the target.
- *   4. Passing a reference into a function that stores it needs interprocedural
- *     analysis and is checked at the call site instead (by the pass that runs there).
- */
+/* Bound alias-chain traversal even when two bindings refer to each other. */
+#define EXTC_ALIAS_MAX_HOPS 512
 
 /**
  * @brief Larger of two integers.
  */
 static int maxInt(int a, int b) { return a > b ? a : b; }
 
-/* Diagnostic baseline for `EXTC_DBG_RHO` (defined at `targetDepthPure`): it depends only on
- * lexical block depth and the origin chain and reads neither the level solver nor the cache, so
- * it can be used as a reference without changing its own answer. */
+/* The EXTC_DBG_RHO diagnostic compares the cached depth with an independent
+ * walk of lexical block depths and binding origins. */
 static int targetDepthPure(Checker *c, Expr *e, int hops, Expr **seen);
 
 /**
@@ -249,14 +218,14 @@ Sym *destDerefSym(Checker *c, Expr *e) {
  *
  * @param c     Checker.
  * @param sy    Reference binding.
- * @param hops  Alias-chain hops so far; bounded by `EXTC_PROMOTE_MAX_HOPS`.
+ * @param hops  Alias-chain hops so far; bounded by `EXTC_ALIAS_MAX_HOPS`.
  * @return      The shallowest depth; -1 when nothing was ever recorded. Running out of hops
  *              answers 0 ("must outlive this frame"), the shallowest possibility, because the
  *              minimum is the safe direction and stopping early would enlarge the answer.
  */
 static int symMinPointee(Checker *c, Sym *sy, int hops) {
     if (!sy) return -1;
-    if (hops > EXTC_PROMOTE_MAX_HOPS) { EXTC_DBG_FALLBACK("symMinPointee: hop budget exhausted"); return 0; }
+    if (hops > EXTC_ALIAS_MAX_HOPS) { EXTC_DBG_FALLBACK("symMinPointee: hop budget exhausted"); return 0; }
     int m = sy->minPointee;
     if (sy->initSrc && sy->initSrc->kind == EX_IDENT) {
         Sym *src = lookup(c, sy->initSrc->u.ident.name);
@@ -325,25 +294,6 @@ int storeLayer(Checker *c, Expr *e) {
     return slotDepth(c, e);
 }
 
-/**
- * @brief Lifetime depth of a `dyn` value: the handle is an ordinary value, but the payload lives
- *        in the dyn pool of the **place the site sits in**.
- *
- * The payload is copied into the pool, and the pool lives as long as the place of the site =>
- * the value must live at least that long. `ZONE_HOME` (-1) means "the caller's place", which is
- * depth 0. When the site level is not settled yet (0) nothing is added: if the call site really
- * lets it escape, promotion writes the level and the depth pass will see it.
- *
- * @param e  The `EX_DYN` site.
- * @param d  Depth the payload itself reports (the upper bound of the references it holds).
- * @return   The larger of `d` and the site level; a larger depth means a shorter life, so the
- *           larger value is the conservative direction.
- */
-static int dynSiteDepth(Expr *e, int d) {
-    int lvl = planZoneLevel(e);
-    if (lvl == 0) return d;
-    return maxInt(d, (lvl == ZONE_HOME) ? 0 : lvl);
-}
 /**
  * @brief Upper bound on the depth of the references a value carries, by syntax shape, ignoring
  *        the type.
@@ -438,7 +388,7 @@ int valDepthStructural(Checker *c, Expr *e) {
     /* The payload is **copied** into the pool, so any reference it carries is carried by this
      * value too -- take the payload's depth. The pool itself lives in the place the site names, so
      * the value cannot outlive that level either. */
-    case EX_DYN: return dynSiteDepth(e, valDepthStructural(c, e->u.dynv.payload));
+    case EX_DYN: return valDepthStructural(c, e->u.dynv.payload);
     default:
         /* Answering "the structure holds no reference" for an unrecognised shape is the **unsafe**
          * side (it may well carry one) => this is a fallback, not semantics: being reached means
@@ -498,44 +448,17 @@ int valDepthForStore(Checker *c, Expr *e) {
 }
 
 /**
- * @brief Depth of a "pool-building call" (promotion of the pool).
- *
- * The same rule as `new`: a fresh allocation lives until the level of its site. A container
- * constructor is such a site -- the place its pool is born in is the level the container lives to.
- * `ZONE_HOME` => 0 ("lives longer than this frame"): a constructor inside a library leaves the
- * place to the caller; `k >= 1` => k: born at level k, lives to level k. When the call does not
- * build a pool (`makesPool` false) `d` is returned unchanged: the depth of a call result is still
- * the deepest of its arguments.
- *
- * @param c  Checker; unused, kept so the signature matches its sibling functions.
- * @param e  Call expression.
- * @param d  Deepest depth among the arguments, also the value returned for a non-pool call.
- * @return   For a pool call the larger of `d` and the site level; `d` otherwise.
- */
-static int poolCallDepth(Checker *c, Expr *e, int d) {
-    (void)c;
-    if (dbgOn("EXTC_DBG_ZONE"))
-        fprintf(stderr, "[zone] call=%s makesPool=%d zoneLevel=%d d=%d\n",
-                planCallee(e) && planCallee(e)->name ? planCallee(e)->name : "-",
-                planCallee(e) ? (int)planMakesPool(planCallee(e)) : -1, planZoneLevel(e), d);
-    if (!calleeMakesPool(planCallee(e)) || planZoneLevel(e) == 0) return d;
-    int zd = (planZoneLevel(e) == ZONE_HOME) ? 0 : planZoneLevel(e);
-    return maxInt(d, zd);
-}
-
-/**
  * @brief **Path key** that addresses a field slot on read and write: the whole field chain from
  *        the root binding down to this projection.
  *
  * Using only the last field name (`next`) would make `bx.mid.next` and `bx.next` collide in one
  * slot, and the `next` of a two-level projection would find no slot at all (the declaration only
- * created `mid`) => the origin cannot be recorded, `promoteFieldsAt` cannot move that site, the
- * return-value check cannot see it, and the allocation stays in the function's own frame arena,
+ * created `mid`). Use the full path so reads and writes address the same slot.
  * dangling on return. The whole path is the key, so that a read and a write address the same slot.
  *
  * An element index is written into the name when it is a compile-time constant (`[0]`), and as
  * `[*]` otherwise: different constant indices on the same root get their own slot, dynamic indices
- * share one -- coarser, which only costs promotion precision, never an origin.
+ * share a conservative slot.
  *
  * @param c  Checker; the key string is built in its arena, which outlives the field table.
  * @param e  Projection expression (`EX_FIELD` / `EX_INDEX` chain).
@@ -545,9 +468,8 @@ static int poolCallDepth(Checker *c, Expr *e, int d) {
 const char *fieldSlotKey(Checker *c, Expr *e) {
     if (!e) return NULL;
     if (e->kind == EX_IDENT) return "";
-    /* The slot of `(*a).next = v` hangs on the **binding a** (the root is given by
-     * `destDerefSym`); the key records only the path after the dereference: promotion of a
-     * cycle/chain has to walk from here to the field table of the stored object itself. */
+    /* For `(*a).next`, the root is `a` and the key is the field path
+     * following the dereference. */
     if (e->kind == EX_DEREF) return "";
     if (e->kind == EX_FIELD) {
         const char *p = fieldSlotKey(c, e->u.field.obj);
@@ -771,47 +693,6 @@ static int borrowArgDepth(Checker *c, Expr *arg, const char *field) {
 }
 
 /**
- * @brief Depth a borrow result's storage is known to have reached.
- *
- * @param c  Checker.
- * @param e  Call site.
- * @return   The recorded depth, or -1 when the call has no record.
- */
-static int settledBorrowDepth(Checker *c, Expr *e) {
-    if (!c || !e) return -1;
-    for (size_t i = 0; i < c->borrowSettled.len; i++) {
-        BorrowSettled *r = *(BorrowSettled **)vecAt(&c->borrowSettled, i);
-        if (r && r->site == e) return r->depth;
-    }
-    return -1;
-}
-
-/**
- * @brief Record that a borrow result's storage reached a depth.
- *
- * Called only after the promotion of that storage reported success. A later requirement may be
- * stricter, so the record keeps the smallest depth seen.
- *
- * @param c  Checker.
- * @param e  Call site whose storage moved.
- * @param d  Depth the storage reached.
- */
-static void settleBorrowDepth(Checker *c, Expr *e, int d) {
-    if (!c || !e || d < 0) return;
-    for (size_t i = 0; i < c->borrowSettled.len; i++) {
-        BorrowSettled *r = *(BorrowSettled **)vecAt(&c->borrowSettled, i);
-        if (r && r->site == e) {
-            if (d < r->depth) r->depth = d;
-            return;
-        }
-    }
-    BorrowSettled *r = arenaAllocZero(c->arena, sizeof *r);
-    r->site = e;
-    r->depth = d;
-    *(BorrowSettled **)vecPush(&c->borrowSettled) = r;
-}
-
-/**
  * @brief Depth a call result has when the callee named a borrow source for it.
  *
  * @param c    Checker.
@@ -819,8 +700,6 @@ static void settleBorrowDepth(Checker *c, Expr *e, int d) {
  * @param out  Receives the depth when the call reports a source.
  * @return     `true` when `out` was written, `false` when the call site keeps its own rule.
  */
-
-
 static bool borrowResultDepth(Checker *c, Expr *e, int *out) {
     if (!c || !e || !out) return false;
     /* A builtin scalar result borrows nothing and carries nothing: answer without the
@@ -830,11 +709,6 @@ static bool borrowResultDepth(Checker *c, Expr *e, int *out) {
      * (`pool::atDense` hands back a `string` that lives in the pool). The recorded source is what
      * decides; a result the callee built itself has no record and falls through to the old path. */
     if (!borrowResultType(c, e->type) && !typeContainsRef(c->tt, tsub(c, e->type))) return false;
-    int settled = settledBorrowDepth(c, e);
-    if (settled >= 0) {
-        *out = settled;
-        return true;
-    }
     FuncDef *f = borrowCallee(planCallee(e));
     if (!f) return false;
     Expr *arg = callArgForParam(e, planRetBorrowArg(f));
@@ -984,6 +858,12 @@ static bool borrowChildVisit(void *ctx, Expr *e) {
 static BorrowInfo borrowInfo(Checker *c, Expr *e, int hops, int phase) {
     BorrowInfo r = { false, 0 };
     if (!c || !e || hops > 24) return r;
+    /* These leaves have no origin or children, and borrowResultDepth already
+     * rules out builtin scalars. Avoid a memo entry per literal in large tables.
+     * A scalar call or arithmetic expression can still have borrowing children. */
+    if ((e->kind == EX_INT || e->kind == EX_WIDE_INT || e->kind == EX_BOOL ||
+         e->kind == EX_FLOAT) && e->type && e->type->kind == TY_BUILTIN)
+        return r;
     BorrowMemo *m = borrowMemoFind(c, e, hops, phase);
     if (m) {
         r.any = m->any != 0;
@@ -1069,7 +949,7 @@ int targetDepth(Checker *c, Expr *e) {
     case EX_REF:
         d = slotDepth(c, e->u.ref.operand);
         break;
-    case EX_EXT: 
+    case EX_EXT:
         d = slotDepth(c, e->u.ext_.call);
         break;   /* `ext f(x)`: spawned call (cloned from EX_REF) */
     case EX_DEREF:
@@ -1086,7 +966,7 @@ int targetDepth(Checker *c, Expr *e) {
     case EX_DYN:
         /* The payload is copied into the pool: its references are this value's references, and the
          * pool lives in the place this site names -- both bound how long the value can live. */
-        d = dynSiteDepth(e, targetDepth(c, e->u.dynv.payload));
+        d = targetDepth(c, e->u.dynv.payload);
         break;
     case EX_NEW:
     case EX_GENCALL:
@@ -1122,7 +1002,7 @@ int targetDepth(Checker *c, Expr *e) {
     case EX_SLICE:
         /* A subview keeps the descriptor's backing. A fixed array
          * contributes the lifetime of its own storage. */
-        d = c->ctx->mirTransfers && ttIsViewType(e->u.slice.obj->type)
+        d = ttIsViewType(e->u.slice.obj->type)
             ? targetDepth(c, e->u.slice.obj) : slotDepth(c, e->u.slice.obj);
         break;
     case EX_TRY:
@@ -1205,13 +1085,13 @@ int targetDepth(Checker *c, Expr *e) {
          * then creates nothing, so its own block level takes no part. */
         for (size_t i = 0; i < e->u.call.args.len; i++)
             d = maxInt(d, targetDepth(c, *(Expr **)vecAt(&e->u.call.args, i)));
-        if (!borrowResultDepth(c, e, &d)) d = poolCallDepth(c, e, d);
+        (void)borrowResultDepth(c, e, &d);
         break;
     case EX_METHOD:
         d = maxInt(d, targetDepth(c, e->u.method.recv));   /* the receiver is an argument too */
         for (size_t i = 0; i < e->u.method.args.len; i++)
             d = maxInt(d, targetDepth(c, *(Expr **)vecAt(&e->u.method.args, i)));
-        if (!borrowResultDepth(c, e, &d)) d = poolCallDepth(c, e, d);
+        (void)borrowResultDepth(c, e, &d);
         break;
     case EX_ENUMVAL:
         /* An enum payload construction such as `shape.holding(a[..])` puts the payload inside
@@ -1223,7 +1103,7 @@ int targetDepth(Checker *c, Expr *e) {
     case EX_ASSOC:
         for (size_t i = 0; i < e->u.assoc.args.len; i++)
             d = maxInt(d, targetDepth(c, *(Expr **)vecAt(&e->u.assoc.args, i)));
-        if (!borrowResultDepth(c, e, &d)) d = poolCallDepth(c, e, d);
+        (void)borrowResultDepth(c, e, &d);
         break;
     default:
         d = 0;
@@ -1493,29 +1373,6 @@ static bool exprBorrowed(Checker *c, Expr *e) {
 }
 
 /**
- * @brief Lower the level a pool-building value is recorded at, so it can reach `at`.
- *
- * A pool is an allocation site, and a fresh allocation has no other owner: the level "where the
- * pool is born" can be lowered (smaller is longer-lived). That is what lets a container built in a
- * loop be stored into a slot declared outside it -- without this, the pool is remembered at the
- * block the expression sits in and the store is rejected as "a reference into a deeper scope".
- *
- * @param val  Value being stored or returned; its zone fact is read and lowered in place.
- * @param at   Level the value has to fit into; 0 means "the tier outside this frame".
- * @return     `true` when the site builds a pool and was handled here (the caller then treats it as
- *             stored), `false` when the site allocates nothing and keeps the old answer.
- */
-static bool lowerPoolSite(Expr *val, int at) {
-    if (!calleeMakesPool(planCallee(val)) || planZoneLevel(val) == 0) return false;
-    int want = (at == 0) ? ZONE_HOME : at;
-    if (dbgOn("EXTC_DBG_ZONE"))
-        fprintf(stderr, "[promoted] node=%p %d -> %d (at=%d)\n", (void *)val, planZoneLevel(val), want, at);
-    if (planZoneLevel(val) > want) planSetZoneLevel(val, want);
-    if (anRefDepth(val) > at) anSetRefDepth(val, at);
-    return true;
-}
-
-/**
  * @brief Tell whether the root of a value comes from a parameter of some function.
  *
  * If it does, the lifetime obligation is handed to the call site, which knows how long the
@@ -1540,255 +1397,16 @@ bool valTracesToParam(Checker *c, FuncDef *f, Expr *val) {
     return false;
 }
 
-/* Forward declaration: the deferred reference check before a value is stored into a place
- * (defined below). */
 static void recordRefCheck(Checker *c, Expr *val, Expr *target, int at,
-                           int line, const char *what);   /* defined below */
+                           int line, const char *what);
 
-/*
- * Forward declaration of the carrier walk and promotion, defined below at `promoteInto2`.
- *
- * The most ordinary code -- building a list inside a loop -- allocates its nodes in the loop
- * body while `head` lives outside the loop, so the next iteration's block exit frees them and
- * leaves a dangling pointer (confirmed with ASan).
- * at   - depth the value must reach; 0 = must outlive this frame (the caller's arena)
- */
-static bool promoteInto2(Checker *c, Expr *val, int at, int hops);
-
-/**
- * @brief Promote the storage a borrowed call result points into.
- *
- * A view handed back by a callee lives in storage that already exists, so the requirement goes to
- * that storage instead of to the call's own block level. With a field, the slot named by the
- * callee is the one that moves: a slot with no recorded source cannot be moved, and answering
- * `true` there would lower the call's depth over storage that stayed behind.
- *
- * @param c      Checker.
- * @param arg    Argument the callee named as the source; may be NULL.
- * @param field  Field of that argument, NULL for the argument itself.
- * @param at     Depth the result has to reach.
- * @param hops   Carrier steps already taken.
- * @return       `true` when the storage now reaches `at`.
- */
-static bool promoteBorrowed(Checker *c, Expr *arg, const char *field, int at, int hops) {
-    if (!c || !arg || at < 0) return false;
-    Expr *place = (arg->kind == EX_REF) ? arg->u.ref.operand : arg;
-    if (!place) return false;
-    if (!field) return promoteInto2(c, place, at, hops + 1);
-    if (c->scopes.len == 0) return false;
-    Sym *root = placeRoot(c, place);
-    if (!root) return false;
-    for (int i = 0; i < root->nfields; i++) {
-        if (!root->fields[i].name || strcmp(root->fields[i].name, field) != 0) continue;
-        if (!root->fields[i].src) break;
-        if (at < root->fields[i].minReq) root->fields[i].minReq = at;
-        int want = root->fields[i].depth;
-        if (root->fields[i].minReq < want) want = root->fields[i].minReq;
-        Expr *src = root->fields[i].src;
-        Sym *srcSym = root->fields[i].srcSym;
-        bool lower = !root->addressed;
-        if (!promoteInto2(c, src, want, hops + 1)) return false;
-        if (srcSym && srcSym != root && !promoteFieldsAt(c, srcSym, want, hops + 1)) return false;
-        if (lower && root->fields[i].depth > want) root->fields[i].depth = want;
-        return true;
-    }
-    /* The caller keeps no record for that field (its fields are reached through the argument
-     * itself), so the whole argument is what has to reach `at`; moving more than the callee named
-     * only lengthens lifetimes. */
-    return promoteInto2(c, place, at, hops + 1);
-}
-/* `dyn Trait(x)` carries its payload with it, so the payload's allocation sites have to reach the
- * level this value has to reach -- exactly what the rest of this function does for a struct. */
-bool promoteFieldsAt(Checker *c, Sym *sy, int at, int hops);
-/**
- * @brief Promote every allocation site inside a value to the level it has to reach.
- *
- * The walk follows only the value's carriers (bindings, `!`, `??`, struct literals, enum payloads,
- * array literals); it does not follow aliases and does no interprocedural reasoning, and it gives up
- * once its hop budget (`EXTC_PROMOTE_MAX_HOPS`) is spent. Promotion only lengthens lifetimes; it
- * never turns an unsafe store into an accepted one. This is the entry point the store and return
- * checks call, starting at zero steps.
- *
- * @param c    Checker.
- * @param val  Value being stored or returned.
- * @param at   Level the value has to reach; 0 means it must outlive this frame (the caller's
- *             arena).
- * @return     `true` when every allocation site in the value reached `at`; `false` when some
- *             carrier cannot be moved, in which case the caller falls back to reporting by the
- *             depth criterion.
- */
-bool promoteInto(Checker *c, Expr *val, int at) {
-    return c->legacyPlacement && promoteInto2(c, val, at, 0);
-}
-
-/**
- * @brief Promote the allocation sites reachable through a binding's field table to the level they
- *        have to reach.
- *
- * `Sym.origin` records only the initializer at the declaration, so a site reached through `h.q = x`
- * after `var h: box = { p: null, q: null }` can never be reached through `origin`; it would stay at
- * a shallow level and dangle as soon as the container dies. This function does only the promotion
- * half, reading the field table's origins in addition to `origin`.
- *
- * Discipline: only slots that have a `src` are promoted; the level to reach is the destination's
- * `at` (the field table's own number says what the field holds right now and takes no part); after
- * a successful promotion that slot's accounting may drop to `at`, while a slot that cannot be
- * promoted keeps its old accounting, so the outcome is a false rejection rather than a hole; and a
- * slot without a `src` is left entirely alone.
- *
- * @param c     Checker.
- * @param sy    Binding whose field table is walked.
- * @param at    Depth the container is stored at; 0 means it must outlive this frame.
- * @param hops  Carrier steps already taken.
- * @return      `true` when every slot with an origin was promoted; `false` when some slot cannot be
- *              moved.
- */
-bool promoteFieldsAt(Checker *c, Sym *sy, int at, int hops) {
-    if (!sy) return true;
-    if (hops > EXTC_PROMOTE_MAX_HOPS) { EXTC_DBG_FALLBACK("promoteFieldsAt: recursion budget exhausted"); return true; }
-    /* Cycle guard: one binding is walked once per walk. The origin table can be cyclic (`a = b`,
-     * `b = a`, or two field tables pointing at each other) and walking the origin chain would
-     * recurse forever; the hop limit alone would only trip `EXTC_DBG_FALLBACK` (red in an assertion
-     * build) after burning the budget on a cycle. The requirement is already being applied along
-     * that path, so walking it again adds no information. */
-    for (int i = 0; i < c->fsDepth; i++)
-        if (c->fsChain[i] == sy) return true;
-    if (c->fsDepth >= (int)(sizeof c->fsChain / sizeof c->fsChain[0])) {
-        EXTC_DBG_FALLBACK("promoteFieldsAt: field-source chain too deep");
-        return true;
-    }
-    c->fsChain[c->fsDepth++] = sy;
-    /* A root whose address was taken has two opposite problems: lowering the accounting is unsafe
-     * when an alias may write (an alias could store a deeper value), while promoting the sites
-     * behind the origins is always safe (it only moves an allocation to a longer-lived arena). So
-     * promotion is done as usual and only the accounting drop is skipped. */
-    bool lower = !sy->addressed;
-    bool ok = true;
-    for (int i = 0; i < sy->nfields; i++) {
-        Expr *src = sy->fields[i].src;
-        if (!src) continue;
-        /* What has to be reached is min(the depth recorded for the slot, the shallowest level it was
-         * ever required to reach); this store's destination alone is not enough: `out = h` is level
-         * 1, but a later `return out` requires the value to outlive this frame (0), so the site has
-         * to end up in the home arena. Promoting to 1 looks sufficient, but level 1 is freed when
-         * the function returns and would leave a use-after-free. */
-        if (at < sy->fields[i].minReq) sy->fields[i].minReq = at;
-        int want = sy->fields[i].depth;
-        if (sy->fields[i].minReq < want) want = sy->fields[i].minReq;
-        if (!promoteInto2(c, src, want, hops + 1)) { ok = false; continue; }
-        /* The origin binding's own field table is walked too: a cycle/chain such as
-         * `a.next = b  b.next = c` has to be promoted all the way to `want`. The flattened `src` is
-         * the site expression and has no field table; `srcSym` is the binding of the same object and
-         * still works after it leaves scope. */
-        if (sy->fields[i].srcSym && sy->fields[i].srcSym != sy
-            && !promoteFieldsAt(c, sy->fields[i].srcSym, want, hops + 1)) ok = false;
-        if (lower && sy->fields[i].depth > want) sy->fields[i].depth = want;   /* promoted -> lower it too */
-    }
-    /* Same for a store that belongs to no single field: element writes, and stores a callee made
-     * through an out-parameter. Both directions follow the rule above. */
-    if (sy->otherSrc) {
-        if (dbgOn("EXTC_DBG_FS"))
-            fprintf(stderr, "[fs-promote] %s kind=%d depth=%d minReq=%d at=%d\n", sy->name,
-                    (int)sy->otherSrc->kind, sy->otherDepth, sy->otherMinReq, at);
-        if (at < sy->otherMinReq) sy->otherMinReq = at;
-        int want = sy->otherDepth;
-        if (sy->otherMinReq < want) want = sy->otherMinReq;
-        if (!promoteInto2(c, sy->otherSrc, want, hops + 1)) ok = false;
-        else if (lower && sy->otherDepth > want) sy->otherDepth = want;
-        if (sy->otherSrcSym && sy->otherSrcSym != sy
-            && !promoteFieldsAt(c, sy->otherSrcSym, want, hops + 1)) ok = false;
-    }
-    /* The declaration's **alias origin** (`var head = a`): head and a share the pointee, and when a
-     * is later re-pointed (`a = p`) the requirement has to follow a's **current** origin. This cell
-     * serves promotion only and takes no part in depth accounting. */
-    if (sy->initSrc) {
-        if (at < sy->initMinReq) sy->initMinReq = at;
-        int want = sy->initSrcDepth;
-        if (sy->initMinReq < want) want = sy->initMinReq;
-        if (!promoteInto2(c, sy->initSrc, want, hops + 1)) ok = false;
-    }
-    /* Same for a write the callee made through a `mut ref` argument: no accounting is lowered
-     * here; what has to move is the site behind the origin, because `return b` needs the home
-     * arena. */
-    if (sy->callSrc) {
-        if (at < sy->callMinReq) sy->callMinReq = at;
-        int want = sy->callSrcDepth;
-        if (sy->callMinReq < want) want = sy->callMinReq;
-        if (!promoteInto2(c, sy->callSrc, want, hops + 1)) ok = false;
-    }
-    c->fsDepth--;
-    return ok;
-}
-
-/**
- * @brief Record one publication: a value is put at level `at`. Nothing is decided here.
- *
- * The checking pass only records; a later fold solves the level numbers together with the depth
- * fixpoint, so no decision depends on traversal order. Records hang on `c->stores` and carry the
- * enclosing function body, for the per-body fold.
- *
- * @param c       Checker; records are appended to its store table.
- * @param val     Value being published.
- * @param target  Destination; NULL for a return-value publication.
- * @param at      Target level; 0 means it must outlive this frame.
- * @param line    Source line for the diagnostic.
- *
- * This is the checking pass's whole involvement with arena levels.
- */
-void recordStore(Checker *c, Expr *val, Expr *target, int at, int line) {
-    if (!c || !c->legacyPlacement || !val || at < 0) return;
-    if (anStoredAt(val) >= 0 && anStoredAt(val) <= at) {
-        /* The value was already published at a level no deeper than this one, so recording it again
-         * adds no lifetime requirement -- but that holds only for the same destination. The
-         * destination is a separate fact, and it is the one that carries the requirement back to the
-         * bindings the value was built from: `h = g` in one arm of an `if` and `h = zero` in the
-         * other are two destinations for two different values, and it is the destination, not the
-         * value, that decides which of them the binding's level has to cover. Skipping the second
-         * record would drop that arm's requirement. */
-        for (size_t i = c->stores.len; i > c->storeBase; i--) {
-            StoreSite *prev = *(StoreSite **)vecAt(&c->stores, i - 1);
-            if (c->fxOn) c->fxDedupSteps++;
-            if (prev && prev->value == val && prev->target == target) return;
-        }
-        if (!target) return;
-    }
-    anSetStoredAt(val, at);
-    StoreSite *st = (StoreSite *)arenaAllocZero(c->arena, sizeof(StoreSite));
-    st->value  = val;
-    st->target = target;
-    st->at     = at;
-    st->line   = line;
-    st->fn     = c->curFunc;    /* which body's fold this record belongs to */
-    if (c->fxOn && !st->fn) c->fxPreBodyStores++;      /* recorded outside every body */
-    *(StoreSite **)vecPush(&c->stores) = st;
-}
-
-/**
- * @brief Single entry point for one write: publication, promotion, the escape mark, and the field
- *        table, in that fixed order.
- *
- * The order cannot change: `recordStore` has to run before `promoteInto` so the solver sees the
- * requirement first, and the field table has to run after promotion because promoting the field
- * table reads it. A whole-value write goes through `noteWholeValueDepthWrite`, a field or element
- * write through `noteFieldDepthWrite`; a write that involves no reference returns immediately.
- *
- * @param c       Checker.
- * @param value   Value being written.
- * @param target  Target place of the write; without a target only publication and promotion run.
- * @param at      Arena level of the target; 0 means it must outlive this frame.
- * @param line    Source line for the diagnostic.
- */
-void noteStore(Checker *c, Expr *value, Expr *target, int at, int line) {
-    if (!c || !value) return;
-    recordStore(c, value, target, at, line);          /* step 1: level record */
-    promoteInto(c, value, at);                        /* step 2: promotion, conservative when it cannot lift */
-    markCallHomeIfEscaping(c, value, at);             /* step 3: the escape-set half */
-    /* step 4: the field table / whole-value table */
-    Sym *vs = target ? placeRoot(c, target) : NULL;
-    /* `(*a).next = b` cannot be named (`placeRoot` does not walk through a dereference), but the
-     * slot hangs on `a`: without recording it, promotion of `return a` cannot reach the object `b`
-     * points at, the cycle/chain stays at block level => it dangles on return. */
-    if (!vs && target) vs = destDerefSym(c, target);
+/** @brief Update the binding or field depth after a write to a known place. */
+void noteStore(Checker *c, Expr *value, Expr *target) {
+    if (!c || !value || !target) return;
+    Sym *vs = placeRoot(c, target);
+    /* A dereference has no syntactic root. Its fields still belong to the
+     * binding on the other side of that dereference. */
+    if (!vs) vs = destDerefSym(c, target);
     if (!vs) return;
     int d2 = valDepthForStore(c, value);
     if (!(d2 > 0 || (vs->type && typeContainsRef(c->tt, vs->type)))) return;
@@ -1806,21 +1424,6 @@ void noteStore(Checker *c, Expr *value, Expr *target, int at, int line) {
         noteFieldDepthWrite(c, vs, fn2, d2);
         c->curStoreVal = NULL;
     }
-}
-
-/**
- * @brief Publish a return value at level 0.
- *
- * The destination is the value itself: level 0 means "outlives this frame", and everything handed
- * back to the caller is published that way.
- *
- * @param c      Checker.
- * @param value  Value being returned.
- * @param line   Source line for the diagnostic.
- */
-void noteReturnPublish(Checker *c, Expr *value, int line) {
-    if (!c || !value) return;
-    recordStore(c, value, value, 0, line);
 }
 
 /**
@@ -1868,530 +1471,6 @@ void noteReturnBorrow(Checker *c, Expr *value) {
 }
 
 /**
- * @brief Record a rejection that involved a level number, for a later review.
- *
- * Nothing is reported here; the value, the level, and the depth seen at the time are kept.
- *
- * @param c      Checker; records are appended to its rejection table.
- * @param val    Value that was rejected.
- * @param at     Depth used for the decision.
- * @param depth  Depth seen at the time of the check.
- * @param line   Source line.
- */
-void recordLvlRejection(Checker *c, Expr *val, int at, int depth, int line) {
-    if (!c || !val) return;
-    LvlRejection *lr = (LvlRejection *)arenaAllocZero(c->arena, sizeof(LvlRejection));
-    lr->val   = val;
-    lr->at    = at;
-    lr->depth = depth;
-    lr->line  = line;
-    *(LvlRejection **)vecPush(&c->lvlRejects) = lr;
-}
-
-/**
- * @brief Re-examine the recorded rejections with the numbers the passes have settled on.
- *
- * Only the late depth is stored and one debug line may be printed; the diagnostic already reported
- * is not changed. The report's decision and this review are kept apart, because reporting from here
- * alone would lose rejections: the check's reader and this one do not always see the same number.
- *
- * @param c  Checker.
- */
-void recheckLevelRejections(Checker *c) {
-    for (size_t i = 0; i < c->lvlRejects.len; i++) {
-        LvlRejection *lr = *(LvlRejection **)vecAt(&c->lvlRejects, i);
-        if (!lr) continue;
-        int d = targetDepth(c, lr->val);
-        lr->late = d;
-        if (dbgOn("EXTC_DBG_DEFER"))
-            fprintf(stderr, "[defer] line=%-4d at=%-2d check=%d settled=%d %s\n",
-                    lr->line, lr->at, lr->depth, d,
-                    d <= lr->at ? "DISAGREE" : "agree");
-    }
-}
-
-void recordLvlFact(Checker *c, Expr *val, int at);
-static void applyLvlFact(Checker *c, Expr *val, int at);
-
-/* Forward declaration of a value's root origin, defined below at `originOf`. */
-Expr *originOf(Checker *c, Expr *val, int hops);
-
-/**
- * @brief Record the origin of a binding's value and flatten the carrier chain to its root.
- *
- * The origin has to be flattened: an intermediate binding in the chain may have left its scope by
- * the time it is traced again, `lookup` would miss it, and the chain would break. A binding whose
- * address was taken is not recorded.
- *
- * @param c   Checker.
- * @param sy  Binding being assigned or initialized.
- * @param val Expression whose origin is recorded.
- */
-void noteOrigin(Checker *c, Sym *sy, Expr *val) {
-    if (!sy || sy->addressed) return;
-    /* A literal must not overwrite an origin that can still be traced. The check runs in source
-     * order: the `p = x` arm records the allocation site first, and if a later `p = null` overwrote
-     * it, a following `out = p` could not trace the site, the site would stay at block level, and
-     * the value would dangle.
-     *
-     * The other direction matters as well: a binding initialized as `= null` must record that null,
-     * because otherwise `origin` stays NULL and `promoteInto2` exits early on "no origin" instead of
-     * walking the branches. */
-    bool literal = val && (val->kind == EX_NULL || val->kind == EX_INT || val->kind == EX_FLOAT ||
-                           val->kind == EX_BOOL || val->kind == EX_STR);
-    bool haveReal = sy->origin && sy->origin->kind != EX_NULL && sy->origin->kind != EX_INT &&
-                    sy->origin->kind != EX_FLOAT && sy->origin->kind != EX_BOOL &&
-                    sy->origin->kind != EX_STR;
-    if (literal && haveReal) return;
-    sy->origin = originOf(c, val, 0);
-}
-
-/**
- * @brief Carry a lifetime requirement from a value read out of a container back to what was put in.
- *
- * A value taken out of a container (`v.get(k)`) may be **the very reference stored on the way in**:
- * reading an element creates no new storage, so the life it hands back is the life of the copy
- * inside the container. The container's own field table holds those sources (`callSrc` / `otherSrc`
- * / field slots; `checkCallRefArgs` publishes them when the call site sees `v.push(p)`), so lift
- * them to `at` as well -- this only lengthens a life, the safe direction. Without it, a `p` stored
- * by `v.push(p)` was only required to live to block level, while the chain handed out by
- * `return head` already points at it, and the function's return leaves it dangling.
- *
- * This must also run on the place-building path: "the value lands in the place at level X" says
- * nothing about what the callee stored there, and a container's every method may reach a place.
- * Skipping the walk there left the pushed elements at block level while the storage went to the
- * home place -- the `P2-6` / `P2-7` use-after-free.
- *
- * Only an `EX_IDENT` receiver is accepted, and it is resolved with `lookup` rather than `placeRoot`:
- * this runs during the **final-round replay** too, when the scope has been closed, and `placeRoot`
- * asserts that a scope exists; `lookup` simply finds no local binding and the step is skipped
- * silently (the checking pass already lifted what had to be lifted).
- *
- * @param c     Checker.
- * @param val   Call expression (method call; anything else is ignored).
- * @param at    Level the value has to reach.
- * @param hops  Carrier steps already taken.
- */
-static void promoteReceiverFields(Checker *c, Expr *val, int at, int hops) {
-    if (!val || val->kind != EX_METHOD || !val->u.method.recv) return;
-    Expr *recv = val->u.method.recv;
-    if (recv->kind != EX_IDENT) return;
-    Sym *rv = lookup(c, recv->u.ident.name);
-    if (rv) promoteFieldsAt(c, rv, at, hops + 1);
-}
-
-/**
- * @brief Walk a value's carriers and promote the allocation sites inside it to the level the value
- *        has to reach.
- *
- * `new` allocates into the current block's arena and the block end frees it, so a value stored
- * somewhere that outlives the block has to move to an arena at least as long-lived. The rule is
- * `arenaLevel = min(current block depth, depth of every destination)`: a smaller depth means a
- * longer life, so the minimum follows the longest-lived destination; storing only into deeper
- * places does not change the minimum and leaves the behaviour unchanged. Promotion is always the
- * safe direction -- it lengthens the pool, and a longer life cannot leave a dangling reference.
- *
- * Only the value's carriers are followed; no aliases and no interprocedural reasoning. A carrier
- * that cannot be moved falls back to the depth check, so this function never lets through something
- * that should be rejected. The depth cached on a parent may only be tightened when every child
- * succeeded, since otherwise it would record a longer life than the truth, which is a hole rather
- * than a false rejection. This function is also the only entry point for level facts, so a path
- * that returns early still has to walk far enough to record them.
- *
- * @param c     Checker.
- * @param val   Value being stored or returned.
- * @param at    Level the value has to reach; 0 means it must outlive this frame (the caller's
- *              arena).
- * @param hops  Carrier steps already taken, bounded by `EXTC_PROMOTE_MAX_HOPS` (bindings can be
- *              cyclic).
- * @return      `true` when every `new` inside the value reached `at`; `false` when some carrier
- *              cannot be moved.
- */
-static bool promoteInto2(Checker *c, Expr *val, int at, int hops) {
-    if (!val) return true;
-    /* A level that cannot be described: nothing is moved. */
-    if (at < 0) return false;
-    /* A hop limit is required: bindings can be cyclic (`a = b  b = a`, because assignment updates
-     * the origin), and without a limit the walk would loop forever. Hitting the limit means the value
-     * cannot be moved, and the caller falls back to reporting -- the safe direction. */
-    if (hops > EXTC_PROMOTE_MAX_HOPS) { EXTC_DBG_NOTE("promoteInto2: recursion budget exhausted"); return false; }
-    /*
-     * `dyn Trait(x)`: the payload is copied into the pool and the handle keeps it alive, so the
-     * payload's allocation sites have to reach the level this value has to reach. The pool is born at
-     * the level the site names, so that level has to reach `at` as well -- the same rule as the
-     * pool-building call below: `want = at == 0 ? ZONE_HOME : at`. A pool born at a deeper level while
-     * the handle is stored outside is a dangling reference; this lift is what keeps
-     * `let d: dyn T = dyn T(x)` valid once the block ends.
-     */
-    if (val->kind == EX_DYN) {
-        /* Lift the pool's level first, then recurse into the payload: the payload walk can answer
-         * "cannot lift" halfway (one conversion inside a struct literal is enough), and the pool's
-         * level must not depend on that answer. Left at block level, the depth check would compare
-         * against a shorter life than the truth and reject `return dyn T(x)`. */
-        if (planZoneLevel(val) != 0) {
-            int want = (at == 0) ? ZONE_HOME : at;
-            if (planZoneLevel(val) > want) planSetZoneLevel(val, want);
-        }
-        return promoteInto2(c, val->u.dynv.payload, at, hops + 1);
-    }
-    /* Record a fact along the way; it changes no behaviour. Only the outermost call (`hops == 0`)
-     * records it: the replay runs this level, the inner levels are reached by this call itself, and a
-     * second record would only repeat the work. */
-    if (hops == 0) {
-        if (dbgOn("EXTC_DBG_FACT"))
-            fprintf(stderr, "[fact] %-8s at=%d kind=%d minAt=%d lexi=%d line=%d\n",
-                    c->curFunc?c->curFunc->name:"?", at, (int)val->kind,
-                    anMinAt(val), anLexicalLevel(val), val->line);
-        recordLvlFact(c, val, at); applyLvlFact(c, val, at);
-    }
-    switch (val->kind) {
-
-    /* `EX_GENCALL` is `alloc<T>(n)`, exactly symmetric to `new`: the same level rules, the same site
-     * table, and the same promotion rule, so both cases are handled by the same arm. */
-    case EX_NEW:
-    case EX_GENCALL: {
-        /* A destination depth of 0 means "the caller's level", the home arena. Only a function with a
-         * home can reach it; without one nothing can be lifted, and `false` lets the caller report --
-         * the safe direction. That tier is represented by `ARENA_HOME` rather than by 0, because in
-         * the current encoding 0 means "not yet decided", so the value has to be translated before it
-         * is written back. */
-        if (at == 0 && !(c->curFunc && anNeedsHome(c->curFunc))) return false;
-        /* Reaching this point means the escape analysis met this site by walking the carriers of a
-         * value, not through the "the enclosing function has a home" fallback. A site found this way is
-         * really required to outlive this frame, so mark it. This must happen before the early returns
-         * below. */
-        /* Record the strongest requirement the escape analysis made on this value: a smaller level is
-         * a stronger requirement, so keep the minimum. A boolean would not do: being seen is not the
-         * same as being required to outlive the frame -- `nb = new item[cap*2]` only has to live until
-         * the end of the current frame, and treating it as "goes home" would make `main`, which has no
-         * home, emit `__extc_home`. */
-        if (anMinAt(val) < 0 || at < anMinAt(val)) anSetMinAt(val, at);
-        /* Already in the home arena: home lives longest, so nothing can be lifted. */
-        if (planArenaLevel(val) == ARENA_HOME) return true;
-        int target = (at == 0) ? ARENA_HOME : at;
-        if (planArenaLevel(val) > target) planSetArenaLevel(val, target);
-        /* The only place in the checker that converts a level number back to a depth. */
-        int depth = arenaDepthOf(planArenaLevel(val));
-        if (anRefDepth(val) > depth || anRefDepth(val) == 0)
-            anSetRefDepth(val, depth);
-        return true;
-    }
-
-    case EX_IDENT: {
-        if (dbgOn("EXTC_DBG_ZONE"))
-            fprintf(stderr, "[promote] EX_IDENT %s src=%s typeRefs=%d at=%d\n",
-                    val->u.ident.name ? val->u.ident.name : "-",
-                    (lookup(c, val->u.ident.name) && lookup(c, val->u.ident.name)->origin) ? "yes" : "no",
-                    (int)typeContainsRef(c->tt, tsub(c, val->type)), at);
-        /*
-         * Walk back along the binding's origin: `var n = new node` or `mid = n` leads to that `new`.
-         */
-        Sym *sy = lookup(c, val->u.ident.name);
-        if (sy && !sy->origin && sy->poolSite) {
-            /* The binding was initialized by a call (`var inner = vector<i32>::new()`), and `origin`
-             * is empty for calls (it only recognises the shape of an allocation site). The pool is
-             * different: its level is decided by the call site, so follow the pool site instead; the
-             * next hop is the call arm, which knows that a pool-building call can be lifted. */
-            if (dbgOn("EXTC_DBG_ZONE"))
-                fprintf(stderr, "[promote] EX_IDENT %s -> poolSite %s\n",
-                        val->u.ident.name ? val->u.ident.name : "-",
-                        sy->poolSite->kind == EX_CALL ? "EX_CALL" :
-                        sy->poolSite->kind == EX_METHOD ? "EX_METHOD" : "EX_ASSOC");
-            int nHops = hops + 1;
-            bool moved = promoteInto2(c, sy->poolSite, at, nHops);
-            /* Claiming the value moved is only honest if its **storage** moved. A pool read
-             * (`k.atDense(i)`) is a borrow: the bytes stay in `k`'s pool, and the pool is born at
-             * the place where it was created. `promoteInto2` on the call lowers the call's own
-             * level and returns true while that pool keeps its birth place, which is how a value
-             * could be accepted into an outer container and then freed with the loop body (gap G1).
-             * Report failure here so the caller keeps the error. */
-            if (moved && calleeMakesPool(planCallee(sy->poolSite))) {
-                int zl = planZoneLevel(sy->poolSite);
-                if (zl != 0 && zl > at) moved = false;
-            }
-            return moved;
-        }
-        if (!sy) return false;
-        if (!sy->origin) {
-            /* A binding without an initializer (`var bx: outer`, `var arr: [2]?mut ref node`): its
-             * sources can only be in the field table -- a site written as `bx.mid.next = p` has nowhere
-             * else to be reached from (`origin` is NULL). Returning early here would skip the whole
-             * field table, and the site would stay at the lexical level and die with the frame. So
-             * still run `promoteFieldsAt`: its job is to pass the requirement on to the real allocation
-             * sites. The decision itself is unchanged (`false` hands it to the caller's depth
-             * comparison); the facts have been recorded all the same.
-             *
-             * A binding without an initializer has its writes recorded per field; sources that cannot
-             * be named here (a write through a dereference) never reach this point, so the rule is not
-             * weakened. */
-            promoteFieldsAt(c, sy, at, hops + 1);
-            return false;
-        }
-        /* The slot already outlives `at`, so it sits at a shallower level and its contents already
-         * live that long: the initializer is evaluated in the same statement, and the level number is
-         * the slot's depth.
-         *
-         * A call result is the exception: which arena a callee with a home allocates into is decided
-         * by the call site and need not be the slot's level, so that depth is recorded into
-         * `Sym.refDepth` when the binding is initialized, and that record is what counts. */
-        /* This branch must **not** return early. "The slot lives long enough, so nothing has to be
-         * lifted" holds for the lifting itself, but `promoteInto` is also the only entry point for
-         * level facts; returning early would leave the site with no constraint at all, and the final
-         * round would put it back at the lexical level as if nothing had touched it. So the walk
-         * always goes on, if only to record facts; when the slot is deep enough the return value still
-         * answers "nothing to change" (`slotDeepEnough` below). */
-        bool slotDeepEnough = (sy->depth <= at);
-        /* The origin can be **self-referential** (`c = c.next` has `origin` `c.next`, whose object is
-         * `c` again): following it would spin forever. The hop limit only truncates the spin, and
-         * after truncation `promoteFieldsAt(hops + 1)` would enter with a hops count above the limit
-         * and trip `EXTC_DBG_FALLBACK` (red in the assertion build). Deduplicate by binding instead:
-         * within one walk each binding's origin is followed once; the requirement is being pushed
-         * along that path, and going round again adds no information. */
-        bool onStack = false;
-        for (int i = 0; i < c->fsDepth; i++)
-            if (c->fsChain[i] == sy) { onStack = true; break; }
-        bool ok = true;
-        if (!onStack) {
-            c->fsChain[c->fsDepth++] = sy;
-            /* The origin was flattened when it was recorded (see `noteOrigin`), so this is at most
-            * one step and never looks up the same binding twice. */
-            ok = promoteInto2(c, sy->origin, at, hops + 1);
-            c->fsDepth--;
-        }
-        /*
-         * The origin only covers the fields written at the declaration, so read the field table's
-         * sources as well: a later `h.q = x` exists only in the field table.
-         */
-        if (!promoteFieldsAt(c, sy, at, hops + 1)) ok = false;
-        if (!ok) return false;
-        if (slotDeepEnough) return true;
-        if (sy->type && typeContainsRef(c->tt, tsub(c, sy->type)) && anRefDepth(sy) > at)
-            anSetRefDepth(sy, at);
-        if (anRefDepth(val) > at || anRefDepth(val) == 0) anSetRefDepth(val, at);
-        return true;
-    }
-
-    case EX_SIGN:
-        return promoteInto2(c, val->u.sign.operand, at, hops + 1);
-
-    /* Three more shapes are walked here. `promoteInto` has to be able to walk a value's carriers all
-     * the way to the allocation inside, otherwise the fact "this value escaped" would never be found,
-     * and `o.f = cell` / `a[i] = cell` are the most common shapes. The discipline matches struct
-     * literals and array literals: carriers only, no aliases, no interprocedural reasoning; a carrier
-     * that cannot be lifted answers `false` and the caller reports. */
-    case EX_SLICE:
-        return promoteInto2(c, val->u.slice.obj, at, hops + 1);
-    case EX_FIELD:
-        return promoteInto2(c, val->u.field.obj, at, hops + 1);
-    case EX_INDEX:
-        return promoteInto2(c, val->u.index.obj, at, hops + 1);
-
-    case EX_COALESCE: {
-        /* Try both sides, without short-circuiting: lifting one side only would miss the `new` on the
-        * other. */
-        bool a = promoteInto2(c, val->u.coalesce.main, at, hops + 1);
-        bool b = promoteInto2(c, val->u.coalesce.fallback, at, hops + 1);
-        return a && b;
-    }
-    case EX_MATCH: {
-        /* Try every arm, without short-circuiting: lifting one arm only would miss the `new` in
-        * the others. */
-        bool ok = promoteInto2(c, val->u.match_.scrutinee, at, hops + 1);
-        for (size_t i = 0; i < val->u.match_.arms.len; i++) {
-            Expr *av = matchArmValue(*(MatchArm **)vecAt(&val->u.match_.arms, i));
-            if (av && !promoteInto2(c, av, at, hops + 1)) ok = false;
-        }
-        return ok;
-    }
-
-    case EX_STRUCTLIT: {
-        bool ok = true;
-        for (size_t i = 0; i < val->u.lit.inits.len; i++)
-            if (!promoteInto2(c, (*(FieldInit **)vecAt(&val->u.lit.inits, i))->value, at, hops + 1))
-                ok = false;
-        if (ok && anRefDepth(val) > at) anSetRefDepth(val, at);     /* tighten the cached depth too */
-        return ok;
-    }
-
-    case EX_ARRAYLIT: {
-        bool ok = true;
-        for (size_t i = 0; i < val->u.arraylit.elems.len; i++)
-            if (!promoteInto2(c, *(Expr **)vecAt(&val->u.arraylit.elems, i), at, hops + 1)) ok = false;
-        if (ok && anRefDepth(val) > at) anSetRefDepth(val, at);
-        return ok;
-    }
-
-    case EX_ENUMVAL: {                       /* a payload construction: promote the payload too */
-        bool ok = true;
-        for (size_t i = 0; i < val->u.enumval.args.len; i++)
-            if (!promoteInto2(c, *(Expr **)vecAt(&val->u.enumval.args, i), at, hops + 1)) ok = false;
-        if (ok && anRefDepth(val) > at) anSetRefDepth(val, at);
-        return ok;
-    }
-
-    case EX_BIN:
-    case EX_UN:
-        /* An operator that resolved to a method is a call: `a + b` reaches `string::+`, whose body
-         * calls `concat`, which builds the pool. A builtin operator allocates nothing, so the
-         * no-callee case keeps the old answer `false` and the caller still reports. The pool branch
-         * below is what a call site needs and it reads only the site's own facts, so it is repeated
-         * here rather than reached through the shared `u.method` fields (an `EX_BIN` has no
-         * receiver there). */
-        if (!planCallee(val)) return false;
-        return lowerPoolSite(val, at);
-
-    case EX_CALL:
-    case EX_METHOD:
-    case EX_ASSOC:
-        /* A pool-building call is an **allocation site** and can be lifted like `new`: a fresh
-         * allocation has no other owner, so the "which level is the pool born at" number can be
-         * lowered (smaller is longer-lived). That is what lets a container go into a longer-lived
-         * container: `outer.push(inner)` requires `inner` to live as long as `outer`. Other call
-         * results stay unliftable: a `slice` view borrows someone else's storage, so it cannot be
-         * lifted and the caller reports. */
-        if (dbgOn("EXTC_DBG_ZONE"))
-            fprintf(stderr, "[gate] call=%s ptr=%p owner=%p mP=%d cmp=%d lvl=%d at=%d\n",
-                    planCallee(val) && planCallee(val)->name ? planCallee(val)->name : "-",
-                    (void *)planCallee(val), (void *)(planCallee(val) ? planCallee(val)->owner : NULL),
-                    planCallee(val) ? (int)planMakesPool(planCallee(val)) : -1,
-                    (int)calleeMakesPool(planCallee(val)), planZoneLevel(val), at);
-        /* A callee that hands back a **view of storage that already exists** names the argument the
-         * storage belongs to, and that storage is what has to reach `at`; the call creates nothing,
-         * so its own level takes no part. When the named storage cannot be moved the branches
-         * below still answer, and they only keep the answer conservative. */
-        {
-            FuncDef *bc = borrowResultType(c, val->type) ? borrowCallee(planCallee(val)) : NULL;
-            if (bc) {
-                Expr *arg = callArgForParam(val, planRetBorrowArg(bc));
-                if (promoteBorrowed(c, arg, borrowFieldName(c, bc, planRetBorrowField(bc)), at, hops)) {
-                    settleBorrowDepth(c, val, at);
-                    if (anRefDepth(val) == 0 || anRefDepth(val) > at) anSetRefDepth(val, at);
-                    return true;
-                }
-            }
-        }
-        if (lowerPoolSite(val, at)) {
-            /* Lowering the level of the **pool** says where the plate lives; it says nothing about
-             * what the callee stored *into* that plate. The two obligations are separate: the pool's
-             * birth level is decided here, the elements' life is decided by the field table. */
-            promoteReceiverFields(c, val, at, hops);
-            return true;
-        }
-        /* When the callee **needs a home arena** (`needsHome`), the new allocation goes into the
-         * arena **the call site passed in**: that number is chosen by the call site, so it can be
-         * lifted like `new` (smaller is longer-lived). That is why `return mk(1)` passes
-         * (`markCallHomeIfEscaping(..., 0)` gives `__extc_home`); `var p = mk(1)` records the arena as
-         * block level only, the lift requirement cannot get back to the call site, and `return p` is
-         * wrongly rejected. `arenaArg` and `homeDepth` must move together: the first is read by
-         * codegen, the second by `checkCallRefArgs` as the destination depth. Only ever move towards
-         * the longer-lived side (monotone); a level that is already longer-lived is not raised again.
-         *
-         * This is done only for a **reference** result: it names the object the callee just allocated,
-         * so changing the call site's arena level moves it where it belongs. A by-value aggregate
-         * (`box { p: mut slice<i32> }`) has its own conservative rule for the view inside it (the
-         * standing counterexample in `tests/errors/escape_call_result_to_outer.extc`), which is
-         * outside this step. */
-        if (planCallee(val) && anNeedsHome(planCallee(val)) && val->type &&
-            tsub(c, val->type)->kind == TY_REF) {
-            int want = (at == 0) ? ARENA_HOME : at;
-            int cur = planArenaArg(val);
-            bool longEnough = (cur == ARENA_HOME) || (cur >= 1 && cur <= want);
-            if (!longEnough) {
-                if (dbgOn("EXTC_DBG_ZONE"))
-                    fprintf(stderr, "[promoted-call] %s arenaArg %d -> %d (at=%d)\n",
-                            planCallee(val)->name ? planCallee(val)->name : "-", cur, want, at);
-                planSetArenaArg(val, want);
-                anSetHomeDepth(val, want);
-                planSetArenaArgPending(val, false);
-            }
-            if (anRefDepth(val) > at) anSetRefDepth(val, at);
-            return true;
-        }
-        /* The decision is unchanged (still `false`, left to the caller's depth comparison): only the
-         * facts are completed here. See `promoteReceiverFields` for why the walk is needed, and why
-         * the pool-building branch above must run it too. */
-        promoteReceiverFields(c, val, at, hops);
-        return false;
-
-    default:
-        /* Everything else is unliftable (a `ref` to a local, a borrow, ...). No guessing: fall back
-        * to the original depth check and report. */
-        return false;
-    }
-}
-
-/**
- * @brief Record the level fact "this value has to fit into some level".
- *
- * It is recorded on the site rather than on the binding: the replay runs after every function
- * body has been checked, and local bindings cannot be found by then. An identifier is
- * replaced by its origin site or its pool site. Nothing is recorded while the level solve is
- * running, so the fact table cannot grow without bound.
- *
- * @param c    Checker; records are appended to `c->lvlFacts`.
- * @param val  Value being stored or returned.
- * @param at   Level the value has to fit into; negative values are ignored.
- *
- * "must outlive this frame" is represented by `ARENA_HOME` rather than by a level
- */
-void recordLvlFact(Checker *c, Expr *val, int at) {
-    /* `at == 0` is recorded too: for an arena it means "outlive this frame (the home arena)",
-     * for a pool it means `ZONE_HOME` (the place the caller chooses). **Return** is exactly
-     * that `at == 0` case; without it, the replay after the closure has no such record and a
-     * container returned by the function can never reach the caller's level. */
-    if (!c || !val || at < 0) return;
-    /* Never record while the solver is running: the solve re-enters this function, and
-     * recording there would grow the fact table without bound. Checking this **first** also
-     * keeps the replay cheap: resolving an identifier to its origin costs a name lookup, and
-     * the answer would be thrown away here anyway. */
-    if (!c->legacyPlacement || c->lvlSolving) return;
-    /* Recorded on the **site**, not on the binding: the final replay runs after every body
-     * has been checked, and by then `lookup` cannot find the local bindings of that time
-     * (the symbol table is per function / per scope), so a record on a binding would be a chain
-     * nobody can walk. The pool case is "the binding was initialised by a call" (`origin` is
-     * empty for calls); such a binding carries `poolSite`, which is substituted. */
-    if (val->kind == EX_IDENT) {
-        /* Take the name **before** `val` is re-pointed at the origin: afterwards `val` may be
-         * any kind, and reading `u.ident.name` off it reads another kind's union member -- a
-         * wild pointer that would make the `[fact-sy]` dump below segfault. */
-        const char *nm = val->u.ident.name ? val->u.ident.name : "-";
-        Sym *sy = lookup(c, val->u.ident.name);
-        if (sy && sy->origin) val = sy->origin;
-        else if (sy && sy->poolSite) val = sy->poolSite;
-        if (dbgOn("EXTC_DBG_ZONE"))
-            fprintf(stderr, "[fact-sy] %s sy=%p origin=%p poolSite=%p\n",
-                    nm, (void *)sy,
-                    sy ? (void *)sy->origin : NULL, sy ? (void *)sy->poolSite : NULL);
-    }
-    LvlFact *f = (LvlFact *)arenaAllocZero(c->arena, sizeof(LvlFact));
-    f->val = val;
-    f->at  = at;
-    *(LvlFact **)vecPush(&c->lvlFacts) = f;
-    if (dbgOn("EXTC_DBG_ZONE"))
-        fprintf(stderr, "[fact] kind=%d name=%s -> kind=%d at=%d\n", (int)f->val->kind,
-                f->val->kind == EX_IDENT && f->val->u.ident.name ? f->val->u.ident.name : "-",
-                (int)val->kind, at);
-}
-
-/**
- * @brief Apply one level fact to its site, keeping the strongest requirement (the smallest
- *        level).
- *
- * Recording the fact and changing the level are two things, but they run in the same traversal
- * (both at the entry of `promoteInto2`), so no site is missed.
- *
- * @param c    Checker; the requirement lives on the expression node, so this parameter is
- *             unused.
- * @param val  Value the constraint applies to.
- * @param at   Level the value has to reach; negative values are ignored.
- */
-static void applyLvlFact(Checker *c, Expr *val, int at) {
-    (void)c;
-    if (!val || at < 0) return;
-    if (anMinAt(val) < 0 || at < anMinAt(val)) anSetMinAt(val, at);
-}
-
-/**
  * @brief Find the root origin of a value.
  *
  * Walks the carrier chain until it reaches an expression that is not a binding with a known
@@ -2410,9 +1489,33 @@ Expr *originOf(Checker *c, Expr *val, int hops) {
     /* A struct literal, `new` and the like are their own origin. */
     if (val->kind != EX_IDENT) return val;
     Sym *sy = lookup(c, val->u.ident.name);
-    /* No origin => the answer is the value itself, and it cannot be promoted. */
+    /* An untracked binding is its own origin. */
     if (!sy || !sy->origin) return val;
     return originOf(c, sy->origin, hops + 1);
+}
+
+/**
+ * @brief Record the origin of a binding's value and flatten the carrier chain to its root.
+ *
+ * The origin has to be flattened: an intermediate binding in the chain may have left its scope by
+ * the time it is traced again, `lookup` would miss it, and the chain would break. A binding whose
+ * address was taken is not recorded.
+ *
+ * @param c   Checker.
+ * @param sy  Binding being assigned or initialized.
+ * @param val Expression whose origin is recorded.
+ */
+void noteOrigin(Checker *c, Sym *sy, Expr *val) {
+    if (!sy || sy->addressed) return;
+    /* A literal initializer is useful evidence. A later null assignment
+     * must not erase the origin of a value reachable on another path. */
+    bool literal = val && (val->kind == EX_NULL || val->kind == EX_INT || val->kind == EX_FLOAT ||
+                           val->kind == EX_BOOL || val->kind == EX_STR);
+    bool haveReal = sy->origin && sy->origin->kind != EX_NULL && sy->origin->kind != EX_INT &&
+                    sy->origin->kind != EX_FLOAT && sy->origin->kind != EX_BOOL &&
+                    sy->origin->kind != EX_STR;
+    if (literal && haveReal) return;
+    sy->origin = originOf(c, val, 0);
 }
 
 /**
@@ -2435,45 +1538,16 @@ static bool storesIntoView(const Expr *target) {
     return ttIsViewType(obj->type);
 }
 
-/**
- * @brief Every escape rule a single store has to satisfy.
- *
- * Beyond the depth rule, a borrowed value may not be stored where it outlives the call. When
- * the target depth is 0, the value traces to a parameter, and the destination traces to a
- * parameter, the call site decides the lifetime instead. A type that mentions a type parameter
- * records a deferred check.
- *
- * Two different numbers are in play: the level the store is accounted at, which the container's
- * own scope caps, and the depth the store is checked against, which is the depth of the storage
- * the place denotes. Only the first is capped, because a projection such as `h.q` reports a
- * longer life than the container itself and the second number is what the reference rule asks
- * about.
- *
- * @param c       Checker.
- * @param val     Value being stored.
- * @param target  Place it is stored into.
- * @param line    Source line for the diagnostic.
- * @return        `true` when the store is rejected; `false` when it is allowed.
- */
+/** @brief Validate view-element ownership, deferring generic stores until
+ * instantiation. MIR checks local lifetimes on the complete control flow. */
 bool checkStoreEscape(Checker *c, Expr *val, Expr *target, int line) {
-    /* A value whose type mentions a type parameter defers the whole check: return here so that
-     * `checkEscape` below does not record a second deferred check. */
+    /* Keep the target for the generic view-element and lifetime checks. */
     if (mentionsParam(val->type)) {
         recordRefCheck(c, val, target, slotDepth(c, target), line, "this assignment");
         return false;
     }
-    /* A value that owns a reservation may live in a view element only by being **moved** in: the
-     * store copies the bytes and no hook runs for that copy, so the destination becomes the one
-     * owner and the source has to give its ownership up here. A plain name does that -- the
-     * generator stops running its hook when the block exits -- and a temporary has no owner to
-     * drop it. A place that is not a name -- a field, another element -- cannot give ownership up
-     * without leaving its aggregate half-owned, so that stays rejected.
-     *
-     * The move is recorded by the generator, not here: the same name may be stored on several
-     * control-flow paths (`linMap::put` stores on the found-key path and again after `grow`), and
-     * a name is only dead once every path that stores it has been taken. Marking it here would
-     * reject the second store as a read of a moved value. Named here for the concrete case, and
-     * again in `runRefCheck` for the case a template sees only as `T`. */
+    /* Reject projections that would duplicate a drop obligation. For names
+     * and temporaries MIR validates the actual transfer on each path. */
     if (storesIntoView(target) && typeHasDrop(c, val->type, 0)) {
         if (val->kind == EX_IDENT || !isPlace(val)) return false;
         ckError(c, line,
@@ -2485,78 +1559,10 @@ bool checkStoreEscape(Checker *c, Expr *val, Expr *target, int line) {
                 " never be dropped", typeStr(c, val->type));
         return true;
     }
-    /* The question here is which level the value is stored into, so `storeLayer` is used
-     * rather than `slotDepth` (the trap is described at `storeLayer`). */
-    if (c->ctx->mirTransfers && c->curFunc && !c->legacyPlacement) return false;
+    if (c->curFunc) return false;
     int at = storeLayer(c, target);
-    /* The level this store needs is capped by the container's lifetime. For a projection such
-     * as `h.q` or `a[i]`, `storeLayer` answers with the depth of the projected path, which is
-     * deeper than the container's own block level (`h.q` answers 2 while `h` sits at 1), and
-     * the container cannot outlive its scope, so what is stored into it only has to live that
-     * long. Only this accounting number is lowered; the `at` passed to `checkEscape` below is
-     * left untouched. */
-    int atStore = at;
-    if ((int)c->scopes.len < atStore) atStore = (int)c->scopes.len;
-    /* Try the promotion first. When it cannot move anything, the call below still reports, so
-     * this is a safety net, and it is idempotent. */
-    recordStore(c, val, target, atStore, line);
-    /* Promotion moves a **site** down a level; it cannot move bytes that belong to someone else.
-     * A value that borrows storage (`k.atDense(0)` handing back the pool's own bytes) is therefore
-     * left alone: promoting it would report success while the pool stays where it was born, and the
-     * field would hold a handle to freed bytes (the same misuse as `borrowDepthAnywhere` fixes in
-     * `checkCallRefArgs`). Fresh allocations still promote as before. */
-    /* A scalar carries no bytes that could be borrowed: the walk below can only report that
-     * nothing is borrowed for it, and promotion stays safe (it moves allocation *sites* inside the
-     * expression, never the storage a borrow points at). Skipping the walk here is what keeps an
-     * ordinary `x = a * 3` from paying for a whole-tree borrow analysis. */
-    if (!val->type || val->type->kind != TY_BUILTIN) {
-        int bd = 0;
-        if (!borrowDepthAnywhere(c, val, &bd)) promoteInto(c, val, atStore);
-    } else {
-        promoteInto(c, val, atStore);
-    }
-    bool bad = checkEscapeDefer(c, val, at, line, "this assignment", target);
-    if (c->ctx->mirTransfers && c->curFunc) return false;
-    /* When the value's origin traces to a parameter, accept the store and leave the lifetime to
-     * the call site.
-     *
-     * The callee is compiled once and does not know the caller's pool, so all it can do is
-     * publish the constraint "the data behind argument j lives at least as long as the
-     * container the callee stores it into"; the call site can evaluate that constraint.
-     *
-     * The relaxation needs two preconditions, both required: 1) the value's origin traces to a
-     * formal parameter, so the call site can compute its lifetime; 2) the destination is a
-     * container reachable through a parameter, so its storage is the pool of the corresponding
-     * argument at the call site. Precondition 2 cannot be dropped: when the destination is a
-     * global (`g = s`), the constraint is "must live forever (depth 0)", which the call site
-     * cannot express, so the store stays rejected. A same-level call, by contrast, is legal:
-     * the call and the destination die together. Values whose origin cannot be traced (call
-     * results, frame locals, unknown origins) are still rejected.
-     */
-    bool destIsParam = false;
-    if (target) {
-        const char *droot = placeRootName(target);
-        if (droot && c->curFunc)
-            for (size_t pi = 0; pi < c->curFunc->params.len; pi++)
-                if (strcmp((*(Param **)vecAt(&c->curFunc->params, pi))->name, droot) == 0) {
-                    destIsParam = true;
-                    break;
-                }
-    }
-    if (storeLayer(c, target) == 0 && exprBorrowed(c, val)
-        && !(destIsParam && valTracesToParam(c, c->curFunc, val))) {
-        /* Inside a function that has a home arena the store is accepted: the call site has
-         * already guaranteed that every `ref` / `mut ref` argument lives at least as long as
-         * this call's home arena, and whatever the callee allocates goes into that same home
-         * arena, so the stored value lives exactly as long as the destination. Accepting
-         * without that guarantee would be a hole. */
-        /* The reason does not hold when the destination is a **global**: static storage
-         * outlives every arena, and no home arena can make a borrow safe. So the destination is
-         * asked where it is instead of being assumed: a global target falls into the error
-         * branch. */
-        Sym *destRoot = target ? placeRoot(c, target) : NULL;
-        if (c->curFunc && anNeedsHome(c->curFunc) && !(destRoot && ckStaticStorage(destRoot)))
-            return bad;
+    bool bad = checkEscape(c, val, at, line, "this assignment");
+    if (at == 0 && exprBorrowed(c, val)) {
         ckError(c, line,
                 "A borrowed value may not be stored where it outlives the call: its real "
                 "lifetime is unknown here. Copy it, or store it into a local of this frame.",
@@ -2665,503 +1671,22 @@ static void recordRefCheck(Checker *c, Expr *val, Expr *target, int at,
     *(RefCheck **)vecPush(&c->refChecks) = rc;
 }
 
-/* The explanation text for a depth rejection. Reported on the spot and reused when the
- * decision is reconsidered after the DFA (`recheckPendingRefStores`); the two paths must agree
- * word for word. */
-#define ESCAPE_OUTLIVE_NOTE \
-    "A reference may not outlive what it points to. What is written here may live " \
-    "past this function, while the value points at storage that dies when the block " \
-    "ends. Borrow from a parameter or a global, copy the data (`snapshot()` / `clone()`), " \
-    "or build it with `new` -- a `new` outlives this function, so it is " \
-    "allowed to escape."
-
-/**
- * @brief Implementation of `checkEscape`: with `defer` set, a rejection is recorded in
- *        `pendingRefStores` instead of being reported.
+/** @brief Check storage outside a function, e.g. a global initializer.
  *
- * Only "the destination is reached through a named reference" (`(*cur).f` / `*cur`) is
- * deferred: its `at` reads `anRefDepth(cur)`, a number the body walk writes in lexical order
- * with no join, and the DFA only runs after the walk. The record keeps the `at` / `depth` of
- * that moment, and reports them unchanged when the DFA overflows.
- *
- * @param c       Checker.
- * @param val     Value being stored or returned.
- * @param at      Destination depth.
- * @param line    Source line.
- * @param what    Operation name for the diagnostic.
- * @param target  Place being written; NULL when there is no destination (return,
- *                initialization).
- * @param defer   When true and the decision is a rejection, record instead of reporting.
- * @return        `true` when the decision is a rejection.
- */
-static bool checkEscapeImpl(Checker *c, Expr *val, int at, int line, const char *what,
-                            Expr *target, bool defer) {
-    if (c->ctx->mirTransfers && c->curFunc && !c->legacyPlacement) return false;
-    if (!val) return false;
-    /* A value whose type mentions a type parameter cannot be decided now (`T` may be `i64` or
-     * `slice<u8>`). Record it and decide at instantiation. */
-    if (mentionsParam(val->type)) {
-        /* Promote once, then defer. `promoteInto` is the only entry point for level facts, and
-         * this branch returns early, so every place that returns or passes a value mentioning
-         * `T` would otherwise leave that value with no constraint at all. Without the
-         * promotion, `return v` inside a generic body leaves the `new T[cap]` it contains with
-         * no fact (`minAt = -1`); the final pass would put it back at the block level as if
-         * nothing had touched it, while the return value requires it to live beyond the frame,
-         * and the instance check would then report a whole family of false rejections.
-         *
-         * Promoting now is sound because the level does not depend on what `T` is: "this
-         * storage has to live until level k" is the same statement for `T = i64` and for
-         * `T = slice<u8>`. The result is ignored: failing to promote is not an error, and the
-         * deferred rule recorded here decides whether the store is rejected.
-         */
-        recordStore(c, val, NULL, at, line);
-        promoteInto(c, val, at);
-        recordRefCheck(c, val, NULL, at, line, what);
-        return false;
-    }
-    /* Promotion has to run first, matching the order in `checkStoreEscape`: promote, then
-     * compare depths. `promoteInto` is also the only entry point for level facts, and the
-     * `d <= at` test below returns early, so once the depth looks shallow enough the site would
-     * have no constraint at all. Facts first, comparison second; the criterion itself is
-     * unchanged. */
-    {
-        /* Same rule as `checkStoreEscape`: promotion moves a **site**, so it can never make borrowed
-         * bytes live longer than their pool. A value that borrows (a pool read handing back the
-         * pool's own bytes) is compared as it is; only fresh allocations promote. */
-        if (!val->type || val->type->kind != TY_BUILTIN) {
-            int bd = 0;
-            if (!borrowDepthAnywhere(c, val, &bd)) promoteInto(c, val, at);
-        } else {
-            promoteInto(c, val, at);
-        }
-    }
-    int d = targetDepth(c, val);
-    if (d <= at) return false;
-    /* A comparison may record promotion, but cannot veto MIR's decision.
-     * Module initializers have no activation and keep their own check. */
-    if (c->ctx->mirTransfers && (c->curFunc || (val->kind == EX_NEW && val->u.new_.count))) return false;
-    /* The error below is still reported (or recorded when `defer`); this only leaves the
-     * question to the pass that runs after the numbers are settled. */
-    recordLvlRejection(c, val, at, d, line);
-    if (defer) {
-        PendingRefStore *p = arenaAllocZero(c->arena, sizeof *p);
-        p->val = val;
-        p->target = target;
-        p->destSym = destDerefSym(c, target);
-        p->line = line;
-        p->at = at;
-        p->depth = d;
-        p->what = what;
-        p->fn = c->curFunc;
-        *(PendingRefStore **)vecPush(&c->pendingRefStores) = p;
-        return true;
-    }
-    ckError(c, line, ESCAPE_OUTLIVE_NOTE,
-            "%s would hold a reference to a local variable that dies first", what);
-    return true;
-}
-
-/**
- * @brief Check that the references inside a value do not outlive the storage it is put into.
- *
- * Every allocation site in the value is promoted first and the depth comparison decides
- * afterwards, because returning early when the depth looks shallow enough would leave the
- * allocation sites unconstrained. When the value's type mentions a type parameter, a deferred
- * check is recorded and `false` returned, to be decided at instantiation.
- *
- * The compiler does not know the reference's real lifetime, and it may point at a local of the
- * caller's frame nested more deeply than this function.
- * This is one half of the same rule as "the depth of a call result is the maximum depth of its
- * arguments".
- * what - the operation being checked, named in the diagnostic ("this assignment")
- *
- * @param c     Checker.
- * @param val   Value being stored or returned.
- * @param at    Target depth; 0 means it must outlive this frame.
- * @param line  Source line for the diagnostic.
- * @param what  Operation being checked, named in the diagnostic.
- * @return      `true` when the value would leave a dangling reference and the error was
- *              reported; `false` otherwise.
+ * Function-local obligations are handled in MIR. Generic view stores
+ * already recorded their instance checks in checkStoreEscape.
  */
 bool checkEscape(Checker *c, Expr *val, int at, int line, const char *what) {
-    return checkEscapeImpl(c, val, at, line, what, NULL, false);
-}
-
-/**
- * @brief Check with a destination: defer a rejection until after the DFA when the destination
- *        is reached through a named reference.
- *
- * Only that path (`(*cur).f` / `*cur`) reads an `anRefDepth` written in lexical order, so the
- * order changes the answer; every other shape is reported on the spot, unchanged.
- *
- * @param c       Checker.
- * @param val     Value being stored.
- * @param at      Destination depth (computed in the walk from that moment's `anRefDepth`).
- * @param line    Source line.
- * @param what    Operation name for the diagnostic.
- * @param target  Place being written; NULL is the same as `checkEscape`.
- * @return        `true` when the decision is a rejection (the deferred ones report nothing).
- */
-bool checkEscapeDefer(Checker *c, Expr *val, int at, int line, const char *what, Expr *target) {
-    /* Only "the destination is reached through a named reference" is deferred: that path's
-     * `at` reads an `anRefDepth` written in lexical order, so the order changes the answer.
-     * Every other shape is reported on the spot, unchanged. */
-    bool defer = target && destDerefSym(c, target) != NULL;
-    return checkEscapeImpl(c, val, at, line, what, target, defer);
-}
-
-/**
- * @brief Re-check deferred store decisions once the DFA has settled; report only if still too
- *        shallow.
- *
- * Only now is the destination depth the **shallowest** level the pointee may have
- * (`Sym.minPointee` has collected every re-pointing), instead of the lexical-order value seen
- * during the walk. The min polarity is required: in `q2_dualpointee`, `cur` may point at a
- * parameter (0) or at a frame-local `new` (1), and only min = 0 keeps the dangling case out;
- * taking the DFA's max = 1 would let the hole through.
- *
- * When `dfaSettled` is false (the DFA overflowed and its whole result was dropped), the numbers
- * recorded at check time are reported, which keeps the conservative behaviour.
- *
- * @param c           Checker; scopes must still be open (`lookup` is used).
- * @param dfaSettled  Whether the DFA produced a usable result.
- */
-void recheckPendingRefStores(Checker *c, bool dfaSettled) {
-    if (c->pendingRefStores.len == 0) return;
-    for (size_t i = 0; i < c->pendingRefStores.len; i++) {
-        PendingRefStore *p = *(PendingRefStore **)vecAt(&c->pendingRefStores, i);
-        if (!p || p->fn != c->curFunc) continue;
-        int at = p->at, d = p->depth;
-        if (dfaSettled) {
-            /* The destination binding was resolved during the walk: block scopes are closed
-             * now, so `lookup` on a block-local binding such as `ocur` would miss. The depth
-             * is the min over the alias chain (`ocur` follows `cur`). */
-            int dd = p->destSym ? symMinPointee(c, p->destSym, 0) : -1;
-            at = (dd >= 0) ? dd : storeLayer(c, p->target);
-            promoteInto(c, p->val, at);         /* lift again with the destination now settled (idempotent) */
-            d = targetDepth(c, p->val);
-            if (d <= at) continue;              /* a false rejection caused by word order: undo it */
-        }
-        ckError(c, p->line, ESCAPE_OUTLIVE_NOTE,
-                "%s would hold a reference to a local variable that dies first", p->what);
-    }
-    /* This function's records are consumed; the table is per module, so other functions
-     * clear their own entries on their own pass. */
-    size_t w = 0;
-    for (size_t i = 0; i < c->pendingRefStores.len; i++) {
-        PendingRefStore *p = *(PendingRefStore **)vecAt(&c->pendingRefStores, i);
-        if (p && p->fn == c->curFunc) continue;
-        *(PendingRefStore **)vecAt(&c->pendingRefStores, w++) = p;
-    }
-    c->pendingRefStores.len = w;
-}
-
-/* ---- Cycle merging: union the candidate regions of a "possible cycle" -------------
- *
- * See `CycleMerge` in check_internal.h. Three stages: record (during the checking walk),
- * collect sites (after the DFA, while scopes are still open), merge (after the global level
- * solve, before placement).
- *
- * Why the merge criterion is "candidate sites land in **more than one** region": a region
- * marking is exact if and only if the partition cuts no SCC. If a write that may close a cycle
- * has hosts that may point into several regions, the cycle may cross a region boundary; a
- * cross-region seed is only dropped when the slot holding it is released, so the cycle garbage
- * pins the two regions to each other and neither is ever swept. Merging those candidate sites
- * into the **shallowest** level (the longest-lived one) puts that possible cycle into a single
- * region.
- *
- * Direction: sites are only moved towards the **longer-lived** side (`m` is the minimum of the
- * candidates), which can never create a dangling reference; the price is that storage may be
- * kept a little longer. When the candidates include the home region (`anMinAt == 0`) nothing
- * moves: `needsHome` was already settled before this step, and promoting other sites into the
- * home region would make codegen use an `__extc_home` that was never declared.
- */
-
-/**
- * @brief Record an allocation site into a candidate set (deduplicated by pointer, bounded).
- *
- * @param out   Candidate set (`Expr*`).
- * @param site  Allocation site expression.
- */
-static void cycleSitePush(Vec *out, Expr *site) {
-    if (!site || out->len >= 256) return;
-    for (size_t i = 0; i < out->len; i++)
-        if (*(Expr **)vecAt(out, i) == site) return;
-    *(Expr **)vecPush(out) = site;
-}
-
-/**
- * @brief Read-only walk: collect the allocation sites an expression "may point at".
- *
- * Only the three origins of "who this binding **itself** may point at" are followed: the value
- * it currently holds (`origin`), the alias source at the declaration (`initSrc`), and
- * `heldSrc`, recorded by a direct assignment. The field table, `otherSrc` and `callSrc` are
- * **not** followed: those record values written into the binding's **fields**
- * (`s.next = keeper`), which are reachable from the host but are not objects the host itself
- * may point at; counting them would merge a case such as "the loop body's `s` points at the
- * long-lived `keeper`" into one region, and that cross-region edge is exactly the registration
- * path the run switch has to exercise.
- *
- * Stopping here is the safe direction: a smaller candidate set means fewer merges, which leaves
- * the existing placement in place and lets nothing through. **No accounting is written** -- a
- * known traversal shape is only borrowed as an approximation of "may point at".
- *
- * @param c     Checker; scopes must still be open (this runs only while recording, because it
- *              uses `lookup`).
- * @param e     Starting expression.
- * @param out   Candidate set (`Expr*`).
- * @param hops  Hop limit (guards against cycles).
- */
-static void cycleCollectSites(Checker *c, Expr *e, Vec *out, int hops) {
-    if (!e || hops > 32 || out->len >= 256) return;
-    switch (e->kind) {
-    case EX_NEW: case EX_GENCALL:
-        cycleSitePush(out, e);
-        return;
-    case EX_IDENT: {
-        Sym *sy = lookup(c, e->u.ident.name);
-        if (!sy) return;
-        cycleCollectSites(c, sy->origin,  out, hops + 1);
-        cycleCollectSites(c, sy->initSrc, out, hops + 1);
-        cycleCollectSites(c, sy->heldSrc, out, hops + 1);
-        return;
-    }
-    case EX_FIELD: cycleCollectSites(c, e->u.field.obj, out, hops + 1); return;
-    case EX_INDEX: cycleCollectSites(c, e->u.index.obj, out, hops + 1); return;
-    case EX_SLICE: cycleCollectSites(c, e->u.slice.obj, out, hops + 1); return;
-    case EX_DEREF: cycleCollectSites(c, e->u.deref.operand, out, hops + 1); return;
-    case EX_SIGN:  cycleCollectSites(c, e->u.sign.operand, out, hops + 1); return;
-    case EX_TRY:   cycleCollectSites(c, e->u.try_.operand, out, hops + 1); return;
-    case EX_CONV:  cycleCollectSites(c, e->u.conv.operand, out, hops + 1); return;
-    case EX_COALESCE:
-        cycleCollectSites(c, e->u.coalesce.main, out, hops + 1);
-        cycleCollectSites(c, e->u.coalesce.fallback, out, hops + 1);
-        return;
-    case EX_MATCH:
-        cycleCollectSites(c, e->u.match_.scrutinee, out, hops + 1);
-        for (size_t i = 0; i < e->u.match_.arms.len; i++) {
-            Expr *av = matchArmValue(*(MatchArm **)vecAt(&e->u.match_.arms, i));
-            if (av) cycleCollectSites(c, av, out, hops + 1);
-        }
-        return;
-    /* kind-default: only shapes that **pass a reference through** keep walking; literals, call
-     * results and the like stop here. A new kind that carries references must add a case here
-     * -- missing one only makes the candidate set smaller (fewer merges), the safe direction. */
-    default:
-        return;
-    }
-}
-
-/**
- * @brief Record a heap-reference write that may close a cycle, for the region merge after the
- *        level solve.
- *
- * The allocation sites the host may point at are collected **on the spot** (scopes are open and
- * `lookup` works); the merge itself is left to `applyCycleMerges`. The criterion and the field
- * meanings are in `CycleMerge`.
- *
- * @param c      Checker (scopes still open).
- * @param base   Host binding (the `cur` in `(*cur).f = v`).
- * @param value  Value being written.
- * @param line   Source line.
- */
-void noteCycleMerge(Checker *c, Sym *base, Expr *value, int line) {
-    if (!c || !c->legacyPlacement || !base || !value) return;
-    for (size_t i = 0; i < c->cycleMerges.len; i++) {
-        CycleMerge *r = *(CycleMerge **)vecAt(&c->cycleMerges, i);
-        if (r && r->base == base && r->value == value && r->fn == c->curFunc)
-            return;   /* the driver checks the same site over several passes: record it once */
-    }
-    CycleMerge *r = arenaAllocZero(c->arena, sizeof *r);
-    r->base  = base;
-    r->value = value;
-    r->line  = line;
-    r->fn    = c->curFunc;
-    vecInit(&r->sites, c->arena, sizeof(Expr *));
-    /* The sites are collected **now**: scopes are still open (`lookup` works). Collecting
-     * after the DFA would not do -- block scopes are closed by then and a block-local binding
-     * such as `var head = new node` could not be found (`recheckPendingRefStores` notes the
-     * same thing). Levels are only fixed after the global solve, so the merge itself stays in
-     * the later stage (see `applyCycleMerges`). */
-    cycleCollectSites(c, base->origin,  &r->sites, 0);
-    cycleCollectSites(c, base->initSrc, &r->sites, 0);
-    cycleCollectSites(c, base->heldSrc, &r->sites, 0);
-    *(CycleMerge **)vecPush(&c->cycleMerges) = r;
-}
-
-/**
- * @brief The region an allocation site will end up in; the same rule placement uses.
- *
- * @param site  Allocation site.
- * @return      `ARENA_HOME` (the home region), or a block level (>= 1).
- */
-static int cycleSiteWant(Expr *site) {
-    int a = anMinAt(site);
-    if (a == 0) return ARENA_HOME;
-    if (a >= 1) return a;
-    int lx = anLexicalLevel(site);
-    return lx >= 1 ? lx : 1;
-}
-
-/**
- * @brief After the global level solve: merge the candidate regions of a "possible cycle" into
- *        the shallowest level.
- *
- * Runs before placement and only changes `anMinAt` (placement writes `arenaLevel` / `refDepth`
- * from it). Candidates that include the home region do not move (`needsHome` is already
- * settled); `EXTC_RECLAIM=0` returns immediately (there is no region partition).
- *
- * @param c  Checker.
- */
-/**
- * @brief Union-find over the allocation sites of a "possible cycle": sites in one group may not
- *        be cut apart by a reclaim slab.
- *
- * Group numbers are handed to codegen through `planSetSiteCycleGroup`; a component only forms a
- * group when it holds at least two allocation sites.
- */
-typedef struct { Expr **site; int *par; size_t n, cap; Arena *a; } SiteUF;
-
-/**
- * @brief Return a site's union-find index, appending it when absent (a new element is its own
- *        tree).
- *
- * @param u  Union-find.
- * @param s  Allocation site expression.
- * @return   Index (0-based).
- */
-static int sufAdd(SiteUF *u, Expr *s) {
-    for (size_t i = 0; i < u->n; i++) if (u->site[i] == s) return (int)i;
-    if (u->n == u->cap) {
-        size_t c = u->cap ? u->cap * 2 : 64;
-        Expr **ns = (Expr **)arenaAlloc(u->a, c * sizeof *ns);
-        int *np = (int *)arenaAlloc(u->a, c * sizeof *np);
-        for (size_t i = 0; i < u->n; i++) { ns[i] = u->site[i]; np[i] = u->par[i]; }
-        u->site = ns; u->par = np; u->cap = c;
-    }
-    u->site[u->n] = s; u->par[u->n] = (int)u->n;
-    return (int)u->n++;
-}
-
-/**
- * @brief Find the root of the tree containing an index (with path compression).
- *
- * @param u  Union-find.
- * @param i  Index.
- * @return   Root index.
- */
-static int sufRoot(SiteUF *u, int i) {
-    while (u->par[i] != i) { u->par[i] = u->par[u->par[i]]; i = u->par[i]; }
-    return i;
-}
-
-/**
- * @brief Union two trees by attaching the second root (no rank -- there are very few sites).
- *
- * @param u  Union-find.
- * @param a  Index.
- * @param b  Index.
- */
-static void sufUnion(SiteUF *u, int a, int b) {
-    a = sufRoot(u, a); b = sufRoot(u, b);
-    if (a != b) u->par[b] = a;
-}
-
-/**
- * @brief The "possible cycle" group an allocation site belongs to; 0 means it is in no
- *        cross-site cycle.
- *
- * @param c  Checker.
- */
-void applyCycleMerges(Checker *c) {
-    if (!c || c->cycleMerges.len == 0) return;
-    /* The fix only means anything for **regions**: `EXTC_RECLAIM=0` emits no reclaim runtime
-     * at all, so there is no region partition and functional-arena levels stay as they are --
-     * the switch is the baseline of the whole comparison and the product has to stay
-     * byte-identical (`main.c --help` names `EXTC_RECLAIM` as changing the product). */
-    const char *rec = getenv("EXTC_RECLAIM");
-    if (rec && rec[0] == '0' && rec[1] == '\0') return;
-    /* ── Site union-find -> "possible cycle" groups ───────────────────────────────
-     * One `CycleMerge` says: the allocation sites the host may point at, plus the site that
-     * was written, may form a cycle. Sites in the same connected component **must land in one
-     * reclaim slab**: a slab boundary cutting a cycle turns the cross-slab registration slot
-     * into a seed of cycle garbage, so the bound grows with the round count (`digraph` with
-     * `EXTC_RC_SHARDS=4` lands in the same order of magnitude as naive reference counting).
-     * A component with a single site needs no pinning: it sits in one slab anyway -- the 8
-     * independent chains of `shard_bands` are exactly this shape (one allocation point per
-     * chain), so the shard knob's pause benefit is not pinned down with them. */
-    {
-        SiteUF u;
-        u.a = c->arena; u.n = 0; u.cap = 64;
-        u.site = (Expr **)arenaAlloc(c->arena, u.cap * sizeof *u.site);
-        u.par = (int *)arenaAlloc(c->arena, u.cap * sizeof *u.par);
-        for (size_t i = 0; i < c->cycleMerges.len; i++) {
-            CycleMerge *r = *(CycleMerge **)vecAt(&c->cycleMerges, i);
-            if (!r) continue;
-            int first = -1;
-            for (size_t k = 0; k < r->sites.len; k++) {
-                int id = sufAdd(&u, *(Expr **)vecAt(&r->sites, k));
-                if (first < 0) first = id; else sufUnion(&u, first, id);
-            }
-            if (r->value && (r->value->kind == EX_NEW || r->value->kind == EX_GENCALL)) {
-                int id = sufAdd(&u, r->value);
-                if (first < 0) first = id; else sufUnion(&u, first, id);
-            }
-        }
-        int *size = (int *)arenaAllocZero(c->arena, (u.n ? u.n : 1) * sizeof *size);
-        int *gid = (int *)arenaAllocZero(c->arena, (u.n ? u.n : 1) * sizeof *gid);
-        for (size_t i = 0; i < u.n; i++) size[sufRoot(&u, (int)i)]++;
-        int next = 0;
-        for (size_t i = 0; i < u.n; i++) {
-            int rt = sufRoot(&u, (int)i);
-            if (size[rt] >= 2 && gid[rt] == 0) gid[rt] = ++next;
-        }
-        for (size_t i = 0; i < u.n; i++) {
-            int rt = sufRoot(&u, (int)i);
-            if (gid[rt]) planSetSiteCycleGroup(u.site[i], gid[rt]);
-        }
-        /* Which functions sit in a "cross-site" cycle group: their units refuse sharding
-         * (`scanUnitReclaim` in codegen.c). The criterion only accepts groups whose component
-         * holds >= 2 sites -- a single-site self-cycle needs no pinning. */
-        if (next > 0) {
-            for (size_t i = 0; i < c->cycleMerges.len; i++) {
-                CycleMerge *r = *(CycleMerge **)vecAt(&c->cycleMerges, i);
-                if (!r || !r->fn) continue;
-                for (size_t k = 0; k < r->sites.len && r->fn; k++) {
-                    Expr *st = *(Expr **)vecAt(&r->sites, k);
-                    if (planSiteCycleGroup(st) > 0) planSetFnCrossSiteCycle(r->fn, true);
-                }
-            }
-        }
-        if (dbgOn("EXTC_DBG_ZONE"))
-            fprintf(stderr, "[cycle-group] %zu sites -> %d groups\n", u.n, next);
-    }
-    for (size_t i = 0; i < c->cycleMerges.len; i++) {
-        CycleMerge *r = *(CycleMerge **)vecAt(&c->cycleMerges, i);
-        if (!r || r->sites.len == 0) continue;
-        int m = -1;
-        bool home = false;
-        for (size_t k = 0; k < r->sites.len; k++) {
-            int w = cycleSiteWant(*(Expr **)vecAt(&r->sites, k));
-            if (w == ARENA_HOME) { home = true; break; }   /* a home decision cannot be changed afterwards */
-            if (m < 0 || w < m) m = w;
-        }
-        if (home || m < 1) continue;
-        bool multi = false;
-        for (size_t k = 0; k < r->sites.len && !multi; k++)
-            if (cycleSiteWant(*(Expr **)vecAt(&r->sites, k)) != m) multi = true;
-        if (!multi) continue;                              /* all candidates land in one region: nothing was cut apart */
-        for (size_t k = 0; k < r->sites.len; k++) {
-            Expr *site = *(Expr **)vecAt(&r->sites, k);
-            int w = cycleSiteWant(site);
-            if (w == ARENA_HOME || w == m) continue;
-            if (anMinAt(site) < 0 || anMinAt(site) > m) anSetMinAt(site, m);
-        }
-        promoteInto(c, r->value, m);                       /* the value has to land in the same region too */
-        if (dbgOn("EXTC_DBG_ZONE"))
-            fprintf(stderr, "[merge] fn=%s line=%d sites=%zu -> level %d\n",
-                    r->fn && r->fn->name ? r->fn->name : "?", r->line, r->sites.len, m);
-    }
+    if (c->curFunc || !val || mentionsParam(val->type)) return false;
+    if (targetDepth(c, val) <= at || (val->kind == EX_NEW && val->u.new_.count)) return false;
+    ckError(c, line,
+            "A reference may not outlive what it points to. What is written here may live "
+            "past this function, while the value points at storage that dies when the block "
+            "ends. Borrow from a parameter or a global, copy the data (`snapshot()` / `clone()`), "
+            "or build it with `new` -- a `new` outlives this function, so it is "
+            "allowed to escape.",
+            "%s would hold a reference to a local variable that dies first", what);
+    return true;
 }
 
 /* "a `let` binding" and "the path crosses a read-only reference" are two separate
@@ -3337,17 +1862,6 @@ bool requireMutable(Checker *c, Expr *e, int line, const char *what) {
         }
     }
     Sym *root = placeRoot(c, e);
-    /* R3: a value lent to a nursery is frozen for as long as that block runs, so a write
-     * through the binding the task reads is refused here -- before the `let`/`const` reasons,
-     * because those would send the reader looking at the declaration instead of the task. */
-    if (root && root->lentLine) {
-        ckError(c, line,
-                "A value lent to a nursery stays frozen until that block ends: the task on the"
-                " other thread reads the same bytes. End the nursery, or hand the task its own"
-                " copy.",
-                "cannot %s through `%s`: it is lent to a nursery", what, root->name);
-        return true;
-    }
     /* Whether a view's elements can be written depends on whether the view's type carries
      * `mut`. This closes the hole of passing a view by value: in
      * `fn f(v: slice<i32>) { v[0] = 1 }` the parameter is a copy, but the elements belong to
@@ -3454,7 +1968,7 @@ void checkCtorSig(Checker *c, FuncDef *f) {
     bufInit(&want, c->arena);
     bufPrintf(&want, "signature must be `fn new(...) -> %s` (or `-> result<%s, E>` for a"
                      " constructor that can fail)", DN(f->owner), DN(f->owner));
-    ckError(c, f->line, bufCstr(&want),
+    ckErrorAt(c, f->line, f->nameSpan, bufCstr(&want),
             "the constructor `%s::new` must return `%s`", DN(f->owner), DN(f->owner));
 }
 
@@ -3560,17 +2074,8 @@ void checkOperatorSig(Checker *c, FuncDef *f) {
 }
 
 /**
- * @brief Check an expression in value position, where a reference must be written as `*p`.
- *
- * Division of labour with `checkExpr`: this entry wants a value, so `p` means the object it
- * points at and the node is marked as needing a dereference; `checkExpr` wants a place or a
- * reference itself (assignment targets, the operand of `ref x`, the base of a field / index /
- * slice, a method receiver -- all of which take an address). Permission is not decided here:
- * whether a write may happen is decided by `ref` and `mut ref`.
- *
- * Expressions that ask for a reference themselves, `ref x` and `alloc`, keep the reference
- * type; member selection navigates rather than reading a value, so it still looks through the
- * reference. A `@noCopy` value is rejected here when it is copied.
+ * @brief Check an expression in value position, where reading a reference
+ * requires an explicit `*p`. The transfer check runs on the typed MIR.
  *
  * @param c  Checker.
  * @param e  Expression in value position.
@@ -3584,7 +2089,6 @@ Type *checkValue(Checker *c, Expr *e) {
      * reference in the first place, `ref x` and `alloc<T>(n)` -- dereferencing those would
      * cancel the reference just asked for -- and member selection (`p.field` / `p.method()`),
      * which navigates rather than reading a value. */
-    rejectNoCopy(c, e, t);
     if (t && t->kind == TY_REF && e->kind != EX_REF && e->kind != EX_GENCALL) {
         ckError(c, e->line,
                 t->nullable
@@ -3599,41 +2103,10 @@ Type *checkValue(Checker *c, Expr *e) {
 }
 
 /**
- * @brief Check the subject of a `match`, which is read but never copied.
- *
- * The generated C copies the scrutinee's bytes into a temporary that carries no destructor, and
- * each arm binds a read-only alias of one payload field, so no storage gets a second owner here.
- * A copy rejection at this point would forbid matching on an `option<string>`, where
- * nothing is owned twice: the payload is an `@value` type, and copying *it* anywhere is
- * what would call `clone`.
- *
- * @param c  Checker.
- * @param e  The scrutinee expression.
- * @return   Its type, with a reference in value position reported and unwrapped as in
- *           `checkValue`.
- */
-Type *checkMatchSubject(Checker *c, Expr *e) {
-    Type *t = checkExpr(c, e);
-    if (t && t->kind == TY_REF && e->kind != EX_REF && e->kind != EX_GENCALL) {
-        ckError(c, e->line,
-                t->nullable
-                  ? "it is a nullable reference (`?ref T`) -- check it first:"
-                    " `if p != null { ... *p ... }`"
-                  : "write `*p` where the value is needed (`*p + 1`,"
-                    " `let v = *p`, `f(*p)`)",
-                "`%s` is a **reference**, not a value -- dereference it first: `*p`",
-                typeStr(c, t));
-        return t->inner;
-    }
-    return t;
-}
-
-/**
  * @brief Check an expression against an expected type.
  *
  * When the expected type is an option or a result, a bare constructor is completed first;
- * when a value type is expected, copies of `@noCopy` values and borrowed stream-operator
- * results are rejected. A reference in a non-reference expectation is an error.
+ * borrowed stream results and references in value positions are rejected.
  *
  * @param c     Checker.
  * @param want  Type the context expects; NULL means any value will do.
@@ -3647,7 +2120,7 @@ Type *checkInto(Checker *c, Type *want, Expr *e) {
      * the full name does not have to be written. */
     if (want) {
         desugarBareCtor(c, e, want);
-        if (exprNumberToken(e)) adoptContextType(e, want);
+        if (e->kind == EX_LAMBDA || exprNumberToken(e)) adoptContextType(e, want);
     }
     /* A call may need the context to infer its type arguments (`A` in `dup(3, u8(4))`
      * appears only in the return type). The expected type is installed here and the call takes
@@ -3660,9 +2133,6 @@ Type *checkInto(Checker *c, Type *want, Expr *e) {
               ? ckDeclaredSlot(c, e) : checkExpr(c, e);
     c->expectRet = savedExpect;
     rejectStreamBorrow(c, e);
-    /* Reject a copy only where a **value** is wanted: `f(ref s)` and `-> mut ref T` hand over
-     * the object itself, which is exactly what `@noCopy` is for. */
-    if (!want || want->kind != TY_REF) rejectNoCopy(c, e, got);
     /* As in `checkValue`: a reference where none is wanted is an error. */
     if (got && got->kind == TY_REF && (!want || want->kind != TY_REF)) {
         ckError(c, e->line,
@@ -3691,7 +2161,6 @@ Type *checkInto(Checker *c, Type *want, Expr *e) {
 Type *checkPrintArg(Checker *c, Expr *e) {
     Type *t = checkExpr(c, e);
     if (t && t->kind == TY_REF) {
-        planSetDeref(e, true);
         return t->inner;
     }
     return t;
@@ -3784,250 +2253,6 @@ void warnSharedReturn(Checker *c, Expr *e, Type *t) {
            " plate, not its own", DN(sd));
 }
 
-static void reportAliasCopy(Checker *c, Expr *e, Type *t);
-
-/**
- * @brief Record that a binding whose value has an owner is moved into a new name.
- *
- * The annotated form goes through `rejectNoCopy`, which sees `Checker.moveOkHere`; the unannotated
- * form takes `checkExpr`, which never looks at copies, so the transfer is recorded here. Only a
- * plain name moves: a field or an element keeps being rejected, because taking it out would leave
- * the aggregate half-owned.
- *
- * @param c     Checker.
- * @param e     Initializer of the new binding.
- * @param dest  Name of the destination binding, for the diagnostic.
- * @return      `true` when a transfer was recorded.
- */
-bool ckMoveNoCopyInto(Checker *c, Expr *e, const char *dest) {
-    if (!e || e->kind != EX_IDENT) return false;
-    Sym *src = lookup(c, e->u.ident.name);
-    if (!src || src->movedLine) return false;
-    Type *st = src->type ? src->type : e->type;
-    if (!typeCopyBlocker(c->tt, ttBase(st))) return false;
-    if (src->aliasLine) {
-        reportAliasCopy(c, e, st);
-        src->movedLine = e->line;
-        src->movedInto = dest;
-        return true;
-    }
-    src->movedLine = e->line;
-    src->movedInto = dest;
-    return true;
-}
-
-/**
- * @brief Report a move or copy out of a `match` arm's payload alias.
- *
- * The arm binds a name for a payload of the scrutinee, and that name holds no storage of its own:
- * the generated C copies the bytes and attaches no destructor. Reading through the alias, calling
- * its methods and borrowing it are fine, but taking the value out would leave the scrutinee and the
- * new name owning one reservation.
- *
- * @param c  Checker, for reporting.
- * @param e  The aliased name.
- * @param t  Its type.
- */
-static void reportAliasCopy(Checker *c, Expr *e, Type *t) {
-    StructDef *sd = structOf(ttBase(t));
-    ckError(c, e->line,
-            "The arm binds a read-only alias of the matched value: the storage stays with the place"
-            " that was matched. Read through the name, call its methods, or borrow it with `ref`;"
-            " when the value is needed outside the arm, keep the owner outside and match it by"
-            " reference.",
-            "`%s` is a read-only `match` alias: it cannot be moved or copied out of the arm",
-            sd ? DN(sd) : typeStr(c, t));
-}
-
-/**
- * @brief Report that a value whose storage has an owner would be copied by value.
- *
- * One wording for both paths that can reach it: a copy of a place (a binding, a field or an
- * element) and a read of an owned value out of storage the reader does not own. When the
- * blocking annotation sits on a **field** rather than on the copied type itself, the diagnostic
- * names that field type: the copy is unsafe for the same reason, but the fix is on the aggregate.
- *
- * @param c        Checker, for reporting.
- * @param e        Expression that would be copied.
- * @param t        Its type.
- * @param blocker  The struct whose annotation forbids the copy (see `typeCopyBlocker`).
- */
-static void reportNoCopyCopy(Checker *c, Expr *e, Type *t, StructDef *blocker) {
-    StructDef *outer = structOf(ttBase(t));
-    if (outer == blocker) {
-        ckError(c, e->line,
-                "Pass it as `ref` / `mut ref` instead: `f(ref s)`, or declare the parameter"
-                " `mut ref T`. The state it carries has an identity, so a copy would give two"
-                " names to one position.",
-                "`%s` is `@noCopy`: it may not be copied by value", DN(outer));
-        return;
-    }
-    const char *onm = outer ? DN(outer) : typeStr(c, t);
-    if (blocker->noCopy) {
-        ckError(c, e->line,
-                "Copying the aggregate would give one position two names. Pass the whole"
-                " value as `ref` / `mut ref`, or move it out by name: what `@noCopy` forbids"
-                " is the copy, and a field, an element or a pointee of it is still a copy.",
-                "`%s` may not be copied by value: it holds `%s`, which is `@noCopy`",
-                onm, DN(blocker));
-    } else if (blocker->legacyValueCopy) {
-        ckError(c, e->line,
-                "Copying the aggregate would copy that field as bytes, so two values would"
-                " name one storage. An `@value` copy is built by `clone`: declare the"
-                " aggregate `@value` too and write its `clone`, or pass it as `ref`.",
-                "`%s` may not be copied by value: it holds `%s`, whose copies are built by"
-                " `clone`", onm, DN(blocker));
-    } else {
-        ckError(c, e->line,
-                "Copying the aggregate would run the hook of that field twice. Pass it as"
-                " `ref` / `mut ref`, or declare the aggregate `@value` with its own copy.",
-                "`%s` may not be copied by value: it holds `%s`, which runs a `@drop` hook",
-                onm, DN(blocker));
-    }
-}
-/**
- * @brief Reject a copy of a value whose storage already has an owner.
- *
- * Only a **place** is rejected: `var s: ifstream = f()` binds the value the call just
- * produced, not a copy of anything, whereas `var s2 = s` gives one reader a second name and
- * the position advances behind the other name -- exactly the failure this annotation exists
- * to prevent. `ref s` is a reference, not a copy, and stays legal.
- *
- * @param c  Checker.
- * @param e  Expression in value position.
- * @param t  Its type.
- * @return   `true` when an error was reported.
- */
-static bool rejectNoCopy(Checker *c, Expr *e, Type *t) {
-    /* Native read arguments preserve the binding. MIR checks each construction
-     * separately, including fields and uses of an already borrowed parameter. */
-    if (c->ctx->mirTransfers) return false;
-    if (!e || e->kind == EX_REF || !t) return false;
-    /* An operand of an operator is not a copy: the operator is a method call, and its parameter
-     * decides between borrow and copy. `setOpCallArgs` applies the copy rule to a by-value
-     * parameter once the operator has been resolved, which is after this point. */
-    if (c->opOperandL == e || c->opOperandR == e) return false;
-    StructDef *blocker = typeCopyBlocker(c->tt, ttBase(t));
-    if (!blocker || !isPlace(e)) return false;
-    if (e->kind == EX_IDENT) {
-        Sym *alias = lookup(c, e->u.ident.name);
-        if (alias && alias->aliasLine) {
-            reportAliasCopy(c, e, t);
-            alias->movedLine = e->line;
-            alias->movedInto = c->moveIntoName;
-            return true;
-        }
-    }
-    /* A `var`/`let` binding of a plain name **moves** the value instead of copying it: the
-     * language transfers `@noCopy` values (they carry an identity, so two names for one state is
-     * what the annotation forbids -- transferring gives the state a single name, which is fine).
-     * Fields, array elements and call arguments stay copied, so those keep the diagnostic. */
-    if (c->moveOkHere && e->kind == EX_IDENT) {
-        Sym *src = lookup(c, e->u.ident.name);
-        if (src && src->movedLine == 0) {
-            src->movedLine = e->line;
-            src->movedInto = c->moveIntoName;
-            /* Handing a local to the caller moves it only where that `return` runs, so the mark is
-             * scoped to the block that holds the `return`; see `checkBlockBody`. */
-            if (c->moveIsReturn) {
-                if (!c->moveLog.arena) vecInit(&c->moveLog, c->arena, sizeof(MoveMark));
-                MoveMark *mk = (MoveMark *)vecPush(&c->moveLog);
-                mk->sym = src;
-                mk->line = e->line;
-            }
-            return false;
-        }
-    }
-    reportNoCopyCopy(c, e, t, blocker);
-    return true;
-}
-
-/**
- * @brief Exported entry to the copy rejection, for the unannotated binding path.
- *
- * That path checks its initializer with `checkExpr`, which is about values and never about
- * copies, so it asks here once the cheap transfer case has been ruled out. Keeping the
- * diagnostic in one place is the point: `var d = s[0]` and `var d: T = s[0]` must read the same.
- *
- * @param c  Checker, for reporting.
- * @param e  Expression in value position.
- * @param t  Its type.
- * @return   `true` when an error was reported.
- */
-bool ckRejectNoCopyCopy(Checker *c, Expr *e, Type *t) { return rejectNoCopy(c, e, t); }
-
-/**
- * @brief Reject a read of an owned value out of storage the reader does not own.
- *
- * `outer.view()[0]`, `box.c` and `*p` hand back a value whose bytes belong to an
- * aggregate that still frees them, so two names end up owning one storage.
- *
- * @param c  Checker, for reporting.
- * @param e  Expression in value position.
- * @param t  Its type.
- * @return   `true` when an error was reported.
- */
-bool ckRejectOwningRead(Checker *c, Expr *e, Type *t) {
-    if (!e || !t) return false;
-    StructDef *blocker = typeCopyBlocker(c->tt, ttBase(t));
-    if (!blocker) return false;
-    reportNoCopyCopy(c, e, t, blocker);
-    return true;
-}
-/**
- * @brief Defer an owning-read check until the template it sits in is instantiated.
- *
- * Inside a template the destination type is still a parameter, so `structOf` has nothing to
- * test. The read is recorded instead and re-examined per instance by `runRefCheck`, which also
- * skips instances that never call the method.
- *
- * @param c     Checker.
- * @param dst   Declared destination type (still parameterised).
- * @param a     The expression read out of storage.
- * @param what  Short name for the destination, used in the diagnostic.
- */
-void ckDeferOwningRead(Checker *c, Type *dst, Expr *a, const char *what) {
-    if (!c || !dst || !a || !c->curFunc) return;
-    if (!funcTParams(c->curFunc) || funcTParams(c->curFunc)->len == 0) return;
-    RefCheck *rc = (RefCheck *)arenaAllocZero(c->arena, sizeof(RefCheck));
-    rc->val      = a;
-    rc->declType = dst;
-    rc->line     = a->line;
-    rc->what     = what;
-    rc->func     = c->curFunc;
-    rc->ctx      = c->ctx;
-    rc->ownRead  = true;
-    *(RefCheck **)vecPush(&c->refChecks) = rc;
-}
-
-/**
- * @brief Defer the decision that a by-value argument has to be cloned until instantiation.
- *
- * A by-value parameter of an owning `@value` type is the callee's copy and the callee drops it, so
- * a caller that passes a place must pass a clone. Inside a template the parameter type is still a
- * type parameter and `structOf` has nothing to test, so the rule is recorded here and replayed per
- * instance by `runRefCheck`; the replay also decides whether the argument is a place, which a
- * temporary does not need. The code generator makes the matching decision per instance with the
- * substituted type (`argCopyNeedsClone`), and the two must agree.
- *
- * @param c    Checker; the record is appended to `c->refChecks`.
- * @param dst  Parameter type, still parameterised.
- * @param a    The argument expression.
- */
-void ckDeferArgClone(Checker *c, Type *dst, Expr *a) {
-    if (!c || !dst || !a || !c->curFunc) return;
-    if (!funcTParams(c->curFunc) || funcTParams(c->curFunc)->len == 0) return;
-    RefCheck *rc = (RefCheck *)arenaAllocZero(c->arena, sizeof(RefCheck));
-    rc->val      = a;
-    rc->declType = dst;
-    rc->line     = a->line;
-    rc->func     = c->curFunc;
-    rc->ctx      = c->ctx;
-    rc->argClone = true;
-    *(RefCheck **)vecPush(&c->refChecks) = rc;
-}
-
-
 /**
  * @brief Tell whether an expression is a stream-operator result that returns a reference.
  *
@@ -4098,7 +2323,7 @@ Type *checkTryInner(Checker *c, Expr *e) {
     if (ttIsError(ot)) return ttError(c->tt);
     Type *ob = ttBase(ot);
 
-    if (c->ctx->mirTransfers && ot->kind == TY_REF && ot->nullable) {
+    if (ot->kind == TY_REF && ot->nullable) {
         Type *ret = c->curFunc ? c->curFunc->ret : NULL;
         bool entry = c->curFunc && !c->curFunc->owner && !strcmp(c->curFunc->name, "main");
         if (!entry && (!ret || ret->kind != TY_REF || !ret->nullable)) {
@@ -4211,7 +2436,7 @@ static int targetDepthPure(Checker *c, Expr *e, int hops, Expr **seen) {
     case EX_SPLICE: return targetDepthPure(c, e->u.splice.value, hops + 1, seen);
     case EX_DYN:
         /* payload is copied into the pool, and the pool lives in the place the site names */
-        return dynSiteDepth(e, targetDepthPure(c, e->u.dynv.payload, hops + 1, seen));
+        return targetDepthPure(c, e->u.dynv.payload, hops + 1, seen);
     case EX_NEW:
     case EX_GENCALL:
         /* The block the site was born in. `lexicalLevel` is fixed when the node is first

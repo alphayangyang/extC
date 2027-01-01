@@ -1,8 +1,10 @@
 /* Included after the feature-specific Arena and trap declarations. The
  * cache belongs to one synchronous invocation, never to another thread. */
 #include <stddef.h>
+#ifndef EXTC_FREESTANDING
 #include <stdlib.h>
 #include <string.h>
+#endif
 
 #ifndef EXTC_ARENA_SPARE_MAX
 #define EXTC_ARENA_SPARE_MAX (1u << 20)

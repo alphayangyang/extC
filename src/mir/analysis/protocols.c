@@ -38,7 +38,7 @@ static bool writesOnReturn(MirAnalyses *a, MirBody *fn, unsigned required) {
                 if (p && !p->opaque && mirSingle(p->sources) && p->sources->id < sizeof(mask) * 8)
                     mask &= ~(1u << p->sources->id);
             }
-            if (mask && bb->term == MIR_RETURN) return false;
+            if (mask && mirFinalReturn(bb)) return false;
             MirBlock *next[] = {bb->yes, bb->no};
             for (size_t k = 0; k < 2; k++) {
                 if (!next[k] || !(mask & ~missing[next[k]->id])) continue;

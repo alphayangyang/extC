@@ -1,6 +1,7 @@
 #ifndef EXTC_MIR_H
 #define EXTC_MIR_H
 #include "base.h"
+#include "provider.h"
 #include "primitive.h"
 #include "key_set.h"
 
@@ -41,14 +42,15 @@ typedef enum {
 
 /* Resolved synchronous, non-retaining calls. No target symbol lookup in consumers. */
 typedef enum {
-    MIR_IO_NONE, MIR_IO_PRINT, MIR_IO_LINE, MIR_IO_BYTES, MIR_IO_FLUSH,
-    MIR_IO_FLUSH_ALL, MIR_IO_OUT, MIR_IO_ERR, MIR_IO_TRAP_PREFIX, MIR_IO_DIAGNOSTIC
+    MIR_IO_NONE, MIR_IO_PRINT, MIR_IO_BYTES, MIR_IO_FLUSH,
+    MIR_IO_FLUSH_ALL, MIR_IO_TRAP_PREFIX, MIR_IO_DIAGNOSTIC
 } MirOutput;
 
 /** @brief An erased generic argument has a declared type and a constant. */
 typedef struct {
     int64_t number;
     bool present;
+    bool bytes; /* u8 sequence, number stores length. Identity is in the specialized symbol. */
 } MirValueArgument;
 
 /* Each specialized signature D indexes one instance. The first D for
@@ -68,6 +70,8 @@ typedef struct {
     const char *sourceFile;
     int line;
     bool exported, specified, freshResult, ownedResult, ends, noTrap;
+    bool machineLeaf; /* reviewed compiler-only body in std::machine */
+    bool untrackedInput; /* host call may observe inputs outside the build manifest */
     unsigned thread;
     uint64_t addresses, contents;
 } MirBoundary;
@@ -105,6 +109,7 @@ typedef struct {
     MirTypeId returnType;
     MirTypeId yieldType; /* nonzero on a constructor for a resumable frame */
     MirTypeId resumes; /* a step procedure receives this handle's activation */
+    bool closeUnstarted; /* enter the step's input cleanup even before the first resume */
     bool checkedHandle; /* stale access traps rather than reading the final local result */
     Vec parameterTypes; /* MirTypeId, includes the receiver for methods */
     const char **incomingBindings; /* optional parallel list of incoming resource bindings */
@@ -130,7 +135,7 @@ typedef struct {
 } MirCallSite;
 typedef enum {
     MT_UNKNOWN, MT_VOID, MT_BUILTIN, MT_RECORD, MT_ENUM, MT_REF, MT_ARRAY,
-    MT_FUNCTION, MT_DYNAMIC, MT_ANY, MT_PARAM, MT_STREAM, MT_BYTES, MT_VIEW, MT_COROUTINE, MT_NEVER
+    MT_FUNCTION, MT_DYNAMIC, MT_ANY, MT_PARAM, MT_BYTES, MT_VIEW, MT_COROUTINE, MT_NEVER
 } MirTypeKind;
 typedef struct {
     MirTypeKind kind;
@@ -143,29 +148,27 @@ typedef struct {
     MirTypeId element; /* referent, array element, or function result */
     int64_t length;
     size_t argCount;
-    const MirTypeId *argIds; /* generic arguments or function parameters */
+    const MirTypeId *argIds; /* generic arguments, function parameters or enum array domain */
 } MirType;
 
 /* Nominal identity precedes field definition so ref Node can refer back
  * to Node. These are logical members, with no target offsets or padding. */
 typedef struct { const char *name; MirTypeId type; } MirField;
-typedef enum {
-    MIR_ROLE_DATA, MIR_ROLE_UNIT, MIR_ROLE_DOMAIN, MIR_ROLE_TASK, MIR_ROLE_CHANNEL,
-    MIR_ROLE_SHARED, MIR_ROLE_SNAPSHOT
-} MirExecutionRole;
 typedef enum { MIR_OPAQUE, MIR_PLAIN, MIR_REFS } MirShape;
 typedef struct {
     size_t count;
     const MirField *fields;
     MirShape shape; /* plain value tree, borrowed leaves, or opaque */
     const MirBoundary *slots; /* parallel, only where a field has signed effects */
-    MirExecutionRole role; /* protocol identity, independent of spelling */
+    ProviderFamily role; /* protocol identity, independent of spelling */
     size_t activation; /* step declaration id + 1 for a coroutine environment */
     const bool *privateFields; /* omit from public structural reflection */
     const bool *checkedArrays; /* native fixed fields declaring checked invalidation */
     bool nominalWrapper; /* single field, initialized and consumed atomically */
     bool ownsStorage; /* storage fields are maintained by this owner */
     const bool *mutableCaptures; /* writable owned fields, indexed by capture */
+    size_t leaseCount; /* by-value completion leaves of an inert product, in field order */
+    bool leasePublishable; /* every completion result is independently copyable */
     bool closureEnv; /* structural operations follow actual capture fields */
     /* Reduce by-value children once at definition. A direct @empty still
      * takes precedence over canDefault when querying this record. */
@@ -187,34 +190,49 @@ typedef struct {
     bool needsInit, canDefault; /* only the first variant is initially active */
 } MirEnum;
 
-/* Each operation carries only its kind and typed operands. The provider
- * decides how to synchronize, wait and wake a blocked participant. */
-typedef enum {
-    MIR_SEND, MIR_RECV, MIR_TRY_RECV, MIR_CLOSE, MIR_DESCRIPTOR,
-    MIR_PUBLISH, MIR_SNAPSHOT, MIR_GENERATION, MIR_SHARED_READ, MIR_ADOPT,
-    MIR_SNAPSHOT_LEN, MIR_SNAPSHOT_AT, MIR_SNAPSHOT_RELEASE, MIR_SNAPSHOT_CLONE
-} MirSync;
-
 /* A value is defined and consumed in one block. Mutable
  * bindings cross edges by resolved name. Scope ids name lexical blocks,
- * independently of the placement chosen by the checker. */
+ * independently of the arena selected for each allocation. */
+/* Executable operations. The high three bits in the compact wire code
+ * specialize a family. They are never separate operations in the planner.
+ * Zero denotes an absent construction or a diagnostic in partial MIR. */
 typedef enum {
-    MIR_SCALAR, MIR_NULL, MIR_ALLOC, MIR_LOAD, MIR_AGGREGATE,
-    MIR_STORE, MIR_CALL,
-    MIR_ENV,  /* by-value closure environment, initialized with field stores */
-    MIR_ADDR,
-    MIR_INT, MIR_FLOAT, MIR_BOOL, MIR_STRING, MIR_BINARY, MIR_UNARY, MIR_CAST,
-    MIR_ARENA_ENTER, MIR_ARENA_EXIT,
-    MIR_QUIESCE, /* close activations before releasing their local inputs */
-    MIR_VIEW, /* base, lower bound, optional upper bound (defaults to length) */
-    MIR_VARIANT, MIR_IS_VARIANT, MIR_PAYLOAD, /* name selects the variant */
-    MIR_ACTIVE, MIR_END, /* local resource named by its resolved binding */
-    MIR_SYNC, /* typed operation on a synchronized handle */
-    MIR_AWAIT, /* join one task and project its typed result */
-    MIR_FORMAT, /* scalar to bytes, consumed by the immediately following output */
-    MIR_RESERVE, /* local slot without a value or cleanup obligation yet */
-    MIR_UNKNOWN
+    MIR_CONST = 1, MIR_COMPUTE, MIR_ALLOC, MIR_LOAD, MIR_CONSTRUCT,
+    MIR_STORE, MIR_CALL, MIR_ADDR, MIR_CAST,
+    MIR_VIEW,
+    MIR_IS_VARIANT, MIR_PAYLOAD, MIR_ACTIVE, MIR_END,
+    MIR_RESERVE
 } MirOp;
+/* Drain is an ordered boundary inside the scope. No storage or
+ * cleanup obligation may be retired before outstanding uses stop. */
+typedef enum { MS_LEAVE, MS_ENTER, MS_DRAIN } MirScopePhase;
+typedef uint8_t MirCode;
+enum {
+    MIR_GAP = 0,
+    MIR_SCOPE_EVENT = 31, /* lexical analysis record outside executable families */
+    MIR_SCALAR = MIR_CONST | (1 << 5), /* code symbol */
+    MIR_NULL   = MIR_CONST | (3 << 5),
+    MIR_INT    = MIR_CONST | (4 << 5),
+    MIR_FLOAT  = MIR_CONST | (5 << 5),
+    MIR_BOOL   = MIR_CONST | (6 << 5),
+    MIR_STRING = MIR_CONST | (7 << 5),
+    MIR_UNARY  = MIR_COMPUTE | (1 << 5),
+    MIR_BINARY = MIR_COMPUTE | (2 << 5),
+    MIR_AGGREGATE = MIR_CONSTRUCT | (1 << 5),
+    MIR_ENV       = MIR_CONSTRUCT | (2 << 5),
+    MIR_VARIANT   = MIR_CONSTRUCT | (3 << 5)
+};
+
+static inline unsigned mirOperation(MirCode code) { return code & 31u; }
+
+typedef enum {
+    MM_NONE, MM_ADD, MM_SUB, MM_MUL, MM_DIV, MM_REM, MM_AND, MM_OR, MM_XOR,
+    MM_LT, MM_GT, MM_LE, MM_GE, MM_EQ, MM_NE, MM_SHL, MM_SHR,
+    MM_NEG, MM_NOT, MM_INVERT, MM_BITS, MM_FULL
+} MirMath;
+/** @brief Decode an operator spelling for a specific operand count. */
+MirMath mirMath(const char *name, MirCode code);
+
 
 typedef size_t MirGlobalId;
 typedef size_t MirModuleId;
@@ -258,19 +276,32 @@ typedef struct {
     MirInst *base, *subscript;
 } MirPlace;
 
+/* Frozen operands are a typed slice, with no allocator or builder state. */
+typedef struct {
+    MirInst **data;
+    size_t len;
+} MirInputs;
+
+/** @brief Append an operand during construction, before freezing the instruction. */
+void mirAppendInput(Arena *arena, MirInputs *inputs, MirInst *value);
+static inline MirInputs mirFreezeInputs(Vec v) { return (MirInputs){(MirInst **)v.data, v.len}; }
+
 struct MirInst {
-    MirOp opcode;
+    MirCode opcode; /* use mirOperation for family dispatch */
+    uint8_t math;
+    bool isRef, declaration;
+    uint32_t localId; /* verified position + 1, zero for an unresolved or nonlocal place */
     MirTypeId typeId; /* value type, or destination type for a store/bind */
     union {
         int64_t integer;
         size_t function; /* MIR_SCALAR code pointer or MIR_ENV entry, declaration id + 1 */
         size_t payloadIndex; /* MIR_PAYLOAD */
-        MirSync sync; /* MIR_SYNC */
+        ProviderId provider; /* MIR_CALL */
         size_t join; /* MIR_STORE defines, MIR_LOAD receives a continuation parameter */
         double real;
         bool boolean;
         const char *string;
-        struct { MirRegionId arenaId; bool cancel; }; /* cancellation on a close edge */
+        struct { MirRegionId arenaId; bool cancel; MirScopePhase phase; }; /* cancellation on a close edge */
         bool singleton; /* MIR_VIEW bounded by one object */
         struct { bool reuse, upgrade; MirTypeId payload; }; /* MIR_ALLOC, mutually exclusive modes */
         struct { size_t requiredCount; const unsigned char *required; }; /* MIR_RESERVE, lexical defaults per field or element type */
@@ -284,23 +315,54 @@ struct MirInst {
     MirInst *value; /* store source */
     MirInst *calleeValue; /* block-local operand of an indirect call */
     MirCallSiteId callId; /* MIR_CALL only */
-    Vec inputs; /* MirInst* */
-    bool isRef, declaration;
+    MirInputs inputs;
 };
+
+static inline bool mirScopeEnter(const MirInst *i) {
+    return i->opcode == MIR_SCOPE_EVENT && i->data.phase == MS_ENTER;
+}
+
+static inline bool mirScopeExit(const MirInst *i) {
+    return i->opcode == MIR_SCOPE_EVENT && i->data.phase == MS_LEAVE;
+}
+
+static inline bool mirScopeDrain(const MirInst *i) {
+    return i->opcode == MIR_SCOPE_EVENT && i->data.phase == MS_DRAIN;
+}
+
+static inline bool mirScopeChange(const MirInst *i) {
+    return mirScopeEnter(i) || mirScopeExit(i);
+}
+
+static inline bool mirProviderCall(const MirInst *i) {
+    return i->opcode == MIR_CALL && i->data.provider != PROVIDER_NONE;
+}
+
+static inline bool mirCompletesAccess(const MirInst *i) {
+    const ProviderMethod *method = mirProviderCall(i) ? providerMethod(i->data.provider) : NULL;
+    return method && method->hook == PH_COMPLETE;
+}
+
+/** @brief A successful test only releases the access, never the result. */
+static inline bool mirPollsAccess(const MirInst *i) {
+    return mirProviderCall(i) && i->data.provider->hook == PH_POLL;
+}
+
+static inline bool mirIndependentCall(const MirInst *i) {
+    return mirProviderCall(i) && !mirCompletesAccess(i);
+}
 
 /** @brief Exact float and unsigned bit copy with no numeric conversion. */
 static inline bool mirFloatBits(const MirInst *i) {
-    return i->opcode == MIR_UNARY && i->name && i->name[0] == 'f' &&
-           !strcmp(i->name, primitiveName(PRIM_FLOAT_BITS));
+    return i->opcode == MIR_UNARY && i->math == MM_BITS;
 }
 
 /** @brief Unsigned u64 x u64 -> (lo:u64, hi:u64) with no overflow. */
 static inline bool mirFullProduct(const MirInst *i) {
-    return i->opcode == MIR_BINARY && i->name && i->name[0] == 'm' &&
-           !strcmp(i->name, primitiveName(PRIM_MUL_FULL64));
+    return i->opcode == MIR_BINARY && i->math == MM_FULL;
 }
 
-typedef enum { MIR_OPEN, MIR_JUMP, MIR_BRANCH, MIR_RETURN, MIR_TRAP, MIR_SUSPEND, MIR_DIVERGE } MirTerm;
+typedef enum { MIR_OPEN, MIR_JUMP, MIR_BRANCH, MIR_RETURN, MIR_TRAP, MIR_DIVERGE } MirTerm;
 typedef struct MirBlock MirBlock;
 struct MirBlock {
     size_t id;
@@ -311,6 +373,39 @@ struct MirBlock {
     MirInst *value;
     MirBlock *yes, *no;
 };
+
+/* A return can publish a value to the caller and retain two explicit
+ * successors, selected at the next entry. Neither exits the active scope.
+ * The verifier rejects a missing edge and a continuation outside a step. */
+/** @brief A final return unwinds the body and discharges its obligations. */
+static inline bool mirFinalReturn(const MirBlock *b) {
+    return b->term == MIR_RETURN && !b->yes && !b->no;
+}
+
+/** @brief A resumable return retains a resume and a close continuation. */
+static inline bool mirResumableReturn(const MirBlock *b) {
+    return b->term == MIR_RETURN && b->yes && b->no;
+}
+
+/** @brief Stable, nonzero continuation selector. Zero means initial entry. */
+static inline size_t mirReturnState(const MirBlock *b) {
+    return mirResumableReturn(b) ? b->id + 1 : 0;
+}
+
+/* The verifier requires an ordered suffix of scope transitions after all
+ * executable instructions. Keep stable ids (including operand and GC facts)
+ * through analysis, and split off the edge without cloning or renumbering. */
+typedef struct {
+    size_t codeLen, count;
+    MirInst *const *events;
+} MirScopeEdge;
+
+static inline MirScopeEdge mirScopeEdge(const MirBlock *b) {
+    MirInst *const *ops = (MirInst **)b->code.data;
+    size_t n = b->code.len;
+    while (n && mirScopeChange(ops[n - 1])) --n;
+    return (MirScopeEdge){n, b->code.len - n, n < b->code.len ? ops + n : NULL};
+}
 
 typedef enum { MIR_PARAM_REF, MIR_PARAM_SCALAR, MIR_PARAM_OTHER, MIR_PARAM_FIELDS, MIR_PARAM_VIEW } MirParamKind;
 typedef struct {
@@ -323,9 +418,12 @@ typedef struct {
 typedef struct {
     MirBodyId id;
     int declarationLine;
+    bool closedScalar; /* validated SDK owner/effect summary at revision zero */
+    uint32_t summaryOffset; /* draft SDK record to complete after analysis, zero otherwise */
     bool dependency; /* discovered from a direct call outside the root file */
     MirDecl *decl; /* arena-stable declaration, also indexed by decl->id */
     MirRegionId root;
+    uint32_t localCount; /* assigned with localId by the verifier */
     Vec params; /* MirParam, exactly the declared signature */
     Vec blocks; /* MirBlock*, entry is block zero */
     Vec groups; /* MirGroup, only scopes that accept concurrent work */
@@ -336,9 +434,11 @@ typedef struct { const char *path, *text; int line; } MirCText;
 
 typedef struct {
     Arena *arena;
+    ProviderCatalog *providers; /* bound before verification */
     Vec prologues; /* MirCText in module order */
     size_t runnerSlots; /* nonzero only in a separate build-time program */
     size_t instructionCount, revision;
+    bool freestanding; /* Target has no implicit system services. */
     bool modelGcBoundaries; /* diagnostic GC placement only */
     Vec modules; /* const char * by logical module Arena id */
     Vec globals; /* MirGlobal by static slot id */
@@ -366,6 +466,9 @@ bool mirPackedValid(MirModule *m, MirTypeId id, const unsigned char *data, size_
 MirConstant mirPackedScalar(MirModule *m, MirTypeId id, const unsigned char *bytes);
 /** @brief Initialize an empty module and all of its identity tables in the supplied arena. */
 void mirInitModule(MirModule *m, Arena *arena);
+/** @brief Compute the close-only subgraph of a structurally checked body.
+ * Return NULL if closing could itself produce another resumable return. */
+const bool *mirClosePaths(MirModule *m, MirBody *fn);
 /** @brief Reserve matching declaration and instance IDs. The declaration has no body until one
  * is attached. */
 MirDecl *mirAddDecl(MirModule *m, const char *name, MirDeclKind kind, MirAbi abi);
@@ -413,7 +516,29 @@ size_t mirPayloadMember(const MirEnum *layout, const char *key);
 size_t mirVariantIndex(const MirEnum *layout, const char *name);
 /** @brief Recover the single type argument of an execution handle with the requested role, or
  * zero. */
-MirTypeId mirHandleElement(MirModule *m, MirTypeId id, MirExecutionRole role);
+MirTypeId mirHandleElement(MirModule *m, MirTypeId id, ProviderFamily role);
+/** @brief Get the type parameter of a receiver with a verified capability. */
+MirTypeId mirCapabilityElement(MirModule *m, MirTypeId id, unsigned flag);
+/** @brief Identity of a declared native hook for this concrete owner. */
+ProviderId mirOwnerHook(MirModule *m, MirTypeId id, ProviderHook hook);
+/** @brief Apply the provider's concrete transfer or independent-copy bound. */
+bool mirProviderItem(MirModule *m, ProviderFamily role, MirTypeId item);
+/** @brief Number of completion leaves reachable through validated, inert fields. */
+size_t mirLeaseCount(MirModule *m, MirTypeId id);
+/** @brief Does this product hold only independently copyable task results? */
+bool mirLeasePublishable(MirModule *m, MirTypeId id);
+/** @brief Descend one level, replacing the leaf ordinal by its field-relative ordinal. */
+const MirField *mirLeaseField(MirModule *m, MirTypeId id, size_t *leaf);
+/** @brief Resolve one leaf to a unique registration or a formal-relative ordinal. */
+const MirInst *mirLeaseOrigin(MirModule *m, MirBody *fn, const MirInst *v, size_t *leaf);
+/** @brief Formal slot (parameter + leaf * arity) or SIZE_MAX for a non-formal origin. */
+size_t mirLeaseParameter(MirModule *m, MirBody *fn, const MirInst *v, size_t leaf);
+/** @brief Unique initializer of an unaliased local read, or NULL. */
+const MirInst *mirLocalSource(MirBody *fn, const MirInst *v);
+/** @brief Peel only stable, type-identical local copies. Stop at projections and ambiguous reads. */
+const MirInst *mirStableOrigin(MirModule *m, MirBody *fn, const MirInst *v);
+/** @brief Source formal of an exact read or stable copy, or SIZE_MAX. */
+size_t mirSourceParameter(MirModule *m, MirBody *fn, const MirInst *v);
 /** @brief Find the concrete record layout associated with the type ID, if defined. */
 const MirRecord *mirRecord(MirModule *m, MirTypeId id);
 /** @brief Whether copying this record or enum carries borrowed storage. */
@@ -421,7 +546,7 @@ bool mirBorrowedAggregate(MirModule *m, MirTypeId id);
 /** @brief Does raw zero storage leave required members uninitialized? */
 bool mirNeedsInit(MirModule *m, MirTypeId id);
 /** @brief Select a typed default independently of raw initialization or transfer permissions. */
-MirOp mirDefaultOperation(MirModule *m, MirTypeId id);
+MirCode mirDefaultOperation(MirModule *m, MirTypeId id);
 /** @brief Test whether a modeled record permits all-zero initialization. */
 bool mirZeroRecord(MirModule *m, MirTypeId id);
 /** @brief Recognize arrays admitting a zero initializer, including empty dynamic slots. */
@@ -457,13 +582,11 @@ int mirIntegerWidth(const MirType *type);
 bool mirSendable(MirModule *m, MirTypeId id);
 /** @brief Snapshot elements are self-contained and have trivial copies. */
 bool mirPublishable(MirModule *m, MirTypeId id);
-/** @brief Stable name for a synchronized operation. */
-const char *mirSyncName(MirSync op);
 /** @brief Recognize typed slices and byte views, tolerating an absent descriptor. */
 bool mirIsView(const MirType *type);
 /** @brief Recognize the instruction family handled by scalar validation, including tag tests
  * and payload extraction. */
-bool mirIsScalarOp(MirOp op);
+bool mirIsScalarOp(MirCode op);
 /** @brief Check a scalar assignment after source-level type resolution. */
 /** @brief Identity, non-escalating borrows and lossless scalar adaptation. */
 bool mirAssignable(MirModule *m, MirTypeId to, const MirInst *value);
@@ -483,7 +606,7 @@ const MirBoundary *mirSlotContract(MirModule *m, const MirInst *callee);
 /** @brief Check the C parameter conversion, including the permitted erasure of a pointee type. */
 bool mirCArgument(MirModule *m, MirTypeId to, const MirInst *v);
 /** @brief Validate the arity and operand types of a resolved output primitive. */
-bool mirOutputAccepts(MirModule *m, MirOutput output, Vec *inputs);
+bool mirOutputAccepts(MirModule *m, MirOutput output, MirInputs *inputs);
 /** @brief Check consistency of module tables, declarations, bodies, control flow and typed
  * instructions. */
 bool mirVerify(MirModule *unit);

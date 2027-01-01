@@ -1,0 +1,399 @@
+// The SQLite document conventions and integer outcomes below are reviewed
+// against one pinned SDK. A header revision must receive a separate review.
+use abigen
+use bindJson as json
+use bindProbe as probe
+use bindTree as tree
+use bindUtil as b
+use config
+use host
+use jobSequence as seq
+use jobutil as u
+use options
+use std::text::ops
+use std::text::string
+
+struct proposal {info:config::node,draft:slice<u8>,plan:probe::witnesses}
+fn hash()->slice<u8> {return "89b62c671c5964e137409ce034941b7b05a3af2c9875aba41f47f9483d0c2515"}
+fn symbols()->slice<slice<u8>> {
+    var names=b::words()
+    for e in seq::sqlite() {names.push(e.symbol)}
+    return b::sorted(names.values())
+}
+
+struct rule {
+    name:slice<u8>
+    receiver:slice<u8>
+    output:slice<u8>
+    tags:slice<slice<u8>>
+    types:slice<slice<u8>>
+    method:slice<u8>
+    policy:slice<u8>
+    phrases:slice<u8>
+}
+fn policy(name:slice<u8>)->(slice<u8>,slice<u8>,slice<u8>) {
+    return match name {
+        "sqlite3_open"=>("open","factory","returned in *ppDb, even if an error occurs"),
+        "sqlite3_close_v2"=>("","release","leave the database connection open and return [SQLITE_BUSY] / it returns [SQLITE_OK] regardless"),
+        "sqlite3_changes"=>("changes","int","number of rows modified"),
+        "sqlite3_prepare_v2"=>("prepareV2","factory","*ppStmt is set to NULL / using [sqlite3_finalize()]"),
+        "sqlite3_bind_int"=>("bindInt","status","leftmost SQL parameter has an index of 1 / [sqlite3_step()] has been called more recently than [sqlite3_reset()] / [SQLITE_RANGE] is returned"),
+        "sqlite3_step"=>("step","branch","[SQLITE_DONE] means / [SQLITE_ROW]"),
+        "sqlite3_reset"=>("reset","status","back to its initial state / retain their values"),
+        "sqlite3_data_count"=>("","bounds","number of columns in the current row / returns 0"),
+        "sqlite3_column_int"=>("columnInt","index","column index is out of range, the result is undefined / [sqlite3_step()] has returned [SQLITE_ROW] and neither [sqlite3_reset()] nor [sqlite3_finalize()]"),
+        "sqlite3_finalize"=>("","release","called to delete a [prepared statement] / can be called at any point"),
+        _=>("","","")
+    }
+}
+
+fn signature(table:ref tree::header,name:slice<u8>)->?rule {
+    let item=table.item(name)
+    if item.kind!="function" || tree::flag(item.node,"variadic") || !b::has(table.direct,name) {return none}
+    let (ret,_)=tree::splitArgs(tree::ctype(item.node))
+    if ret!="int" {return none}
+    let args=tree::params(item.node)
+    var tags=b::words()
+    var receiver:slice<u8>=""
+    var output:slice<u8>=""
+    let (method,mode,phrases)=policy(name)
+    if mode=="" {return none}
+    for ty in args {
+        if ty=="sqlite3 **" || ty=="sqlite3_stmt **" {
+            if output!="" {return none}
+            output=ty[..ty.len()-3]
+            if !(table.aliases.get(output) ?? "").startsWith("struct ") {return none}
+        } else if ty=="sqlite3 *" || ty=="sqlite3_stmt *" {
+            if receiver!="" {return none}
+            receiver=ty[..ty.len()-2]
+        }
+    }
+    if (mode=="factory")!=(output!="") || receiver=="" && output=="" {return none}
+    if output=="sqlite3_stmt" && receiver!="sqlite3" || output=="sqlite3" && receiver!="" {return none}
+    for i in 0..args.len() {
+        let ty=args[i]
+        if receiver!="" && ty==host::join(receiver," *") {
+            if i!=0 {return none}
+            tags.push(if output=="" {"borrow"} else {"parent"})
+        } else if output!="" && ty==host::join(output," **") {tags.push("owned-out")}
+        else if ty=="const char **" {tags.push("null:const char**")}
+        else if ty=="const char *" {
+            tags.push(if i+1<args.len() && args[i+1]=="int" {"borrow-text-int"} else {"borrow-cstr"})
+        } else if ty=="int" {
+            tags.push(if i>0 && tags.data[i-1]=="borrow-text-int" {"length"} else {"int"})
+        } else {return none}
+    }
+    if mode=="release" && (tags.n!=1 || tags.data[0]!="borrow") {return none}
+    return some(rule{name:name,receiver:receiver,output:output,tags:tags.values(),types:args,
+                     method:method,policy:mode,phrases:phrases})
+}
+
+fn documentation(table:ref tree::header,source:slice<u8>,r:ref rule)->?slice<u8> {
+    let pos=options::number(table.item(r.name).node.get("loc").get("offset").value)
+    if pos<0 || pos>=source.len() || !source[pos..].startsWith(r.name) {return none}
+    let start=source[..pos].rfind("CAPI3REF:")?
+    let brief=source[start..pos].before("*/")?
+    var words=b::words()
+    for line in brief.pieces("\n") {
+        var s=line.trim()
+        while s.startsWith("*") {s=s[1..]}
+        for word in s.words(" \t\r\n") {words.push(word)}
+    }
+    let doc=b::join(words.values()," ")
+    var evidence=b::words()
+    if r.receiver!="" {
+        let role=if r.policy=="release" {"DESTRUCTOR"} else {"METHOD"}
+        evidence.push(f"{role} {r.receiver}".snapshot())
+    }
+    if r.output!="" {evidence.push(host::join("CONSTRUCTOR ",r.output))}
+    var found:i64=0
+    for i in 0..words.n {
+        let word=words.data[i]
+        if word!="METHOD:" && word!="CONSTRUCTOR:" && word!="DESTRUCTOR:" {continue}
+        if i+1>=words.n || found>=evidence.n || evidence.data[found]!=f"{word[..word.len()-1]} {words.data[i+1]}".view() {return none}
+        found+=1
+    }
+    if found!=evidence.n {return none}
+    for phrase in r.phrases.pieces(" / ") {if !doc.contains(phrase) {return none}}
+    evidence.push(r.phrases)
+    let citation=config::quote(b::join(evidence.values()," / "))
+    let line=1+source[..start].count("\n")
+    return some(f"{{\"symbol\":\"{r.name}\",\"line\":{line},\"text\":{citation}}}".snapshot())
+}
+
+// Helpers emitted into the *observed* test program. Nonzero handles get
+// monotonically increasing IDs. No address can be silently reused.
+fn prelude()->string {
+    var c=string::from("#include <sqlite3.h>\n\n#include <stdio.h>\n#include <stdlib.h>\n#include <stdint.h>\n\n")
+    c.append("static uintptr_t ids[512];\nstatic unsigned calls, last;\n\n")
+    c.append("static unsigned lookup(const void *ptr) {\n    if (!ptr) return 0;\n")
+    c.append("    for (unsigned i = 1; i <= last; ++i)\n        if (ids[i] == (uintptr_t)ptr) return i;\n    return 0;\n}\n")
+    c.append("static unsigned result_id(const void *p, const char *name) {\n    if (!p) return 0;\n")
+    c.append("    if (lookup(p)) { fprintf(stderr, \"STOP alias %s\\n\", name); exit(91); }\n")
+    c.append("    if (++last >= sizeof(ids)/sizeof(ids[0])) exit(92);\n    ids[last] = (uintptr_t)p;\n    return last;\n}\n")
+    c.append("static unsigned argument_id(const void *p) {\n    unsigned key = lookup(p);\n")
+    c.append("    if (!key) { fputs(\"STOP unknown argument\\n\", stderr); exit(93); }\n    return key;\n}\n\n\n")
+    c.append("#include <string.h>\nstatic void text(const char *s, size_t n) {\n    if (!s || n > 4096) exit(95);\n")
+    c.append("    fputs(\" x\", stderr);\n    for (size_t i=0; i<n; ++i) fprintf(stderr, \"%02x\", (unsigned char)s[i]);\n}\n")
+    return take c
+}
+
+fn observer(c:mut ref string,r:ref rule) {
+    var params=b::words()
+    var args=b::words()
+    for i in 0..r.types.len() {
+        params.push(f"{r.types[i]} a{i}".snapshot())
+        args.push(f"a{i}".snapshot())
+    }
+    let signature=b::join(params.values(),", ")
+    let call=b::join(args.values(),", ")
+    c.append(f"\nint __real_{r.name}({signature});\nint __wrap_{r.name}({signature}) {{\n")
+    c.append(f"if (++calls > 4096) exit(94);\nfputs(\"{r.name}\", stderr);\n")
+    var after=string::withCap(80)
+    for i in 0..r.tags.len() {
+        match r.tags[i] {
+            "borrow"|"parent"=>{c.append(f"fprintf(stderr, \" @%u\", argument_id(a{i}));\n")}
+            "owned-out"=>{
+                c.append(f"if (!a{i} || *a{i}) exit(96);\n")
+                after.append(f"fprintf(stderr, \" @%u\", result_id(*a{i}, \"{r.name}\"));\n")
+            }
+            "null:const char**"=>{c.append(f"if (a{i}) exit(97);\n")}
+            "int"=>{c.append(f"fprintf(stderr, \" %d\", a{i});\n")}
+            "borrow-text-int"=>{c.append(f"text(a{i}, a{i+1});\n")}
+            "borrow-cstr"=>{c.append(f"if (!a{i}) exit(95);\ntext(a{i}, strlen(a{i}));\n")}
+            _=>{}
+        }
+    }
+    c.append(f"int rc = __real_{r.name}({call});\n{after}")
+    c.append("fprintf(stderr, \" %d\\n\", rc);\nreturn rc;\n}")
+}
+
+fn hex(s:slice<u8>)->?slice<u8> {
+    if s=="" || s.len()>256 {return none}
+    let alphabet="0123456789abcdef"
+    var out=string::from("x")
+    for v in s {
+        if v<32 || v>126 {return none}
+        out.push(alphabet[i64(v)/16])
+        out.push(alphabet[i64(v)%16])
+    }
+    return some(out.snapshot())
+}
+
+fn expectedError(expr:slice<u8>,code:i32)->slice<u8> {
+    let kind=if code==0 {"if let invalidHandle = e { }"} else {f"if let nativeCode(n) = e {{ if n != {code} {{ return 2 }} }}".snapshot()}
+    return f"if let failure(e) = {expr} {{ {kind} else {{ return 3 }} }} else {{ return 4 }}".snapshot()
+}
+
+
+// The call stack, branch results, and immediate row-width check are validated
+// independently of state labels before any witness is allowed to execute.
+fn lower(c:mut ref string,edges:slice<seq::edge>,rules:ref b::index<rule>,path:slice<u8>,
+         key:slice<u8>,counts:mut ref b::index<i64>)->?probe::path {
+    var trace=string::withCap(256)
+    var body=b::words()
+    var state:slice<u8>="start"
+    var live=b::words()
+    var created=b::words()
+    var row=false
+    var width:i32=0
+    c.append(f"    if (!strcmp(argv[1], \"{key}\")) {{\n")
+    for index in path {
+        let e=edges[i64(index)]
+        let r=rules.get(e.symbol)?
+        if e.source!=state || (r.receiver=="")!=(live.n==0) ||
+           live.n>0 && r.receiver!=live.data[live.n-1] || (e.produced==0)!=(r.output=="") {return none}
+        state=e.target
+        if r.policy=="index" {
+            let col=options::number(e.args)
+            if !row || col<0 || col>=width {return none}
+        }
+        if r.policy=="bounds" {
+            if !row || e.result<=0 {return none}
+            width=e.result
+        } else {
+            width=0
+            row=r.policy=="branch" && e.result==100
+        }
+        let depth=live.n
+        var params=b::words()
+        var args=b::words()
+        var rest=e.args
+        trace.append(e.symbol)
+        for tag in r.tags {
+            match tag {
+                "borrow"|"parent"=>{params.push(f"h{depth}".snapshot()) trace.append(f" @{depth}")}
+                "owned-out"=>{
+                    if b::has(created.values(),r.output) {return none}
+                    created.push(r.output)
+                    params.push(f"&h{depth+1}".snapshot())
+                }
+                "null:const char**"=>{params.push("NULL")}
+                "length"=>{}
+                "int"=>{
+                    let word=rest.before(" ") ?? rest
+                    let magnitude=options::number(word.stripPrefix("-") ?? word)
+                    if magnitude<0 || magnitude>2147483647 {return none}
+                    params.push(word)
+                    args.push(word)
+                    trace.append(f" {word}")
+                    rest=rest.after(" ") ?? ""
+                }
+                "borrow-text-int"|"borrow-cstr"=>{
+                    let text=hex(rest)?
+                    let value=config::quote(rest)
+                    params.push(value)
+                    args.push(value)
+                    trace.append(f" {text}")
+                    if tag=="borrow-text-int" {params.push(f"{rest.len()}".snapshot())}
+                    rest=""
+                }
+                _=>{return none}
+            }
+        }
+        if rest!="" {return none}
+        let argv=b::join(params.values(),", ")
+        c.append(f"        rc = {e.symbol}({argv});\n")
+        if r.policy=="release" {
+            c.append(f"        h{depth} = NULL;\n")
+            live.n-=1
+        }
+        var condition=f"rc != {e.result}"
+        if r.output!="" {
+            let op=if e.produced==1 {"=="} else {"!="}
+            condition.append(f" || h{depth+1} {op} NULL")
+            if e.produced==1 {trace.append(f" @{depth+1}") live.push(r.output)}
+            else {trace.append(" @0")}
+        }
+        c.append(f"        if ({condition}) goto mismatch;\n")
+        trace.append(f" {e.result}\n")
+        // A successful constructor must have a live output. Count successful
+        // releases separately from deliberately exercised failing pathways.
+        if e.result==0 && (r.output=="" || e.produced==1) {
+            let prior=counts.get(e.symbol) ?? 0
+            counts.put(e.symbol,prior+1)
+        }
+        if r.policy=="release" {
+            if e.result!=0 {
+                if depth!=2 {return none}
+                body.push(expectedError(f"h{depth}.finish()",e.result))
+            }
+            continue
+        }
+        if r.policy=="bounds" {continue}
+        let prefix=if depth==0 {"sqlite3::"} else {f"h{depth}.".snapshot()}
+        let values=b::join(args.values(),", ")
+        let expr=f"{prefix}{r.method}({values})"
+        if r.output!="" {
+            if e.result!=0 || e.produced!=1 {body.push(expectedError(expr.view(),e.result))}
+            else {body.push(f"var h{depth+1} = {expr}!".snapshot())}
+        } else if r.policy=="status" {
+            if e.result==0 {body.push(f"{expr}!".snapshot())}
+            else {body.push(expectedError(expr.view(),e.result))}
+        } else if r.policy=="branch" {
+            if e.result==100 || e.result==101 {body.push(f"if {expr}! != {e.result==100} {{ return 5 }}".snapshot())}
+            else {body.push(expectedError(expr.view(),e.result))}
+        } else {body.push(f"if {expr}! != {e.result} {{ return 6 }}".snapshot())}
+    }
+    if state!="end" || live.n!=0 {return none}
+    c.append("        return 0;\n    }\n")
+    return some(probe::path{key:key,trace:trace.snapshot(),body:body.values()})
+}
+
+fn parameters(r:ref rule)->slice<u8> {
+    var args=b::words()
+    for tag in r.tags {
+        if tag=="length" {continue}
+        let name=if r.policy=="index" && tag=="int" {"index"} else {tag}
+        args.push(config::quote(name))
+    }
+    return b::join(args.values(),", ")
+}
+
+fn contract(rules:ref b::index<rule>,success:ref b::index<i64>,owners:mut ref string)->?slice<u8> {
+    var draft=string::from("schema = 2\nheader = \"sqlite3.h\"\nname = \"database\"\n")
+    for ty in ["sqlite3","sqlite3_stmt"] {
+        let child=ty=="sqlite3_stmt"
+        let owner=if child {"statement"} else {"database"}
+        let prefix=if child {"children.statement."} else {""}
+        var acquire:slice<u8>=""
+        var drop:slice<u8>=""
+        for r in rules.values.values() {
+            if r.output==ty {
+                if acquire!="" {return none}
+                acquire=r.name
+            }
+            if r.receiver==ty && r.policy=="release" {
+                if drop!="" {return none}
+                drop=r.name
+            }
+        }
+        if !success.has(acquire) || !success.has(drop) {return none}
+        let ctor=rules.get(acquire)?
+        let parent=json::text(ctor.receiver)
+        u::add(owners,f"{{\"ctype\":\"{ty}\",\"owner\":\"{owner}\",\"acquire\":\"{acquire}\",\"drop\":\"{drop}\",\"parent\":{parent}}}")
+        if child {draft.append("[children.statement]\nparent = \"exclusive\"\n")}
+        draft.append(f"ownership = \"unique\"\nctype = \"{ty}\"\n[{prefix}acquire]\nsymbol = \"{acquire}\"\n")
+        let params=parameters(ref ctor)
+        draft.append(f"args = [{params}]\nsuccess = 0\nfailure = \"release-if-set\"\n")
+        if child {draft.append(f"method = \"{ctor.method}\"\n")}
+        draft.append(f"[{prefix}release]\nsymbol = \"{drop}\"\nconsumes = \"always\"\nnothrow = true\n")
+        draft.append(f"returns = \"status\"\nsuccess = 0\n[{prefix}methods]\n")
+        for r in rules.values.values() {
+            if r.receiver!=ty || r.output!="" || r.method=="" {continue}
+            let args=parameters(ref r)
+            let returns=if r.policy=="index" {"int"} else {r.policy}
+            draft.append(f"[{prefix}methods.{r.method}]\nsymbol = \"{r.name}\"\nargs = [{args}]\nreturns = \"{returns}\"\n")
+            if returns=="status" {draft.append("success = 0\n")}
+            if returns=="branch" {draft.append("success = 100\ndone = 101\n")}
+            if r.policy=="index" {draft.append("bounds = \"sqlite3_data_count\"\n")}
+        }
+    }
+    let raw=draft.snapshot()
+    let _=abigen::check(raw,"sqlite3")?
+    return some(raw)
+}
+
+fn sqlite(table:ref tree::header,source:slice<u8>)->?proposal {
+    if host::digest(source,0)!=hash() {return none}
+    if table.item("SQLITE_OK").body.trim()!="0" || table.item("SQLITE_ROW").body.trim()!="100" ||
+       table.item("SQLITE_DONE").body.trim()!="101" {return none}
+    let edges=seq::sqlite()
+    let coverage=seq::paths(edges,"start","end")?
+    let names=symbols()
+    var rules=b::table<rule>()
+    var watch=prelude()
+    var linker=string::from("-Wl")
+    var methods=b::table<slice<u8>>()
+    for name in names {
+        let r=signature(table,name)?
+        observer(ref watch,ref r)
+        linker.append(f",--wrap={name}")
+        if r.method!="" {methods.put(name,config::quote(r.method))}
+        rules.put(name,r)
+    }
+    var citations=string::withCap(2048)
+    for name in ["sqlite3_open","sqlite3_close_v2","sqlite3_changes","sqlite3_prepare_v2","sqlite3_bind_int",
+                 "sqlite3_step","sqlite3_reset","sqlite3_data_count","sqlite3_column_int","sqlite3_finalize"] {
+        let r=rules.get(name)?
+        u::add(ref citations,documentation(table,source,ref r)?)
+    }
+    var c=string::from("#include <sqlite3.h>\n#include <string.h>\nint main(int argc, char **argv) {\n")
+    c.append("    if (argc != 2) return 2;\n    int rc;\n    sqlite3 *h1 = NULL;\n    sqlite3_stmt *h2 = NULL;\n")
+    var paths=b::list<probe::path>()
+    var success=b::table<i64>()
+    for i in 0..coverage.paths.len() {
+        let pad=if i<10 {"0"} else {""}
+        let key=f"path{pad}{i}".snapshot()
+        paths.push(lower(ref c,edges,ref rules,coverage.paths[i],key,ref success)?)
+    }
+    c.append("    return 3;\nmismatch:\n    if (h2) (void)sqlite3_finalize(h2);\n    if (h1) (void)sqlite3_close_v2(h1);\n    return 4;\n}\n")
+    var owners=string::withCap(512)
+    let draft=contract(ref rules,ref success,ref owners)?
+    let public=json::object(ref methods)
+    let symbols=json::array(names)
+    let data=f"{{\"owners\":[{owners}],\"evidence\":[{citations}],\"transitions\":{edges.len()},\"adjacent\":{coverage.adjacent},\"symbols\":{symbols},\"profile\":\"sqlite-3.46.1\",\"public\":{public}}}"
+    let info=config::json(data.snapshot())?
+    let plan=probe::witnesses{native:c.snapshot(),watch:watch.snapshot(),linker:linker.snapshot(),blocked:true,paths:paths.values()}
+    return some(proposal{info:info,draft:draft,plan:plan})
+}

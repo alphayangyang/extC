@@ -1,0 +1,234 @@
+// A unit owns its scratch paths and the last successful frontend record.
+// Only a verified record authorises reusing snapshots after an edit.
+use host
+use manifest
+use native
+use options
+use process
+use store
+use std::io
+use std::text::string
+
+struct job {
+    root:slice<u8>
+    compiler:slice<u8>
+    flags:slice<u8>
+    entry:slice<u8>
+    output:slice<u8>
+    identity:slice<u8>
+    work:slice<u8>
+    key:slice<u8>
+    check:bool
+}
+
+struct plan {
+    source:slice<u8>
+    argv:slice<u8>
+    record:slice<u8>
+}
+
+const WIDTH=64
+// Header digests: entire record, action, three snapshots, warnings, generated C.
+const HEADER=7*WIDTH
+
+fn variable(env:mut ref string,key:slice<u8>,value:slice<u8>) {
+    options::push(env,key)
+    options::push(env,value)
+}
+
+fn environment(j:ref job)->slice<u8> {
+    var env=string::withCap(512)
+    for key in ["_","OLDPWD","SHLVL","CODEX_TOOL_CALL_ID","EXTC_FORGE_DIR",
+                "EXTC_FORGE_HOST_DIR","EXTC_FORGE_LOWER","EXTC_FORGE_GRAPH","EXTC_FORGE_PARTITIONED"] {
+        variable(ref env,key,"")
+    }
+    variable(ref env,"PWD",j.root)
+    variable(ref env,"EXTC_RUN_DIR",j.work)
+    variable(ref env,"EXTC_COMPTIME_CACHE_DIR",host::join(j.work,"/comptime"))
+    variable(ref env,"EXTC_FORGE_PROCEDURES",host::join(j.work,"/procedures"))
+    variable(ref env,"EXTC_FORGE_MIR",host::join(j.work,"/mir"))
+    variable(ref env,"EXTC_FORGE_LOWER",host::join(j.work,"/lower"))
+    return env.snapshot()
+}
+
+// Distinguish compiler executables, target flags, tool paths and contents,
+// environment, manifest, lockfiles, and projects sharing a single store.
+fn configure(j:mut ref job,base:slice<u8>)->bool {
+    var cc=host::location(2)
+    if cc=="" {cc="cc"}
+    var evaluator=host::location(3)
+    if evaluator=="" {evaluator=cc}
+    var flags=string::withCap(256)
+    flags.append(j.flags)
+    options::push(ref flags,host::join("--target-cc=",cc))
+    options::push(ref flags,host::join("--host-cc=",evaluator))
+    j.flags=flags.snapshot()
+    var key=string::withCap(512)
+    for item in ["forge-build-v2",base,j.compiler,j.root,j.entry,j.identity,host::digest("",3)] {
+        options::push(ref key,item)
+    }
+    let tool=process::find(j.root,cc)
+    var other=tool
+    if evaluator!=cc {other=process::find(j.root,evaluator)}
+    if tool=="" || other=="" {return false}
+    var previous:slice<u8>=""
+    var digest:slice<u8>=""
+    for path in [j.compiler,tool,other] {
+        options::push(ref key,path)
+        if previous!=path {digest=host::digest(path,1) previous=path}
+        if digest.len()!=WIDTH {return false}
+        key.append(digest)
+    }
+    if j.check {key.append("check")} else {key.append("build")}
+    key.append(j.flags)
+    j.key=host::digest(key.view(),0)
+    j.work=host::join(host::join(base,"/jobs/"),j.key)
+    return true
+}
+
+fn frontendCommand(j:ref job,path:slice<u8>)->slice<u8> {
+    var cmd=string::withCap(512)
+    options::push(ref cmd,j.compiler)
+    options::push(ref cmd,"--forge-plan")
+    options::push(ref cmd,path)
+    if j.check {options::push(ref cmd,"--check-only")}
+    else {
+        options::push(ref cmd,"--build")
+        options::push(ref cmd,"-o")
+        options::push(ref cmd,host::join(j.work,"/output"))
+    }
+    cmd.append(j.flags)
+    options::push(ref cmd,j.entry)
+    return cmd.snapshot()
+}
+
+// The SHA and probe checks run first, so the record is complete and paired.
+fn decode(j:ref job,record:slice<u8>,p:mut ref plan,live:bool)->bool {
+    let fields=process::unpack(record)
+    if fields.len()%2!=0 {return false}
+    var output:slice<u8>=""
+    var source:slice<u8>=""
+    var argv=string::withCap(256)
+    var i:i64=0
+    while i<fields.len() {
+        let kind=fields[i]
+        let value=fields[i+1]
+        if kind=="arg" {options::push(ref argv,value)}
+        else if live && kind=="semantic-trace" {io::stderr.println(host::join("semantic: ",value))}
+        else if kind=="output" {output=value}
+        else if kind=="source" {source=value}
+        else if !j.check && (kind=="input" || kind=="resource" || kind=="absent" || kind=="present") {
+            let path=host::absolute(j.root,value)
+            if host::sameFile(path,j.output) {return false}
+        }
+        i+=2
+    }
+    if !j.check {
+        if output!=host::join(j.work,"/output") || argv.len()==0 {return false}
+        var cut=source.len()
+        while cut>0 && source[cut-1]!=47 {cut-=1}
+        if cut==0 || source[..cut-1]!=j.work || process::kind(source)!=1 {return false}
+    }
+    p.source=source
+    p.argv=argv.snapshot()
+    p.record=record
+    return true
+}
+
+fn header(j:ref job,index:slice<u8>)->bool {
+    return index.len()>HEADER && index[WIDTH..2*WIDTH]==j.key &&
+           index[..WIDTH]==host::digest(index[WIDTH..],0) && store::validHex(index[..HEADER])
+}
+
+fn reuse(j:ref job,p:mut ref plan,index:slice<u8>)->bool {
+    let record=index[HEADER..]
+    if store::verifyInputs(record,false,j.root)!=0 || !decode(j,record,p,false) {return false}
+    if !j.check && host::digest(p.source,1)!=index[6*WIDTH..HEADER] {return false}
+    if let some(warnings)=host::load(host::join(j.work,"/warnings"),0) {
+        if host::digest(warnings,0)!=index[5*WIDTH..6*WIDTH] {return false}
+        io::stderr.print(warnings)
+        return true
+    }
+    return false
+}
+
+fn frontend(j:ref job,env:slice<u8>,p:mut ref plan)->i32 {
+    let path=host::join(j.work,"/plan")
+    let index=host::join(j.work,"/index")
+    let err=host::join(j.work,"/warnings")
+    let old=host::load(index,0) ?? ""
+    let prior=header(j,old)
+    if prior && reuse(j,p,old) {return 0}
+    let snapshots=[host::join(j.work,"/procedures"),host::join(j.work,"/mir"),host::join(j.work,"/lower")]
+    for i in 0..snapshots.len() {
+        let at=(2+i)*WIDTH
+        if !prior || host::digest(snapshots[i],1)!=old[at..at+WIDTH] {
+            if !host::publish(snapshots[i],"") {return process::error("cannot stage procedure snapshot")}
+        }
+    }
+    if !process::clear(path) || !process::clear(err) {return process::error("cannot prepare build files")}
+    let code=process::exec(j.root,frontendCommand(j,path),env,err,0)
+    let warnings=host::load(err,0) ?? ""
+    io::stderr.print(warnings)
+    if code!=0 {
+        io::stderr.println("extc: extC compilation failed")
+        return process::status(code)
+    }
+    let record=host::load(path,0) ?? ""
+    let validity=store::verifyInputs(record,false,j.root)
+    if validity<0 || !decode(j,record,p,true) {
+        return process::error("invalid compiler plan, changed inputs or output would replace an input")
+    }
+    if validity==0 {
+        var body=string::withCap(HEADER+record.len())
+        body.append(j.key)
+        for snapshot in snapshots {body.append(host::digest(snapshot,1))}
+        body.append(host::digest(warnings,0))
+        if j.check {body.append(host::digest("",0))}
+        else {body.append(host::digest(p.source,1))}
+        if body.len()!=HEADER-WIDTH {return process::error("missing frontend output")}
+        body.append(record)
+        let data=host::join(host::digest(body.view(),0),body.view())
+        if !host::publish(index,data) {return process::error("cannot write frontend index")}
+    }
+    return 0
+}
+
+fn current(j:ref job,p:ref plan)->bool {
+    var cfg:manifest::config={name:"",entry:"",out:"",tests:"",bench:"",identity:""}
+    return manifest::load(j.root,false,ref cfg) && cfg.identity==j.identity &&
+           store::verifyInputs(p.record,false,j.root)>=0
+}
+
+fn locked(j:ref job)->i32 {
+    let env=environment(j)
+    var p:plan={source:"",argv:"",record:""}
+    let code=frontend(j,env,ref p)
+    if code!=0 {return code}
+    if !j.check {
+        let status=native::build(j.root,j.work,env,p.source,p.argv)
+        if status!=0 {return status}
+    }
+    if !current(j,ref p) {return process::error("inputs changed during compilation")}
+    if !j.check {
+        let binary=host::load(host::join(j.work,"/output"),0) ?? ""
+        if binary.len()==0 {return process::error("missing native output")}
+        if !process::executable(j.output,binary) {return process::error("cannot publish executable")}
+    }
+    return 0
+}
+
+fn compile(compiler:slice<u8>,root:slice<u8>,base:slice<u8>,flags:slice<u8>,identity:slice<u8>,
+           entry:slice<u8>,out:slice<u8>,check:bool)->i32 {
+    var j:job={root:root,compiler:compiler,flags:flags,entry:entry,output:out,
+               identity:identity,work:"",key:"",check:check}
+    if !check && (host::sameFile(compiler,out) || host::sameFile(host::location(7),out) || host::sameFile(host::join(compiler,".forge/native"),out)) {
+        return process::error("output would replace compiler or driver")
+    }
+    if !configure(ref j,base) {return process::error("cannot identify compiler or C toolchain")}
+    let fd=process::lock(host::join(j.work,"/lock"))
+    if fd<0 {return process::error("cannot lock build directory")}
+    let code=locked(ref j)
+    process::unlock(fd)
+    return code
+}

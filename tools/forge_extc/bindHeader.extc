@@ -1,0 +1,387 @@
+// Lower only value types, then have the target C compiler check every selected
+// declaration, its full field closure and the signed representation of constants.
+use bindFold as fold
+use bindForward as forward
+use bindRun as run
+use bindTree as tree
+use bindUtil as b
+use config
+use host
+use std::text::ops
+use std::text::string
+
+fn identifier(name:slice<u8>)->bool {return b::publicName(name)}
+fn selection(text:slice<u8>)->?slice<slice<u8>> {
+    var names=b::words()
+    for item in text.pieces(",") {
+        let key=item.trim()
+        if !b::ident(key) {b::fail("--only needs a comma-separated list of C identifiers") return none}
+        names.push(key)
+    }
+    return some(b::sorted(names.values()))
+}
+
+fn typeName(name:slice<u8>)->slice<u8> {
+    var n:i64=0
+    while n<name.len() && name[n]>=65 && name[n]<=90 {n+=1}
+    if n>1 && n<name.len() && name[n]>=97 && name[n]<=122 {n-=1}
+    if n==0 {return name}
+    let prefix=name[..n].lowerAscii()
+    return host::join(prefix.view(),name[n..])
+}
+fn check(condition:slice<u8>,label:slice<u8>)->slice<u8> {
+    return f"_Static_assert({condition}, \"ABI mismatch: {label}\");\n".snapshot()
+}
+fn literal(value:slice<u8>)->slice<u8> {
+    if value=="-9223372036854775808" {return "(-9223372036854775807LL - 1)"}
+    if !value.startsWith("-") && (value.len()>19 || value.len()==19 && b::less("9223372036854775807",value)) {
+        return host::join(value,"ULL")
+    }
+    return host::join(value,"LL")
+}
+fn plain(name:slice<u8>,field:bool)->slice<u8> {
+    var raw=name.trim()
+    if !field {while raw.startsWith("const ") {raw=raw[6..].trimStart()}}
+    return raw
+}
+fn dimensions(s:slice<u8>)->bool {
+    var n:i64=0
+    while n<s.len() {
+        if s[n]!=91 || n+1>=s.len() || s[n+1]==48 || !b::digit(s[n+1]) {return false}
+        n+=1
+        while n<s.len() && b::digit(s[n]) {n+=1}
+        if n>=s.len() || s[n]!=93 {return false}
+        n+=1
+    }
+    return true
+}
+fn aligned(item:config::node)->bool {
+    let kind=item.str("kind")
+    return kind=="PackedAttr" || kind=="AlignedAttr" || kind=="MaxFieldAlignmentAttr"
+}
+struct abiType {exportedName:slice<u8>,c:slice<u8>,dims:slice<u8>}
+struct decl {name:slice<u8>,code:slice<u8>,checks:slice<u8>}
+struct projection {
+    lines:b::rows<decl>
+    active:b::rows<slice<u8>>
+    reason:slice<u8>
+    inlineSig:slice<u8>
+    module:slice<u8>
+    folded:b::index<slice<u8>>
+
+    fn fail(self:mut ref projection,detail:slice<u8>)->bool {
+        if self.reason=="" {self.reason=detail}
+        return false
+    }
+    fn unsupported(self:mut ref projection,detail:slice<u8>)->?abiType {
+        self.fail(detail)
+        return none
+    }
+    fn exported(self:mut ref projection,name:slice<u8>)->bool {
+        if identifier(name) {return true}
+        return self.fail(f"'{name}' is reserved or cannot be named in extC".snapshot())
+    }
+    fn put(self:mut ref projection,name:slice<u8>,code:slice<u8>,checks:slice<u8>)->bool {
+        for prior in self.lines.values() {
+            if prior.name==name {
+                if prior.code==code && prior.checks==checks {return true}
+                return self.fail(f"two declarations would both export {name}".snapshot())
+            }
+        }
+        self.lines.push(decl{name:name,code:code,checks:checks})
+        return true
+    }
+    fn lookup(self:ref projection,tag:slice<u8>,name:slice<u8>)->slice<u8> {
+        return self.folded.get(host::join(tag,name)) ?? ""
+    }
+}
+
+fn value(p:mut ref projection,h:ref tree::header,original:slice<u8>,field:bool)->?abiType {
+    var raw=plain(original,field)
+    var n:i64=0
+    while !h.types.has(raw) {
+        let target=h.aliases.get(raw) ?? break
+        if n>=h.aliases.keys.n {return p.unsupported("recursive typedef")}
+        raw=plain(target,field)
+        n+=1
+    }
+    if field && raw.startsWith("const ") {return p.unsupported(f"{original} has a read-only field type".snapshot())}
+    if raw.contains("*") {return p.unsupported(f"{original} needs an explicit pointer lifetime or callback contract".snapshot())}
+    if field {
+        if let some(i)=raw.find("[") {
+            let dims=raw[i..]
+            if i==0 || !dimensions(dims) {return p.unsupported(f"{raw} needs fixed non-empty array dimensions".snapshot())}
+            let sub=value(p,h,raw[..i],true)?
+            return some(abiType{exportedName:host::join(dims,sub.exportedName),c:sub.c,dims:host::join(dims,sub.dims)})
+        }
+    }
+    if let some(info)=h.types.get(raw) {return record(p,h,info)}
+    var exportedName:slice<u8>=match raw {"_Bool"=>"bool","void"=>"void","float"=>"f32","double"=>"f64",_=>""}
+    if fold::scalar(raw) {
+        exportedName=fold::storage(p.lookup("scalar:",raw))
+        if exportedName=="" {return p.unsupported(f"{original} is not compatible with a target fixed-width C integer".snapshot())}
+    }
+    if exportedName=="" {return p.unsupported(f"unsupported ABI type '{original}'".snapshot())}
+    return some(abiType{exportedName:exportedName,c:fold::native(exportedName),dims:""})
+}
+
+fn structure(p:mut ref projection,h:ref tree::header,node:config::node,c:slice<u8>,exportedName:slice<u8>)->bool {
+    let mirror=host::join("__extc_mirror_",exportedName)
+    var source=string::from(f"@frozen struct {exportedName} {{\n")
+    var body=string::from(f"struct {mirror} {{\n")
+    var checks=string::withCap(512)
+    for item in tree::inner(node) {
+        if aligned(item) {return p.fail(f"{c} has non-default alignment".snapshot())}
+        for attr in tree::inner(item) {
+            if aligned(attr) {return p.fail(f"{c} has non-default alignment".snapshot())}
+        }
+        if item.str("kind")!="FieldDecl" {continue}
+        let name=item.str("name")
+        if tree::flag(item,"isBitfield") || name=="" {return p.fail(f"{c} has bitfields or anonymous fields".snapshot())}
+        if !p.exported(name) {return false}
+        if h.macro(name) {return p.fail(f"{c}.{name} conflicts with a macro".snapshot())}
+        let ty=value(p,h,tree::ctype(item),true) ?? return false
+        source.append(f"    {name}: {ty.exportedName}\n")
+        body.append(f"    {ty.c} {name}{ty.dims};\n")
+        let expected=if ty.dims=="" {f"{ty.c} *".snapshot()} else {f"{ty.c} (*){ty.dims}".snapshot()}
+        checks.append(check(f"_Generic(&(({c} *)0)->{name}, {expected}: 1, default: 0)",f"{c}.{name} type"))
+        checks.append(check(f"offsetof({c}, {name}) == offsetof(struct {mirror}, {name})",f"{c}.{name} offset"))
+    }
+    if checks.len()==0 {return p.fail(f"{c} is empty".snapshot())}
+    source.append("}")
+    body.append("};\n")
+    body.append(check(f"sizeof({c}) == sizeof(struct {mirror})",f"{c} size"))
+    body.append(check(f"_Alignof({c}) == _Alignof(struct {mirror})",f"{c} alignment"))
+    body.append(checks.view())
+    return p.put(exportedName,source.snapshot(),body.snapshot())
+}
+
+fn record(p:mut ref projection,h:ref tree::header,info:tree::record)->?abiType {
+    let name=info.name
+    let c=info.ctype
+    let exportedName=typeName(name)
+    if !p.exported(exportedName) {return none}
+    if exportedName[0]<97 || exportedName[0]>122 {return p.unsupported(f"{name} needs a lowercase type name".snapshot())}
+    let id=info.node.str("id")
+    if b::has(p.active.values(),id) {return p.unsupported(f"recursive value {name}".snapshot())}
+    p.active.push(id)
+    if info.tag=="enum" {
+        let base=fold::integer(p.lookup("type:",name))
+        if base=="" {return p.unsupported("expected an integer constant or enum with a known representation")}
+        let native=fold::native(base)
+        let code=f"type {exportedName} = {base}\nimpl {exportedName} {{ use ==, != }}".snapshot()
+        let checks=check(f"_Generic(({c})0, {native}: 1, default: 0)",c)
+        if !p.put(exportedName,code,checks) {return none}
+    } else if info.tag=="struct" && tree::flag(info.node,"completeDefinition") {
+        if !structure(p,h,info.node,c,exportedName) {return none}
+    } else {return p.unsupported(f"{c} is opaque or a union and needs a reviewed adapter".snapshot())}
+    p.active.n-=1
+    return some(abiType{exportedName:exportedName,c:c,dims:""})
+}
+
+fn constant(p:mut ref projection,h:ref tree::header,name:slice<u8>)->bool {
+    if !p.exported(name) {return false}
+    let val=p.lookup("value:",name)
+    let kind=p.lookup("kind:",name)
+    if val=="" || kind=="" || kind=="0" {return p.fail("not an integer constant expression")}
+    var base=fold::integer(kind)
+    if base=="" {return p.fail("expected an integer constant or enum with a known representation")}
+    if let some(info)=h.members.get(name) {
+        let ty=record(p,h,info) ?? return false
+        base=ty.exportedName
+    }
+    let expr=fold::kind(name)
+    let lit=literal(val)
+    return p.put(name,f"const {name}: {base} = {val}".snapshot(),check(f"{expr} == {kind} && ({name}) == {lit}",name))
+}
+
+fn function(p:mut ref projection,h:ref tree::header,name:slice<u8>,target:slice<u8>,n:config::node)->bool {
+    if !p.exported(name) {return false}
+    if name=="main" {return p.fail("a project entry point is not an importable function")}
+    if tree::flag(n,"variadic") {return p.fail("variadic functions require a reviewed adapter")}
+    let local=n.str("storageClass")=="static"
+    let inlineDef=tree::flag(n,"inline")
+    if local || inlineDef {
+        if !local || !inlineDef || !tree::hasBody(n) {return p.fail("expected an exported function or a complete static inline definition")}
+        if let none=tree::prototype(h,target) {return p.fail("expected one direct, compatible static inline declaration and definition")}
+    }
+    let qual=tree::ctype(n)
+    let (ret,args)=tree::splitArgs(qual)
+    if args=="" || ret.contains("(") || qual.contains("__attribute__") || n.has("mangledName") && n.str("mangledName")!=target {
+        return p.fail("expected a complete C prototype with the default calling convention")
+    }
+    let ty=value(p,h,ret,false) ?? return false
+    let module=p.module
+    var safe=string::withCap(module.len())
+    for ch in module {safe.push(if b::part(ch) {ch} else {u8(95)})}
+    let moduleId=safe.snapshot()
+    let size=moduleId.len()
+    let symbol=f"extcInline{size}_{moduleId}_{name}".snapshot()
+    var native=b::words()
+    var names=b::words()
+    var proto=b::words()
+    var argv=b::words()
+    var actual=b::words()
+    let params=tree::params(n)
+    for i in 0..params.len() {
+        let arg=value(p,h,params[i],false) ?? return false
+        native.push(arg.c)
+        names.push(f"p{i}: {arg.exportedName}".snapshot())
+        proto.push(f"{arg.c} {symbol}_p{i}".snapshot())
+        argv.push(f"{symbol}_p{i}".snapshot())
+        actual.push(f"p{i}".snapshot())
+    }
+    if params.len()==0 {native.push("void") proto.push("void")}
+    let cargs=b::join(native.values(),", ")
+    let signature=b::join(names.values(),", ")
+    let checkABI=check(f"_Generic(&{target}, {ty.c} (*)({cargs}): 1, default: 0)",name)
+    let sig=f"({signature}) -> {ty.exportedName}".snapshot()
+    if !local && name==target {return p.put(name,f"extern!(\"extc-{module}\") fn {name}{sig} effects Addr=0 Cont=0".snapshot(),checkABI)}
+    let prefix=if ty.exportedName=="void" {""} else {"return "}
+    let decls=b::join(proto.values(),", ")
+    let values=b::join(argv.values(),", ")
+    let pass=b::join(actual.values(),", ")
+    let bridge=f"{checkABI}{ty.c} {symbol}({decls}) {{ {prefix}({target})({values}); }}\n".snapshot()
+    p.inlineSig=f"fn {name}{sig}".snapshot()
+    if !p.put(symbol,f"@private extern!(\"extc-{moduleId}\") fn {symbol}{sig} effects Addr=0 Cont=0".snapshot(),"") {return false}
+    return p.put(name,f"@inline\nfn {name}{sig} {{ {prefix}{symbol}({pass}) }}".snapshot(),bridge)
+}
+
+fn select(p:mut ref projection,h:ref tree::header,name:slice<u8>,e:tree::entry,target:slice<u8>)->slice<u8> {
+    let kind=e.kind
+    if kind=="function" {function(p,h,name,name,e.node) return name}
+    if kind=="struct" || kind=="union" || kind=="enum" {
+        let info=h.types.get(name) ?? h.types.get(f"{kind} {name}") ?? return ""
+        let ty=record(p,h,info) ?? return ""
+        if kind=="enum" {
+            for child in tree::inner(e.node) {
+                if child.str("kind")=="EnumConstantDecl" && !constant(p,h,child.str("name")) {return ""}
+            }
+        }
+        return ty.exportedName
+    }
+    if kind=="macro" && e.body.startsWith("(") {
+        if target!="" {function(p,h,name,target,h.item(target).node) return name}
+        p.fail("function-like macro requires a reviewed adapter or explicit --only with a direct, typed call forwarding each argument once in order on both compilers")
+    }
+    else if kind=="macro" || kind=="constant" {constant(p,h,name) return name}
+    else {p.fail("declaration not found in the requested header")}
+    return ""
+}
+
+struct report {
+    name:slice<u8>
+    kind:slice<u8>
+    prototype:slice<u8>
+    reason:slice<u8>
+    exportName:slice<u8>
+    declaration:slice<u8>
+    bridge:bool
+    lines:slice<decl>
+}
+struct result {source:slice<u8>,target:slice<u8>,adapter:slice<u8>,reports:slice<report>}
+
+fn probe(h:ref tree::header,reports:slice<report>,indices:slice<i64>)->?slice<u8> {
+    var checks=b::table<slice<u8>>()
+    for i in indices {
+        for row in reports[i].lines {checks.put(row.name,row.checks)}
+    }
+    let code=host::join(h.source,b::join(checks.values.values(),""))
+    let out=run::capture(h.root,h.cc,code,30)?
+    if out.code==0 {return some("")}
+    return some(run::describe(h.cc,out.err,code))
+}
+
+// A disagreement about one record cannot obscure other declarations. Split
+// failures down to individual roots and verify the surviving closure together.
+fn isolate(h:ref tree::header,reports:mut slice<report>,indices:slice<i64>,reason:slice<u8>)->bool {
+    if indices.len()==1 {
+        var detail=reason
+        for line in reason.pieces("\n") {if line.contains("error:") {detail=line break}}
+        reports[indices[0]].reason=host::join("target compiler rejected declaration: ",b::cut(detail,400))
+        return true
+    }
+    let mid=indices.len()/2
+    for half in [indices[..mid],indices[mid..]] {
+        let why=probe(h,reports,half) ?? return false
+        if why!="" && !isolate(h,reports,half,why) {return false}
+    }
+    return true
+}
+
+fn checked(h:ref tree::header,reports:mut slice<report>,candidates:slice<i64>,partial:bool)->bool {
+    if candidates.len()==0 {return true}
+    let reason=probe(h,reports,candidates) ?? return false
+    if reason=="" {return true}
+    if !partial {return b::fail(reason)}
+    let _=run::run(h.root,h.cc,h.source) ?? return false
+    if !isolate(h,reports,candidates,reason) {return false}
+    var survivors=b::list<i64>()
+    for i in candidates {if reports[i].reason=="" {survivors.push(i)}}
+    if survivors.n==0 {return true}
+    let why=probe(h,reports,survivors.values()) ?? return false
+    return why=="" || b::fail(why)
+}
+fn project(root:slice<u8>,modName:slice<u8>,header:slice<u8>,only:slice<slice<u8>>,cc:slice<u8>,
+           flags:slice<slice<u8>>,inspect:bool,resolved:slice<u8>)->?result {
+    let h=tree::open(root,header,cc,flags,resolved,false)?
+    let all=only.len()==1 && only[0]=="*"
+    let wanted=if all {h.direct} else {only}
+    let folded=fold::evaluate(ref h,wanted)?
+    let forwards=forward::targets(ref h,only)?
+    var seen=b::table<decl>()
+    var reports:mut slice<report> = new report[wanted.len()]
+    var candidates=b::list<i64>()
+    for i in 0..wanted.len() {
+        let name=wanted[i]
+        let item=h.item(name)
+        var p:projection={lines:b::list<decl>(),active:b::words(),reason:"",inlineSig:"",module:modName,folded:folded}
+        let target=forwards.get(name) ?? ""
+        let key=select(ref p,ref h,name,item,target)
+        var signature=p.inlineSig
+        if p.reason=="" {
+            for d in p.lines.values() {
+                if let some(prior)=seen.get(d.name) {
+                    if prior.code!=d.code || prior.checks!=d.checks {
+                        p.reason=host::join("conflicting extC name ",d.name)
+                        break
+                    }
+                }
+                if d.name==key && signature=="" {signature=d.code}
+            }
+        }
+        if signature=="" && p.reason=="" {p.reason="declaration not found in the requested header"}
+        if p.reason=="" {
+            for d in p.lines.values() {seen.put(d.name,d)}
+            candidates.push(i)
+        } else if !all && !inspect {
+            b::fail(f"{header}: cannot import {name}: {p.reason}")
+            return none
+        }
+        let prototype=if item.kind=="function" {tree::ctype(item.node)} else {""}
+        reports[i]=report{name:name,kind:item.kind,reason:p.reason,exportName:key,prototype:prototype,
+            declaration:signature,bridge:p.inlineSig!="",lines:p.lines.values()}
+    }
+    if !checked(ref h,reports,candidates.values(),all || inspect) {return none}
+    var source=b::table<slice<u8>>()
+    var inlineChecks=b::table<slice<u8>>()
+    var preface:slice<u8>="// Target-checked scalar signatures. No pointer or callback contracts are inferred."
+    for row in reports {
+        if row.reason!="" {continue}
+        for d in row.lines {
+            if !d.code.startsWith("extern!") {preface="// Target-checked value declarations. Pointer lifetimes require a contract."}
+            source.put(d.name,d.code)
+            if row.bridge {inlineChecks.put(d.name,d.checks)}
+        }
+    }
+    if source.keys.n==0 && !inspect {
+        b::fail(f"{header}: no supported value declarations, inspect with extc bind")
+        return none
+    }
+    var body=string::from(preface)
+    body.push(10)
+    for line in source.values.values() {body.append(line) body.push(10)}
+    var adapter:slice<u8>=""
+    if inlineChecks.keys.n>0 {adapter=host::join(h.source,b::join(inlineChecks.values.values(),""))}
+    return some(result{source:body.snapshot(),target:h.target,adapter:adapter,reports:reports})
+}

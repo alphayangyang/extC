@@ -1,0 +1,298 @@
+// Optional GIRepository 3.0 metadata. Load just the introspection library,
+// read annotations, and release each GIBaseInfo before its repository.
+// The described functions are never loaded or called by the discovery step.
+use bindOwners as owners
+use bindTree as tree
+use bindUtil as b
+use host
+use std::dl
+use std::text::ops
+use std::text::string
+
+struct repository {
+    init:fn()->?ref void effects Addr=0 Cont=0
+    release:fn(ref void)->void effects Addr=0 Cont=0
+    requireLib:fn(ref void,ref u8,ref u8,i32,?ref void)->?ref void effects Addr=0 Cont=0
+    path:fn(ref void,ref u8)->?ref u8 effects Addr=0 Cont=0
+    count:fn(ref void,ref u8)->u32 effects Addr=0 Cont=0
+    info:fn(ref void,ref u8,u32)->?ref void effects Addr=0 Cont=0
+    isA:fn(ref void,u64)->i32 effects Addr=0 Cont=0
+    structId:fn()->u64 effects Addr=0 Cont=0
+    typeName:fn(ref void)->?ref u8 effects Addr=0 Cont=0
+    freeName:fn(ref void)->?ref u8 effects Addr=0 Cont=0
+    nMethods:fn(ref void)->u32 effects Addr=0 Cont=0
+    method:fn(ref void,u32)->?ref void effects Addr=0 Cont=0
+    unref:fn(ref void)->void effects Addr=0 Cont=0
+    name:fn(ref void)->?ref u8 effects Addr=0 Cont=0
+    symbol:fn(ref void)->?ref u8 effects Addr=0 Cont=0
+    flags:fn(ref void)->u32 effects Addr=0 Cont=0
+    isMethod:fn(ref void)->i32 effects Addr=0 Cont=0
+    receiver:fn(ref void)->i32 effects Addr=0 Cont=0
+    transfer:fn(ref void)->i32 effects Addr=0 Cont=0
+    asyncCall:fn(ref void)->i32 effects Addr=0 Cont=0
+    throws:fn(ref void)->i32 effects Addr=0 Cont=0
+    skip:fn(ref void)->i32 effects Addr=0 Cont=0
+    deprecated:fn(ref void)->i32 effects Addr=0 Cont=0
+    nArgs:fn(ref void)->u32 effects Addr=0 Cont=0
+    ret:fn(ref void)->?ref void effects Addr=0 Cont=0
+    tag:fn(ref void)->i32 effects Addr=0 Cont=0
+    pointer:fn(ref void)->i32 effects Addr=0 Cont=0
+    interfaceInfo:fn(ref void)->?ref void effects Addr=0 Cont=0
+}
+
+fn load(h:ref void)->?repository {
+    let initPtr=dl::sym(h,"gi_repository_new")?
+    let releasePtr=dl::sym(h,"g_object_unref")?
+    let requireLibPtr=dl::sym(h,"gi_repository_require")?
+    let pathPtr=dl::sym(h,"gi_repository_get_typelib_path")?
+    let countPtr=dl::sym(h,"gi_repository_get_n_infos")?
+    let infoPtr=dl::sym(h,"gi_repository_get_info")?
+    let isAPtr=dl::sym(h,"g_type_check_instance_is_a")?
+    let structIdPtr=dl::sym(h,"gi_struct_info_get_type")?
+    let typeNamePtr=dl::sym(h,"gi_registered_type_info_get_type_name")?
+    let freeNamePtr=dl::sym(h,"gi_struct_info_get_free_function_name")?
+    let nMethodsPtr=dl::sym(h,"gi_struct_info_get_n_methods")?
+    let methodPtr=dl::sym(h,"gi_struct_info_get_method")?
+    let unrefPtr=dl::sym(h,"gi_base_info_unref")?
+    let namePtr=dl::sym(h,"gi_base_info_get_name")?
+    let symbolPtr=dl::sym(h,"gi_function_info_get_symbol")?
+    let flagsPtr=dl::sym(h,"gi_function_info_get_flags")?
+    let isMethodPtr=dl::sym(h,"gi_callable_info_is_method")?
+    let receiverPtr=dl::sym(h,"gi_callable_info_get_instance_ownership_transfer")?
+    let transferPtr=dl::sym(h,"gi_callable_info_get_caller_owns")?
+    let asyncCallPtr=dl::sym(h,"gi_callable_info_is_async")?
+    let throwsPtr=dl::sym(h,"gi_callable_info_can_throw_gerror")?
+    let skipPtr=dl::sym(h,"gi_callable_info_skip_return")?
+    let deprecatedPtr=dl::sym(h,"gi_base_info_is_deprecated")?
+    let nArgsPtr=dl::sym(h,"gi_callable_info_get_n_args")?
+    let retPtr=dl::sym(h,"gi_callable_info_get_return_type")?
+    let tagPtr=dl::sym(h,"gi_type_info_get_tag")?
+    let pointerPtr=dl::sym(h,"gi_type_info_is_pointer")?
+    let interfaceInfoPtr=dl::sym(h,"gi_type_info_get_interface")?
+    return some(repository{
+        init:fn()->?ref void(initPtr),
+        release:fn(ref void)->void(releasePtr),
+        requireLib:fn(ref void,ref u8,ref u8,i32,?ref void)->?ref void(requireLibPtr),
+        path:fn(ref void,ref u8)->?ref u8(pathPtr),
+        count:fn(ref void,ref u8)->u32(countPtr),
+        info:fn(ref void,ref u8,u32)->?ref void(infoPtr),
+        isA:fn(ref void,u64)->i32(isAPtr),
+        structId:fn()->u64(structIdPtr),
+        typeName:fn(ref void)->?ref u8(typeNamePtr),
+        freeName:fn(ref void)->?ref u8(freeNamePtr),
+        nMethods:fn(ref void)->u32(nMethodsPtr),
+        method:fn(ref void,u32)->?ref void(methodPtr),
+        unref:fn(ref void)->void(unrefPtr),
+        name:fn(ref void)->?ref u8(namePtr),
+        symbol:fn(ref void)->?ref u8(symbolPtr),
+        flags:fn(ref void)->u32(flagsPtr),
+        isMethod:fn(ref void)->i32(isMethodPtr),
+        receiver:fn(ref void)->i32(receiverPtr),
+        transfer:fn(ref void)->i32(transferPtr),
+        asyncCall:fn(ref void)->i32(asyncCallPtr),
+        throws:fn(ref void)->i32(throwsPtr),
+        skip:fn(ref void)->i32(skipPtr),
+        deprecated:fn(ref void)->i32(deprecatedPtr),
+        nArgs:fn(ref void)->u32(nArgsPtr),
+        ret:fn(ref void)->?ref void(retPtr),
+        tag:fn(ref void)->i32(tagPtr),
+        pointer:fn(ref void)->i32(pointerPtr),
+        interfaceInfo:fn(ref void)->?ref void(interfaceInfoPtr)})
+}
+
+const GI_VOID:i32=0
+const GI_INT32:i32=6
+const GI_INTERFACE:i32=16
+const GI_CONSTRUCTOR:u32=2
+const GI_TRANSFER_NOTHING:i32=0
+const GI_TRANSFER_EVERYTHING:i32=2
+
+struct annotation {
+    name:slice<u8>
+    method:slice<u8>
+    ctype:slice<u8>
+    free:slice<u8>
+    receiver:i32
+    transfer:i32
+    special:bool
+    ctor:bool
+    result:i32
+    pointer:bool
+    record:slice<u8>
+    unique:bool
+}
+struct snapshot {
+    rows:b::index<annotation>
+    stamp:slice<u8>
+}
+fn nameOf(p:?ref u8)->slice<u8> {
+    if p==null {return ""}
+    // Copy borrowed typelib strings while the corresponding info is live.
+    return host::join(dl::viewCStr(p),"")
+}
+fn describe(api:ref repository,method:ref void,ty:slice<u8>,free:slice<u8>)->annotation {
+    var tag:i32= -1
+    var pointer=false
+    var record:slice<u8>=""
+    let ret=api.ret(method)
+    if ret!=null {
+        tag=api.tag(ret)
+        pointer=api.pointer(ret)!=0
+        if tag==GI_INTERFACE {
+            let iface=api.interfaceInfo(ret)
+            if iface!=null {
+                if api.isA(iface,api.structId())!=0 {record=nameOf(api.typeName(iface))}
+                api.unref(iface)
+            }
+        }
+        api.unref(ret)
+    }
+    let receiver=if api.isMethod(method)!=0 {api.receiver(method)} else {-1}
+    let special=api.asyncCall(method)!=0 || api.throws(method)!=0 || api.skip(method)!=0 ||
+        api.deprecated(method)!=0 || api.nArgs(method)!=0
+    return {name:nameOf(api.symbol(method)),method:nameOf(api.name(method)),ctype:ty,free:free,
+        receiver:receiver,transfer:api.transfer(method),special:special,ctor:(api.flags(method)&GI_CONSTRUCTOR)!=0,
+        result:tag,pointer:pointer,record:record,unique:true}
+}
+
+fn read(api:ref repository,repo:ref void,namespace:slice<u8>,version:slice<u8>)->?snapshot {
+    let ns=dl::cstr(namespace)
+    let ver=dl::cstr(version)
+    let loaded=api.requireLib(repo,ns.data,ver.data,0,null)
+    if loaded==null {return none}
+    let path=nameOf(api.path(repo,ns.data))
+    let digest=host::digest(path,1)
+    if digest.len()!=64 {return none}
+    var rows=b::table<annotation>()
+    let total=i64(api.count(repo,ns.data))
+    for i in 0..total {
+        let info=api.info(repo,ns.data,u32(i))
+        if info==null {return none}
+        if api.isA(info,api.structId())!=0 {
+            let ty=nameOf(api.typeName(info))
+            let free=nameOf(api.freeName(info))
+            let count=i64(api.nMethods(info))
+            for k in 0..count {
+                let method=api.method(info,u32(k))
+                if method==null {api.unref(info) return none}
+                var data=describe(api,method,ty,free)
+                api.unref(method)
+                if rows.has(data.name) {data.unique=false}
+                rows.put(data.name,data)
+            }
+        }
+        api.unref(info)
+    }
+    if host::digest(path,1)!=digest {return none}
+    return some(snapshot{rows:rows,stamp:digest})
+}
+fn annotations(h:ref void,namespace:slice<u8>,version:slice<u8>)->?snapshot {
+    let api=load(h)?
+    let repo=api.init()
+    if repo==null {return none}
+    let doc=read(ref api,repo,namespace,version)
+    api.release(repo)
+    return doc
+}
+fn digits(s:slice<u8>)->bool {
+    for c in s {if !b::digit(c) {return false}}
+    return s!=""
+}
+fn metadata(text:slice<u8>)->?snapshot {
+    let namespace=text.before("-") ?? ""
+    let version=text.after("-") ?? ""
+    if !b::ident(namespace) || !digits(version.before(".") ?? "") || !digits(version.after(".") ?? "") {
+        b::fail("--gi needs Namespace-Version, for example GLib-2.0") return none
+    }
+    let h=dl::open("libgirepository-2.0.so.0") ?? dl::open("libgirepository-2.0.0.dylib") ?? {
+        b::fail(f"need GIRepository 3.0 and {text}")
+        return none
+    }
+    let data=annotations(h,namespace,version)
+    dl::close(h)
+    if let some(doc)=data {return some(doc)}
+    b::fail(f"cannot read {text} typelib with GIRepository 3.0")
+    return none
+}
+
+struct signature {
+    result:slice<u8>
+    params:slice<slice<u8>>
+    fn single(self:ref signature,ptr:slice<u8>)->bool {
+        return self.params.len()==1 && self.params[0]==ptr
+    }
+}
+fn discover(table:ref tree::header,namespace:slice<u8>,only:slice<slice<u8>>,pairs:ref b::index<slice<u8>>)->?owners::discovery {
+    let doc=metadata(namespace)?
+    var signatures=b::table<signature>()
+    var alternatives=b::table<i64>()
+    for name in table.items.keys.values() {
+        let candidate=name.endsWith("_free") || name.endsWith("_unref") || name.endsWith("_destroy")
+        if !candidate && !doc.rows.has(name) {continue}
+        let item=table.item(name)
+        if item.kind!="function" || !owners::ordinary(name,item.node) {continue}
+        let (result,params)=tree::splitArgs(tree::ctype(item.node))
+        if params=="" {continue}
+        let args=tree::params(item.node)
+        if candidate && result=="void" && args.len()==1 {
+            let count=alternatives.get(args[0]) ?? 0
+            alternatives.put(args[0],count+1)
+        }
+        signatures.put(name,signature{result:result,params:args})
+    }
+    var held=b::table<slice<u8>>()
+    var accepted=b::list<owners::owner>()
+    var methods=b::list<owners::method>()
+    for name in b::sorted(doc.rows.keys.values()) {
+        held.put(name,"needs a unique GI annotation and a matching C prototype")
+        let g=doc.rows.get(name) ?? continue
+        let ty=g.ctype
+        if !g.unique || g.special || ty=="" {continue}
+        let proto=signatures.get(name) ?? continue
+        let info=table.types.get(ty) ?? continue
+        if info.tag!="struct" {continue}
+        let ptr=host::join(ty," *")
+        // Only an explicitly requested query may run on a fresh instance.
+        if b::has(only,name) && g.receiver==GI_TRANSFER_NOTHING && g.transfer==GI_TRANSFER_NOTHING &&
+           g.result==GI_INT32 && !g.pointer && (g.method=="get_size" || g.method=="get_count" || g.method=="get_length") &&
+           (proto.result=="gint" || proto.result=="int") && proto.single(ptr) {
+            let why=f"{namespace} synchronous scalar query, confirm it accepts a fresh instance".snapshot()
+            methods.push(owners::method{symbol:name,result:"i32",samples:owners::emptyArgs(),ptr:ptr,
+                cite:owners::evidence{symbol:name,text:why}})
+        }
+        if !g.ctor || g.receiver!= -1 || g.transfer!=GI_TRANSFER_EVERYTHING || !g.pointer ||
+           g.record!=ty || proto.result!=ptr || proto.params.len()!=0 {
+            held.put(name,"needs a no-argument GI constructor with full transfer, or a supported scalar query")
+            continue
+        }
+        // A plausible release name only suggests a pair to review. Its use
+        // must be authorized by metadata or an explicit, matching --pair.
+        var choices=b::words()
+        for row in doc.rows.values.values() {
+            if !row.unique || row.ctype!=ty || row.method!="free" && row.method!="unref" && row.method!="destroy" {continue}
+            let sig=signatures.get(row.name) ?? continue
+            if sig.result=="void" && sig.single(ptr) {choices.push(row.name)}
+        }
+        let drop=pairs.get(name) ?? g.free
+        if drop=="" {
+            let count=alternatives.get(ptr) ?? 0
+            var hint:slice<u8>=""
+            if choices.n==1 && count==1 && (choices.data[0].endsWith("_free") || choices.data[0].endsWith("_unref") || choices.data[0].endsWith("_destroy")) {
+                hint=f", review --pair {name}={choices.data[0]}".snapshot()
+            } else if count>1 {hint=", multiple possible releases"}
+            held.put(name,host::join("GI reports full transfer but no explicit release",hint))
+            continue
+        }
+        held.put(name,"release conflicts with GI metadata or C prototype")
+        if g.free!="" && g.free!=drop || !b::has(choices.values(),drop) {continue}
+        let release=doc.rows.get(drop) ?? continue
+        if release.special || release.receiver== -1 || release.result!=GI_VOID || release.pointer {continue}
+        let basis=if g.free!="" {"GI free-function"} else {"Explicit --pair"}
+        var evidence=b::list<owners::evidence>()
+        evidence.push(owners::evidence{symbol:name,text:f"{namespace} constructor, transfer full, {ty}".snapshot()})
+        evidence.push(owners::evidence{symbol:drop,text:f"{basis} {name}={drop}".snapshot()})
+        accepted.push(owners::owner{ctype:ty,name:owners::camel(ty),acquire:name,drop:drop,
+            samples:owners::emptyArgs(),citations:evidence.values(),methods:new owners::method[0]})
+    }
+    return some(owners::select(accepted.values(),methods.values(),held,only,pairs,doc.stamp))
+}

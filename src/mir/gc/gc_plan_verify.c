@@ -18,10 +18,10 @@ static bool originOk(const GcPlan *p, MirInst *i, const GcInstruction *r) {
     case GP_PROJECT: return i->opcode == MIR_ADDR && r->base && r->base == i->place.base;
     case GP_BACKING:
         return (i->opcode == MIR_VIEW || i->opcode == MIR_CAST) && i->inputs.len &&
-               r->base == *(MirInst **)vecAt(&i->inputs, 0) && gcRootType(p, r->base->typeId);
-    case GP_LITERAL: return i->opcode == MIR_STRING || i->opcode == MIR_NULL || i->opcode == MIR_FORMAT;
+               r->base == i->inputs.data[0] && gcRootType(p, r->base->typeId);
+    case GP_LITERAL: return i->opcode == MIR_STRING || i->opcode == MIR_NULL;
     case GP_READ: case GP_PICK: return i->opcode == MIR_LOAD && !!i->data.join == (r->origin == GP_PICK);
-    case GP_RETURN: return i->opcode == MIR_CALL || i->opcode == MIR_SYNC || i->opcode == MIR_AWAIT;
+    case GP_RETURN: return i->opcode == MIR_CALL;
     case GP_COMPOSE:
         return i->opcode == MIR_AGGREGATE || i->opcode == MIR_ENV ||
                i->opcode == MIR_VARIANT || i->opcode == MIR_PAYLOAD;
@@ -50,6 +50,7 @@ static bool effectOk(const GcPlan *p, MirInst *i, const GcInstruction *r) {
         case MIR_TARGET_POINTER: case MIR_TARGET_VIRTUAL: return op == GP_DISPATCH;
         case MIR_TARGET_MISSING: return op == GP_NO_TARGET;
         case MIR_TARGET_PRIMITIVE: {
+            if (mirProviderCall(i)) return op == GP_HANDOFF;
             Primitive c = mirMemoryOp(m, i);
             if (c == PRIM_COPY) return op == GP_BULK;
             if (c == PRIM_PUT || c == PRIM_DROP || c == PRIM_TAKE) return op == GP_EXTERNAL;
@@ -58,9 +59,10 @@ static bool effectOk(const GcPlan *p, MirInst *i, const GcInstruction *r) {
         }
         }
         return false;
-    case MIR_AWAIT: case MIR_SYNC: case MIR_QUIESCE: return op == GP_HANDOFF;
-    case MIR_END: case MIR_ARENA_EXIT: return op == GP_RETIRE;
-    case MIR_UNKNOWN: return op == GP_UNKNOWN;
+    case MIR_SCOPE_EVENT:
+        return op == (mirScopeDrain(i) ? GP_HANDOFF : mirScopeEnter(i) ? GP_SKIP : GP_RETIRE);
+    case MIR_END: return op == GP_RETIRE;
+    case MIR_GAP: return op == GP_UNKNOWN;
     default: return op == GP_SKIP;
     }
 }
@@ -68,8 +70,7 @@ static bool effectOk(const GcPlan *p, MirInst *i, const GcInstruction *r) {
 /** @brief Verify a site's local obligations, including correspondence with its placement and
  * contracts. */
 static bool siteOk(const GcPlan *p, MirAnalyses *a, const GcBodyPlan *body, MirInst *i, const GcInstruction *r) {
-    bool poll = i->opcode == MIR_ALLOC || i->opcode == MIR_CALL || i->opcode == MIR_AWAIT ||
-                i->opcode == MIR_SYNC || i->opcode == MIR_QUIESCE;
+    bool poll = i->opcode == MIR_ALLOC || i->opcode == MIR_CALL || mirScopeDrain(i);
     if (r->poll != poll || r->sources != mirProvenance(a, i->uid) ||
         r->call != (i->opcode == MIR_CALL ? mirCallContract(a, i) : NULL) ||
         !originOk(p, i, r) || !effectOk(p, i, r)) return false;
@@ -79,13 +80,13 @@ static bool siteOk(const GcPlan *p, MirAnalyses *a, const GcBodyPlan *body, MirI
     MirArenaArg actual = s->operands[i->uid].args[0];
     if (actual.ownerSlot != r->home.ownerSlot || actual.scope != r->home.scope) return false;
     if (i->data.upgrade) return r->allocation == GP_WEAK;
-    bool variable = i->inputs.len && (*(MirInst **)vecAt(&i->inputs, 0))->opcode != MIR_INT;
+    bool variable = i->inputs.len && (i->inputs.data[0])->opcode != MIR_INT;
     return r->allocation == (variable ? GP_REPEAT : GP_SLOT);
 }
 
 /** @brief Translate a reference-carrying operand to the verifier's temporary slot set. */
 static MirSet operand(const GcPlan *p, size_t offset, MirInst *v) {
-    if (!v || v->opcode == MIR_NULL || v->opcode == MIR_FORMAT || v->opcode == MIR_STRING ||
+    if (!v || v->opcode == MIR_NULL || v->opcode == MIR_STRING ||
         !gcRootType(p, v->typeId)) return NULL;
     return mirOne(p->pool, offset + v->uid);
 }
@@ -121,7 +122,7 @@ static bool checkBody(MirAnalyses *a, const GcPlan *p, MirBody *fn) {
             mirInclude(&uses, operand(p,count,i->place.base));
             mirInclude(&uses, operand(p,count,i->place.subscript));
             for (size_t n = 0; n < i->inputs.len; ++n)
-                mirInclude(&uses, operand(p,count,*(MirInst **)vecAt(&i->inputs,n)));
+                mirInclude(&uses, operand(p,count,i->inputs.data[n]));
             MirSet defs = mirOne(p->pool, count + i->uid);
             size_t id = gcBinding(body, i);
             if (i->declaration && (id == SIZE_MAX || fields[id].type != i->typeId)) return false;
@@ -159,10 +160,10 @@ bool mirVerifyGcPlan(MirAnalyses *a, const GcPlan *p) {
         if ((recipe == GP_COMPOSE || recipe == GP_TAG) && !child) return false;
         switch (recipe) {
         case GP_SCALAR:
-            if (child || (r && (r->activation || r->ownsStorage || r->role != MIR_ROLE_DATA))) return false;
+            if (child || (r && (r->activation || r->ownsStorage || r->role != PROVIDER_DATA))) return false;
             if (!r && !(t->kind == MT_ENUM && en) && t->kind != MT_ARRAY &&
                 t->kind != MT_VOID && t->kind != MT_NEVER && t->kind != MT_BUILTIN &&
-                t->kind != MT_FUNCTION && t->kind != MT_STREAM) return false;
+                t->kind != MT_FUNCTION) return false;
             break;
         case GP_SLOT: if (t->kind != MT_REF) return false; break;
         case GP_BACKING: if (!mirIsView(t)) return false; break;
@@ -170,10 +171,10 @@ bool mirVerifyGcPlan(MirAnalyses *a, const GcPlan *p) {
         case GP_DISPATCH: if (t->kind != MT_ANY && t->kind != MT_DYNAMIC) return false; break;
         case GP_EXTERNAL: if (!r || !r->ownsStorage) return false; break;
         case GP_HANDOFF:
-            if (t->kind != MT_COROUTINE && !(r && (r->activation || r->role != MIR_ROLE_DATA))) return false;
+            if (t->kind != MT_COROUTINE && !(r && (r->activation || r->role != PROVIDER_DATA))) return false;
             break;
         case GP_COMPOSE:
-            if (t->kind != MT_ARRAY && (!r || r->ownsStorage || r->activation || r->role != MIR_ROLE_DATA))
+            if (t->kind != MT_ARRAY && (!r || r->ownsStorage || r->activation || r->role != PROVIDER_DATA))
                 return false;
             break;
         case GP_NO_TYPE: break;

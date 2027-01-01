@@ -1,9 +1,21 @@
 #include "mir.h"
 #include "literal.h"
-#include "origins.h"
 #include <string.h>
 #include <math.h>
 #include <stdlib.h>
+
+/** @brief Append only while building an instruction from zero. The first pair
+ * covers unary and binary operations. Adopted vectors are never extended. */
+void mirAppendInput(Arena *arena, MirInputs *inputs, MirInst *value) {
+    size_t n = inputs->len;
+    if (!n || (n >= 2 && !(n & (n-1)))) {
+        if (n > SIZE_MAX / 2 / sizeof(MirInst *)) abort();
+        MirInst **data = arenaAlloc(arena, (n ? 2*n : 2) * sizeof(*data));
+        if (n) memcpy(data, inputs->data, n * sizeof(*data));
+        inputs->data = data;
+    }
+    inputs->data[inputs->len++] = value;
+}
 
 /** @brief Initialize an empty module and all of its identity tables in the supplied arena. */
 void mirInitModule(MirModule *m, Arena *arena) {
@@ -87,24 +99,6 @@ MirBodyId mirCallee(MirModule *m, const MirInst *i) {
     if (!site || site->output || site->kind != MIR_CALL_DIRECT) return SIZE_MAX;
     const MirDecl *decl = mirDecl(m, site->declId);
     return decl ? decl->bodyId : SIZE_MAX;
-}
-
-/* Depth is not identity: two sibling blocks can both have level 2. */
-/** @brief Resolve the planned depth on this scope's ancestor chain. Return SIZE_MAX for a
- * missing or unreachable level. */
-size_t mirArenaOperand(MirBody *fn, MirOrigins *o, size_t scope, size_t uid) {
-    if (scope >= fn->parents.len) return SIZE_MAX;
-    int level = mirLevel(o, uid);
-    if (level == MIR_HOME) return 0;
-    if (level <= 0) return SIZE_MAX;
-    size_t depth = 0;
-    for (size_t s = scope; s; s = *(size_t *)vecAt(&fn->parents, s)) depth++;
-    if (depth < (size_t)level) return SIZE_MAX;
-    while (depth > (size_t)level) {
-        scope = *(size_t *)vecAt(&fn->parents, scope);
-        depth--;
-    }
-    return scope;
 }
 
 /* Distinct from legal field names. Indexing is a weak, whole-array
@@ -235,7 +229,7 @@ bool mirEnumRefs(MirModule *m, MirTypeId id) {
 /** @brief Reference positions of a verified constructor or projection. */
 const char *const *mirPayloadKeys(MirModule *m, const MirInst *i) {
     MirTypeId id = i->typeId;
-    if (i->opcode == MIR_PAYLOAD) id = (*(MirInst **)i->inputs.data)->typeId;
+    if (i->opcode == MIR_PAYLOAD) id = i->inputs.data[0]->typeId;
     else if (i->opcode != MIR_VARIANT) return NULL;
     const MirEnum *layout = mirEnum(m, id);
     if (!layout || (!layout->hasRefs && !layout->hasViews)) return NULL;
@@ -341,7 +335,7 @@ bool mirDefineEnum(MirModule *m, MirTypeId id, const MirVariant *variants, size_
     for (size_t k = 0; k < copy[0].count; ++k) {
         MirTypeId member = copy[0].payloadTypes[k];
         layout.needsInit |= mirNeedsInit(m, member);
-        layout.canDefault &= mirDefaultOperation(m, member) != MIR_UNKNOWN;
+        layout.canDefault &= mirDefaultOperation(m, member) != MIR_GAP;
         /* A resource alternative requires an agreed replacement for every
          * compound payload, even if its raw storage admits zero. */
         if ((facts->effective & MIR_VALUE_RESOURCE) && mirType(m, member)->kind != MT_BUILTIN &&
@@ -360,10 +354,189 @@ bool mirDefineEnum(MirModule *m, MirTypeId id, const MirVariant *variants, size_
 }
 
 /** @brief Return the concrete protocol argument of an opaque handle. */
-MirTypeId mirHandleElement(MirModule *m, MirTypeId id, MirExecutionRole role) {
+MirTypeId mirHandleElement(MirModule *m, MirTypeId id, ProviderFamily role) {
     const MirType *t = mirType(m, id);
     const MirRecord *r = mirRecord(m, id);
     return r && r->role == role && t && t->argCount == 1 && t->argIds ? t->argIds[0] : 0;
+}
+
+/** @brief A capability applies to a concrete, single-parameter native owner. */
+MirTypeId mirCapabilityElement(MirModule *m, MirTypeId id, unsigned flag) {
+    const MirRecord *r = mirRecord(m, id);
+    return r && providerHas(r->role, flag) ? mirHandleElement(m, id, r->role) : 0;
+}
+
+/** @brief Avoid a catalog lookup for types without the relevant lifecycle hook. */
+ProviderId mirOwnerHook(MirModule *m, MirTypeId id, ProviderHook hook) {
+    const MirRecord *r = mirRecord(m, id);
+    if (!r || r->role == PROVIDER_DATA) return PROVIDER_NONE;
+    return providerHook(r->role, hook);
+}
+
+/** @brief A transfer may consume resources. Publication by copy cannot. */
+bool mirProviderItem(MirModule *m, ProviderFamily role, MirTypeId item) {
+    return item && providerLayout(role) &&
+           (providerHas(role, PF_TRANSFER) ? mirSendable(m, item) : mirPublishable(m, item));
+}
+
+/** @brief A single definition preserves identity. For a permission carrier the
+ * separate confinement pass also verifies every address use is a projection. */
+static const MirInst *uniqueSource(MirBody *fn, const char *key, bool projections) {
+    const MirInst *value = NULL;
+    for (size_t j = 0; j < fn->blocks.len; j++) {
+        MirBlock *b = *(MirBlock **)vecAt(&fn->blocks, j);
+        for (size_t k = 0; k < b->code.len; k++) {
+            const MirInst *i = *(MirInst **)vecAt(&b->code, k);
+            if (i->place.kind != MP_LOCAL || !i->place.key || strcmp(key, i->place.key)) continue;
+            if (i->opcode == MIR_ADDR && !projections) return NULL;
+            if (i->opcode != MIR_STORE) continue;
+            if (value || !i->declaration) return NULL;
+            value = i->value;
+        }
+    }
+    return value;
+}
+
+/** @brief Return the unique initializer only if the binding address never escapes. */
+const MirInst *mirLocalSource(MirBody *fn, const MirInst *v) {
+    if (!v || v->opcode != MIR_LOAD || v->place.kind != MP_LOCAL || !v->place.key) return NULL;
+    return uniqueSource(fn, v->place.key, false);
+}
+
+/** @brief Follow same-type local copies to their source, rejecting cyclic chains. */
+const MirInst *mirStableOrigin(MirModule *m, MirBody *fn, const MirInst *v) {
+    for (size_t k = 0; k <= m->instructionCount; k++) {
+        const MirInst *source = mirLocalSource(fn, v);
+        if (!source || source->typeId != v->typeId) return v;
+        v = source;
+    }
+    return NULL;
+}
+
+/** @brief Return the source parameter index, or SIZE_MAX for any other origin. */
+size_t mirSourceParameter(MirModule *m, MirBody *fn, const MirInst *v) {
+    v = mirStableOrigin(m, fn, v);
+    if (!v || v->opcode != MIR_LOAD || v->place.kind != MP_LOCAL || !v->place.key) return SIZE_MAX;
+    for (size_t n = 0; n < fn->params.len; n++) {
+        const MirParam *p = vecAt(&fn->params, n);
+        if (p->typeId == v->typeId && p->binding && !strcmp(p->binding, v->place.key)) return n;
+    }
+    return SIZE_MAX;
+}
+
+/** @brief An ordinary carrier can contain scalar metadata and any number
+ * of validated by-value carriers. Its own hooks must not change identity. */
+size_t mirLeaseCount(MirModule *m, MirTypeId id) {
+    const MirRecord *r = mirRecord(m, id);
+    if (!r) return 0;
+    if (r->role != PROVIDER_DATA) return !!mirCapabilityElement(m, id, PF_COMPLETION);
+    if (!r->leaseCount || r->closureEnv || r->activation || r->ownsStorage ||
+        mirValueObligations(m, id).effective) return 0;
+    return r->leaseCount;
+}
+
+/** @brief Check that every ticket in a helper argument delivers an independent result. */
+bool mirLeasePublishable(MirModule *m, MirTypeId id) {
+    const MirRecord *r = mirRecord(m, id);
+    if (!r || !mirLeaseCount(m, id)) return false;
+    if (r->role == PROVIDER_DATA) return r->leasePublishable;
+    return mirPublishable(m, mirCapabilityElement(m, id, PF_COMPLETION));
+}
+
+/** @brief The ordinal is logical, independent of C offsets or field names.
+ * Each child contributes a contiguous span in declaration order. */
+const MirField *mirLeaseField(MirModule *m, MirTypeId id, size_t *leaf) {
+    const MirRecord *r = mirRecord(m, id);
+    if (!r || r->role != PROVIDER_DATA || *leaf >= mirLeaseCount(m, id)) return NULL;
+    for (size_t n = 0; n < r->count; ++n) {
+        size_t width = mirLeaseCount(m, r->fields[n].type);
+        if (*leaf < width) return &r->fields[n];
+        *leaf -= width;
+    }
+    return NULL;
+}
+
+/** @brief A field projection goes in the reverse direction, lifting the
+ * child-relative ordinal to the exact leaf of its enclosing carrier. */
+static bool leaseProjection(MirModule *m, MirTypeId parent, const char *key,
+                            MirTypeId child, size_t *leaf) {
+    const MirRecord *r = mirRecord(m, parent);
+    if (!r || r->role != PROVIDER_DATA || !mirLeaseCount(m, parent)) return false;
+    size_t index = mirFieldIndex(r, key);
+    if (index == SIZE_MAX || r->fields[index].type != child || *leaf >= mirLeaseCount(m, child))
+        return false;
+    for (size_t n = 0; n < index; ++n) *leaf += mirLeaseCount(m, r->fields[n].type);
+    return true;
+}
+
+/** @brief Resolve a unique by-value permission. The execution pass rejects
+ * rebinding, address escapes and all non-initializing writes to the carrier.
+ * Follow the selected leaf through copies, projections and repacking. */
+const MirInst *mirLeaseOrigin(MirModule *m, MirBody *fn, const MirInst *v, size_t *leaf) {
+    for (size_t n = 0; v && n <= m->instructionCount; n++) {
+        const MirType *type = mirType(m, v->typeId);
+        MirTypeId id = v->opcode == MIR_ADDR && type ? type->element : v->typeId;
+        if (*leaf >= mirLeaseCount(m, id)) return NULL;
+        if (v->opcode == MIR_CALL) return mirCapabilityElement(m, id, PF_COMPLETION) ? v : NULL;
+        if (v->opcode == MIR_PAYLOAD) {
+            /* A sum has no unconditional leaf numbering. Only the exact
+             * active tag and field of an immutable constructor identify a
+             * registration. In particular, a tag test alone is insufficient. */
+            if (v->inputs.len != 1 || !v->name) return NULL;
+            const MirInst *ctor = mirStableOrigin(m, fn, v->inputs.data[0]);
+            size_t index = v->data.payloadIndex;
+            if (!ctor || ctor->opcode != MIR_VARIANT || !ctor->name || strcmp(ctor->name, v->name) ||
+                index >= ctor->inputs.len || ctor->inputs.data[index]->typeId != id) return NULL;
+            v = ctor->inputs.data[index];
+            continue;
+        }
+        if ((v->opcode == MIR_LOAD || v->opcode == MIR_ADDR) && v->place.kind == MP_FIELD) {
+            const MirInst *base = v->place.base;
+            if (!base || base->opcode != MIR_ADDR) return NULL;
+            const MirType *t = mirType(m, base->typeId);
+            if (!t || t->kind != MT_REF || !leaseProjection(m, t->element, v->place.key, id, leaf)) return NULL;
+            v = base;
+            continue;
+        }
+        if ((v->opcode == MIR_LOAD || v->opcode == MIR_ADDR) && v->place.kind == MP_LOCAL && v->place.key) {
+            const MirInst *init = uniqueSource(fn, v->place.key, !mirCapabilityElement(m, id, PF_COMPLETION));
+            if (!init) return v;
+            if (init->typeId != id) return NULL;
+            v = init;
+            continue;
+        }
+        if (v->opcode != MIR_AGGREGATE) return NULL;
+        const MirField *f = mirLeaseField(m, id, leaf);
+        if (!f) return NULL;
+        const MirInst *init = NULL;
+        for (size_t j = 0; j < fn->blocks.len; ++j) {
+            MirBlock *b = *(MirBlock **)vecAt(&fn->blocks, j);
+            for (size_t k = 0; k < b->code.len; ++k) {
+                const MirInst *i = *(MirInst **)vecAt(&b->code, k);
+                if (i->place.base != v || i->place.kind != MP_FIELD || !i->place.key ||
+                    strcmp(i->place.key, f->name)) continue;
+                if (init || i->opcode != MIR_STORE || !i->value || i->value->typeId != f->type) return NULL;
+                init = i->value;
+            }
+        }
+        v = init;
+    }
+    return NULL;
+}
+
+/** @brief Keep parameter numbers unchanged for single-permission helpers.
+ * Every further leaf adds one stride of the formal arity. */
+size_t mirLeaseParameter(MirModule *m, MirBody *fn, const MirInst *v, size_t leaf) {
+    v = mirLeaseOrigin(m, fn, v, &leaf);
+    if (!v || v->place.kind != MP_LOCAL || !v->place.key) return SIZE_MAX;
+    const MirType *t = mirType(m, v->typeId);
+    MirTypeId id = v->opcode == MIR_ADDR && t ? t->element : v->typeId;
+    for (size_t n = 0; n < fn->params.len; n++) {
+        const MirParam *p = vecAt(&fn->params, n);
+        if (p->typeId == id && p->binding && !strcmp(p->binding, v->place.key) &&
+            leaf <= (SIZE_MAX - 1 - n) / fn->params.len) return n + leaf * fn->params.len;
+    }
+    return SIZE_MAX;
 }
 
 /** @brief Find the concrete record layout associated with the type ID, if defined. */
@@ -463,14 +636,14 @@ bool mirZeroRecord(MirModule *m, MirTypeId id) {
 }
 
 /** @brief Select a representation for an empty value independently of mobility. */
-MirOp mirDefaultOperation(MirModule *m, MirTypeId id) {
+MirCode mirDefaultOperation(MirModule *m, MirTypeId id) {
     const MirType *t = mirType(m, id);
-    if (!t) return MIR_UNKNOWN;
+    if (!t) return MIR_GAP;
     if (t->kind == MT_RECORD && (mirValueObligations(m, id).declared & MIR_VALUE_EMPTY))
         return MIR_CALL;
     if (t->kind == MT_REF && t->nullable) return MIR_NULL;
     if (t->kind == MT_BUILTIN && t->name) {
-        if (t->allowed && mirNeedsInit(m, id)) return MIR_UNKNOWN;
+        if (t->allowed && mirNeedsInit(m, id)) return MIR_GAP;
         if (!strcmp(t->name, "bool")) return MIR_BOOL;
         if (!strcmp(t->name, "f32") || !strcmp(t->name, "f64")) return MIR_FLOAT;
         static const char *const integers[] = {"i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64"};
@@ -478,14 +651,14 @@ MirOp mirDefaultOperation(MirModule *m, MirTypeId id) {
             if (!strcmp(t->name, integers[j])) return MIR_INT;
     }
     const MirEnum *layout = mirEnum(m, id);
-    if (layout) return layout->canDefault ? MIR_VARIANT : MIR_UNKNOWN;
+    if (layout) return layout->canDefault ? MIR_VARIANT : MIR_GAP;
     if (t->kind == MT_ARRAY && t->length > 0 && t->element < id) {
-        if (mirDefaultOperation(m, t->element) != MIR_UNKNOWN) return MIR_AGGREGATE;
+        if (mirDefaultOperation(m, t->element) != MIR_GAP) return MIR_AGGREGATE;
         if (!(mirValueObligations(m, id).effective & MIR_VALUE_RESOURCE) && mirZeroArray(m, id))
             return MIR_AGGREGATE;
     }
     const MirRecord *record = mirRecord(m, id);
-    return record && record->canDefault ? MIR_AGGREGATE : MIR_UNKNOWN;
+    return record && record->canDefault ? MIR_AGGREGATE : MIR_GAP;
 }
 
 /** @brief Test the initial state of a cell in a counted allocation. */
@@ -497,6 +670,8 @@ bool mirDefineRecord(MirModule *m, MirTypeId id, const MirField *fields, size_t 
     if (!t || t->kind != MT_RECORD || mirRecord(m, id) || (count && !fields)) return false;
     MirShape shape = MIR_PLAIN;
     bool needsInit = false, rawZero = true, canDefault = true, cellDefault = true;
+    bool carrier = true, leasePublishable = true;
+    size_t leaseCount = 0;
     for (size_t j = 0; j < count; j++) {
         const MirRecord prefix = {.count = j, .fields = fields, .shape = shape};
         const MirField *f = &fields[j];
@@ -510,10 +685,18 @@ bool mirDefineRecord(MirModule *m, MirTypeId id, const MirField *fields, size_t 
         }
         if (value == id) return false;
         needsInit |= mirNeedsInit(m, f->type);
+        if (carrier && field->kind != MT_BUILTIN) {
+            size_t width = mirLeaseCount(m, f->type);
+            if (!width || width >= SIZE_MAX - leaseCount) carrier = false;
+            else {
+                leaseCount += width;
+                leasePublishable &= mirLeasePublishable(m, f->type);
+            }
+        }
         const MirEnum *layout = mirEnum(m, f->type);
         if ((field->kind == MT_RECORD && !mirZeroRecord(m, f->type)) ||
             (layout && layout->variants[0].count)) rawZero = false;
-        canDefault &= mirDefaultOperation(m, f->type) != MIR_UNKNOWN;
+        canDefault &= mirDefaultOperation(m, f->type) != MIR_GAP;
         cellDefault &= arrayDefault(m, f->type);
         if ((field->kind == MT_REF && field->element) ||
             (mirIsView(field) && mirViewElement(m, field->element)) || mirBorrowedAggregate(m, f->type)) {
@@ -528,7 +711,8 @@ bool mirDefineRecord(MirModule *m, MirTypeId id, const MirField *fields, size_t 
     *(MirRecord *)vecAt(&m->records, id) = (MirRecord){
         .count = count, .fields = copy, .shape = shape, .needsInit = needsInit, .rawZero = rawZero,
         .canDefault = shape != MIR_OPAQUE && (canDefault || rawZero),
-        .arrayDefault = shape != MIR_OPAQUE && cellDefault
+        .arrayDefault = shape != MIR_OPAQUE && cellDefault, .leaseCount = carrier ? leaseCount : 0,
+        .leasePublishable = carrier && leaseCount && leasePublishable
     };
     return true;
 }
@@ -604,7 +788,7 @@ bool mirCheckedElement(MirModule *m, MirTypeId id) {
     if (t->kind == MT_REF) return !t->nullable;
     if (t->kind != MT_RECORD) return false;
     const MirRecord *r = mirRecord(m, id);
-    if (!r || r->role != MIR_ROLE_DATA || r->shape == MIR_OPAQUE ||
+    if (!r || r->role != PROVIDER_DATA || r->shape == MIR_OPAQUE ||
         (mirValueObligations(m, id).effective & MIR_VALUE_RESOURCE)) return false;
     bool required = false;
     for (size_t k = 0; k < r->count; ++k) {
@@ -612,7 +796,7 @@ bool mirCheckedElement(MirModule *m, MirTypeId id) {
         const MirType *f = mirType(m, field);
         if (f && f->kind == MT_REF && !f->nullable) required = true;
         else if (!arrayDefault(m, field) && (!(mirValueObligations(m, field).effective & MIR_VALUE_EMPTY) ||
-                 mirDefaultOperation(m, field) == MIR_UNKNOWN)) return false;
+                 mirDefaultOperation(m, field) == MIR_GAP)) return false;
     }
     return required;
 }
@@ -629,7 +813,7 @@ bool mirArrayAllocation(MirModule *m, MirTypeId result, MirTypeId count) {
     unsigned flags = mirValueObligations(m, view->element).effective;
     if (flags & MIR_VALUE_EMPTY) {
         if ((flags & (MIR_VALUE_DROP | MIR_VALUE_RELEASE)) ||
-            (mirDefaultOperation(m, view->element) == MIR_UNKNOWN && !mirCheckedElement(m, view->element)))
+            (mirDefaultOperation(m, view->element) == MIR_GAP && !mirCheckedElement(m, view->element)))
             return false;
     } else if (!arrayDefault(m, view->element) && !mirCheckedElement(m, view->element))
         return false;
@@ -643,16 +827,56 @@ bool mirIsView(const MirType *type) {
     return type && (type->kind == MT_VIEW || type->kind == MT_BYTES);
 }
 
+/** @brief Decode spellings once at construction. Revalidate at the trust boundary,
+ * including reconstructed prefixes, before emitting an operator into C. */
+MirMath mirMath(const char *s, MirCode code) {
+    if (!s || !*s) return MM_NONE;
+    if (code == MIR_UNARY) {
+        if (!s[1]) return *s == '-' ? MM_NEG : *s == '!' ? MM_NOT : *s == '~' ? MM_INVERT : MM_NONE;
+        return !strcmp(s, primitiveName(PRIM_FLOAT_BITS)) ? MM_BITS : MM_NONE;
+    }
+    if (code != MIR_BINARY) return MM_NONE;
+    if (!s[1]) {
+        switch (*s) {
+        case '+': return MM_ADD; case '-': return MM_SUB; case '*': return MM_MUL;
+        case '/': return MM_DIV; case '%': return MM_REM; case '&': return MM_AND;
+        case '|': return MM_OR; case '^': return MM_XOR; case '<': return MM_LT;
+        case '>': return MM_GT; default: return MM_NONE;
+        }
+    }
+    if (s[2]) return !strcmp(s, primitiveName(PRIM_MUL_FULL64)) ? MM_FULL : MM_NONE;
+    if (s[1] == '=') {
+        switch (*s) {
+        case '<': return MM_LE; case '>': return MM_GE; case '=': return MM_EQ; case '!': return MM_NE;
+        }
+    }
+    return !strcmp(s, "<<") ? MM_SHL : !strcmp(s, ">>") ? MM_SHR : MM_NONE;
+}
+
+/** @brief Check the compact family, operand form and operator identity together. */
+static bool validEncoding(const MirInst *i) {
+    MirCode code = i->opcode;
+    if (mirOperation(code) == MIR_COMPUTE)
+        return i->math != MM_NONE && mirMath(i->name, code) == i->math;
+    if (i->math != MM_NONE) return false;
+    if (mirOperation(code) == MIR_CONSTRUCT)
+        return code == MIR_AGGREGATE || code == MIR_ENV || code == MIR_VARIANT;
+    if (mirOperation(code) == MIR_CONST) return code == MIR_SCALAR || code >= MIR_NULL;
+    /* Partial modules carry gaps for the diagnostic passes only. */
+    return code <= MIR_RESERVE || code == MIR_SCOPE_EVENT;
+}
+
 /** @brief Recognize the instruction family handled by scalar validation, including tag tests
  * and payload extraction. */
-bool mirIsScalarOp(MirOp op) {
-    return op == MIR_SCALAR || op == MIR_VARIANT || op == MIR_IS_VARIANT || op == MIR_PAYLOAD ||
-           (op >= MIR_INT && op <= MIR_CAST && op != MIR_STRING);
+bool mirIsScalarOp(MirCode op) {
+    return (mirOperation(op) == MIR_CONST && op != MIR_NULL && op != MIR_STRING) ||
+           mirOperation(op) == MIR_COMPUTE || op == MIR_CAST ||
+           op == MIR_VARIANT || op == MIR_IS_VARIANT || op == MIR_PAYLOAD;
 }
 
 /** @brief Check construction, discrimination and checked projection against the same layout. */
 static bool verifyVariant(MirModule *m, MirInst *i) {
-    MirInst **args = (MirInst **)i->inputs.data;
+    MirInst **args = i->inputs.data;
     if (i->isRef || (i->opcode != MIR_VARIANT && i->inputs.len != 1)) return false;
     const MirEnum *layout = mirEnum(m, i->opcode == MIR_VARIANT ? i->typeId : args[0]->typeId);
     size_t tag = mirVariantIndex(layout, i->name);
@@ -692,7 +916,27 @@ static bool member(MirBody *fn, MirBlock *p) {
 
 /** @brief Check that a usable value precedes its consumer in the same block. */
 static bool defined(MirBlock *p, MirInst *i, size_t before) {
-    return i && i->opcode != MIR_FORMAT && i->opcode != MIR_RESERVE && i->id < before && *(MirInst **)vecAt(&p->code, i->id) == i;
+    return i && i->opcode != MIR_RESERVE && i->id < before && *(MirInst **)vecAt(&p->code, i->id) == i;
+}
+
+/** @brief All constructions share the input-order and destination rules. Their
+ * layout determines which field, capture or variant evidence is needed. */
+static bool verifyConstruction(MirModule *unit, MirInst *i) {
+    if (i->opcode == MIR_VARIANT) return verifyVariant(unit, i);
+    if (i->opcode == MIR_ENV) {
+        const MirDecl *entry = i->data.function ? mirDecl(unit, i->data.function - 1) : NULL;
+        if (!entry || !entry->closure || !entry->parameterTypes.len || i->inputs.len ||
+            !mirRecord(unit, i->typeId)) return false;
+        const MirType *env = mirType(unit, *(MirTypeId *)entry->parameterTypes.data);
+        if (!env || env->kind != MT_REF || env->element != i->typeId) return false;
+    }
+    if (i->opcode == MIR_AGGREGATE) {
+        const MirType *t = mirType(unit, i->typeId);
+        if (!t || (t->kind != MT_RECORD && t->kind != MT_ARRAY)) return false;
+        if (t->kind == MT_ARRAY && (uint64_t)t->length < i->inputs.len) return false;
+        if (t->kind == MT_RECORD && i->inputs.len) return false;
+    }
+    return true;
 }
 
 /** @brief Validate the operand types and shape of a local, global or projected memory
@@ -750,6 +994,9 @@ static bool verifyPlace(MirModule *m, MirBody *fn, MirBlock *b, MirInst *i) {
     if (mirIsView(t) && !t->writable &&
         (i->opcode == MIR_STORE || (i->opcode == MIR_ADDR && mirType(m, i->typeId)->writable)))
         return false;
+    const MirType *index = mirType(m, p->subscript->typeId);
+    if (index && index->kind == MT_ENUM)
+        return t && t->kind == MT_ARRAY && t->argCount == 1 && t->argIds[0] == p->subscript->typeId;
     return t && (t->kind == MT_ARRAY || mirIsView(t));
 }
 
@@ -772,7 +1019,7 @@ static int scalarWidth(const char *name) {
 /** @brief A nominal change of type preserves every bit of the operand. */
 bool mirNominalCast(MirModule *m, const MirInst *i) {
     if (i->opcode != MIR_CAST || i->data.checkedCast || i->inputs.len != 1) return false;
-    const MirInst *v = *(MirInst **)i->inputs.data;
+    const MirInst *v = i->inputs.data[0];
     const MirType *to = mirType(m, i->typeId), *from = v ? mirType(m, v->typeId) : NULL;
     return i->data.nominalBoundary && scalarType(to) && scalarType(from) && (to->nominal || from->nominal) &&
            (to->scalarParent == v->typeId || from->scalarParent == i->typeId || i->typeId == v->typeId) &&
@@ -896,7 +1143,7 @@ const MirBoundary *mirForeign(MirModule *m, const MirInst *i) {
         const MirType *t = mirType(m,i->typeId);
         for (size_t n = 0; n < i->inputs.len; ++n) {
             const MirType *arg = mirType(m, ((const MirTypeId *)d->parameterTypes.data)[n]);
-            const MirType *value = mirType(m, ((MirInst *const *)i->inputs.data)[n]->typeId);
+            const MirType *value = mirType(m, i->inputs.data[n]->typeId);
             if (!arg || !value || arg->kind != MT_BUILTIN || value->kind != MT_BUILTIN) return NULL;
         }
         if (t && (t->kind == MT_BUILTIN || t->kind == MT_VOID || t->kind == MT_REF)) return &worst;
@@ -907,21 +1154,18 @@ const MirBoundary *mirForeign(MirModule *m, const MirInst *i) {
 }
 
 /** @brief Validate the arity and operand types of a resolved output primitive. */
-bool mirOutputAccepts(MirModule *m, MirOutput output, Vec *inputs) {
+bool mirOutputAccepts(MirModule *m, MirOutput output, MirInputs *inputs) {
     if (output == MIR_IO_FLUSH || output == MIR_IO_FLUSH_ALL) return !inputs->len;
-    if (output == MIR_IO_OUT || output == MIR_IO_ERR) {
-        if (inputs->len != 2) return false;
-        MirInst *self = *(MirInst **)vecAt(inputs, 0);
-        const MirType *ref = mirType(m, self->typeId);
-        const MirType *t = ref && ref->kind == MT_REF ? mirType(m, ref->element) : NULL;
-        if (!t || t->kind != MT_STREAM) return false;
-    } else if (output == MIR_IO_PRINT || output == MIR_IO_LINE ||
+    if (output == MIR_IO_PRINT ||
                output == MIR_IO_TRAP_PREFIX || output == MIR_IO_DIAGNOSTIC) {
         if (inputs->len != 1) return false;
     } else if (output != MIR_IO_BYTES || inputs->len != 1) return false;
-    MirInst *arg = *(MirInst **)vecAt(inputs, inputs->len - 1);
+    MirInst *arg = inputs->data[inputs->len - 1];
     const MirType *t = mirType(m, arg->typeId);
-    return t && t->kind == MT_BYTES;
+    if (t && t->kind == MT_BYTES) return true;
+    /* Only a synchronous display sink can consume the scalar directly.
+     * Byte-counting and trap prefixes still require bytes. */
+    return (output == MIR_IO_PRINT || output == MIR_IO_DIAGNOSTIC) && scalarType(t);
 }
 
 /** @brief Builtin operands must be real integer types, never floats or booleans. */
@@ -950,7 +1194,7 @@ static bool productSignature(MirModule *m, MirTypeId pair, MirTypeId a, MirTypeI
     const MirRecord *r = mirRecord(m, pair);
     return a == b && mirIntegerOperand(word) && !word->nominal && !strcmp(word->name, "u64") &&
            type && type->fixedLayout && !type->hiddenRepresentation && r && r->count == 2 &&
-           !r->nominalWrapper && !r->ownsStorage && !r->privateFields && r->role == MIR_ROLE_DATA &&
+           !r->nominalWrapper && !r->ownsStorage && !r->privateFields && r->role == PROVIDER_DATA &&
            r->fields[0].type == a && r->fields[1].type == a &&
            !strcmp(r->fields[0].name, "lo") && !strcmp(r->fields[1].name, "hi") &&
            !(mirValueObligations(m, pair).effective & MIR_VALUE_RESOURCE);
@@ -1025,7 +1269,7 @@ static bool independent(MirModule *m, MirTypeId id, size_t depth) {
         return true;
     }
     const MirRecord *r = mirRecord(m, id);
-    if (!r || r->role >= MIR_ROLE_TASK || r->activation) return false;
+    if (!r || providerLayout(r->role) || r->activation) return false;
     for (size_t k = 0; k < r->count; k++) {
         MirTypeId member = r->fields[k].type;
         if (r->ownsStorage && (mirValueObligations(m, id).effective & MIR_VALUE_RELEASE)) {
@@ -1056,15 +1300,6 @@ bool mirPublishable(MirModule *m, MirTypeId id) {
            mirSendable(m, id);
 }
 
-/** @brief Spell a synchronization operation for diagnostics and MIR dumps. */
-const char *mirSyncName(MirSync op) {
-    static const char *const names[] = {
-        "send", "recv", "try-recv", "close", "descriptor", "publish", "snapshot", "generation", "shared-read", "adopt",
-        "snapshot-len", "snapshot-at", "snapshot-release", "snapshot-clone"
-    };
-    return (unsigned)op < sizeof names / sizeof *names ? names[op] : "invalid";
-}
-
 /** @brief A synchronization provider owns the storage referenced by the
  * private state slot. The user-facing shape only determines the item type. */
 static bool syncState(MirModule *m, MirTypeId owner, MirTypeId pointer) {
@@ -1079,54 +1314,58 @@ static bool syncState(MirModule *m, MirTypeId owner, MirTypeId pointer) {
     return !pointer || (p && p->kind == MT_REF && p->writable && !p->nullable && p->element == slot->element);
 }
 
-/** @brief Verify receiver authority, message type and the tag layout of
- * both possible receive results before querying a provider. */
-static bool verifySync(MirModule *m, MirInst *i) {
-    MirSync op = i->data.sync;
-    bool binary = op == MIR_SEND || op == MIR_PUBLISH || op == MIR_SNAPSHOT_AT ||
-                  op == MIR_SHARED_READ || op == MIR_ADOPT;
-    if (i->inputs.len != (binary ? 2u : 1u)) return false;
-    MirInst *const *args = (MirInst *const *)i->inputs.data;
-    const MirType *self = mirType(m, args[0]->typeId), *t = mirType(m, i->typeId);
-    if (!self || self->kind != MT_REF || self->nullable || !t) return false;
-    if (op >= MIR_SNAPSHOT_LEN) {
-        MirTypeId item = mirHandleElement(m, self->element, MIR_ROLE_SNAPSHOT);
-        if (!item || !mirPublishable(m, item) ||
-            !(mirValueObligations(m, self->element).declared & MIR_VALUE_RELEASE)) return false;
-        if (op == MIR_SNAPSHOT_LEN) return mirIntegerOperand(t) && !strcmp(t->name, "i64");
-        if (op == MIR_SNAPSHOT_RELEASE) return self->writable && t->kind == MT_VOID;
-        if (op == MIR_SNAPSHOT_CLONE) return i->typeId == self->element;
-        return op == MIR_SNAPSHOT_AT && i->typeId == item && mirIntegerOperand(mirType(m, args[1]->typeId));
+/** @brief Match a concrete operand/result against a provider's type equation.
+ * The receiver binds the nominal element type. Even trusted methods must
+ * supply proof of any required storage, delivery and release obligations. */
+static bool providerType(MirModule *m, ProviderType shape, MirTypeId owner, MirTypeId item,
+                         MirTypeId id, const MirInst *operand) {
+    const MirType *t = mirType(m, id);
+    if (!t) return false;
+    switch (shape) {
+    case PT_VOID: return t->kind == MT_VOID;
+    case PT_SELF: return id == owner;
+    case PT_ITEM: return operand ? mirAssignable(m, item, operand) : id == item;
+    case PT_BOOL: return t->kind == MT_BUILTIN && t->name && !strcmp(t->name, "bool");
+    case PT_INT: return mirIntegerOperand(t) && (operand || !strcmp(t->name, "i64"));
+    case PT_VIEW: return mirIsView(t) && t->element == item;
+    case PT_RELATED: {
+        const MirRecord *r = mirRecord(m, owner);
+        const ProviderLayout *layout = r ? providerLayout(r->role) : NULL;
+        return layout && layout->related != PROVIDER_DATA &&
+               mirHandleElement(m, id, layout->related) == item &&
+               (mirValueObligations(m, id).declared & MIR_VALUE_RELEASE);
     }
-    if (op >= MIR_PUBLISH) {
-        MirTypeId item = mirHandleElement(m, self->element, MIR_ROLE_SHARED);
-        if (!item || !syncState(m, self->element, 0) || !mirPublishable(m, item)) return false;
-        if (op == MIR_SHARED_READ)
-            return i->typeId == item && mirIntegerOperand(mirType(m, args[1]->typeId));
-        if (op == MIR_ADOPT)
-            return self->writable && t->kind == MT_VOID &&
-                   mirHandleElement(m, args[1]->typeId, MIR_ROLE_SNAPSHOT) == item &&
-                   (mirValueObligations(m, args[1]->typeId).declared & MIR_VALUE_RELEASE);
-        if (op == MIR_GENERATION) return mirIntegerOperand(t) && !strcmp(t->name, "i64");
-        if (op == MIR_SNAPSHOT)
-            return mirHandleElement(m, i->typeId, MIR_ROLE_SNAPSHOT) == item &&
-                   (mirValueObligations(m, i->typeId).declared & MIR_VALUE_RELEASE);
-        const MirType *v = mirType(m, args[1]->typeId);
-        return self->writable && t->kind == MT_VOID && mirIsView(v) && v->element == item;
+    case PT_OPTION: {
+        const MirEnum *e = mirEnum(m, id);
+        if (!e || e->count != 2) return false;
+        size_t some = mirVariantIndex(e, "some"), none = mirVariantIndex(e, "none");
+        return some < 2 && none < 2 && !e->variants[none].count && e->variants[some].count == 1 &&
+               e->variants[some].payloadTypes[0] == item;
     }
-    MirTypeId item = mirHandleElement(m, self->element, MIR_ROLE_CHANNEL);
-    if (!item || !syncState(m, self->element, 0) || !mirSendable(m, item)) return false;
-    if (op == MIR_DESCRIPTOR) return mirIntegerOperand(t) && !strcmp(t->name, "i64");
-    if (!self->writable) return false;
-    if (op == MIR_SEND)
-        return t->kind == MT_BUILTIN && t->name && !strcmp(t->name, "bool") && mirAssignable(m, item, args[1]);
-    if (op == MIR_CLOSE) return t->kind == MT_VOID;
-    if (op != MIR_RECV && op != MIR_TRY_RECV) return false;
-    const MirEnum *e = mirEnum(m, i->typeId);
-    if (!e || e->count != 2) return false;
-    size_t some = mirVariantIndex(e, "some"), none = mirVariantIndex(e, "none");
-    return some < 2 && none < 2 && !e->variants[none].count && e->variants[some].count == 1 &&
-           e->variants[some].payloadTypes[0] == item;
+    }
+    return false;
+}
+
+/** @brief Validate authority before allowing an intrinsic to supply any effects. */
+static bool verifyProvider(MirModule *m, MirBody *fn, MirInst *i, MirRegionId active) {
+    const ProviderMethod *spec = providerMethod(i->data.provider);
+    if (!providerRegistered(m->providers, spec) || spec->hook == PH_CREATE || i->inputs.len != (spec->param == PT_VOID ? 1u : 2u)) return false;
+    MirInst *const *args = i->inputs.data;
+    if (spec->hook == PH_COMPLETE || spec->hook == PH_POLL) {
+        MirTypeId item = mirHandleElement(m, args[0]->typeId, spec->role);
+        return item && providerType(m, spec->result, args[0]->typeId, item, i->typeId, NULL) &&
+               (mirEnclosingGroup(fn, active, MIR_GROUP_NURSERY) ||
+                mirLeaseParameter(m, fn, args[0], 0) != SIZE_MAX);
+    }
+    const MirType *self = mirType(m, args[0]->typeId);
+    if (!self || self->kind != MT_REF || self->nullable || (spec->mutableSelf && !self->writable)) return false;
+    MirTypeId owner = self->element, item = mirHandleElement(m, owner, spec->role);
+    if (!mirProviderItem(m, spec->role, item)) return false;
+    if (providerHas(spec->role, PF_RELEASE)) {
+        if (!(mirValueObligations(m, owner).declared & MIR_VALUE_RELEASE)) return false;
+    } else if (!syncState(m, owner, 0)) return false;
+    return (spec->param == PT_VOID || providerType(m, spec->param, owner, item, args[1]->typeId, args[1])) &&
+           providerType(m, spec->result, owner, item, i->typeId, NULL);
 }
 
 /** @brief A signed retention bit must name an existing formal, including the final bit at arity 64. */
@@ -1141,6 +1380,12 @@ static bool verifyCall(MirModule *m, MirBody *fn, MirInst *i, MirRegionId active
     const MirCallSite *site = mirCallSite(m, i);
     if (!site || site->caller != fn->id || site->kind > MIR_CALL_INTRINSIC ||
         site->abi > MIR_ABI_C) return false;
+    if (mirProviderCall(i))
+        return site->kind == MIR_CALL_INTRINSIC && site->declId == SIZE_MAX &&
+               site->abi == MIR_ABI_UNKNOWN && !site->slot && !site->signature && !site->group &&
+               !site->partition && !site->output && !site->deferScope && !site->implicitCopy &&
+               !site->nonRetainingLeaves && !site->boxedFrame && !i->calleeValue &&
+               verifyProvider(m, fn, i, active);
     if ((site->kind == MIR_CALL_INDIRECT) != (i->calleeValue != NULL)) return false;
     if (site->slot && (site->kind != MIR_CALL_INDIRECT || !site->signature ||
                        site->slot != mirSlotContract(m, i->calleeValue) ||
@@ -1152,7 +1397,7 @@ static bool verifyCall(MirModule *m, MirBody *fn, MirInst *i, MirRegionId active
             site->signature != i->calleeValue->typeId || sig->element != i->typeId ||
             sig->argCount != i->inputs.len) return false;
         for (size_t k = 0; k < i->inputs.len; k++)
-            if (!mirCArgument(m, sig->argIds[k], *(MirInst **)vecAt(&i->inputs, k))) return false;
+            if (!mirCArgument(m, sig->argIds[k], i->inputs.data[k])) return false;
     }
     const MirDecl *decl = mirDecl(m, site->declId);
     if (decl && (decl->primitive == PRIM_MUL_FULL64 || decl->primitive == PRIM_FLOAT_BITS))
@@ -1189,7 +1434,7 @@ static bool verifyCall(MirModule *m, MirBody *fn, MirInst *i, MirRegionId active
         if (kind == MIR_GROUP_DOMAIN) {
             const MirType *r = mirType(m, i->typeId);
             if (!r || r->kind != MT_VOID || i->inputs.len != 1 || decl->parameterTypes.len != 1) return false;
-            const MirType *handle = mirType(m, (*(MirInst **)i->inputs.data)->typeId);
+            const MirType *handle = mirType(m, i->inputs.data[0]->typeId);
             if (!handle || handle->kind != MT_COROUTINE) return false;
         }
     }
@@ -1216,7 +1461,7 @@ static bool verifyCall(MirModule *m, MirBody *fn, MirInst *i, MirRegionId active
     if (site->output) {
         const MirType *result = mirType(m, i->typeId);
         if (!result || site->partition) return false;
-        if (site->output == MIR_IO_PRINT || site->output == MIR_IO_LINE || site->output == MIR_IO_FLUSH_ALL ||
+        if (site->output == MIR_IO_PRINT || site->output == MIR_IO_FLUSH_ALL ||
             site->output == MIR_IO_TRAP_PREFIX || site->output == MIR_IO_DIAGNOSTIC) {
             if (decl || site->kind != MIR_CALL_INTRINSIC || result->kind != MT_VOID) return false;
         } else {
@@ -1226,8 +1471,6 @@ static bool verifyCall(MirModule *m, MirBody *fn, MirInst *i, MirRegionId active
             if (site->output == MIR_IO_FLUSH && result->kind != MT_VOID) return false;
             if (site->output == MIR_IO_BYTES &&
                 (result->kind != MT_BUILTIN || !result->name || strcmp(result->name, "i64"))) return false;
-            if ((site->output == MIR_IO_OUT || site->output == MIR_IO_ERR) && result->kind != MT_STREAM)
-                return false;
         }
     }
     if (!decl) {
@@ -1239,7 +1482,7 @@ static bool verifyCall(MirModule *m, MirBody *fn, MirInst *i, MirRegionId active
     if (site->kind == MIR_CALL_DIRECT && decl->abi == MIR_ABI_C && decl->boundary) {
         if (decl->returnType != i->typeId || decl->parameterTypes.len != i->inputs.len) return false;
         for (size_t k = 0; k < i->inputs.len; k++) {
-            MirInst *arg = *(MirInst **)vecAt(&i->inputs, k);
+            MirInst *arg = i->inputs.data[k];
             if (!mirCArgument(m, ((const MirTypeId *)decl->parameterTypes.data)[k], arg)) return false;
         }
     }
@@ -1248,15 +1491,15 @@ static bool verifyCall(MirModule *m, MirBody *fn, MirInst *i, MirRegionId active
         MirBody *target = vecAt(&m->bodies, decl->bodyId);
         if (target->params.len != i->inputs.len) return false;
         if (site->group && mirGroup(fn, site->group) == MIR_GROUP_NURSERY) {
-            MirTypeId result = mirHandleElement(m, i->typeId, MIR_ROLE_TASK);
+            MirTypeId result = mirCapabilityElement(m, i->typeId, PF_COMPLETION);
             const MirRecord *r = mirRecord(m, result);
             const MirType *out = mirType(m, decl->returnType);
             if (!result || !out || (decl->returnType != result &&
-                !(out->kind == MT_VOID && r && r->role == MIR_ROLE_UNIT))) return false;
+                !(out->kind == MT_VOID && r && r->role == PROVIDER_UNIT))) return false;
         } else if (!site->boxedFrame && decl->returnType != i->typeId) return false;
         for (size_t k = 0; k < i->inputs.len; k++) {
             MirTypeId formal = ((MirParam *)vecAt(&target->params, k))->typeId;
-            MirInst *v = *(MirInst **)vecAt(&i->inputs, k);
+            MirInst *v = i->inputs.data[k];
             if (formal && v->typeId && !mirAssignable(m, formal, v)) return false;
         }
     }
@@ -1265,19 +1508,19 @@ static bool verifyCall(MirModule *m, MirBody *fn, MirInst *i, MirRegionId active
         if (decl->primitive && decl->primitive <= PRIM_BYTE_VIEW) {
             if (decl->primitive == PRIM_VIEW && !fn->decl->unchecked) {
                 if (!i->inputs.len) return false;
-                const MirType *t = mirType(m, (*(MirInst **)i->inputs.data)->typeId);
+                const MirType *t = mirType(m, i->inputs.data[0]->typeId);
                 if (!t || t->kind != MT_BYTES || !t->writable) return false;
             }
             if (decl->primitive == PRIM_PUT) {
                 const MirInstance *inst = mirInstance(m, decl->id);
                 MirTypeId item = *(const MirTypeId *)inst->arguments.data;
                 if (i->inputs.len != 3) return false;
-                MirInst *v = *(MirInst **)vecAt(&i->inputs, 2);
+                MirInst *v = i->inputs.data[2];
                 if (!mirPayloadAccepts(m, item, v->typeId) && !mirScalarAccepts(m, item, v)) return false;
             }
             if (i->typeId != decl->returnType || i->inputs.len != decl->parameterTypes.len) return false;
             for (size_t k = 0; k < i->inputs.len; k++) {
-                MirInst *arg = *(MirInst **)vecAt(&i->inputs, k);
+                MirInst *arg = i->inputs.data[k];
                 MirTypeId formal = ((const MirTypeId *)decl->parameterTypes.data)[k];
                 if (mirAssignable(m, formal, arg)) continue;
                 /* The byte-view primitive explicitly checks the null/length
@@ -1297,48 +1540,90 @@ typedef struct {
     const char *key;
     MirTypeId type;
     size_t join;
-    bool declaration;
+    uint32_t id;
 } SlotWitness;
 
-/** @brief Put all declarations and addresses of one resolved binding together. */
-static int slotOrder(const void *x, const void *y) {
-    return strcmp(((const SlotWitness *)x)->key, ((const SlotWitness *)y)->key);
+/** @brief Find a binding by its resolved name. Repeated
+ * definitions of a continuation share one slot. Names are resolved by the
+ * frontend, so shadowing has already been disambiguated. */
+static SlotWitness *slotFor(SlotWitness *table, size_t mask, const char *key) {
+    size_t h = 5381;
+    for (const unsigned char *p = (const unsigned char *)key; *p; p++)
+        h = h * 33 + *p;
+    SlotWitness *s = &table[h & mask];
+    while (s->key && s->key != key && strcmp(s->key, key))
+        s = &table[++h & mask];
+    return s;
 }
 
-/** @brief One local address must always identify the same storage. Only
- * incoming definitions of a single continuation may redeclare that slot. */
-static bool verifySlots(MirModule *m, MirBody *fn) {
-    Vec slots;
-    vecInit(&slots, m->arena, sizeof(SlotWitness));
+/** @brief Number parameters and local declarations in the order used by the emitter. */
+static bool numberSlots(MirModule *m, MirBody *fn, SlotWitness *table, size_t mask) {
+    uint32_t count = 0;
+    bool forward = false;
     for (size_t j = 0; j < fn->params.len; j++) {
         MirParam *p = vecAt(&fn->params, j);
         if (!p->binding) return false;
-        *(SlotWitness *)vecPush(&slots) = (SlotWitness){p->binding, p->typeId, 0, true};
+        SlotWitness *s = slotFor(table, mask, p->binding);
+        if (s->key) return false;
+        *s = (SlotWitness){p->binding, p->typeId, 0, ++count};
     }
     for (size_t j = 0; j < fn->blocks.len; j++) {
         MirBlock *b = *(MirBlock **)vecAt(&fn->blocks, j);
         for (size_t k = 0; k < b->code.len; k++) {
             MirInst *i = *(MirInst **)vecAt(&b->code, k);
-            if (i->place.kind != MP_LOCAL || (!i->declaration && i->opcode != MIR_ADDR)) continue;
-            MirTypeId id = i->declaration ? i->typeId : mirType(m, i->typeId)->element;
-            *(SlotWitness *)vecPush(&slots) = (SlotWitness){i->place.key, id,
-                i->opcode == MIR_STORE ? i->data.join : 0, i->declaration};
+            i->localId = 0;
+            if (i->opcode == MIR_ACTIVE || i->opcode == MIR_END) {
+                i->localId = slotFor(table, mask, i->name)->id;
+                forward |= !i->localId;
+                continue;
+            }
+            if (i->place.kind != MP_LOCAL) continue;
+            if (!i->place.key) return false;
+            SlotWitness *s = slotFor(table, mask, i->place.key);
+            if (i->declaration || i->opcode == MIR_ADDR) {
+                MirTypeId type = i->declaration ? i->typeId : mirType(m, i->typeId)->element;
+                if (s->key && s->type != type) return false;
+                s->key = i->place.key;
+                s->type = type;
+                if (i->declaration) {
+                    size_t join = i->opcode == MIR_STORE ? i->data.join : 0;
+                    if (s->id && (!join || s->join != join)) return false;
+                    if (!s->id) s->id = ++count;
+                    s->join = join;
+                }
+            }
+            i->localId = s->id;
+            forward |= !s->id;
         }
     }
-    if (slots.len < 2) return true;
-    qsort(slots.data, slots.len, sizeof(SlotWitness), slotOrder);
-    SlotWitness *items = (SlotWitness *)slots.data;
-    for (size_t k = 0; k < slots.len;) {
-        SlotWitness *first = &items[k++], *decl = first->declaration ? first : NULL;
-        while (k < slots.len && !strcmp(first->key, items[k].key)) {
-            SlotWitness *s = &items[k++];
-            if (first->type != s->type) return false;
-            if (!s->declaration) continue;
-            if (decl && (!s->join || s->join != decl->join)) return false;
-            decl = s;
+    fn->localCount = count;
+    if (!forward) return true;
+    /* Block storage order need not be dominance order. Resolve forward
+     * uses without manufacturing a declaration for incomplete input. */
+    for (size_t j = 0; j < fn->blocks.len; j++) {
+        MirBlock *b = *(MirBlock **)vecAt(&fn->blocks, j);
+        for (size_t k = 0; k < b->code.len; k++) {
+            MirInst *i = *(MirInst **)vecAt(&b->code, k);
+            if (!i->localId && (i->opcode == MIR_ACTIVE || i->opcode == MIR_END))
+                i->localId = slotFor(table, mask, i->name)->id;
+            else if (!i->localId && i->place.kind == MP_LOCAL)
+                i->localId = slotFor(table, mask, i->place.key)->id;
         }
     }
     return true;
+}
+
+/** @brief Validate alias identity in a bounded per-body scratch table. */
+static bool verifySlots(MirModule *m, MirBody *fn, size_t entries) {
+    if (entries > UINT32_MAX || entries > SIZE_MAX / 4 / sizeof(SlotWitness)) return false;
+    SlotWitness small[32] = {0};
+    size_t n = 32;
+    while (n < 2 * entries) n *= 2;
+    SlotWitness *table = n == 32 ? small : calloc(n, sizeof(*table));
+    if (!table) return false;
+    bool ok = numberSlots(m, fn, table, n-1);
+    if (table != small) free(table);
+    return ok;
 }
 
 /** @brief Check the normal predecessors of a continuation, including paths
@@ -1405,6 +1690,7 @@ static bool verifyJoins(MirModule *m, MirBody *fn) {
 
 /** @brief Validate block-local operands, transitions, exits and continuation parameters. */
 static bool verify(MirModule *unit, MirBody *fn, bool *seen) {
+    size_t entries = fn->params.len;
     if (!fn->decl || mirDecl(unit, fn->decl->id) != fn->decl || fn->decl->bodyId != fn->id ||
         fn->root != MIR_ROOT_REGION || fn->parents.len <= fn->root ||
         *(MirRegionId *)vecAt(&fn->parents, 0) != MIR_CALLER_REGION ||
@@ -1428,19 +1714,14 @@ static bool verify(MirModule *unit, MirBody *fn, bool *seen) {
         if (!p || p->term > MIR_DIVERGE || p->id != j || p->scope >= fn->parents.len) return false;
         if (j == 0 && p->scope != 0) return false;
         bool terminal = p->term == MIR_TRAP || p->term == MIR_DIVERGE;
-        bool split = p->term == MIR_BRANCH || p->term == MIR_SUSPEND;
+        bool split = p->term == MIR_BRANCH || mirResumableReturn(p);
         bool edge = split || p->term == MIR_JUMP;
         if (p->term == MIR_OPEN || (edge ? !member(fn, p->yes) : p->yes != NULL)) return false;
         if (!split && p->no) return false;
         if (p->term == MIR_JUMP && p->value) return false;
         if (split && (!member(fn, p->no) || !p->value)) return false;
-        if (p->term == MIR_SUSPEND) {
-            const MirType *h = mirType(unit, fn->decl->resumes);
-            if (!h || h->kind != MT_COROUTINE || h->argCount != 2 || p->yes == p->no ||
-                p->yes->scope != p->scope || p->no->scope != p->scope ||
-                (p->value->typeId != h->argIds[1] && !mirScalarAccepts(unit, h->argIds[1], p->value)))
-                return false;
-        }
+        if (mirResumableReturn(p) && (!fn->decl->resumes || p->yes == p->no ||
+            p->yes->scope != p->scope || p->no->scope != p->scope)) return false;
         if (p->value && !defined(p, p->value, p->code.len)) return false;
         if (p->term == MIR_TRAP) {
             const MirType *msg = p->value ? mirType(unit, p->value->typeId) : NULL;
@@ -1454,6 +1735,7 @@ static bool verify(MirModule *unit, MirBody *fn, bool *seen) {
         for (size_t k = 0; k < p->code.len; k++) {
             MirInst *i = *(MirInst **)vecAt(&p->code, k);
             if (!i || !validType(unit, i->typeId)) return false;
+            if (i->place.kind == MP_LOCAL && (i->declaration || i->opcode == MIR_ADDR)) entries++;
             bool bottom = isNever(unit, i->typeId);
             if (bottom && i->opcode != MIR_CALL) return false;
             if (bottom != (p->term == MIR_DIVERGE && k + 1 == p->code.len)) return false;
@@ -1468,7 +1750,8 @@ static bool verify(MirModule *unit, MirBody *fn, bool *seen) {
                 }
             }
             const MirType *sig = mirType(unit, i->typeId);
-            if (i->opcode == MIR_SCALAR && sig && sig->kind == MT_FUNCTION) {
+            if (i->opcode == MIR_SCALAR) {
+                if (!sig || sig->kind != MT_FUNCTION) return false;
                 const MirDecl *d = mirDecl(unit, i->data.function - 1);
                 if (!d || !d->addressed || d->returnType != sig->element ||
                     d->parameterTypes.len != sig->argCount + d->emptyEnvironment) return false;
@@ -1483,10 +1766,11 @@ static bool verify(MirModule *unit, MirBody *fn, bool *seen) {
             }
             if (i->opcode == MIR_CAST && sig && sig->kind == MT_FUNCTION) {
                 if (i->inputs.len != 1 || i->data.checkedCast) return false;
-                const MirType *t = mirType(unit, (*(MirInst **)vecAt(&i->inputs, 0))->typeId);
+                const MirType *t = mirType(unit, (i->inputs.data[0])->typeId);
                 const MirType *item = t && t->kind == MT_REF && !t->nullable ? mirType(unit, t->element) : NULL;
                 if (!item || item->kind != MT_VOID) return false;
-            } else if (i->opcode >= MIR_INT && i->opcode <= MIR_CAST && !mirFullProduct(i)) {
+            } else if ((i->opcode == MIR_INT || i->opcode == MIR_FLOAT || i->opcode == MIR_BOOL ||
+                        i->opcode == MIR_STRING || mirOperation(i->opcode) == MIR_COMPUTE || i->opcode == MIR_CAST) && !mirFullProduct(i)) {
                 const MirType *t = mirType(unit, i->typeId);
                 if (!t || !t->name) return false;
                 if (i->opcode == MIR_STRING ? t->kind != MT_BYTES : t->kind != MT_BUILTIN) return false;
@@ -1499,16 +1783,17 @@ static bool verify(MirModule *unit, MirBody *fn, bool *seen) {
                         return false;
                 }
             }
-            if (i->opcode == MIR_QUIESCE && (!active || i->data.arenaId != active ||
+            if (i->opcode == MIR_SCOPE_EVENT && (unsigned)i->data.phase > MS_DRAIN) return false;
+            if (mirScopeDrain(i) && (!active || i->data.arenaId != active ||
                 (i->data.cancel && mirGroup(fn, active) != MIR_GROUP_NURSERY &&
                  (!fn->decl->resumes || !mirGroup(fn, active))) ||
                 i->typeId || i->inputs.len || i->place.base || i->value || i == p->value)) return false;
-            if (i->opcode == MIR_ARENA_ENTER || i->opcode == MIR_ARENA_EXIT) {
-                if (i->typeId || i->place.base || i->value || i == p->value) return false;
+            if (mirScopeChange(i)) {
+                if (i->data.cancel || i->typeId || i->place.base || i->value || i == p->value) return false;
                 size_t scope = i->data.arenaId;
                 if (!scope || scope >= fn->parents.len) return false;
                 size_t parent = *(size_t *)vecAt(&fn->parents, scope);
-                if (i->opcode == MIR_ARENA_ENTER) {
+                if (mirScopeEnter(i)) {
                     if (parent != active || transition) return false;
                     active = scope;
                 } else {
@@ -1520,18 +1805,18 @@ static bool verify(MirModule *unit, MirBody *fn, bool *seen) {
             bool variant = i->opcode == MIR_VARIANT || i->opcode == MIR_IS_VARIANT || i->opcode == MIR_PAYLOAD;
             if (!variant && i->opcode != MIR_BINARY && i->opcode != MIR_UNARY && i->opcode != MIR_CAST &&
                 i->opcode != MIR_CALL && i->opcode != MIR_AGGREGATE && i->opcode != MIR_VIEW &&
-                i->opcode != MIR_ALLOC && i->opcode != MIR_FORMAT && i->opcode != MIR_ARENA_ENTER &&
-                i->opcode != MIR_AWAIT && i->opcode != MIR_SYNC && i->inputs.len) return false;
+                i->opcode != MIR_ALLOC && !mirScopeEnter(i) &&
+                i->inputs.len) return false;
             if (i->declaration && i->opcode != MIR_STORE && i->opcode != MIR_RESERVE) return false;
             if (i->opcode == MIR_BINARY && (!i->name || i->inputs.len != 2)) return false;
             if (mirFullProduct(i)) {
-                const MirInst *x = *(MirInst **)vecAt(&i->inputs, 0);
-                const MirInst *y = *(MirInst **)vecAt(&i->inputs, 1);
+                const MirInst *x = i->inputs.data[0];
+                const MirInst *y = i->inputs.data[1];
                 if (i->isRef || !x || !y || !productSignature(unit, i->typeId, x->typeId, y->typeId)) return false;
             }
             if (i->opcode == MIR_UNARY && (!i->name || i->inputs.len != 1)) return false;
             if (i->opcode == MIR_UNARY) {
-                const MirInst *v = *(MirInst **)vecAt(&i->inputs, 0);
+                const MirInst *v = i->inputs.data[0];
                 const MirType *src = v ? mirType(unit, v->typeId) : NULL;
                 if (!src || !sig || i->isRef || v->isRef) return false;
                 if (mirFloatBits(i)) {
@@ -1541,7 +1826,7 @@ static bool verify(MirModule *unit, MirBody *fn, bool *seen) {
             }
             if (i->opcode == MIR_CAST) {
                 if (i->inputs.len != 1) return false;
-                const MirInst *v = *(MirInst **)i->inputs.data;
+                const MirInst *v = i->inputs.data[0];
                 const MirType *src = v ? mirType(unit, v->typeId) : NULL;
                 if (!src || !sig || ((sig->nominal || src->nominal) && !mirNominalCast(unit, i))) return false;
             }
@@ -1549,19 +1834,14 @@ static bool verify(MirModule *unit, MirBody *fn, bool *seen) {
             if (i->uid >= unit->instructionCount || seen[i->uid]) return false;
             seen[i->uid] = true;
             for (size_t a = 0; a < i->inputs.len; a++) {
-                MirInst *v = *(MirInst **)vecAt(&i->inputs, a);
-                if (defined(p, v, k)) continue;
-                /* Only this use can see the temporary formatting buffer. It
-                 * cannot be stored, returned or passed to an arbitrary call. */
-                const MirCallSite *sink = mirCallSite(unit, i);
-                if (!v || v->opcode != MIR_FORMAT || !k || v != *(MirInst **)vecAt(&p->code, k - 1) ||
-                    !sink || !sink->output || a + 1 != i->inputs.len) return false;
+                MirInst *v = i->inputs.data[a];
+                if (!defined(p, v, k)) return false;
             }
-            if (i->opcode == MIR_ARENA_ENTER) {
+            if (mirScopeEnter(i)) {
                 bool policy = mirGroup(fn, active) == MIR_GROUP_DOMAIN;
                 if (i->inputs.len != (size_t)policy) return false;
                 if (policy) {
-                    MirTypeId id = (*(MirInst **)i->inputs.data)->typeId;
+                    MirTypeId id = i->inputs.data[0]->typeId;
                     const MirType *t = mirType(unit, id);
                     while (t && t->kind == MT_REF) {
                         if (t->nullable) return false;
@@ -1569,23 +1849,8 @@ static bool verify(MirModule *unit, MirBody *fn, bool *seen) {
                         t = mirType(unit, id);
                     }
                     const MirRecord *r = mirRecord(unit, id);
-                    if (!r || r->role != MIR_ROLE_DOMAIN) return false;
+                    if (!r || r->role != PROVIDER_DOMAIN) return false;
                 }
-            }
-            if (i->opcode == MIR_SYNC && !verifySync(unit, i)) return false;
-            if (i->opcode == MIR_AWAIT) {
-                if (i->inputs.len != 1 || !i->typeId || !mirEnclosingGroup(fn, active, MIR_GROUP_NURSERY) ||
-                    mirHandleElement(unit, (*(MirInst **)i->inputs.data)->typeId, MIR_ROLE_TASK) != i->typeId)
-                    return false;
-            }
-            if (i->opcode == MIR_FORMAT) {
-                const MirType *dst = mirType(unit, i->typeId);
-                if (i->inputs.len != 1 || !dst || dst->kind != MT_BYTES || dst->writable ||
-                    !scalarType(mirType(unit, (*(MirInst **)vecAt(&i->inputs, 0))->typeId)) ||
-                    k + 1 >= p->code.len) return false;
-                MirInst *sink = *(MirInst **)vecAt(&p->code, k + 1);
-                if (!sink || sink->opcode != MIR_CALL || !sink->inputs.len ||
-                    *(MirInst **)vecAt(&sink->inputs, sink->inputs.len - 1) != i) return false;
             }
             if (i->calleeValue && (i->opcode != MIR_CALL || !defined(p, i->calleeValue, k))) return false;
             if (i->opcode == MIR_CALL) {
@@ -1595,33 +1860,20 @@ static bool verify(MirModule *unit, MirBody *fn, bool *seen) {
                     prefixed = true;
                 }
             }
-            if (i->id != k || i->opcode > MIR_UNKNOWN) return false;
+            if (i->id != k || !validEncoding(i)) return false;
             if (!verifyPlace(unit, fn, p, i)) return false;
             if (i->opcode == MIR_STORE ? !defined(p, i->value, k) : i->value != NULL) return false;
             if (i->place.kind == MP_GLOBAL && i->opcode == MIR_STORE &&
                 !mirAssignable(unit, i->typeId, i->value)) return false;
-            if (i->opcode == MIR_ENV) {
-                const MirDecl *entry = i->data.function ? mirDecl(unit, i->data.function - 1) : NULL;
-                if (!entry || !entry->closure || !entry->parameterTypes.len || i->inputs.len ||
-                    !mirRecord(unit, i->typeId)) return false;
-                const MirType *env = mirType(unit, *(MirTypeId *)entry->parameterTypes.data);
-                if (!env || env->kind != MT_REF || env->element != i->typeId) return false;
-            }
-            if (i->opcode == MIR_AGGREGATE) {
-                const MirType *t = mirType(unit, i->typeId);
-                if (!t || (t->kind != MT_RECORD && t->kind != MT_ARRAY)) return false;
-                if (t->kind == MT_ARRAY && (uint64_t)t->length < i->inputs.len) return false;
-                if (t->kind == MT_RECORD && i->inputs.len) return false;
-            }
-            if (i->opcode == MIR_ALLOC && mirHandleElement(unit, i->data.payload, MIR_ROLE_SHARED)) {
-                MirTypeId item = mirHandleElement(unit, i->data.payload, MIR_ROLE_SHARED);
-                if (!i->typeId || !syncState(unit, i->data.payload, i->typeId) || !mirPublishable(unit, item) ||
-                    i->inputs.len || i->data.upgrade || i->data.reuse) return false;
-            } else if (i->opcode == MIR_ALLOC && mirHandleElement(unit, i->data.payload, MIR_ROLE_CHANNEL)) {
-                MirTypeId item = mirHandleElement(unit, i->data.payload, MIR_ROLE_CHANNEL);
-                if (!i->typeId || !syncState(unit, i->data.payload, i->typeId) || !mirSendable(unit, item) ||
-                    i->inputs.len != 1 || !mirIntegerOperand(mirType(unit, (*(MirInst **)i->inputs.data)->typeId)) ||
-                    i->data.upgrade || i->data.reuse) return false;
+            if (mirOperation(i->opcode) == MIR_CONSTRUCT && !verifyConstruction(unit, i)) return false;
+            if (i->opcode == MIR_ALLOC && mirCapabilityElement(unit, i->data.payload, PF_STATE)) {
+                MirTypeId owner = i->data.payload;
+                const ProviderMethod *ctor = providerMethod(mirOwnerHook(unit, owner, PH_CREATE));
+                if (!ctor || !i->typeId || !syncState(unit, owner, i->typeId) || i->data.upgrade ||
+                    i->data.reuse || !mirProviderItem(unit, ctor->role, mirHandleElement(unit, owner, ctor->role)) ||
+                    i->inputs.len != (ctor->param == PT_VOID ? 0u : 1u) ||
+                    (i->inputs.len && (ctor->param != PT_INT ||
+                     !mirIntegerOperand(mirType(unit, i->inputs.data[0]->typeId))))) return false;
             } else if (i->opcode == MIR_ALLOC) {
                 const MirType *allocated = mirType(unit, i->typeId);
                 bool array = mirIsView(allocated);
@@ -1639,22 +1891,22 @@ static bool verify(MirModule *unit, MirBody *fn, bool *seen) {
                     if (!allocated || allocated->kind != MT_REF || allocated->writable ||
                         !allocated->nullable || i->inputs.len != 3 || i->data.reuse) return false;
                     for (size_t n = 0; n < 3; n++)
-                        if (!mirIntegerOperand(mirType(unit, (*(MirInst **)vecAt(&i->inputs, n))->typeId)))
+                        if (!mirIntegerOperand(mirType(unit, (i->inputs.data[n])->typeId)))
                             return false;
                 } else if (!array && i->inputs.len) {
                     if (i->inputs.len != 1 || !allocated || allocated->kind != MT_REF ||
                         !allocated->writable || allocated->nullable ||
-                        !mirIntegerOperand(mirType(unit, (*(MirInst **)i->inputs.data)->typeId))) return false;
+                        !mirIntegerOperand(mirType(unit, i->inputs.data[0]->typeId))) return false;
                 }
                 if (array && i->inputs.len != 1) return false;
-                if (array && !mirArrayAllocation(unit, i->typeId, (*(MirInst **)i->inputs.data)->typeId))
+                if (array && !mirArrayAllocation(unit, i->typeId, i->inputs.data[0]->typeId))
                     return false;
             }
-            if (variant && !verifyVariant(unit, i)) return false;
+            if (variant && i->opcode != MIR_VARIANT && !verifyVariant(unit, i)) return false;
             if (i->opcode == MIR_VIEW) {
                 if (i->inputs.len != 2 && i->inputs.len != 3) return false;
                 const MirType *result = mirType(unit, i->typeId);
-                MirInst **inputs = (MirInst **)i->inputs.data;
+                MirInst **inputs = i->inputs.data;
                 const MirType *src = mirType(unit, inputs[0]->typeId);
                 if (!mirIsView(result) || !src || (result->writable && !src->writable)) return false;
                 if (i->data.singleton) {
@@ -1682,7 +1934,7 @@ static bool verify(MirModule *unit, MirBody *fn, bool *seen) {
             if (transition) return false;
         } else if (active != (p->yes ? p->yes->scope : 0) || (p->no && active != p->no->scope)) return false;
     }
-    return verifySlots(unit, fn) && verifyJoins(unit, fn);
+    return verifySlots(unit, fn, entries) && verifyJoins(unit, fn);
 }
 
 /** @brief Check the static data tree against the exact nominal layout. */
@@ -1996,8 +2248,8 @@ static bool verifyDispatchEdges(MirModule *m, MirBody *fn) {
         for (size_t k = 0; k < block->code.len; k++) {
             MirInst *i = *(MirInst **)vecAt(&block->code, k);
             if (i->opcode != MIR_CALL || !i->inputs.len) continue;
-            MirInst *self = *(MirInst **)vecAt(&i->inputs, 0);
-            if (self->opcode != MIR_PAYLOAD || (*(MirInst **)self->inputs.data)->typeId != table->receiver)
+            MirInst *self = i->inputs.data[0];
+            if (self->opcode != MIR_PAYLOAD || self->inputs.data[0]->typeId != table->receiver)
                 continue;
             size_t tag = mirVariantIndex(family, self->name);
             const MirCallSite *site = mirCallSite(m, i);
@@ -2018,6 +2270,7 @@ static bool verifyStep(MirModule *m, const MirDecl *d) {
     const MirType *ret = mirType(m, d->returnType);
     if (d->kind != MIR_DECL_FUNCTION || d->abi != MIR_ABI_NATIVE || d->bodyId >= m->bodies.len ||
         d->addressed || d->yieldType || d->parameterTypes.len != 3 || !h || h->kind != MT_COROUTINE ||
+        h->argCount != 2 ||
         !ret || ret->kind != MT_BUILTIN || !ret->name || strcmp(ret->name, "bool")) return false;
     const MirTypeId *p = (const MirTypeId *)d->parameterTypes.data;
     const MirType *self = mirType(m, p[0]);
@@ -2032,27 +2285,15 @@ static bool verifyStep(MirModule *m, const MirDecl *d) {
     return false;
 }
 
-/** @brief Closing never re-enters a suspension. Every published result
- * must be written to the active environment before the step returns. */
-static bool verifySuspensions(MirModule *m, MirBody *fn) {
-    const MirTypeId *params = (const MirTypeId *)fn->decl->parameterTypes.data;
-    const MirRecord *env = mirRecord(m, mirType(m, params[0])->element);
+/** @brief Traverse both arms of each cleanup condition once, independent
+ * of the caller that selected the continuation or the executor in use. */
+const bool *mirClosePaths(MirModule *m, MirBody *fn) {
     bool *seen = arenaAllocZero(m->arena, fn->blocks.len * sizeof *seen);
     MirBlock **work = arenaAlloc(m->arena, fn->blocks.len * sizeof *work);
     size_t pending = 0;
     for (size_t j = 0; j < fn->blocks.len; j++) {
         MirBlock *b = *(MirBlock **)vecAt(&fn->blocks, j);
-        if (b->term == MIR_RETURN && (!b->value || b->value->opcode != MIR_BOOL ||
-            b->value->typeId != fn->decl->returnType || b->value->data.boolean)) return false;
-        if (b->term != MIR_SUSPEND) continue;
-        if (!b->code.len) return false;
-        const MirInst *store = *(MirInst **)vecAt(&b->code, b->code.len-1);
-        const MirInst *self = store->place.base;
-        if (store->opcode != MIR_STORE || store->value != b->value || store->place.kind != MP_FIELD ||
-            store->typeId != env->fields[0].type || !store->place.key ||
-            strcmp(store->place.key, env->fields[0].name) || !self || self->opcode != MIR_LOAD ||
-            self->place.kind != MP_LOCAL || self->typeId != params[0] ||
-            strcmp(self->place.key, ((MirParam *)fn->params.data)[0].binding)) return false;
+        if (!mirResumableReturn(b)) continue;
         if (!seen[b->no->id]) {
             seen[b->no->id] = true;
             work[pending++] = b->no;
@@ -2060,7 +2301,7 @@ static bool verifySuspensions(MirModule *m, MirBody *fn) {
     }
     while (pending) {
         MirBlock *b = work[--pending];
-        if (b->term == MIR_SUSPEND) return false;
+        if (mirResumableReturn(b)) return NULL;
         MirBlock *next[] = {b->yes, b->no};
         for (size_t k = 0; k < 2; k++)
             if (next[k] && !seen[next[k]->id]) {
@@ -2068,11 +2309,37 @@ static bool verifySuspensions(MirModule *m, MirBody *fn) {
                 work[pending++] = next[k];
             }
     }
+    return seen;
+}
+
+/** @brief Closing never re-enters a suspension. Every published result
+ * must be written to the active environment before the step returns. */
+static bool verifySuspensions(MirModule *m, MirBody *fn) {
+    const MirTypeId *params = (const MirTypeId *)fn->decl->parameterTypes.data;
+    const MirRecord *env = mirRecord(m, mirType(m, params[0])->element);
+    const bool *seen = mirClosePaths(m, fn);
+    if (!seen) return false;
+    for (size_t j = 0; j < fn->blocks.len; j++) {
+        MirBlock *b = *(MirBlock **)vecAt(&fn->blocks, j);
+        if (mirFinalReturn(b) && (!b->value || b->value->opcode != MIR_BOOL ||
+            b->value->typeId != fn->decl->returnType || b->value->data.boolean)) return false;
+        if (!mirResumableReturn(b)) continue;
+        const MirTypeId reply = env->fields[0].type;
+        if (!b->code.len || (b->value->typeId != reply && !mirScalarAccepts(m, reply, b->value)))
+            return false;
+        const MirInst *store = *(MirInst **)vecAt(&b->code, b->code.len-1);
+        const MirInst *self = store->place.base;
+        if (store->opcode != MIR_STORE || store->value != b->value || store->place.kind != MP_FIELD ||
+            store->typeId != env->fields[0].type || !store->place.key ||
+            strcmp(store->place.key, env->fields[0].name) || !self || self->opcode != MIR_LOAD ||
+            self->place.kind != MP_LOCAL || self->typeId != params[0] ||
+            strcmp(self->place.key, ((MirParam *)fn->params.data)[0].binding)) return false;
+    }
     for (size_t j = 0; j < fn->blocks.len; j++) {
         MirBlock *b = *(MirBlock **)vecAt(&fn->blocks, j);
         for (size_t k = 0; k < b->code.len; k++) {
             const MirInst *i = *(MirInst **)vecAt(&b->code, k);
-            if (i->opcode == MIR_QUIESCE && mirGroup(fn, i->data.arenaId) &&
+            if (mirScopeDrain(i) && mirGroup(fn, i->data.arenaId) &&
                 i->data.cancel != seen[j]) return false;
         }
     }
@@ -2104,20 +2371,20 @@ static bool verifyGroups(MirModule *m, MirBody *fn) {
                 const MirInst *i = *(MirInst **)vecAt(&b->code, k);
                 const MirCallSite *call = mirCallSite(m, i);
                 if (call && call->group == g->scope && active != RUNNING) return false;
-                if (i->opcode == MIR_AWAIT && g->kind == MIR_GROUP_NURSERY && active == JOINED)
+                if (mirCompletesAccess(i) && g->kind == MIR_GROUP_NURSERY && active == JOINED)
                     return false;
-                if (i->opcode == MIR_ARENA_ENTER && i->data.arenaId == g->scope) {
+                if (mirScopeEnter(i) && i->data.arenaId == g->scope) {
                     if (active != OUTSIDE) return false;
                     active = RUNNING;
-                } else if (i->opcode == MIR_QUIESCE && i->data.arenaId == g->scope) {
+                } else if (mirScopeDrain(i) && i->data.arenaId == g->scope) {
                     if (active != RUNNING) return false;
                     active = JOINED;
-                } else if (i->opcode == MIR_ARENA_EXIT && i->data.arenaId == g->scope) {
+                } else if (mirScopeExit(i) && i->data.arenaId == g->scope) {
                     if (active != JOINED) return false;
                     active = OUTSIDE;
                 }
             }
-            if (b->term == MIR_RETURN && active != OUTSIDE) return false;
+            if (mirFinalReturn(b) && active != OUTSIDE) return false;
             MirBlock *next[] = {b->yes, b->no};
             for (size_t k = 0; k < 2; k++) {
                 MirBlock *p = next[k];
@@ -2136,6 +2403,15 @@ static bool verifyGroups(MirModule *m, MirBody *fn) {
 bool mirVerify(MirModule *unit) {
     if (unit->types.len != unit->obligations.len) return false;
     if (unit->types.len != unit->records.len || unit->types.len != unit->enums.len) return false;
+    for (size_t j = 1; j < unit->records.len; ++j) {
+        ProviderFamily owner = ((MirRecord *)vecAt(&unit->records, j))->role;
+        if (!providerLayout(owner)) continue;
+        if (!unit->providers) return false;
+        const Vec *families = &unit->providers->families;
+        size_t n = 0;
+        while (n < families->len && ((ProviderFamily *)families->data)[n] != owner) ++n;
+        if (n == families->len) return false;
+    }
     for (size_t j = 1; j < unit->types.len; j++) {
         MirValueObligations facts = mirValueObligations(unit, j);
         if (facts.declared & ~facts.effective) return false;
@@ -2179,6 +2455,12 @@ bool mirVerify(MirModule *unit) {
         if (t->kind <= MT_UNKNOWN || t->kind > MT_NEVER || t->element >= j) return false;
         if (isNever(unit, t->element)) return false;
         if (t->argCount && !t->argIds) return false;
+        if (t->kind == MT_ARRAY && t->argCount) {
+            const MirType *index = mirType(unit, t->argIds[0]);
+            const MirEnum *domain = mirEnum(unit, t->argIds[0]);
+            if (t->argCount != 1 || !index || index->kind != MT_ENUM || !domain ||
+                !domain->tagOnly || domain->count != (uint64_t)t->length) return false;
+        }
         for (size_t k = 0; k < t->argCount; k++) if (t->argIds[k] >= j) return false;
     }
     for (size_t j = 0; j < unit->modules.len; j++)
@@ -2226,7 +2508,9 @@ bool mirVerify(MirModule *unit) {
             if (inst->values && inst->values[k].present) {
                 const MirType *type = mirType(unit, arg);
                 if (!type || type->kind != MT_BUILTIN || !type->name) return false;
-                if (!strcmp(type->name, "bool")) {
+                if (inst->values[k].bytes) {
+                    if (strcmp(type->name, "u8") || inst->values[k].number < 0) return false;
+                } else if (!strcmp(type->name, "bool")) {
                     if ((uint64_t)inst->values[k].number > 1) return false;
                 } else if (strcmp(type->name, "i64")) return false;
             }
@@ -2274,7 +2558,7 @@ bool mirVerify(MirModule *unit) {
         }
         if (!verifyBoundary(unit, d)) return false;
         if (d->output && (d->kind != MIR_DECL_FUNCTION || d->abi != MIR_ABI_NATIVE ||
-                          d->output > MIR_IO_ERR)) return false;
+                          d->output > MIR_IO_FLUSH_ALL)) return false;
         if (d->primitive && (d->kind != MIR_DECL_BUILTIN || d->abi != MIR_ABI_UNKNOWN ||
                              (unsigned)d->primitive >= PRIM_COUNT ||
                              mirDecl(unit, inst->family)->primitive != d->primitive)) return false;

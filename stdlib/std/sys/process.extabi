@@ -1,0 +1,125 @@
+extc-process 1
+# Application builds inherit this embedded contract. Only the prelude may
+# define layouts, primitive ownership hooks and the completion probe.
+layout task completion
+layout chan transfer
+layout snapshot lease
+layout shared publisher snapshot
+
+probe task
+    bool v@id = task_poll(v@self.handle, @loc); (void)v@id;
+end-bind
+
+# bind KEY RECEIVER MEMBER REPORT ARGUMENT INPUT OUTPUT [FACT...]
+# Fragments refer to evaluated temporaries. @checked ... @end is optional
+# in unchecked callers. @loc always quotes the actual source path.
+
+bind TASK_JOIN task join await - void item complete
+    @out v@id = *(@out *)task_value(v@self.handle, @once, @loc); (void)v@id;
+end-bind
+
+bind WITH_CAP chan withCap channel capacity i64 self create
+    @out v@id = @prefix(channel)_new(@arena, v@arg, sizeof(@item), @drop, @loc); (void)v@id;
+end-bind
+
+bind SEND chan send send v item bool mut transfer
+    @state(Channel) *chan@id = (@state(Channel) *)v@self->m@slot;
+@checked    if (!chan@id) trap_text(@loc, "empty channel handle");
+@end    @item message@id = v@arg;
+    bool v@id = @prefix(channel)_send(chan@id, &message@id, @loc);
+    (void)v@id;
+end-bind
+
+bind RECV chan recv recv - void option mut
+    @state(Channel) *chan@id = (@state(Channel) *)v@self->m@slot;
+@checked    if (!chan@id) trap_text(@loc, "empty channel handle");
+@end    @out v@id = {0};
+    v@id.tag = @prefix(channel)_recv(chan@id, &v@id.data.v@some.f0, true) ? @someU : @noneU;
+    (void)v@id;
+end-bind
+
+bind TRY_RECV chan tryRecv try-recv - void option mut
+    @state(Channel) *chan@id = (@state(Channel) *)v@self->m@slot;
+@checked    if (!chan@id) trap_text(@loc, "empty channel handle");
+@end    @out v@id = {0};
+    v@id.tag = @prefix(channel)_recv(chan@id, &v@id.data.v@some.f0, false) ? @someU : @noneU;
+    (void)v@id;
+end-bind
+
+bind CLOSE chan close close - void void mut
+    @state(Channel) *chan@id = (@state(Channel) *)v@self->m@slot;
+@checked    if (!chan@id) trap_text(@loc, "empty channel handle");
+@end    @prefix(channel)_close(chan@id);
+end-bind
+
+bind DESCRIPTOR chan fd descriptor - void i64 wake
+    @state(Channel) *chan@id = (@state(Channel) *)v@self->m@slot;
+@checked    if (!chan@id) trap_text(@loc, "empty channel handle");
+@end    int64_t v@id = @prefix(channel)_fd(chan@id);
+    (void)v@id;
+end-bind
+
+bind NEW shared new shared - void self create
+    @out v@id = shared_new(@arena, sizeof(@item), @loc); (void)v@id;
+end-bind
+
+bind PUBLISH shared publish publish v view void publish mut alloc
+    Shared *version@id = (Shared *)v@self->m@slot;
+@checked    if (!version@id) trap_text(@loc, "empty shared cell");
+@end    shared_publish(version@id, v@arg.data, v@arg.len, sizeof(@item), @loc);
+end-bind
+
+bind SNAPSHOT shared snapshot snapshot - void related hold
+    Shared *version@id = (Shared *)v@self->m@slot;
+@checked    if (!version@id) trap_text(@loc, "empty shared cell");
+@end    @out v@id = {.handle=shared_snapshot(version@id)};
+    (void)v@id;
+end-bind
+
+bind GENERATION shared generation generation - void i64
+    Shared *version@id = (Shared *)v@self->m@slot;
+@checked    if (!version@id) trap_text(@loc, "empty shared cell");
+@end    int64_t v@id = shared_generation(version@id);
+    (void)v@id;
+end-bind
+
+bind SHARED_READ shared read shared-read i i64 item read
+    Shared *version@id = (Shared *)v@self->m@slot;
+@checked    if (!version@id) trap_text(@loc, "empty shared cell");
+@end    @out v@id;
+    shared_read@suffix(version@id, v@arg, &v@id@checked, @loc@end);
+    (void)v@id;
+end-bind
+
+bind ADOPT shared adopt adopt version related void publish mut transfer
+    Shared *version@id = (Shared *)v@self->m@slot;
+@checked    if (!version@id) trap_text(@loc, "empty shared cell");
+@end    shared_install(version@id, v@arg.handle, @loc);
+end-bind
+
+bind SNAPSHOT_LEN snapshot len snapshot-len - void i64
+    Snapshot *version@id = v@self->handle;
+@checked    if (!version@id) trap_text(@loc, "read a snapshot that was released");
+@end    int64_t v@id = version@id->count;
+    (void)v@id;
+end-bind
+
+bind SNAPSHOT_AT snapshot at snapshot-at i i64 item
+    Snapshot *version@id = v@self->handle;
+@checked    if (!version@id) trap_text(@loc, "read a snapshot that was released");
+@end    @out v@id;
+    snapshot_at@suffix(version@id, v@arg, &v@id@checked, @loc@end);
+    (void)v@id;
+end-bind
+
+bind SNAPSHOT_RELEASE snapshot release snapshot-release - void void release mut write notrap
+    Snapshot *version@id = v@self->handle;
+    v@self->handle = NULL; snapshot_release(version@id);
+end-bind
+
+bind SNAPSHOT_CLONE snapshot clone snapshot-clone - void self clone
+    Snapshot *version@id = v@self->handle;
+@checked    if (!version@id) trap_text(@loc, "read a snapshot that was released");
+@end    @out v@id = {.handle=snapshot_retain(version@id)};
+    (void)v@id;
+end-bind

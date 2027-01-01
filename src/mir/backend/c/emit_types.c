@@ -32,7 +32,7 @@ const char *mcScalarType(const MirType *t) {
 
 /** @brief Keep all fields plain, including arrays untouched by the current block. */
 bool mcScalarRecord(MirModule *m, MirTypeId id, const MirRecord *r, bool integers) {
-    if (!r || r->shape != MIR_PLAIN || r->role != MIR_ROLE_DATA || r->activation ||
+    if (!r || r->shape != MIR_PLAIN || r->role != PROVIDER_DATA || r->activation ||
         r->ownsStorage || r->closureEnv || r->nominalWrapper ||
         r->count > MC_SCALAR_FIELDS || mirValueObligations(m, id).effective) return false;
     for (size_t k = 0; k < r->count; ++k) {
@@ -49,14 +49,14 @@ const char *mcStampFields(bool tracked) {
 }
 
 /** @brief Emit private native enum storage without imposing a C ABI on the MIR. */
-static const char *enumType(Buf *out, MirModule *m, MirTypeId id, const char **names, bool *seen, const bool *tracked, bool viewRoots) {
+static const char *enumType(Buf *out, MirModule *m, MirTypeId id, const char **names, bool *seen, const bool *tracked, bool viewRoots, const bool *jointSlots) {
     const MirEnum *layout = mirEnum(m, id);
     if (!layout) return NULL;
     if (layout->tagOnly) return "uint32_t";
     for (size_t j = 0; j < layout->count; j++) {
         const MirVariant *v = &layout->variants[j];
         for (size_t k = 0; k < v->count; k++)
-            if (!mcEmitType(out, m, v->payloadTypes[k], names, seen, tracked, viewRoots)) return NULL;
+            if (!mcEmitType(out, m, v->payloadTypes[k], names, seen, tracked, viewRoots, jointSlots)) return NULL;
     }
     bufPrintf(out, "struct t%zu { uint32_t tag; union { ", id);
     for (size_t j = 0; j < layout->count; j++) {
@@ -95,8 +95,8 @@ static void frozenLayout(Buf *out, MirModule *m, MirTypeId id, const MirRecord *
     mcByteLiteral(out, name);
     bufPuts(out, ");\n");
     for (size_t k = 0; k < r->count; k++) {
-        bufPrintf(out, "_Static_assert(offsetof(t%zu, m%zu) == offsetof(struct extc_frozen_%zu, f%zu), "
-                  "\"extC @frozen: field offset changed for \" ", id, k, id, k);
+        bufPrintf(out, "_Static_assert(offsetof(t%zu, %s) == offsetof(struct extc_frozen_%zu, f%zu), "
+                  "\"extC @frozen: field offset changed for \" ", id, MC_MEMBER(r, k), id, k);
         mcByteLiteral(out, name);
         bufPuts(out, " \".\" ");
         mcByteLiteral(out, r->fields[k].name);
@@ -108,16 +108,16 @@ static void frozenLayout(Buf *out, MirModule *m, MirTypeId id, const MirRecord *
  * independently of the logical layout and visit value dependencies first.
  * A cycle or unsupported member leaves the corresponding name absent. */
 /** @brief Emit a type and its dependencies once and return its C name. */
-const char *mcEmitType(Buf *out, MirModule *m, MirTypeId id, const char **names, bool *seen, const bool *tracked, bool viewRoots) {
+const char *mcEmitType(Buf *out, MirModule *m, MirTypeId id, const char **names, bool *seen, const bool *tracked, bool viewRoots, const bool *jointSlots) {
     if (seen[id]) return names[id];
     seen[id] = true;
     const MirType *t = mirType(m, id);
     if (!t) return NULL;
     if (t->kind == MT_FUNCTION) {
-        const char *result = mcEmitType(out, m, t->element, names, seen, tracked, viewRoots);
+        const char *result = mcEmitType(out, m, t->element, names, seen, tracked, viewRoots, jointSlots);
         if (!result) return NULL;
         for (size_t k = 0; k < t->argCount; k++)
-            if (!mcEmitType(out, m, t->argIds[k], names, seen, tracked, viewRoots)) return NULL;
+            if (!mcEmitType(out, m, t->argIds[k], names, seen, tracked, viewRoots, jointSlots)) return NULL;
         bufPrintf(out, "typedef %s (*Fn%zu)(", result, id);
         for (size_t k = 0; k < t->argCount; k++)
             bufPrintf(out, "%s%s", k ? ", " : "", names[t->argIds[k]]);
@@ -125,7 +125,7 @@ const char *mcEmitType(Buf *out, MirModule *m, MirTypeId id, const char **names,
         bufPuts(out, ");\n");
         return names[id] = arenaPrintf(m->arena, "Fn%zu", id);
     }
-    if (mirEnum(m, id)) return names[id] = enumType(out, m, id, names, seen, tracked, viewRoots);
+    if (mirEnum(m, id)) return names[id] = enumType(out, m, id, names, seen, tracked, viewRoots, jointSlots);
     if (t->kind == MT_BYTES) return names[id] = "Bytes";
     if (t->kind == MT_VIEW) {
         /* Permissions differ but the view ABI is shared. */
@@ -134,7 +134,7 @@ const char *mcEmitType(Buf *out, MirModule *m, MirTypeId id, const char **names,
                 return names[id] = names[j];
         }
         if (!mirViewElement(m, t->element)) return NULL;
-        const char *item = mcEmitType(out, m, t->element, names, seen, tracked, viewRoots);
+        const char *item = mcEmitType(out, m, t->element, names, seen, tracked, viewRoots, jointSlots);
         if (!item) return NULL;
         names[id] = arenaPrintf(m->arena, "View%zu", t->element);
         bool slots = mirSlotPayload(m, t->element) != 0;
@@ -142,11 +142,11 @@ const char *mcEmitType(Buf *out, MirModule *m, MirTypeId id, const char **names,
             bufPrintf(out, "typedef struct { Live link; %s *value; } Slot%zu;\n", item, t->element);
         const char *cells = slots ? arenaPrintf(m->arena, "Arena *owner; Slot%zu *cells; uint8_t *active; ", t->element) : "";
         bufPrintf(out, "typedef struct { %s *data; int64_t len; %s%s%s%s} %s;\n", item,
-                  mcStampFields(tracked[t->element]), cells, mirManagedElement(m, t->element) ? "void *slots; " : "",
+                  mcStampFields(tracked[t->element]), cells,
+                  (mirManagedElement(m, t->element) || (jointSlots && jointSlots[t->element])) ? "void *slots; " : "",
                   viewRoots ? "void *gc_base; " : "", names[id]);
         return names[id];
     }
-    if (t->kind == MT_STREAM) return names[id] = "int32_t";
     if (t->kind == MT_VOID || t->kind == MT_NEVER) return names[id] = "void";
     if (t->kind == MT_REF) {
         const MirType *target = mirType(m, t->element);
@@ -154,7 +154,7 @@ const char *mcEmitType(Buf *out, MirModule *m, MirTypeId id, const char **names,
         const MirEnum *sum = mirEnum(m, t->element);
         const char *name = mirRecord(m, t->element) || (sum && !sum->tagOnly) ?
                            arenaPrintf(m->arena, "t%zu", t->element) :
-                           mcEmitType(out, m, t->element, names, seen, tracked, viewRoots);
+                           mcEmitType(out, m, t->element, names, seen, tracked, viewRoots, jointSlots);
         if (!name) return NULL;
         if (target->kind == MT_REF)
             return names[id] = arenaPrintf(m->arena, "%s%s *", name, t->writable ? "" : " const");
@@ -165,23 +165,38 @@ const char *mcEmitType(Buf *out, MirModule *m, MirTypeId id, const char **names,
     if (mirShape(m, id) == MIR_OPAQUE) return NULL;
     if (r) {
         for (size_t k = 0; k < r->count; k++)
-            if (!mcEmitType(out, m, r->fields[k].type, names, seen, tracked, viewRoots)) return NULL;
-    } else if (!mcEmitType(out, m, t->element, names, seen, tracked, viewRoots)) return NULL;
+            if (!mcEmitType(out, m, r->fields[k].type, names, seen, tracked, viewRoots, jointSlots)) return NULL;
+    } else if (!mcEmitType(out, m, t->element, names, seen, tracked, viewRoots, jointSlots)) return NULL;
     if (r) {
-        bufPrintf(out, "struct t%zu { ", id);
-        if (!r->count) bufPuts(out, "unsigned char unit; ");
-        if (r->activation) bufPuts(out, "void *activation; ");
-        if (r->role == MIR_ROLE_TASK || r->role == MIR_ROLE_SNAPSHOT) bufPuts(out, "void *handle; ");
-        for (size_t k = 0; k < r->count; k++)
-            bufPrintf(out, "%s m%zu; ", names[r->fields[k].type], k);
+        bufPrintf(out, mcReadable ? "\nstruct t%zu {\n" : "struct t%zu { ", id);
+        if (mcReadable) {
+            if (!r->count) bufPuts(out, "    unsigned char unit;\n");
+            if (r->activation) bufPuts(out, "    void *activation;\n");
+            if (providerHas(r->role, PF_HANDLE)) bufPuts(out, "    void *handle;\n");
+        } else {
+            if (!r->count) bufPuts(out, "unsigned char unit; ");
+            if (r->activation) bufPuts(out, "void *activation; ");
+            if (providerHas(r->role, PF_HANDLE)) bufPuts(out, "void *handle; ");
+        }
+        for (size_t k = 0; k < r->count; k++) {
+            if (mcReadable) bufPrintf(out, "    %s %s;\n", names[r->fields[k].type], mcReadableMember(r, k));
+            else bufPrintf(out, "%s m%zu; ", names[r->fields[k].type], k);
+        }
         for (size_t k = 0; r->checkedArrays && k < r->count; k++)
-            if (r->checkedArrays[k]) bufPrintf(out, "uint64_t generation%zu; ", k);
+            if (r->checkedArrays[k]) bufPrintf(out, mcReadable ? "    uint64_t generation%zu;\n" :
+                                              "uint64_t generation%zu; ", k);
         bufPuts(out, "};\n");
         if (t->fixedLayout) frozenLayout(out, m, id, r, names);
-    } else bufPrintf(out, "typedef struct { %s data[%lld]; } t%zu;\n",
-                     names[t->element], (long long)t->length, id);
+    } else mcArrayLayout(out, id, t, names);
     names[id] = arenaPrintf(m->arena, "t%zu", id);
     return names[id];
+}
+
+/** @brief The main program and any detached constant definition use exactly
+ * the same C aggregate, including the target compiler's alignment choices. */
+void mcArrayLayout(Buf *out, MirTypeId id, const MirType *t, const char **names) {
+    bufPrintf(out, "typedef struct { %s data[%lld]; } t%zu;\n",
+              names[t->element], (long long)t->length, id);
 }
 
 /** @brief Resolve a checked local name to its numeric slot. */
@@ -231,17 +246,24 @@ void mcArrayBridge(Buf *out, const char **types, MirBody *fn) {
 
 /** @brief Write a function signature with its hidden ABI parameters. */
 bool mcSignature(Buf *out, const char **types, MirBody *fn, const MirAbiLayout *layout,
-                      bool neverReturns, const MirInlineAdvice *advice, const MirCallSite *spareCall) {
+                      bool neverReturns, const MirInlineAdvice *advice, const MirCallSite *spareCall, bool separate) {
     if ((layout->abi != MIR_ABI_NATIVE && layout->abi != MIR_ABI_C) || layout->blocked) return false;
     /* fN is always an implementation detail. cExports emits the public
      * name separately. Both prototype and definition use this same policy. */
     MirInlinePolicy policy = fn->decl->inlinePolicy;
+    if (separate) bufPuts(out, "EXTC_UNIT_LINK(");
     if (policy == MIR_INLINE_ALWAYS || (policy == MIR_INLINE_DEFAULT && advice->preferInline))
         bufPuts(out, "EXTC_MIR_INLINE ");
     else if (policy == MIR_INLINE_NEVER || advice->keepSeparate)
         bufPuts(out, "EXTC_MIR_SEPARATE ");
     else if (layout->abi == MIR_ABI_C) bufPuts(out, "static inline ");
     else bufPuts(out, "EXTC_MIR_LOCAL ");
+    if (separate) {
+        bufPuts(out, ",");
+        if (policy == MIR_INLINE_ALWAYS) bufPuts(out, "__attribute__((always_inline))");
+        if (policy == MIR_INLINE_NEVER) bufPuts(out, "__attribute__((noinline))");
+        bufPuts(out, ") ");
+    }
     const char *ret = types[fn->decl->returnType];
     if (!ret) return false;
     if (neverReturns) bufPuts(out, "_Noreturn ");
@@ -300,12 +322,12 @@ const char *mirLayoutType(Buf *out, MirModule *m, MirTypeId id) {
     for (size_t k = 1; k < m->types.len; k++) {
         const MirType *t = mirType(m, k);
         const MirRecord *r = mirRecord(m, k);
-        if (r && (r->role != MIR_ROLE_DATA || r->activation)) return NULL;
+        if (r && (r->role != PROVIDER_DATA || r->activation)) return NULL;
         if (mirIsView(t) || (!r && !mirEnum(m, k) && !mcScalarType(t) &&
             t->kind != MT_ARRAY && t->kind != MT_REF && t->kind != MT_FUNCTION)) return NULL;
     }
     const char **names = arenaAllocZero(m->arena, m->types.len * sizeof *names);
     bool *seen = arenaAllocZero(m->arena, m->types.len * sizeof *seen);
     mirDeclareAggregates(out, m, true);
-    return mcEmitType(out, m, id, names, seen, NULL, false);
+    return mcEmitType(out, m, id, names, seen, NULL, false, NULL);
 }

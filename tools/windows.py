@@ -23,7 +23,10 @@ def generate():
     run(CC, "-std=c11", "tools/embed.c", "-o", embed)
     (BUILD / "version.h").write_text(f'#define EXTC_VERSION "{VERSION}"\n', encoding="ascii")
     run(embed, "stdlib/prelude.extc", BUILD / "prelude_data.c", "extc_prelude")
-    run(embed, "stdlib/std/sys/console.h", BUILD / "std_console.inc", "extc_std_console")
+    run(embed, "stdlib/std/sys/process.extabi", BUILD / "prelude_data.c", "extc_process", "--append")
+    for name in ("console", "display", "channels", "shared"):
+        stem = ("std_" if name in ("console", "display") else "rt_") + name
+        run(embed, f"stdlib/std/sys/{name}.h", BUILD / (stem + ".inc"), "extc_" + stem)
     for path in Path("runtime/gc").rglob("*.c"):
         output = BUILD / path.relative_to("runtime").with_suffix(".inc")
         output.parent.mkdir(parents=True, exist_ok=True)
@@ -71,8 +74,8 @@ def package():
         for key in ("EXTC_STD", "EXTC_BACKEND", "EXTC_RUN_DIR"):
             env.pop(key, None)
         (Path(work) / "main.extc").write_text(
-            'use std::io\nfn main() { io::println("installed ok") }\n', encoding="ascii")
-        for args, expected in [(["--version"], "extc " + VERSION), (["run", "main.extc"], "installed ok")]:
+            'use std::console::{println}\nfn main() { println("installed ok") }\n', encoding="ascii")
+        for args, expected in [(["--version"], "extc " + VERSION), (["--run", "main.extc"], "installed ok")]:
             actual = subprocess.check_output([exe, *args], cwd=work, env=env, text=True)
             if (actual.partition("\n")[0] if args == ["--version"] else actual.rstrip("\n")) != expected:
                 raise SystemExit(f"Installed compiler failed {args}")

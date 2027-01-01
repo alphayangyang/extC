@@ -50,8 +50,9 @@
     "    return 0;\n" \
     "}"
 
-#define EXTC_SOURCE_FORBID \
+#define EXTC_SOURCE_FORBID(reason) \
     "EXTC_NORETURN static void extc_ct_forbid(const char *what, const char *flag) {\n" \
+    reason \
     "    fprintf(stderr, \"trap: build-time code cannot %s; pass --comptime-allow=%s if the result does not depend on it\\n" \
     "\", what, flag);\n" \
     "    extc_die(1);\n" \

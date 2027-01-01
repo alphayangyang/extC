@@ -1,0 +1,110 @@
+// A protocol receives two lexical operations. The caller chooses the
+// environment once. Expansion retains ordinary statement order and scopes.
+use std::net
+use std::coro::scheduler as sched
+
+alias reader = macro(mut slice<u8>) -> result<i64, net::socketError>
+alias writer = macro(slice<u8>) -> result<i64, net::socketError>
+
+// Wait for the next readable or writable event. A failed wait terminates
+// this operation. A partial write is observable, so don't replay on failure.
+@private
+fn connect(fd: i64, comptime poll: bool, wait: macro(i64) -> i64, body: macro(reader, writer)) {
+    body(macro(dst) {
+        var input: result<i64, net::socketError> = success(i64(0))
+        // One level-triggered read per turn. Don't make a speculative
+        // recv on every idle keep-alive connection or starve another row.
+        while dst.len() > 0 {
+            comptime if poll {
+                let status = wait(i64(1))
+                if status < 0 {
+                    if status == -2 { input = failure(net::socketError.timedOut) }
+                    else { input = failure(net::socketError.failed) }
+                    break
+                }
+            }
+            input = net::tryRead(fd, dst)
+            if let failure(reason) = input {
+                if reason == net::socketError.wouldBlock {
+                    comptime if poll { continue }
+                    else { input = failure(net::socketError.timedOut) }
+                }
+            }
+            break
+        }
+        input
+    }, macro(src) {
+        var sent: i64 = 0
+        var output: result<i64, net::socketError> = success(i64(0))
+        while sent < src.len() {
+            output = net::tryWrite(fd, src[sent..])
+            if let failure(why) = output {
+                if why == net::socketError.wouldBlock {
+                    let status = wait(i64(2))
+                    if status == 0 { continue }
+                    if status == -2 { output = failure(net::socketError.timedOut) }
+                    else { output = failure(net::socketError.failed) }
+                }
+                break
+            }
+            let n = output!
+            if n == 0 {
+                output = failure(net::socketError.failed)
+                break
+            }
+            sent += n
+        }
+        if sent == src.len() { output = success(sent) }
+        output
+    })
+}
+
+// Borrow a blocking socket. OS-level timeouts are reported as timedOut.
+fn blocking(fd: i64, body: macro(reader, writer)) {
+    connect(fd, false, macro(mode) { i64(-2) }, body)
+}
+
+// Borrow a nonblocking socket owned by scheduler.tasks.addSocket.
+// The driver closes the descriptor on completion, including early return.
+fn scheduled(fd: i64, body: macro(reader, writer)) {
+    connect(fd, true, macro(mode) {
+        let wake = yield mode
+        wake
+    }, body)
+}
+
+// Take the listening socket, accept up to limit concurrent connections,
+// and create one lexical coroutine per admitted socket.
+fn serve(listener: i64, limit: i64, create: macro(i64) -> coroutine<i64>) -> i32 {
+    return serveTimed(listener, limit, 30000, create)
+}
+
+fn serveTimed(listener: i64, limit: i64, idleMs: i64, create: macro(i64) -> coroutine<i64>) -> i32 {
+    var owner = net::adopt(listener)
+    var driver: sched::loop
+    var code: i32 = 1
+    if owner.fd() >= 0 && limit > 0 && driver.init(owner.fd()) {
+        var tasks: sched::tasks<i64> = {rows:sched::newRows(), runq:sched::newQ(),
+            rqHead:0, freeq:sched::newQ(), acceptq:sched::newQ()}
+        let configured = driver.socketTimeout(idleMs)
+        while configured {
+            let client = tasks.pump(ref driver, 1000)
+            if client == -3 { break }
+            if client < 0 { continue }
+            if driver.live >= limit || net::nodelay(client) != 0 {
+                var rejected = net::adopt(client)
+                rejected.close()
+                continue
+            }
+            if !tasks.addSocket(ref driver, client, create(client)) {
+                var failed = net::adopt(client)
+                failed.close()
+                code = 2
+                break
+            }
+        }
+        tasks.closeSockets(ref driver)
+        driver.close()
+    }
+    return code
+}

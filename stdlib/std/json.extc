@@ -4,11 +4,11 @@
  * 有 `esc`/`first`/`next`），读错字段是静默给错答案；而且 56 字节 vs 40 字节（实测 sizeof：
  * `tag + union`）。枚举版取载荷前**必须先 match 该变体**（编译器强制），漏一个变体编不过。
  *
- * 形状（为"最快 + 内存少"选的，`tests/json/` 里两条都量了）：
+ * 形状（为"最快 + 内存少"选的，`json case` 里两条都量了）：
  *   1. **解析不分配**：节点池由调用方给；池子满了**报错**，不静默截断。
  *   2. **字符串零拷贝**：`str` 是输入上的视图；`esc` 标志说它要不要先解码。
  *   3. **写入不分配**：`builder` 直接往调用方缓冲里拼。
- *   4. 递归深度有上限（`MAXDEPTH`）；来自网络的消息炸不了栈（判据 `tests/json/fuzz`）。
+ *   4. 递归深度有上限（`MAXDEPTH`）；来自网络的消息炸不了栈（判据 `fuzz case`）。
  *
  * 用法：
  *     var pool: [256]node
@@ -76,24 +76,24 @@ fn pHex(c: u8) -> i32 {
 @private
 fn pUtf8(cp: i64, out: mut slice<u8>, o: i64) -> i64 {
     if cp < 0x80 {
-        if o + 1 > out.len { return -1 }
+        if o + 1 > out.len() { return -1 }
         out[o] = u8(cp)
         return 1
     }
     if cp < 0x800 {
-        if o + 2 > out.len { return -1 }
+        if o + 2 > out.len() { return -1 }
         out[o] = u8(0xc0 | (cp >> 6))
         out[o + 1] = u8(0x80 | (cp & 0x3f))
         return 2
     }
     if cp < 0x10000 {
-        if o + 3 > out.len { return -1 }
+        if o + 3 > out.len() { return -1 }
         out[o] = u8(0xe0 | (cp >> 12))
         out[o + 1] = u8(0x80 | ((cp >> 6) & 0x3f))
         out[o + 2] = u8(0x80 | (cp & 0x3f))
         return 3
     }
-    if o + 4 > out.len { return -1 }
+    if o + 4 > out.len() { return -1 }
     out[o] = u8(0xf0 | (cp >> 18))
     out[o + 1] = u8(0x80 | ((cp >> 12) & 0x3f))
     out[o + 2] = u8(0x80 | ((cp >> 6) & 0x3f))
@@ -105,7 +105,7 @@ fn pUtf8(cp: i64, out: mut slice<u8>, o: i64) -> i64 {
 
 @private
 fn pNext(nodes: slice<node>, idx: i64) -> i64 {
-    if idx < 0 || idx >= nodes.len { return -1 }
+    if idx < 0 || idx >= nodes.len() { return -1 }
     match nodes[idx] {
         obj(a, b, c)     => { return c }
         arr(a, b, c)     => { return c }
@@ -118,7 +118,7 @@ fn pNext(nodes: slice<node>, idx: i64) -> i64 {
 
 @private
 fn pFirst(nodes: slice<node>, idx: i64) -> i64 {
-    if idx < 0 || idx >= nodes.len { return -1 }
+    if idx < 0 || idx >= nodes.len() { return -1 }
     match nodes[idx] {
         obj(a, b, c)     => { return a }
         arr(a, b, c)     => { return a }
@@ -131,7 +131,7 @@ fn pFirst(nodes: slice<node>, idx: i64) -> i64 {
 
 @private
 fn pCount(nodes: slice<node>, idx: i64) -> i64 {
-    if idx < 0 || idx >= nodes.len { return -1 }
+    if idx < 0 || idx >= nodes.len() { return -1 }
     match nodes[idx] {
         obj(a, b, c)     => { return b }
         arr(a, b, c)     => { return b }
@@ -144,7 +144,7 @@ fn pCount(nodes: slice<node>, idx: i64) -> i64 {
 
 @private
 fn pSetNext(nodes: mut slice<node>, idx: i64, nxt: i64) -> void {
-    if idx >= 0 && idx < nodes.len {
+    if idx >= 0 && idx < nodes.len() {
     match nodes[idx] {
         obj(a, b, c)     => { nodes[idx] = node.obj(a, b, nxt) }
         arr(a, b, c)     => { nodes[idx] = node.arr(a, b, nxt) }
@@ -164,11 +164,23 @@ struct parser {
     used: i64
     errAt: i64
     @private depth: i32
+    @private full: bool
+
+    /** @brief 上次解析是否因没有可用节点而停止。恰好用完不表示失败。 */
+    fn needsSpace(self: ref parser) -> bool { return self.full }
 
     @private
+    fn noSpace(self: mut ref parser, where: i64) -> i64 {
+        self.full = true
+        self.fail(where)
+        return -1
+    }
+
+    @private
+    @inline
     fn skipWs(self: mut ref parser, text: slice<u8>) -> void {
         var go: bool = true
-        while go && self.pos < text.len {
+        while go && self.pos < text.len() {
             let c: u8 = text[self.pos]
             if c == u8(32) || c == u8(9) || c == u8(10) || c == u8(13) {
                 self.pos = self.pos + 1
@@ -185,13 +197,13 @@ struct parser {
 
     @private
     fn lit(self: mut ref parser, text: slice<u8>, w: slice<u8>) -> bool {
-        if self.pos + w.len > text.len { return false }
+        if self.pos + w.len() > text.len() { return false }
         var i: i64 = 0
-        while i < w.len {
+        while i < w.len() {
             if text[self.pos + i] != w[i] { return false }
             i = i + 1
         }
-        self.pos = self.pos + w.len
+        self.pos = self.pos + w.len()
         return true
     }
 
@@ -200,14 +212,11 @@ struct parser {
         let start: i64 = self.pos
         self.pos = self.pos + 1
         var esc: bool = false
-        while self.pos < text.len {
+        while self.pos < text.len() {
             let c: u8 = text[self.pos]
             if c == u8(34) {
                 let idx: i64 = self.used
-                if idx >= nodes.len {
-                    self.fail(start)
-                    return -1
-                }
+                if idx >= nodes.len() { return self.noSpace(start) }
                 nodes[idx] = node.text(start + 1, self.pos - start - 1, esc, -1)
                 self.used = self.used + 1
                 self.pos = self.pos + 1
@@ -215,7 +224,7 @@ struct parser {
             }
             if c == u8(92) {
                 esc = true
-                if self.pos + 1 >= text.len {
+                if self.pos + 1 >= text.len() {
                     self.fail(self.pos)
                     return -1
                 }
@@ -226,7 +235,7 @@ struct parser {
                     return -1
                 }
                 if e == u8(117) {
-                    if self.pos + 5 >= text.len {
+                    if self.pos + 5 >= text.len() {
                         self.fail(self.pos)
                         return -1
                     }
@@ -258,18 +267,18 @@ struct parser {
     fn newNum(self: mut ref parser, text: slice<u8>, nodes: mut slice<node>) -> i64 {
         let start: i64 = self.pos
         var neg: bool = false
-        if self.pos < text.len && text[self.pos] == u8(45) {
+        if self.pos < text.len() && text[self.pos] == u8(45) {
             neg = true
             self.pos = self.pos + 1
         }
         var digits: i64 = 0
         var magnitude: u64 = 0
         var leadZero: bool = false
-        while self.pos < text.len {
+        while self.pos < text.len() {
             let c: u8 = text[self.pos]
             if c >= u8(48) && c <= u8(57) {
                 if digits == 0 && c == u8(48) { leadZero = true }
-                magnitude = magnitude * 10 + u64(c - 48)
+                magnitude = magnitude * 10 + (u64(c) - 48)
                 digits = digits + 1
                 self.pos = self.pos + 1
             } else {
@@ -285,10 +294,10 @@ struct parser {
             return -1
         }
         let wholeEnd = self.pos
-        if self.pos < text.len && text[self.pos] == u8(46) {
+        if self.pos < text.len() && text[self.pos] == u8(46) {
             self.pos = self.pos + 1
             var frac: i64 = 0
-            while self.pos < text.len {
+            while self.pos < text.len() {
                 let c: u8 = text[self.pos]
                 if c >= u8(48) && c <= u8(57) {
                     frac = frac + 1
@@ -302,13 +311,13 @@ struct parser {
                 return -1
             }
         }
-        if self.pos < text.len && (text[self.pos] == u8(101) || text[self.pos] == u8(69)) {
+        if self.pos < text.len() && (text[self.pos] == u8(101) || text[self.pos] == u8(69)) {
             self.pos = self.pos + 1
-            if self.pos < text.len && (text[self.pos] == u8(43) || text[self.pos] == u8(45)) {
+            if self.pos < text.len() && (text[self.pos] == u8(43) || text[self.pos] == u8(45)) {
                 self.pos = self.pos + 1
             }
             var ed: i64 = 0
-            while self.pos < text.len {
+            while self.pos < text.len() {
                 let c: u8 = text[self.pos]
                 if c >= u8(48) && c <= u8(57) {
                     ed = ed + 1
@@ -323,10 +332,7 @@ struct parser {
             }
         }
         let idx: i64 = self.used
-        if idx >= nodes.len {
-            self.fail(start)
-            return -1
-        }
+        if idx >= nodes.len() { return self.noSpace(start) }
         /* Small integer tokens are already complete. Large numbers keep
          * their spelling even if binary64 cannot represent a finite value. */
         var v: f64 = 0.0
@@ -351,7 +357,7 @@ struct parser {
             return -1
         }
         self.skipWs(text)
-        if self.pos >= text.len {
+        if self.pos >= text.len() {
             self.fail(self.pos)
             return -1
         }
@@ -363,7 +369,7 @@ struct parser {
             let at: i64 = self.pos
             if self.lit(text, "true") {
                 let idx: i64 = self.used
-                if idx >= nodes.len { self.fail(at)  return -1 }
+                if idx >= nodes.len() { return self.noSpace(at) }
                 nodes[idx] = node.flag(true, -1)
                 self.used = self.used + 1
                 return idx
@@ -375,7 +381,7 @@ struct parser {
             let at: i64 = self.pos
             if self.lit(text, "false") {
                 let idx: i64 = self.used
-                if idx >= nodes.len { self.fail(at)  return -1 }
+                if idx >= nodes.len() { return self.noSpace(at) }
                 nodes[idx] = node.flag(false, -1)
                 self.used = self.used + 1
                 return idx
@@ -387,7 +393,7 @@ struct parser {
             let at: i64 = self.pos
             if self.lit(text, "null") {
                 let idx: i64 = self.used
-                if idx >= nodes.len { self.fail(at)  return -1 }
+                if idx >= nodes.len() { return self.noSpace(at) }
                 nodes[idx] = node.nul(-1)
                 self.used = self.used + 1
                 return idx
@@ -405,14 +411,14 @@ struct parser {
         let at: i64 = self.pos
         self.pos = self.pos + 1
         let idx: i64 = self.used
-        if idx >= nodes.len { self.fail(at)  return -1 }
+        if idx >= nodes.len() { return self.noSpace(at) }
         self.used = self.used + 1
         self.depth = self.depth + i32(1)
         var first: i64 = -1
         var prev: i64 = -1
         var members: i64 = 0
         self.skipWs(text)
-        if self.pos < text.len && text[self.pos] == u8(125) {
+        if self.pos < text.len() && text[self.pos] == u8(125) {
             self.pos = self.pos + 1
             nodes[idx] = node.obj(-1, 0, -1)
             self.depth = self.depth - i32(1)
@@ -420,7 +426,7 @@ struct parser {
         }
         while true {
             self.skipWs(text)
-            if self.pos >= text.len || text[self.pos] != u8(34) {
+            if self.pos >= text.len() || text[self.pos] != u8(34) {
                 self.fail(self.pos)
                 return -1
             }
@@ -429,7 +435,7 @@ struct parser {
             if prev < 0 { first = kn } else { pSetNext(nodes, prev, kn) }
             prev = kn
             self.skipWs(text)
-            if self.pos >= text.len || text[self.pos] != u8(58) {
+            if self.pos >= text.len() || text[self.pos] != u8(58) {
                 self.fail(self.pos)
                 return -1
             }
@@ -437,7 +443,7 @@ struct parser {
             if self.value(text, nodes) < 0 { return -1 }
             members = members + 1
             self.skipWs(text)
-            if self.pos >= text.len {
+            if self.pos >= text.len() {
                 self.fail(self.pos)
                 return -1
             }
@@ -462,14 +468,14 @@ struct parser {
         let at: i64 = self.pos
         self.pos = self.pos + 1
         let idx: i64 = self.used
-        if idx >= nodes.len { self.fail(at)  return -1 }
+        if idx >= nodes.len() { return self.noSpace(at) }
         self.used = self.used + 1
         self.depth = self.depth + i32(1)
         var first: i64 = -1
         var prev: i64 = -1
         var count: i64 = 0
         self.skipWs(text)
-        if self.pos < text.len && text[self.pos] == u8(93) {
+        if self.pos < text.len() && text[self.pos] == u8(93) {
             self.pos = self.pos + 1
             nodes[idx] = node.arr(-1, 0, -1)
             self.depth = self.depth - i32(1)
@@ -482,7 +488,7 @@ struct parser {
             prev = vn
             count = count + 1
             self.skipWs(text)
-            if self.pos >= text.len {
+            if self.pos >= text.len() {
                 self.fail(self.pos)
                 return -1
             }
@@ -505,12 +511,13 @@ struct parser {
     fn run(self: mut ref parser, text: slice<u8>, nodes: mut slice<node>) -> parsed {
         self.pos = 0
         self.used = 0
+        self.full = false
         self.errAt = -1
         self.depth = i32(0)
         let r: i64 = self.value(text, nodes)
         if r < 0 { return parsed.err(self.errAt) }
         self.skipWs(text)
-        if self.pos != text.len { return parsed.err(self.pos) }
+        if self.pos != text.len() { return parsed.err(self.pos) }
         return parsed.ok(r)
     }
 }
@@ -547,7 +554,7 @@ fn errAt(p: parsed) -> i64 {
 /* ---- 访问器（全部零分配；越界 / 类型不符一律给"没有"）---- */
 
 fn kindOf(nodes: slice<node>, idx: i64) -> u8 {
-    if idx < 0 || idx >= nodes.len { return u8(0) }
+    if idx < 0 || idx >= nodes.len() { return u8(0) }
     match nodes[idx] {
         obj(a, b, c)     => { return OBJ }
         arr(a, b, c)     => { return ARR }
@@ -559,7 +566,7 @@ fn kindOf(nodes: slice<node>, idx: i64) -> u8 {
 }
 
 fn countOf(nodes: slice<node>, idx: i64) -> i64 {
-    if idx < 0 || idx >= nodes.len { return -1 }
+    if idx < 0 || idx >= nodes.len() { return -1 }
     match nodes[idx] {
         obj(a, b, c)     => { return b }
         arr(a, b, c)     => { return b }
@@ -572,7 +579,7 @@ fn countOf(nodes: slice<node>, idx: i64) -> i64 {
 
 /* 字符串/数字的**原文视图**（零拷贝：指向输入）。 */
 fn rawOf(text: slice<u8>, nodes: slice<node>, idx: i64) -> slice<u8> {
-    if idx < 0 || idx >= nodes.len { return text[0..0] }
+    if idx < 0 || idx >= nodes.len() { return text[0..0] }
     match nodes[idx] {
         obj(a, b, c)     => { return text[0..0] }
         arr(a, b, c)     => { return text[0..0] }
@@ -584,7 +591,7 @@ fn rawOf(text: slice<u8>, nodes: slice<node>, idx: i64) -> slice<u8> {
 }
 
 fn escOf(nodes: slice<node>, idx: i64) -> bool {
-    if idx < 0 || idx >= nodes.len { return false }
+    if idx < 0 || idx >= nodes.len() { return false }
     match nodes[idx] {
         text(off, len, e, n) => { return e }
         obj(a, b, c)     => { return false }
@@ -599,7 +606,7 @@ fn escOf(nodes: slice<node>, idx: i64) -> bool {
  * The decoder and streamed key comparison share surrogate validation. */
 @private
 fn pQuad(raw: slice<u8>, start: i64) -> i64 {
-    if raw.len - start < 4 { return -1 }
+    if raw.len() - start < 4 { return -1 }
     var v: i64 = 0
     var k: i64 = 0
     while k < 4 {
@@ -614,14 +621,14 @@ fn pQuad(raw: slice<u8>, start: i64) -> i64 {
 @private
 fn pEscape(raw: slice<u8>, offset: mut ref i64, out: mut slice<u8>) -> i64 {
     let i = *offset
-    if raw.len - i < 2 || out.len == 0 { return -1 }
+    if raw.len() - i < 2 || out.len() == 0 { return -1 }
     let e = raw[i + 1]
     if e == 117 {
         var cp = pQuad(raw, i + 2)
         if cp < 0 || (cp >= 0xdc00 && cp <= 0xdfff) { return -1 }
         var next = i + 6
         if cp >= 0xd800 && cp <= 0xdbff {
-            if raw.len - next < 6 || raw[next] != 92 || raw[next + 1] != 117 { return -1 }
+            if raw.len() - next < 6 || raw[next] != 92 || raw[next + 1] != 117 { return -1 }
             let lo = pQuad(raw, next + 2)
             if lo < 0xdc00 || lo > 0xdfff { return -1 }
             cp = 0x10000 + ((cp - 0xd800) * 0x400) + (lo - 0xdc00)
@@ -648,8 +655,8 @@ fn unescape(text: slice<u8>, nodes: slice<node>, idx: i64, out: mut slice<u8>) -
     let raw = rawOf(text, nodes, idx)
     var i: i64 = 0
     var count: i64 = 0
-    while i < raw.len {
-        if count == out.len { return -1 }
+    while i < raw.len() {
+        if count == out.len() { return -1 }
         if raw[i] == 92 {
             let n = pEscape(raw, ref i, out[count..])
             if n < 0 { return -1 }
@@ -676,9 +683,9 @@ fn strOf(text: slice<u8>, nodes: slice<node>, idx: i64, scratch: mut slice<u8>) 
 fn pKeyEq(text: slice<u8>, nodes: slice<node>, idx: i64, key: slice<u8>) -> bool {
     if !escOf(nodes, idx) {
         let raw: slice<u8> = rawOf(text, nodes, idx)
-        if raw.len != key.len { return false }
+        if raw.len() != key.len() { return false }
         var i: i64 = 0
-        while i < raw.len {
+        while i < raw.len() {
             if raw[i] != key[i] { return false }
             i = i + 1
         }
@@ -689,11 +696,11 @@ fn pKeyEq(text: slice<u8>, nodes: slice<node>, idx: i64, key: slice<u8>) -> bool
     let raw = rawOf(text, nodes, idx)
     var pos: i64 = 0
     var j: i64 = 0
-    while pos < raw.len {
-        if j == key.len { return false }
+    while pos < raw.len() {
+        if j == key.len() { return false }
         if raw[pos] == 92 {
             let n = pEscape(raw, ref pos, piece[..])
-            if n < 0 || n > key.len - j { return false }
+            if n < 0 || n > key.len() - j { return false }
             var k: i64 = 0
             while k < n {
                 if piece[k] != key[j] { return false }
@@ -706,7 +713,7 @@ fn pKeyEq(text: slice<u8>, nodes: slice<node>, idx: i64, key: slice<u8>) -> bool
             j += 1
         }
     }
-    return j == key.len
+    return j == key.len()
 }
 
 fn member(text: slice<u8>, nodes: slice<node>, idx: i64, key: slice<u8>) -> i64 {
@@ -755,17 +762,17 @@ fn elem(nodes: slice<node>, idx: i64, i: i64) -> i64 {
 fn find(text: slice<u8>, nodes: slice<node>, root: i64, path: slice<u8>) -> i64 {
     var cur: i64 = root
     var i: i64 = 0
-    while i <= path.len {
-        if i == path.len { return cur }
+    while i <= path.len() {
+        if i == path.len() { return cur }
         var j: i64 = i
-        while j < path.len && path[j] != u8(46) {
+        while j < path.len() && path[j] != u8(46) {
             j = j + 1
         }
         let seg: slice<u8> = path[i..j]
-        var isNum: bool = seg.len > 0
+        var isNum: bool = seg.len() > 0
         var num: i64 = 0
         var k: i64 = 0
-        while k < seg.len {
+        while k < seg.len() {
             let c: u8 = seg[k]
             if c < u8(48) || c > u8(57) { isNum = false }
             num = num * 10 + i64(i32(c) - 48)
@@ -801,14 +808,14 @@ fn numOf(nodes: slice<node>, idx: i64) -> f64 {
  * span, including all digits that would have been rounded in a double. */
 @private
 fn pMagnitude(raw: slice<u8>, start: i64) -> ?u64 {
-    if raw.len <= start || raw.len - start > 20 { return none }
+    if raw.len() <= start || raw.len() - start > 20 { return none }
     var v: u64 = 0
     var i = start
-    while i < raw.len {
+    while i < raw.len() {
         let c = raw[i]
         if c < 48 || c > 57 { return none }
         if v > 1844674407370955161 || (v == 1844674407370955161 && c > 53) { return none }
-        v = v * 10 + u64(c - 48)
+        v = v * 10 + (u64(c) - 48)
         i += 1
     }
     return some(v)
@@ -816,7 +823,7 @@ fn pMagnitude(raw: slice<u8>, start: i64) -> ?u64 {
 
 @private
 fn pInteger(raw: slice<u8>) -> ?i64 {
-    if raw.len > 0 && raw[0] == 45 {
+    if raw.len() > 0 && raw[0] == 45 {
         let mag = pMagnitude(raw, 1)?
         if mag > u64(0x8000000000000000) { return none }
         if mag == u64(0x8000000000000000) { return some(-9223372036854775807 - 1) }
@@ -883,7 +890,7 @@ struct builder {
     /* 一旦 `failed`，后面所有写入都是 no-op（所以下面的守卫不必 `return`）——
      * 这样"缓冲不够"是一条单向状态，而不是每处都判一次。 */
     fn put(self: mut ref builder, c: u8) -> void {
-        if !self.failed && self.n < self.buf.len {
+        if !self.failed && self.n < self.buf.len() {
             self.buf[self.n] = c
             self.n = self.n + 1
         } else {
@@ -894,7 +901,7 @@ struct builder {
     @private
     fn puts(self: mut ref builder, s: slice<u8>) -> void {
         var i: i64 = 0
-        while i < s.len {
+        while i < s.len() {
             self.put(s[i])
             i = i + 1
         }
@@ -969,7 +976,7 @@ struct builder {
     fn pStr(self: mut ref builder, s: slice<u8>) -> void {
         self.put(u8(34))
         var i: i64 = 0
-        while i < s.len {
+        while i < s.len() {
             let c: u8 = s[i]
             if c == u8(34) {
                 self.put(u8(92))
@@ -1078,7 +1085,7 @@ extern!("extc-runtime") fn extc_any_type_name(v: ref any, out: mut ref u8, cap: 
  * （实测：93,750 行的 JSON 段 20.0 ms -> 13.3 ms，每行 213 -> 141 ns）。放在 extC 而不是
  * 发射的 C 文本里，是因为它就是普通的逐位算术：这里有类型检查、有测试，生成文件里只剩一次调用。
  *
- * 返回值与 snprintf 同口径 —— **需要**的字节数（即使超过 `out.len`），写入按 `out.len` 截断：
+ * 返回值与 snprintf 同口径 —— **需要**的字节数（即使超过 `out.len()`），写入按 `out.len()` 截断：
  * 调用方可以先用小缓冲问长度，再按答案要够大的缓冲。 */
 @private fn fmtI64(out: mut slice<u8>, v: i64) -> i64 {
     var tmp: [24]u8
@@ -1094,7 +1101,7 @@ extern!("extc-runtime") fn extc_any_type_name(v: ref any, out: mut ref u8, cap: 
     if n == 0 { tmp[n] = u8(48)  n = 1 }   /* 0 一位都不进循环 */
     if v < 0 { tmp[n] = u8(45)  n = n + 1 }
     var lim: i64 = n
-    if lim > out.len { lim = out.len }
+    if lim > out.len() { lim = out.len() }
     var k: i64 = 0
     while k < lim {
         out[k] = tmp[n - 1 - k]
@@ -1114,7 +1121,7 @@ extern!("extc-runtime") fn extc_any_type_name(v: ref any, out: mut ref u8, cap: 
     }
     if n == 0 { tmp[n] = u8(48)  n = 1 }
     var lim: i64 = n
-    if lim > out.len { lim = out.len }
+    if lim > out.len() { lim = out.len() }
     var k: i64 = 0
     while k < lim {
         out[k] = tmp[n - 1 - k]
@@ -1124,15 +1131,15 @@ extern!("extc-runtime") fn extc_any_type_name(v: ref any, out: mut ref u8, cap: 
 }
 
 
-/* 把 `v` 编码成 JSON 写进 `out`，返回编码**需要**的字节数（即使超过 `out.len`）：
+/* 把 `v` 编码成 JSON 写进 `out`，返回编码**需要**的字节数（即使超过 `out.len()`）：
  * 先用小缓冲问长度，再用够大的缓冲写一次。类型是 `ref` 的字段编码成 `null`。 */
 fn json(v: ref any, out: mut slice<u8>) -> i64 {
-    return extc_any_json(v, out.data, out.len)
+    return extc_any_json(v, out.data, out.len())
 }
 
 /* 把运行期类型名（`i64`、`point`，空槽是 `<none>`）拷进 `out`。 */
 fn typeName(v: ref any, out: mut slice<u8>) -> i64 {
-    return extc_any_type_name(v, out.data, out.len)
+    return extc_any_type_name(v, out.data, out.len())
 }
 /* ================================================================ 对象层：doc / value
  *
@@ -1153,7 +1160,7 @@ struct value {
     @private nodes: slice<node>
     idx: i64
 
-    fn ok(self: ref value) -> bool { return self.idx >= 0 && self.idx < self.nodes.len }
+    fn ok(self: ref value) -> bool { return self.idx >= 0 && self.idx < self.nodes.len() }
     fn kind(self: ref value) -> u8 { return kindOf(self.nodes, self.idx) }
     fn isObject(self: ref value) -> bool { return self.kind() == OBJ }
     fn isArray(self: ref value) -> bool { return self.kind() == ARR }
@@ -1245,17 +1252,17 @@ struct cursor {
     @private pos: i64
 
     fn key(self: ref cursor) -> ?value {
-        if !self.object || self.pos < 0 || self.pos >= self.nodes.len { return none }
+        if !self.object || self.pos < 0 || self.pos >= self.nodes.len() { return none }
         return some(value { text: self.text, nodes: self.nodes, idx: self.pos })
     }
 
     fn next(self: mut ref cursor) -> ?value {
         var index = self.pos
-        if index < 0 || index >= self.nodes.len { return none }
+        if index < 0 || index >= self.nodes.len() { return none }
         self.pos = pNext(self.nodes, index)
         if self.object {
             index += 1
-            if index >= self.nodes.len { return none }
+            if index >= self.nodes.len() { return none }
         }
         return some(value { text: self.text, nodes: self.nodes, idx: index })
     }

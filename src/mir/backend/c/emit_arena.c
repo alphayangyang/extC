@@ -1,9 +1,22 @@
 #include "emit_internal.h"
 
 #include "rt_arena.inc"
+#include "rt_joint.inc"
 #include "rt_arena_numeric.inc"
 /** @brief One terminal path for checked operations and user-supplied bytes. */
-void mcTrapRuntime(Buf *out, bool console, bool threads) {
+void mcTrapRuntime(Buf *out, bool console, bool threads, bool runner) {
+    /* No extra file on success. A failed child has no value stream, so its
+     * private output can carry the request id and a bounded trap reason.
+     * Neither stdout nor stderr is a protocol. */
+    if (runner) bufPuts(out,
+        "static _Thread_local uint32_t extc_ct_site;\n"
+        "static _Thread_local char extc_ct_reason[512];\n"
+        "static void extc_ct_failure(void) {\n"
+        "    if (!extc_ct_site) return;\n"
+        "    const char *p = getenv(\"EXTC_COMPTIME_OUT\"); FILE *f = p ? fopen(p, \"wb\") : NULL;\n"
+        "    if (f) { fwrite(\"EXTCERR1\",1,8,f); fwrite(&extc_ct_site,4,1,f); "
+        "fputs(extc_ct_reason,f); fclose(f); }\n"
+        "}\n");
     if (threads) bufPuts(out, "static _Noreturn void task_abort(void);\n");
     bufPuts(out, "static inline void trap_begin(const char *file, int line) {\n");
     if (console) bufPuts(out, "    extc_cout_flush();\n");
@@ -15,8 +28,9 @@ void mcTrapRuntime(Buf *out, bool console, bool threads) {
         "    fputc('\\n', stderr); ");
     bufPuts(out, threads ? "task_abort();\n" : "extc_fail();\n");
     bufPuts(out, "}\n"
-        "EXTC_MIR_LOCAL inline _Noreturn void trap_text(const char *file, int line, const char *msg) {\n"
-        "    trap_begin(file, line); fputs(msg, stderr); trap_end();\n"
+        "EXTC_MIR_LOCAL inline _Noreturn void trap_text(const char *file, int line, const char *msg) {\n");
+    if (runner) bufPuts(out, "    snprintf(extc_ct_reason, sizeof extc_ct_reason, \"%s\", msg);\n");
+    bufPuts(out, "    trap_begin(file, line); fputs(msg, stderr); trap_end();\n"
         "}\n");
 }
 
@@ -45,6 +59,7 @@ void mcArenaRuntime(Buf *out, bool slots, bool weak, bool accounting, bool frame
         "#include <stddef.h>\n"
         "typedef union Chunk Chunk;\n"
         "typedef struct { Chunk *head, **cache; ");
+    if (gc->tier == MIR_GC_JOINT) bufPuts(out, "struct JointBlock *joint; struct JointHold *holds; ");
     if (sweep) bufPuts(out, "GcRegion *gc; GcFrame *caller; ");
     if (slots) bufPuts(out, "Live *live; ");
     if (frames) bufPuts(out, "Live *frames; ");
@@ -53,6 +68,7 @@ void mcArenaRuntime(Buf *out, bool slots, bool weak, bool accounting, bool frame
     bufPuts(out, "} Arena;\n");
     bufPutn(out, (const char *)extc_rt_arena, extc_rt_arena_len);
     if (gc->entryArrays) bufPutn(out, (const char *)extc_rt_arena_numeric, extc_rt_arena_numeric_len);
+    if (gc->tier == MIR_GC_JOINT) bufPutn(out, (const char *)extc_rt_joint, extc_rt_joint_len);
     if (weak) mirEmitWeak(out);
     if (slots) bufPuts(out,
         "static inline void retire_live(Arena *a) {\n"
@@ -66,6 +82,7 @@ void mcArenaRuntime(Buf *out, bool slots, bool weak, bool accounting, bool frame
     if (frames) bufPuts(out, "    arena_quiesce(a);\n");
     if (slots) bufPuts(out, "    retire_live(a);\n");
     if (sweep) bufPuts(out, "    gc_drop(a->gc); a->gc = NULL;\n");
+    if (gc->tier == MIR_GC_JOINT) bufPuts(out, "    j_leave(a);\n");
     if (weak) bufPuts(out, "    weak_finish(a);\n");
     if (accounting) bufPuts(out, "    extc_live_payloads -= a->payloads; a->payloads = 0;\n");
     bufPuts(out,
@@ -104,7 +121,7 @@ void mcRestoreArray(Buf *out, MirModule *m, MirBlock *b, const MirInst *exit,
     size_t uses = 0, handled = 0;
     for (size_t j = k + 1; j < exit->id; ++j) {
         const MirInst *i = code[j];
-        if (i->opcode == MIR_ARENA_ENTER || i->opcode == MIR_ARENA_EXIT) return;
+        if (mirScopeChange(i)) return;
         if (i->place.kind == MP_LOCAL && !strcmp(i->place.key, bind->place.key)) {
             if (i->opcode != MIR_LOAD) return;
             uses += plan[j].uses;
@@ -164,7 +181,7 @@ const char *mcPlanRecordRestore(MirModule *m, MirBlock *b, const MirStorage *sto
         access->guard[site->uid] || access->guard[bind->uid] ||
         bind->opcode != MIR_STORE || bind->place.kind != MP_LOCAL || !bind->declaration ||
         bind->data.join || bind->value != site || bind->typeId != site->typeId || plan[1].uses ||
-        exit->opcode != MIR_ARENA_EXIT || exit->data.arenaId != b->scope ||
+        !mirScopeExit(exit) || exit->data.arenaId != b->scope ||
         (queues && queues[b->scope]) || storage->scopes[b->scope] != MIR_STORAGE_LOCAL)
         return NULL;
     MirArenaOperands row = storage->operands[site->uid];
@@ -234,7 +251,7 @@ const char *mcPlanRecordRestore(MirModule *m, MirBlock *b, const MirStorage *sto
     bufPrintf(&clear, "    if (sizeof *v%zu == %zu && arena_restore(&a%zu, v%zu, sizeof *v%zu)) {\n",
               site->uid, bytes, b->scope, site->uid, site->uid);
     for (size_t j = 0; j < writes; ++j) {
-        bufPrintf(&clear, "        v%zu->m%zu", site->uid, touched[j].fieldIndex);
+        bufPrintf(&clear, "        v%zu->%s", site->uid, MC_MEMBER(r, touched[j].fieldIndex));
         if (touched[j].subscript) bufPrintf(&clear, ".data[v%zu]", touched[j].subscript->uid);
         bufPuts(&clear, " = 0;\n");
     }

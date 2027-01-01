@@ -145,7 +145,7 @@ struct vector<T> {
     fn reverse(self: mut ref vector<T>) {
         var s: mut slice<T> = self.b.viewMut()
         var i: i64 = 0
-        var j: i64 = s.len - 1
+        var j: i64 = s.len() - 1
         while i < j {
             let t: T = s[i]
             s[i] = s[j]
@@ -159,7 +159,7 @@ struct vector<T> {
     fn fill(self: mut ref vector<T>, v: T) {
         var s: mut slice<T> = self.b.viewMut()
         var i: i64 = 0
-        while i < s.len { s[i] = v  i = i + 1 }
+        while i < s.len() { s[i] = v  i = i + 1 }
     }
 
     /** @brief 追加一个元素；容量不够时在预留内原地长，撞到预留上限才搬一次家。 */
@@ -211,10 +211,16 @@ struct vector<T> {
     }
 }
 
+/** @brief 以局部严格弱序原地排序。比较期间禁止修改此向量，守卫保护底层存储。 */
+fn sortBy<T, F>(v: mut ref vector<T>, less: F) {
+    let _guard = v.borrow()
+    seq::sortBy(v.viewMut(), less)
+}
+
 /** @brief 从一段视图**拷贝**出一个 `vector`（`T` 靠推断）。 */
 @inline
 fn from<T>(a: slice<T>) -> vector<T> {
-    var v: vector<T> = { b: buf<T>::withCap(initialCapacity(a.len)) }
+    var v: vector<T> = { b: buf<T>::withCap(initialCapacity(a.len())) }
     v.extend(a)
     return v
 }

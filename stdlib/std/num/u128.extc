@@ -126,7 +126,7 @@ fn digitValue(c: u8) -> u64 {
 fn parse(s: slice<u8>) -> ?u128 {
     var base: u64 = 10
     var i: i64 = 0
-    if s.len >= 2 && s[0] == 48 {
+    if s.len() >= 2 && s[0] == 48 {
         let tag = s[1]
         if tag == 88 || tag == 120 { base = 16 }
         if tag == 66 || tag == 98 { base = 2 }
@@ -136,7 +136,7 @@ fn parse(s: slice<u8>) -> ?u128 {
     var lo: u64 = 0
     var hi: u64 = 0
     var digit = false
-    while i < s.len {
+    while i < s.len() {
         let c = s[i]
         i += 1
         if c == 95 {
@@ -244,7 +244,7 @@ fn writeDecimal(value: u128, out: mut slice<u8>) -> ?i64 {
     pos -= 1
     digits[pos] = u8(n + 48)
     let size = 39 - pos
-    if out.len < size { return none }
+    if out.len() < size { return none }
     var i: i64 = 0
     while i < size {
         out[i] = digits[pos + i]

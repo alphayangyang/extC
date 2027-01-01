@@ -16,6 +16,7 @@ typedef struct {
     MirAnalyses *a;
     MirBody *fn;
     const MirBlockControl *control;
+    MirIncoming *incoming; /* built lazily for an ambiguous joined view */
     const MirFacts *facts;
     const char **bindings;
     uint8_t *seen, *pending, *tests;
@@ -46,13 +47,98 @@ static bool aliases(Walk *w, MirSet roots, MirInst *v) {
     return false;
 }
 
+/** @brief Only direct stores can change these bindings. Refuse to
+ * refine a value when its address can be passed to another operation. */
+static bool unaddressed(Walk *w, const char *key) {
+    for (size_t j = 0; j < w->fn->blocks.len; ++j) {
+        MirBlock *b = *(MirBlock **)vecAt(&w->fn->blocks, j);
+        for (size_t k = 0; k < b->code.len; ++k) {
+            MirInst *op = *(MirInst **)vecAt(&b->code, k);
+            if (op->place.kind == MP_LOCAL && !strcmp(op->place.key, key) &&
+                op->opcode != MIR_LOAD && op->opcode != MIR_STORE) return false;
+        }
+    }
+    return true;
+}
+
+/** @brief Refine a joined view only when all incoming edges on which
+ * the owner has ended supply an independent value. Never chase addresses
+ * or mutable storage, and leave cycles and larger joins conservative. */
+static bool independentView(Walk *w, MirSet roots, MirBlock *block, size_t before,
+                            const char *owner, const char *view, bool crossedEnd, unsigned *budget) {
+    if (!*budget) return false;
+    --*budget;
+    for (size_t n = before; n; --n) {
+        MirInst *i = *(MirInst **)vecAt(&block->code, n - 1);
+        if (i->opcode == MIR_END && !strcmp(i->name, owner)) {
+            /* A replacement view can be installed before the move. Beyond
+             * that move a store to the owner cannot rule out this edge. */
+            crossedEnd = true;
+            if (!view) return false;
+        }
+        if (i->opcode != MIR_STORE || i->place.kind != MP_LOCAL) continue;
+        /* An active definition with no intervening end cannot have fed
+         * this path of the activity walk. */
+        if (!strcmp(i->place.key, owner)) return !crossedEnd;
+        if (!view || strcmp(i->place.key, view)) continue;
+        MirInst *v = i->value;
+        if (v && v->opcode == MIR_STRING) return true;
+        /* The merged local may also be fed by an unrelated slice on
+         * this edge. Check the original value before its sources join.
+         * Missing or partial provenance is not evidence of independence. */
+        const MirProvenance *p = v ? mirProvenance(w->a, v->uid) : NULL;
+        if (p && p->reached && !p->opaque && !p->gaps && !aliases(w, roots, v))
+            return true;
+        /* A value loaded earlier must be traced from its definition,
+         * not from the point at which the copy was installed. */
+        if (v && v->opcode == MIR_LOAD && v->place.kind == MP_LOCAL &&
+            mirIsView(mirType(w->a->moduleIR, v->typeId))) {
+            if (unaddressed(w, v->place.key)) {
+                for (size_t k = n - 1; k; --k) {
+                    MirInst *def = *(MirInst **)vecAt(&block->code, k - 1);
+                    if (def == v) return independentView(w, roots, block, k - 1, owner, v->place.key, crossedEnd, budget);
+                    if (def->opcode == MIR_END && !strcmp(def->name, owner)) return false;
+                }
+            }
+        }
+        /* The stored value may depend on the owner. Only a proof that
+         * this edge is active (not ended) can exclude it now. */
+        view = NULL;
+    }
+    MirIncoming *p = &w->incoming[block->id];
+    if (!p->count || p->count > 2) return false;
+    return independentView(w, roots, p->first, p->first->code.len, owner, view, crossedEnd, budget) &&
+           (p->count == 1 || independentView(w, roots, p->second, p->second->code.len, owner, view, crossedEnd, budget));
+}
+
+/** @brief A joined slice may borrow on the active edge and contain a
+ * separate value on the consumed edge. Require a complete proof for this use,
+ * including that the SSA load did not precede the transfer. */
+static bool readsValue(Walk *w, MirSet roots, MirInst *v, const char *owner,
+                       MirBlock *block, size_t use) {
+    if (!aliases(w, roots, v)) return false;
+    if (!w->moved || v->opcode != MIR_LOAD || v->place.kind != MP_LOCAL ||
+        !mirIsView(mirType(w->a->moduleIR, v->typeId)) ||
+        !unaddressed(w, v->place.key)) return true;
+    for (size_t n = use + 1; n; --n) {
+        MirInst *op = *(MirInst **)vecAt(&block->code, n - 1);
+        if (op->opcode == MIR_END && !strcmp(op->name, owner)) return true;
+        if (op != v) continue;
+        if (!w->incoming) w->incoming = mirPredecessors(w->a->moduleIR->arena, w->fn);
+        unsigned budget = 64;
+        return !independentView(w, roots, block, n - 1, owner, v->place.key, false, &budget);
+    }
+    return true;
+}
+
 /** @brief Check uses in the caller, including a reference evaluated before a later argument. */
-static bool readsAlias(Walk *w, MirSet roots, MirInst *i) {
+static bool readsAlias(Walk *w, MirSet roots, MirInst *i, const char *key, MirBlock *block, size_t k) {
     if (!roots) return false;
-    if (aliases(w, roots, i->place.base) || aliases(w, roots, i->value)) return true;
-    if (i->opcode == MIR_LOAD && aliases(w, roots, i)) return true;
+    if (readsValue(w, roots, i->place.base, key, block, k) ||
+        readsValue(w, roots, i->value, key, block, k)) return true;
+    if (i->opcode == MIR_LOAD && readsValue(w, roots, i, key, block, k)) return true;
     for (size_t n = 0; n < i->inputs.len; n++)
-        if (aliases(w, roots, *(MirInst **)vecAt(&i->inputs, n))) return true;
+        if (readsValue(w, roots, i->inputs.data[n], key, block, k)) return true;
     return false;
 }
 
@@ -64,7 +150,7 @@ static bool closesFrame(Walk *w, MirBlock *b, size_t k, size_t site) {
     if (end->opcode != MIR_END) return false;
     const MirInst *call = *(MirInst **)vecAt(&b->code, k-1);
     if (call->opcode != MIR_CALL || call->inputs.len != 1) return false;
-    const MirInst *handle = *(MirInst **)call->inputs.data;
+    const MirInst *handle = call->inputs.data[0];
     const MirType *t = mirType(w->a->moduleIR, handle->typeId);
     if (!t || t->kind != MT_COROUTINE || handle->opcode != MIR_LOAD ||
         handle->place.kind != MP_LOCAL || strcmp(handle->place.key, end->name)) return false;
@@ -85,12 +171,12 @@ static bool endsBeforeDrain(Walk *w, const char *key, MirBlock *begin, size_t st
         for (size_t k = head ? 0 : start; k < b->code.len; k++) {
             MirInst *i = *(MirInst **)vecAt(&b->code, k);
             if (i == w->control[b->id].stop ||
-                (i->opcode == MIR_ARENA_EXIT && i->data.arenaId == scope)) {
+                (mirScopeExit(i) && i->data.arenaId == scope)) {
                 stop = true;
                 break;
             }
             if (activation != SIZE_MAX &&
-                ((i->opcode == MIR_QUIESCE && i->data.arenaId == scope) ||
+                ((mirScopeDrain(i) && i->data.arenaId == scope) ||
                  closesFrame(w, b, k, activation))) {
                 stop = true;
                 break;
@@ -133,7 +219,7 @@ static const char *pinnedTransfer(Walk *w, MirSet held, MirInst *i) {
         type = mirType(w->a->moduleIR, type)->element;
     if (!(mirValueObligations(w->a->moduleIR, type).effective & MIR_VALUE_RESOURCE)) return NULL;
     const MirInst *owner = i;
-    if (i->opcode == MIR_CALL && i->inputs.len) owner = *(MirInst **)i->inputs.data;
+    if (i->opcode == MIR_CALL && i->inputs.len) owner = i->inputs.data[0];
     if (owner->place.kind != MP_LOCAL) return NULL;
     for (MirSet s = held; s; s = s->rest) {
         const char *binding = w->bindings[s->id];
@@ -151,6 +237,82 @@ static const char *ownerName(Walk *w, const char *key) {
         if (b->body == w->fn->id && !strcmp(key, b->key)) return b->spelling;
     }
     return key;
+}
+
+/** @brief A synchronous call may read or mutate the owner, but must not
+ * publish its address, even temporarily through another argument. */
+static bool temporaryBorrow(MirAnalyses *a, MirInst *call, size_t arg) {
+    if (call->opcode != MIR_CALL || mirProviderCall(call)) return false;
+    const MirCallContract *c = mirCallContract(a, call);
+    if (!c || c->target != MIR_TARGET_NATIVE || c->gaps || arg >= c->count ||
+        !c->body || c->body->effects.activates || c->site->kind != MIR_CALL_DIRECT ||
+        c->site->group || c->site->deferScope || c->site->boxedFrame) return false;
+    const MirCallArgument *p = &c->args[arg];
+    /* Resizing an owning buffer can end checked views. This is not
+     * publication of the owner. Every address use (including a call
+     * actually returning a view) must still pass the confinement test. */
+    if (p->invalidated) {
+        const MirType *t = mirType(a->moduleIR, p->formal);
+        const MirRecord *r = t && t->kind == MT_REF ? mirRecord(a->moduleIR, t->element) : NULL;
+        if (!p->checked || !r || !r->ownsStorage) return false;
+    }
+    return (p->passing.mode == MIR_PASS_REF || p->passing.mode == MIR_PASS_MUT) &&
+           !p->passing.reasons && !(p->passing.observed & (MIR_ACCESS_RETAIN | MIR_ACCESS_CONSUME)) &&
+           !p->returned && !p->retainedBy && !p->storedIn && !p->contentsIn;
+}
+
+/** @brief Match the address of the whole binding, never a projection. */
+static bool ownerAddress(const MirInst *v, const char *key) {
+    return v && v->opcode == MIR_ADDR && v->place.kind == MP_LOCAL && !strcmp(v->place.key, key);
+}
+
+/** @brief MIR operands are block-local. Accept one direct consumer per
+ * address, with no spill, projection or intervening end. Check the whole
+ * body, including loop backedges and paths that reinitialize the owner.
+ * Cleanup calls consume the old value immediately before its matching end. */
+static const MirInst *unprovenBorrow(MirAnalyses *a, MirBody *fn, const MirInst *move) {
+    const char *key = move->name;
+    bool proven = false;
+    for (size_t j = 0; j < fn->blocks.len; ++j) {
+        MirBlock *b = *(MirBlock **)vecAt(&fn->blocks, j);
+        MirInst *pending = NULL;
+        for (size_t k = 0; k < b->code.len; ++k) {
+            MirInst *i = *(MirInst **)vecAt(&b->code, k);
+            if (ownerAddress(i, key)) {
+                if (pending) return pending;
+                pending = i;
+                continue;
+            }
+            if (pending && i->opcode == MIR_END && !strcmp(i->name, key)) return pending;
+            if (i->opcode == MIR_LOAD && i->place.kind == MP_LOCAL && !strcmp(i->place.key, key)) {
+                if (i->uid >= a->origins->uses.len) return i;
+                MirSourceForm form = ((MirUseOrigin *)vecAt(&a->origins->uses, i->uid))->form;
+                /* Replacement snapshots are compiler-owned values, not user loans. */
+                if (form != MIR_FROM_MOVE && form != MIR_FROM_RESULT) return i;
+            }
+            if (ownerAddress(i->value, key)) return i->value;
+            if (ownerAddress(i->place.base, key) ||
+                ownerAddress(i->place.subscript, key) || ownerAddress(i->calleeValue, key)) return i;
+            for (size_t n = 0; n < i->inputs.len; ++n) {
+                MirInst *addr = i->inputs.data[n];
+                if (!ownerAddress(addr, key)) continue;
+                if (pending != addr) return addr;
+                pending = NULL;
+                if (temporaryBorrow(a, i, n)) {
+                    proven = true;
+                    continue;
+                }
+                if (i->opcode != MIR_CALL || i->inputs.len != 1 || k + 1 >= b->code.len) return addr;
+                const MirDecl *d = mirDecl(a->moduleIR, mirCallSite(a->moduleIR, i)->declId);
+                MirInst *end = *(MirInst **)vecAt(&b->code, k + 1);
+                if (!d || !d->releaseHook || end->opcode != MIR_END || strcmp(end->name, key) ||
+                    end->uid >= a->origins->uses.len ||
+                    ((MirUseOrigin *)vecAt(&a->origins->uses, end->uid))->form == MIR_FROM_MOVE) return addr;
+            }
+        }
+        if (pending || ownerAddress(b->value, key)) return pending ? pending : b->value;
+    }
+    return proven ? NULL : move;
 }
 
 /** @brief Discover the unique owner and check every reachable transition for that name. */
@@ -216,7 +378,7 @@ static const char *checkOwner(Walk *w, const char *key) {
             if (state == UNBORN && (end || use))
                 return arenaPrintf(m->arena, "L%d: use before initialization of %s",
                                    mirLine(w->a->origins, i->uid), ownerName(w, key));
-            if ((state != ACTIVE && (end || use)) || (state == ENDED && readsAlias(w, roots, i))) {
+            if ((state != ACTIVE && (end || use)) || (state == ENDED && readsAlias(w, roots, i, key, b, k))) {
                 w->failedMove = w->moved;
                 return arenaPrintf(m->arena, incoming ? "L%d: take parameter %s was already delivered or dropped" :
                                    w->moved ? "L%d: use after move of %s; assign a whole value first" :
@@ -228,7 +390,7 @@ static const char *checkOwner(Walk *w, const char *key) {
                 return arenaPrintf(m->arena, "L%d: cannot transfer %s while resource %s holds its address",
                                    mirLine(w->a->origins, i->uid), pinned, key);
             const MirCallSite *call = mirCallSite(m, i);
-            if (call && call->deferScope && aliases(w, roots, *(MirInst **)i->inputs.data) &&
+            if (call && call->deferScope && aliases(w, roots, i->inputs.data[0]) &&
                 endsBeforeDrain(w, key, b, k + 1, call->deferScope, SIZE_MAX))
                 return arenaPrintf(m->arena, "L%d: deferred release outlives resource %s",
                                    mirLine(w->a->origins, i->uid), key);
@@ -279,7 +441,7 @@ static const char *checkOwner(Walk *w, const char *key) {
                 w->moved = end && move && i->uid < w->a->origins->uses.len &&
                     ((MirUseOrigin *)vecAt(&w->a->origins->uses, i->uid))->form == MIR_FROM_MOVE ? i : NULL;
             }
-            if (state == ACTIVE && i->opcode == MIR_ARENA_EXIT && i->data.arenaId == scope) {
+            if (state == ACTIVE && mirScopeExit(i) && i->data.arenaId == scope) {
                 /* A handle is copyable. Its activation belongs to the owning
                  * Arena, and can survive the binding that was reassigned. */
                 if (!handle && (release || !move))
@@ -299,6 +461,7 @@ static const char *checkOwner(Walk *w, const char *key) {
 MirActivity *mirInferActivity(MirAnalyses *a, MirBody *fn) {
     Arena *mem = a->moduleIR->arena;
     MirActivity *out = arenaAllocZero(mem, sizeof *out);
+    if (fn->closedScalar && !a->moduleIR->revision) return out;
     Vec names, guarded;
     vecInit(&names, mem, sizeof(const char *));
     vecInit(&guarded, mem, sizeof(const char *));
@@ -313,12 +476,27 @@ MirActivity *mirInferActivity(MirAnalyses *a, MirBody *fn) {
                     !(mirValueObligations(a->moduleIR, i->typeId).effective & MIR_VALUE_RELEASE)) continue;
                 name = i->place.key;
             } else if (i->opcode != MIR_ACTIVE && i->opcode != MIR_END) continue;
+            /* Owner replay caches activity, not the current callees' retention
+             * contracts. Recheck these rare moves even on an activity hit. */
+            if (i->opcode == MIR_END && i->uid < a->origins->uses.len &&
+                ((MirUseOrigin *)vecAt(&a->origins->uses, i->uid))->checkBorrow) {
+                const MirInst *bad = unprovenBorrow(a, fn, i);
+                if (bad) {
+                    out->failure = i;
+                    if (bad != i) out->borrow = bad;
+                    const char *label = ownerName(&(Walk){.a = a, .fn = fn}, name);
+                    out->blocked = arenaPrintf(mem, "cannot move `%s` after its address was taken", label);
+                    return out;
+                }
+            }
             size_t n = 0;
             while (n < names.len && strcmp(*(const char **)vecAt(&names, n), name)) n++;
             if (n == names.len) *(const char **)vecPush(&names) = name;
         }
     }
     if (!names.len) return out;
+    Buf key = {0};
+    if (a->reuse && mirReplayOwners(a, fn, &names, out, &key)) return out;
     Walk w = {.a = a, .fn = fn, .control = mirControl(a, fn->id)->blocks, .facts = mirFacts(a, fn->id),
               .tests = arenaAllocZero(mem, fn->blocks.len),
               .seen = arenaAlloc(mem, fn->blocks.len),
@@ -349,5 +527,6 @@ MirActivity *mirInferActivity(MirAnalyses *a, MirBody *fn) {
     out->tests = w.tests;
     out->names = (const char *const *)guarded.data;
     out->count = guarded.len;
+    if (key.len && !out->blocked) mirRecordOwners(a, fn, &names, out, &key);
     return out;
 }

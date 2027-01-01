@@ -182,9 +182,9 @@ struct ndview<T> {
             k = k + 1
         }
         if any {
-            if last >= data.len { return none }
+            if last >= data.len() { return none }
         } else {
-            if off > data.len { return none }
+            if off > data.len() { return none }
         }
         var v: ndview<T> = { data: data, off: off, rank: rank, shape: shape, strides: strides }
         return some(v)
@@ -455,25 +455,21 @@ fn axpyInto<T>(dst: ndview<T>, a: ndview<T>, b: ndview<T>, k: T) -> bool {
     }
 }
 
-/** @brief 行主序求和（可复现：与连续布局的存储顺序一致）；空视图给 `none`。
+/** @brief 按视图行主序求和。非空时从首项开始，单元素保留原值，空视图给 `none`。
  *  @param v 视图。
  *  @return 和；空视图 `none`。
  */
 fn sumv<T>(v: ndview<T>) -> ?T {
     if v.rank < 1 { return none }
     var d: i64 = 0
-    var empty: bool = false
     while d < v.rank {
-        if v.shape[d] == 0 { empty = true }
+        if v.shape[d] == 0 { return none }
         d = d + 1
     }
-    if empty { return none }
-    var zero: T = v.data[v.off] - v.data[v.off]
-    var s: T = zero
     var idx: [8]i64
     var o: i64 = v.off
+    var s: T = v.data[o]
     while true {
-        s = s + v.data[o]
         var k: i64 = v.rank - 1
         var more: bool = false
         while k >= 0 {
@@ -488,8 +484,8 @@ fn sumv<T>(v: ndview<T>) -> ?T {
                 k = k - 1
             }
         }
-        if more { continue }
-        return some(s)
+        if !more { return some(s) }
+        s = s + v.data[o]
     }
 }
 
@@ -640,7 +636,7 @@ fn sameShapeAdd<T>(dst: ndview<T>, src: ndview<T>) -> bool {
  * 行主序求和的顺序）都不需要复制。
  *
  * **布局约定**：`rs`/`cs` 以**元素**为单位、非负；`off + (rows-1)*rs + (cols-1)*cs` 必须落在
- * `data.len` 内。构造失败返回 `none`（库不 trap），调用方用 `match` / `??` 决定怎么办。
+ * `data.len()` 内。构造失败返回 `none`（库不 trap），调用方用 `match` / `??` 决定怎么办。
  *
  * **行主序**：`sum` 的累加顺序是 r 递增、再 c 递增（与连续布局的存储顺序一致），
  * 所以它是可复现的：同一份数据永远同一个 bit 结果。
@@ -679,7 +675,7 @@ struct tensor2<T> {
      */
     fn fromFlat(data: mut slice<T>, rows: i64, cols: i64) -> ?tensor2<T> {
         if rows < 0 || cols < 0 { return none }
-        if rows * cols > data.len { return none }
+        if rows * cols > data.len() { return none }
         var t: tensor2<T> = { data: data, off: 0, rows: rows, cols: cols, rs: cols, cs: 1 }
         return some(t)
     }
@@ -691,7 +687,7 @@ struct tensor2<T> {
      *  @param cols 列数。
      *  @param rs 行步长（元素）。
      *  @param cs 列步长（元素）。
-     *  @return 视图；步长为负、形状为负、或最远元素超出 `data.len` 时 `none`。
+     *  @return 视图；步长为负、形状为负、或最远元素超出 `data.len()` 时 `none`。
      */
     fn fromStrided(data: mut slice<T>, off: i64, rows: i64, cols: i64, rs: i64, cs: i64) -> ?tensor2<T> {
         if off < 0 || rows < 0 || cols < 0 { return none }
@@ -700,7 +696,7 @@ struct tensor2<T> {
         if rows > 0 && cols > 0 {
             last = off + (rows - 1) * rs + (cols - 1) * cs
         }
-        if last >= data.len { return none }
+        if last >= data.len() { return none }
         var t: tensor2<T> = { data: data, off: off, rows: rows, cols: cols, rs: rs, cs: cs }
         return some(t)
     }

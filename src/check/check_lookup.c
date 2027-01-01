@@ -393,7 +393,6 @@ Sym *declare(Checker *c, const char *name, Type *t, bool mut,
     s->minPointee = -1;
     s->line = line;
     *(Sym **)vecPush(&top->syms) = s;
-    *(Sym **)vecPush(&c->allSyms) = s;      /* also recorded for the self-check mode */
     return s;
 }
 
@@ -537,6 +536,71 @@ const char *checkFnDisplay(const char *name, const char *modName) {
     return buf;
 }
 
+/* The checker compacts type procedures before enabling this index. From then
+ * on the vector is append-only (instances and worker functions). Count every
+ * position, but link only declarations in their original order. */
+typedef struct { size_t first, last; } FunctionSlot;
+typedef struct FunctionIndex {
+    Module *module;
+    void *data;
+    size_t capacity, indexed;
+    FunctionSlot *slots;
+    size_t *next;
+} FunctionIndex;
+
+/** @brief Locate an exact spelling. Slot links are one-based, with zero for empty. */
+static FunctionSlot *functionSlot(FunctionIndex *map, const char *name) {
+    size_t mask = map->capacity - 1;
+    size_t i = nameHash(name) & mask;
+    while (map->slots[i].first) {
+        size_t at = map->slots[i].first - 1;
+        FuncDef *f = *(FuncDef **)vecAt(&map->module->funcs, at);
+        if (!strcmp(f->name, name)) break;
+        i = (i + 1) & mask;
+    }
+    return &map->slots[i];
+}
+
+/** @brief Extend the current module's index, rebuilding on a vector replacement or resize. */
+void ckIndexFunctions(Checker *c) {
+    Vec *v = &c->m->funcs;
+    FunctionIndex *map = c->functionIndex;
+    if (!map || map->module != c->m || map->data != v->data ||
+        v->len < map->indexed || v->len > map->capacity / 2) {
+        size_t cap = 16;
+        while (v->len > cap / 2) cap *= 2;
+        c->functionIndex = map = arenaAllocZero(c->arena, sizeof *map);
+        map->module = c->m;
+        map->data = v->data;
+        map->capacity = cap;
+        map->slots = arenaAllocZero(c->arena, cap * sizeof *map->slots);
+        map->next = arenaAllocZero(c->arena, cap / 2 * sizeof *map->next);
+    }
+    while (map->indexed < v->len) {
+        size_t index = map->indexed++;
+        FuncDef *f = *(FuncDef **)vecAt(v, index);
+        /* A global initializer can specialize a template before duplicate
+         * checking. Its instance shares the name but declares no new binding.
+         * Leave next[index] empty for callers walking the full vector. */
+        if (planTemplate(f)) continue;
+        FunctionSlot *slot = functionSlot(map, f->name);
+        if (slot->last) map->next[slot->last - 1] = index + 1;
+        else slot->first = index + 1;
+        slot->last = index + 1;
+    }
+}
+
+/** @brief Enter the declaration chain for a source name. */
+size_t ckFirstFunction(Checker *c, const char *name) {
+    ckIndexFunctions(c);
+    return functionSlot(c->functionIndex, name)->first - 1;
+}
+
+/** @brief Continue an existing chain. Empty links decode to SIZE_MAX. */
+size_t ckNextFunction(Checker *c, size_t index) {
+    return c->functionIndex->next[index] - 1;
+}
+
 /**
  * @brief Look up a module-level function by name in the module.
  *
@@ -548,6 +612,10 @@ const char *checkFnDisplay(const char *name, const char *modName) {
  * @return      The matching template or plain function; NULL when there is none.
  */
 FuncDef *findFunc(Checker *c, const char *name) {
+    if (c->functionIndex && c->functionIndex->module == c->m) {
+        size_t i = ckFirstFunction(c, name);
+        return i == SIZE_MAX ? NULL : *(FuncDef **)vecAt(&c->m->funcs, i);
+    }
     for (size_t i = 0; i < c->m->funcs.len; i++) {
         FuncDef *f = *(FuncDef **)vecAt(&c->m->funcs, i);
         if (planTemplate(f)) continue;       /* an instance is not a name; the template is */
@@ -596,32 +664,17 @@ bool nameBrought(Module *m, const char *importer, const char *opened, const char
  * @param c          Checker.
  * @param what       Name being referenced.
  * @param whatMod    Module that owns it.
- * @param qualified  Whether this reference came from a qualified name; qualified names are
- *                   rewritten to flat names at load time, so this flag is the only trace of
- *                   how it was written.
+ * @param home       Lexical module of the unqualified expression, NULL for the root.
  * @param line       Source line for the error.
  */
-void requireQualified(Checker *c, const char *what, const char *whatMod, bool qualified, int line) {
-    if (qualified) return;
-    if (!whatMod) return;
-    /* This has to be answered **before** the unconditional root-file rule below: the root
-     * file has no module name of its own, so every bare reference from it would be rejected.
-     * The pair carries the importer, so an `open` in one file never leaks into another. */
-    if (c->curFunc && nameBrought(c->m, c->curFunc->modName, whatMod, what)) return;
-    if (!c->curFunc || !c->curFunc->modName) {
-        if (c->curFunc) {                        /* root file: qualified by default */
-            ckError(c, line++, "Write `mod::name` (and `use mod` at the top of the file), or"
-                               " put the module's names in scope with `use mod::*`."
-                               " A module's `@private` names are not reachable here at all.",
-                    "`%s` belongs to module `%s` -- write `%s::%s`", what, whatMod, whatMod, what);
-        }
-        return;
-    }
-    if (strcmp(c->curFunc->modName, whatMod) == 0) return;   /* the own module */
-    ckError(c, line, "Write `mod::name` (and `use mod` at the top of the file), or put the"
-                     " module's names in scope with `use mod::*`."
-                     " A module's `@private` names are not reachable here at all.",
-            "`%s` belongs to module `%s` -- write `%s::%s`", what, whatMod, whatMod, what);
+void requireQualified(Checker *c, const char *what, const char *whatMod, const char *home, int line) {
+    if (!whatMod || (home && !strcmp(home, whatMod))) return;
+    if (nameBrought(c->m, home, whatMod, what)) return;
+    if (!home && !c->curFunc) return;
+    const char *help =
+        "Write `mod::name` (and `use mod` at the top of the file), or put the module's names in scope"
+        " with `use mod::*`. A module's `@private` names are not reachable here at all.";
+    ckError(c, line, help, "`%s` belongs to module `%s` -- write `%s::%s`", what, whatMod, whatMod, what);
 }
 
 /**
@@ -683,8 +736,6 @@ Type *payloadType(TypeTable *tt, Type *et, Variant *v, size_t k) {
         pt = ttSubstitute(tt, pt, &et->edef->typeParams, &et->targs);
     return pt;
 }
-
-
 
 static bool typeContainsProtoAt(TypeTable *tt, Type *t, const char *name, int depth);
 
@@ -881,25 +932,20 @@ bool typeHoldsNoCopy(TypeTable *tt, Type *t) {
     return typeHoldsNoCopyAt(tt, t, 0);
 }
 
-static StructDef *typeCopyBlockerAt(TypeTable *tt, Type *t, int depth, bool held);
+static StructDef *typeCopyBlockerAt(TypeTable *tt, Type *t, int depth);
 
 /**
  * @brief Find the struct whose ownership makes a by-value copy of `t` unsafe.
  *
- * A `@noCopy` value has one owner, and a `@value` value needs its `clone` to build a copy, which
- * the implicit copy of an aggregate cannot call. Both make a plain copy of the bytes wrong; the
- * walker answers the first such struct so the diagnostic can name it instead of guessing.
- *
- * One shape counts only when it is **held**: a `@value` value copied at the top level is the
- * `clone` call the checker already plans, while the same value reached through a field, an array
- * element or a variant payload is copied as bytes and has no planned copy routine.
+ * The blocking type owns its storage or forbids an implicit copy.
+ * Arrays, fields and variant payloads obey the same rule.
  *
  * @param tt  Type table, for substituting the arguments of generic instances.
  * @param t   Type to check; NULL is copyable.
  * @return    The blocking struct, or NULL when copying the type by value is safe.
  */
 StructDef *typeCopyBlocker(TypeTable *tt, Type *t) {
-    return typeCopyBlockerAt(tt, t, 0, false);
+    return typeCopyBlockerAt(tt, t, 0);
 }
 
 /**
@@ -912,19 +958,18 @@ StructDef *typeCopyBlocker(TypeTable *tt, Type *t) {
  * @param tt     Type table; substitutes the arguments of generic instances.
  * @param t      Type to check; NULL is copyable.
  * @param depth  Current recursion depth.
- * @param held   True when the value is reached through a field, an element or a payload.
  * @return       The blocking struct, or NULL.
  */
-static StructDef *typeCopyBlockerAt(TypeTable *tt, Type *t, int depth, bool held) {
+static StructDef *typeCopyBlockerAt(TypeTable *tt, Type *t, int depth) {
     if (!t) return NULL;
     if (depth > ZERO_VALUE_DEPTH_LIMIT) return structOf(ttBase(t));   /* conservative */
     if (t->kind == TY_REF || t->kind == TY_DYN || ttIsViewType(t)) return NULL;
-    if (t->kind == TY_ARRAY) return typeCopyBlockerAt(tt, t->inner, depth + 1, true);
+    if (t->kind == TY_ARRAY) return typeCopyBlockerAt(tt, t->inner, depth + 1);
     if (t->kind == TY_ENUM && t->edef) {
         for (size_t v = 0; v < t->edef->variants.len; v++) {
             Variant *va = *(Variant **)vecAt(&t->edef->variants, v);
             for (size_t i = 0; i < va->types.len; i++) {
-                StructDef *vb = typeCopyBlockerAt(tt, payloadType(tt, t, va, i), depth + 1, true);
+                StructDef *vb = typeCopyBlockerAt(tt, payloadType(tt, t, va, i), depth + 1);
                 if (vb) return vb;
             }
         }
@@ -934,11 +979,6 @@ static StructDef *typeCopyBlockerAt(TypeTable *tt, Type *t, int depth, bool held
     StructDef *sd = structOf(base);
     if (!sd) return NULL;
     if (sd->noCopy) return sd;
-    /* A `@value` type copies through its own `clone`: a copy of that type is a deep copy, so it
-     * is not what forbids copying the aggregate around it. A field of such a type is reached with
-     * `held`: the plain aggregate around it has no `clone`, so copying the aggregate would copy
-     * that field as bytes. */
-    if (sd->legacyValueCopy) return held ? sd : NULL;
     if (sd->releaseMethod) return sd;
     Vec *sp = NULL, *sa = NULL;
     if (base->kind == TY_GENERIC && base->targs.len == sd->typeParams.len) {
@@ -947,7 +987,7 @@ static StructDef *typeCopyBlockerAt(TypeTable *tt, Type *t, int depth, bool held
     }
     for (size_t i = 0; i < sd->fields.len; i++) {
         Type *ft = (*(FieldDef **)vecAt(&sd->fields, i))->type;
-        StructDef *fb = typeCopyBlockerAt(tt, ttSubstitute(tt, ft, sp, sa), depth + 1, true);
+        StructDef *fb = typeCopyBlockerAt(tt, ttSubstitute(tt, ft, sp, sa), depth + 1);
         if (fb) return fb;
     }
     return NULL;
@@ -1401,6 +1441,13 @@ bool isWritablePlace(Checker *c, Expr *e) {
     if (pathHasReadonlyRef(e) || pathReadonlyView(e)) return false;
     /* The expression is itself a reference, so only `mut ref` is writable. */
     if (e->type && e->type->kind == TY_REF) return e->type->mut;
+    /* Match requireMutable for an explicit borrow of a slice coordinate.
+     * A writable slice grants access to elements, never to its length. */
+    if (e->kind == EX_FIELD) {
+        Type *base = e->u.field.obj->type;
+        while (base && base->kind == TY_REF) base = base->inner;
+        if (ttIsViewType(base)) return false;
+    }
     /* A view needs a writable type of its own, `mut slice<T>`. A string literal takes
      * this path too: its type is a read-only view, so it is not writable. */
     if (e->type && e->type->kind == TY_GENERIC && ttIsViewType(e->type) && !e->type->mut)

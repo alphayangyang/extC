@@ -1,0 +1,482 @@
+// Catalog selection, closure and generation share the same project boundary.
+// Read-only validation never runs a compiler or writes to vendor.
+use abigen
+use bindJson as j
+use bindUtil as b
+use calls
+use config
+use host
+use pkgtypes as t
+use process
+use std::text::ops
+use std::text::string
+
+struct bridge {
+    provider:slice<u8>
+    consumer:slice<u8>
+    source:slice<u8>
+    exports:slice<slice<u8>>
+    headers:slice<slice<u8>>
+    fn active(self:ref bridge,selected:slice<slice<u8>>)->bool {
+        return b::has(selected,self.provider) && b::has(selected,self.consumer)
+    }
+}
+
+struct catalog {
+    path:slice<u8>
+    relative:slice<u8>
+    profiles:config::node
+    groups:config::node
+    bridges:slice<bridge>
+
+    fn file(self:ref catalog,name:slice<u8>)->?slice<u8> {
+        let path=host::absolute(b::parent(self.path),name)
+        if name=="" || name.contains("/") || process::kind(path)!=1 {
+            b::fail(f"binding catalog: missing or invalid binding input {path}")
+            return none
+        }
+        return some(path)
+    }
+    fn data(self:ref catalog,name:slice<u8>)->?slice<u8> {
+        let path=self.file(name)?
+        if let some(bytes)=host::load(path,0) {return some(bytes)}
+        b::fail(f"cannot read {path}")
+        return none
+    }
+    // The source module and the SDK may have different legal names.
+    fn provider(self:ref catalog,name:slice<u8>)->slice<u8> {
+        return t::value(self.profiles.get(name),"pkg-config",name)
+    }
+    fn header(self:ref catalog,name:slice<u8>)->?slice<u8> {
+        let profile=self.profiles.get(name)
+        if profile.kind==0 {return none}
+        if profile.has("source") {return some(profile.str("header"))}
+        let data=config::read(self.file(host::join(name,".toml"))?)?
+        let s=data.str("header")
+        if !b::validHeader(s) {b::fail(f"invalid header name '{s}'") return none}
+        return some(s)
+    }
+    fn module(self:ref catalog,name:slice<u8>)->?slice<u8> {
+        if self.profiles.get(name).has("source") {return some(name)}
+        let data=config::read(self.file(host::join(name,".toml"))?)?
+        let key=t::value(data,"module",name)
+        if !b::publicName(key) {b::fail(f"'{key}' is not a valid extC module name, choose one with --as") return none}
+        return some(key)
+    }
+    fn validate(self:ref catalog,selected:slice<slice<u8>>)->bool {
+        for name in selected {
+            let deps=self.profiles.get(name).names("requires")
+            for dep in deps {
+                if !b::has(selected,dep) {
+                    let label=b::join(deps," and ")
+                    return b::fail(f"{name} requires the {label} binding profiles")
+                }
+            }
+        }
+        return true
+    }
+    fn closure(self:ref catalog,name:slice<u8>)->slice<slice<u8>> {
+        var out=b::words()
+        out.push(name)
+        var i:i64=0
+        while i<out.n {
+            for d in self.profiles.get(out.data[i]).names("requires") {t::unique(ref out,d)}
+            i+=1
+        }
+        return out.values()
+    }
+    fn fingerprint(self:ref catalog,name:slice<u8>,selected:slice<slice<u8>>)->?slice<u8> {
+        let row=self.profiles.get(name)
+        var files=b::words()
+        if row.has("source") {
+            let stem=row.str("source")
+            files.push(host::join(stem,".extc"))
+            files.push(host::join(stem,".c"))
+        } else {files.push(host::join(name,".toml"))}
+        var links=b::words()
+        for edge in self.bridges {
+            if !edge.active(selected) || edge.consumer!=name && edge.provider!=name {continue}
+            var fields=b::table<slice<u8>>()
+            fields.put("consumer",config::quote(edge.consumer))
+            fields.put("provider",config::quote(edge.provider))
+            fields.put("source",config::quote(edge.source))
+            fields.put("exports",j::array(edge.exports))
+            fields.put("headers",j::array(edge.headers))
+            links.push(j::object(ref fields))
+            files.push(host::join(edge.source,".extc"))
+            files.push(host::join(edge.source,".c"))
+        }
+        var hashes=b::table<slice<u8>>()
+        for item in files.values() {
+            let path=self.file(item)?
+            let hash=host::digest(path,1)
+            if hash.len()!=64 {b::fail(f"cannot hash {path}") return none}
+            hashes.put(item,config::quote(hash))
+        }
+        let a=j::canonical(row)
+        let g=j::canonical(self.groups.get(row.str("group")))
+        let bridges=b::join(links.values(),",")
+        let digest=j::object(ref hashes)
+        return some(host::digest(j::ascii(f"[{a},{g},[{bridges}],{digest}]"),0))
+    }
+}
+
+struct group {cat:catalog,selected:slice<slice<u8>>}
+struct bundle {name:slice<u8>,files:slice<t::file>,checks:slice<u8>}
+
+fn invalid(why:slice<u8>)->?catalog {b::fail(f"binding catalog: {why}") return none}
+fn fields(row:config::node,keys:slice<u8>)->bool {
+    if row.kind!=1 {return b::fail(f"binding catalog: {row.key} should be a table")}
+    for field in row {
+        var ok=false
+        for key in keys.pieces(" ") {if key==field.key {ok=true break}}
+        if !ok {return b::fail(f"binding catalog: unknown keys in {row.key}: {field.key}")}
+    }
+    return true
+}
+
+fn load(root:slice<u8>,relative:slice<u8>)->?catalog {
+    var path=host::join(process::library(),"/bindings/catalog.toml")
+    if relative!="" {
+        if relative.startsWith("/") || !t::plain(relative) {return invalid("expected a project-relative file")}
+        let src=host::absolute(root,relative)
+        path=process::real(src)
+        if process::kind(src)!=1 || !b::projectPath(root,path) {
+            return invalid(f"expected a project-owned catalog outside vendor: {src}")
+        }
+    }
+    let data=config::read(path)?
+    if !fields(data,"schema package group bridge") {return none}
+    if data.get("schema").kind!=4 || data.get("schema").value!="1" {return invalid(f"expected schema 1 in {path}")}
+    let groups=data.get("group")
+    let profiles=data.get("package")
+    if groups.kind>1 || profiles.kind>1 {return invalid("expected package and group tables")}
+    var prefixes=b::words()
+    for item in groups {
+        if !fields(item,"prefix") {return none}
+        let prefix=item.str("prefix")
+        if !b::ident(item.key) || !b::ident(prefix) {return invalid("expected an identifier")}
+        if b::has(prefixes.values(),prefix) {return invalid("groups must have distinct C prefixes")}
+        prefixes.push(prefix)
+    }
+    let all=profiles.children()
+    for row in all {
+        let name=row.key
+        if !b::validPackage(name) {return invalid(f"invalid package name '{name}'")}
+        if !fields(row,"group requires header source previous pkg-config") {return none}
+        if row.has("pkg-config") && !b::validPackage(row.str("pkg-config")) {
+            return invalid(f"{name}: invalid pkg-config package")
+        }
+        if row.has("previous") {
+            let history=t::names(row,"previous")?
+            var ok=relative=="" && !row.has("group") && !row.has("source") && history.len()>0
+            for file in history {if !b::validPackage(file) || !file.endsWith(".toml") {ok=false}}
+            if !ok {return invalid(f"{name}: previous requires standalone built-in contracts")}
+        }
+        if row.has("group") {
+            let g=row.str("group")
+            if !b::ident(g) {return invalid("expected an identifier")}
+            if !groups.has(g) || profiles.has(g) {return invalid(f"invalid group {g}")}
+        }
+        if row.has("source") || row.has("header") {
+            if !b::ident(name) || !b::ident(row.str("source")) {return invalid("expected an identifier")}
+            if !b::validHeader(row.str("header")) {return invalid("expected a header name")}
+            if row.has("group") {return invalid(f"{name}: source adapters cannot define a group")}
+        }
+        let deps=t::names(row,"requires")?
+        for i in 0..deps.len() {
+            if !profiles.has(deps[i]) || b::has(deps[..i],deps[i]) {return invalid(f"unknown or repeated dependency of {name}")}
+        }
+    }
+    var done=b::table<bool>()
+    while done.keys.n<all.len() {
+        let before=done.keys.n
+        for row in all {
+            if done.has(row.key) {continue}
+            var ready=true
+            for dep in row.names("requires") {if !done.has(dep) {ready=false break}}
+            if ready {done.put(row.key,true)}
+        }
+        if before==done.keys.n {return invalid("cycle in binding dependencies")}
+    }
+    let links=data.get("bridge")
+    if links.kind!=0 && links.kind!=2 {return invalid("expected [[bridge]] entries")}
+    var bridges=b::list<bridge>()
+    for row in links {
+        if !fields(row,"provider consumer source exports headers") {return none}
+        let owner=row.str("provider")
+        let client=row.str("consumer")
+        if !profiles.get(owner).has("group") || !profiles.get(client).has("source") {
+            return invalid(f"{owner} must be in a group and {client} must have a source adapter")
+        }
+        let exports=t::names(row,"exports")?
+        let headers=t::names(row,"headers")?
+        let source=row.str("source")
+        if !b::ident(source) {return invalid("expected an identifier")}
+        for x in exports {if !b::ident(x) {return invalid("expected an identifier")}}
+        for h in headers {if !b::validHeader(h) {return invalid("expected a header name")}}
+        if exports.len()==0 || !t::distinct(exports) {return invalid("expected distinct bridge exports")}
+        for prev in bridges.values() {
+            if prev.provider==owner && prev.consumer==client && prev.source==source &&
+               t::equal(prev.exports,exports) && t::equal(prev.headers,headers) {return invalid("duplicate bridge")}
+        }
+        bridges.push(bridge{provider:owner,consumer:client,source:source,exports:exports,headers:headers})
+    }
+    return some(catalog{path:path,relative:relative,groups:groups,profiles:profiles,bridges:bridges.values()})
+}
+
+fn expand(cat:ref catalog,requested:slice<slice<u8>>,manifest:config::node,source:slice<u8>)->?slice<slice<u8>> {
+    let native=manifest.get("native")
+    let deps=manifest.get("dependencies")
+    var queue=b::words()
+    queue.extend(requested)
+    var result=b::words()
+    var i:i64=0
+    while i<queue.n {
+        let name=queue.data[i]
+        i+=1
+        if source=="" {
+            if cat.relative!="" && !cat.profiles.has(name) {
+                b::fail(f"{name} has no entry in {cat.relative}") return none
+            }
+            if i>requested.len() && native.has(name) {continue}
+        } else {
+            if source==name {b::fail(f"{source}: a source package cannot replace its required binding {name}") return none}
+            if native.has(name) || deps.has(name) {
+                if native.get(name).str("binding")!=name {
+                    b::fail(f"{source} requires the {name} binding, but the project already uses {name} differently")
+                    return none
+                }
+                continue
+            }
+            if !cat.profiles.has(name) {b::fail(f"{source} requires unknown binding {name}. Check extc bind --list or use --catalog") return none}
+        }
+        result.push(name)
+        for dep in cat.profiles.get(name).names("requires") {t::unique(ref queue,dep)}
+    }
+    return some(result.values())
+}
+
+fn groups(root:slice<u8>,manifest:config::node)->?slice<group> {
+    let native=manifest.get("native")
+    let deps=manifest.get("dependencies")
+    var origins=b::words()
+    for spec in native {
+        if !spec.has("binding") {continue}
+        let dep=deps.get(spec.key)
+        let relative=dep.str("catalog")
+        if dep.has("catalog") && relative=="" {b::fail(f"binding catalog: invalid catalog for {spec.key}") return none}
+        t::unique(ref origins,relative)
+    }
+    var result=b::list<group>()
+    for relative in origins.values() {
+        let cat=load(root,relative)?
+        var names=b::words()
+        for spec in native {
+            let name=spec.key
+            let dep=deps.get(name)
+            if !spec.has("binding") || dep.str("catalog")!=relative {continue}
+            let h=cat.header(name) ?? ""
+            if h=="" || spec.str("binding")!=name || spec.str("pkg-config")!=cat.provider(name) {
+                b::fail(f"unknown or mismatched native binding for {name}") return none
+            }
+            let headers=t::names(spec,"headers")?
+            if dep.get("system").kind!=5 || dep.get("system").value!="true" ||
+               t::version(dep,"?")!=t::version(spec,"") || dep.has("contract") || dep.has("only") ||
+               dep.has("module") || headers.len()!=1 || headers[0]!=h {
+                b::fail(f"{name} binding needs a matching system dependency, version and {h}") return none
+            }
+            names.push(name)
+        }
+        let selected=b::sorted(names.values())
+        if !cat.validate(selected) {return none}
+        result.push(group{cat:cat,selected:selected})
+    }
+    return some(result.values())
+}
+fn installed(g:ref group,name:slice<u8>,info:config::node)->bool {
+    if info.str("binding")!=name {return b::fail(f"{name} binding differs from packages.toml, check vendor and run extc lock")}
+    if g.cat.relative=="" {
+        if info.has("catalog") {return b::fail(f"{name} needs its catalog in [dependencies]")}
+    } else {
+        let digest=g.cat.fingerprint(name,g.selected) ?? return false
+        if info.str("catalog")!=g.cat.relative || info.str("inputs")!=digest {
+            return b::fail(f"{name} catalog changed, review then run extc lock --update {name}")
+        }
+    }
+    return true
+}
+fn extraHeaders(root:slice<u8>,manifest:config::node)->?slice<slice<u8>> {
+    let entries=groups(root,manifest)?
+    var result=b::words()
+    for g in entries {
+        for edge in g.cat.bridges {if edge.active(g.selected) {result.extend(edge.headers)}}
+    }
+    return some(result.values())
+}
+
+fn prelude(schema:slice<u8>)->slice<u8> {
+    if schema=="3" {return "#include <stdint.h>\n#include <stdlib.h>\n#include <string.h>\n"}
+    return "#include <stdint.h>\n#include <string.h>\n#include <stdlib.h>\n"
+}
+
+// Preprocess shared groups in exactly the include order used by calls.render.
+fn inputs(root:slice<u8>,manifest:config::node)->?slice<slice<u8>> {
+    let entries=groups(root,manifest)?
+    var result=b::words()
+    for g in entries {
+        var grouped=b::table<slice<u8>>()
+        var sources=b::table<slice<u8>>()
+        for name in g.selected {
+            let row=g.cat.profiles.get(name)
+            if row.has("source") {
+                sources.put(name,g.cat.data(host::join(row.str("source"),".c"))?)
+                continue
+            }
+            let data=config::read(g.cat.file(host::join(name,".toml"))?)?
+            let header=data.str("header")
+            if !b::validHeader(header) {b::fail(f"invalid header name '{header}'") return none}
+            let key=row.str("group")
+            if key!="" {
+                let prior=grouped.get(key) ?? ""
+                grouped.put(key,f"{prior}#include <{header}>\n\n".snapshot())
+            } else {
+                result.push(host::join(prelude(data.get("schema").value),f"#include <{header}>\n"))
+            }
+        }
+        for src in grouped.values.values() {result.push(host::join(prelude("3"),src[..src.len()-1]))}
+        for edge in g.cat.bridges {
+            if !edge.active(g.selected) {continue}
+            let body=g.cat.data(host::join(edge.source,".c"))?
+            let prior=sources.get(edge.consumer)?
+            sources.put(edge.consumer,f"{body}\n{prior}".snapshot())
+        }
+        result.extend(sources.values.values())
+    }
+    return some(result.values())
+}
+
+fn checkOwners(cat:ref catalog,names:slice<slice<u8>>,libs:slice<calls::library>)->bool {
+    var owners=b::table<slice<u8>>()
+    for i in 0..libs.len() {for owner in libs[i].owners {owners.put(owner.name,names[i])}}
+    for i in 0..libs.len() {
+        let name=names[i]
+        let allowed=cat.closure(name)
+        for call in libs[i].calls {
+            var refs=b::words()
+            refs.push(call.receiver)
+            refs.push(call.result)
+            for field in call.args.words(" \t\r\n") {
+                let ty=field.after(":") ?? ""
+                refs.push(ty.stripPrefix("const:") ?? ty)
+            }
+            var missing=b::words()
+            for ty in refs.values() {
+                let dep=owners.get(ty) ?? continue
+                if !b::has(allowed,dep) {missing.push(dep)}
+            }
+            if missing.n>0 {
+                let detail=b::join(b::sorted(missing.values()),", ")
+                return b::fail(f"{name}.{call.name} needs a dependency on {detail}")
+            }
+        }
+    }
+    return true
+}
+struct output {
+    name:slice<u8>
+    files:b::index<slice<u8>>
+    checks:slice<u8>
+}
+fn badRender(name:slice<u8>)->?slice<bundle> {
+    b::fail(f"{name}: invalid binding contract, check owner, dependency and call declarations")
+    return none
+}
+fn render(cat:ref catalog,selected:slice<slice<u8>>,versions:slice<slice<u8>>)->?slice<bundle> {
+    if selected.len()!=versions.len() || !cat.validate(selected) {return none}
+    var outputs:mut slice<output> = new output[selected.len()]
+    var byName=b::table<i64>()
+    var grouped=b::words()
+    var providers=b::table<i64>()
+    for i in 0..selected.len() {
+        let name=selected[i]
+        let row=cat.profiles.get(name)
+        byName.put(name,i)
+        var files=b::table<slice<u8>>()
+        if row.has("source") {
+            let stem=row.str("source")
+            files.put(host::join(name,".extc"),cat.data(host::join(stem,".extc"))?)
+            files.put("adapter.c",cat.data(host::join(stem,".c"))?)
+        } else if row.has("group") {t::unique(ref grouped,row.str("group"))}
+        else {
+            let data=cat.data(host::join(name,".toml"))?
+            let generated=abigen::render(data,name,versions[i]) ?? return badRender(name)
+            files.put(host::join(generated.module,".extc"),generated.source)
+            files.put("adapter.c",generated.adapter)
+            files.put("contract.toml",data)
+        }
+        outputs[i]=output{name:name,files:files,checks:""}
+    }
+    for id in grouped.values() {
+        var names=b::words()
+        var libs=b::list<calls::library>()
+        for name in selected {
+            if cat.profiles.get(name).str("group")!=id {continue}
+            let src=cat.data(host::join(name,".toml"))?
+            let lib=calls::parse(src,name) ?? return badRender(name)
+            if lib.module==id {b::fail(f"module {name} shadows its group {id}") return none}
+            libs.push(lib)
+            names.push(name)
+        }
+        if !checkOwners(cat,names.values(),libs.values()) {return none}
+        let prefix=cat.groups.get(id).str("prefix")
+        let out=calls::render(libs.values(),id,prefix) ?? return badRender(id)
+        for i in 0..names.n {
+            let member=byName.get(names.data[i])?
+            outputs[member].files.put(host::join(libs.data[i].module,".extc"),out.facades[i])
+        }
+        let provider=byName.get(b::sorted(names.values())[0])?
+        providers.put(id,provider)
+        outputs[provider].files.put(host::join(id,".extc"),out.source)
+        outputs[provider].files.put("adapter.c",out.adapter)
+        outputs[provider].checks=out.checks
+    }
+    for edge in cat.bridges {
+        if !edge.active(selected) {continue}
+        let implementation=cat.data(host::join(edge.source,".extc"))?
+        let adapter=cat.data(host::join(edge.source,".c"))?
+        let id=cat.profiles.get(edge.provider).str("group")
+        let provider=providers.get(id)?
+        let consumer=byName.get(edge.consumer)?
+        let key=host::join(id,".extc")
+        let prior=outputs[provider].files.get(key)?
+        outputs[provider].files.put(key,host::join(prior,implementation))
+        let file=host::join(edge.consumer,".extc")
+        let exports=b::join(edge.exports,", ")
+        let decl=outputs[consumer].files.get(file)?
+        let body=outputs[consumer].files.get("adapter.c")?
+        outputs[consumer].files.put(file,f"pub use {id}::{{{exports}}}\n{decl}".snapshot())
+        outputs[consumer].files.put("adapter.c",f"{adapter}\n{body}".snapshot())
+    }
+    var result=b::list<bundle>()
+    for i in 0..selected.len() {
+        let item=outputs[i]
+        let name=item.name
+        let version=j::quote(versions[i])
+        var meta=f"[package]\nname = \"{name}\"\nversion = {version}\nsystem = true\n\n[forge]\nbinding = \"{name}\"\n"
+        if cat.relative!="" {
+            let path=j::quote(cat.relative)
+            let digest=cat.fingerprint(name,selected)?
+            meta.append(f"catalog = {path}\ninputs = \"{digest}\"\n")
+        }
+        if item.files.has("adapter.c") {meta.append("\n[sources]\nc = [\"adapter.c\"]\n")}
+        var files=b::list<t::file>()
+        for filename in item.files.keys.values() {
+            let data=item.files.get(filename)?
+            files.push(t::file{name:filename,data:data})
+        }
+        files.push(t::file{name:"extpkg.toml",data:meta.snapshot()})
+        result.push(bundle{name:name,files:files.values(),checks:item.checks})
+    }
+    return some(result.values())
+}

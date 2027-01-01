@@ -364,7 +364,7 @@ static inline ExtcRcRegion *gc_region_for(Arena *home, size_t size) {
 #if EXTC_RC_SWEEP_FREE
         /* Reserve the proven maximum before the first counted assignment.
          * No growing work list or fallible allocation on the release path. */
-        g->rc->cstk = malloc(2 * GC_HOLDER_BOUND * sizeof(void *));
+        g->rc->cstk = extc_rt_malloc(2 * GC_HOLDER_BOUND * sizeof(void *));
         if (!g->rc->cstk) trap_text("<mir-gc>", 0, "cascade allocation failed");
         g->rc->cscap = GC_HOLDER_BOUND;
 #endif
@@ -457,8 +457,8 @@ static void gc_retire_tables(ExtcRcReg **current, ExtcRcReg *initial) {
     *current = initial;
     while (table != initial) {
         ExtcRcReg *previous = table->previous;
-        free(table->tab);
-        free(table);
+        extc_rt_free(table->tab);
+        extc_rt_free(table);
         table = previous;
     }
 }
@@ -472,6 +472,11 @@ static void gc_shutdown(void) {
         extc_rc_ownMirCap = 0;
         gc_retire_tables(&extc_rc_ownCur, &extc_rc_ownReg0);
         gc_retire_tables(&extc_rc_bigCur, &extc_rc_bigReg0);
+        if (!extc_rc_pinN) {
+            extc_rt_free(extc_rc_pins);
+            extc_rc_pins = NULL;
+            extc_rc_pinCap = 0;
+        }
     }
     extc_rc_regUnlock();
 #ifdef EXTC_MIR_GC_STATS

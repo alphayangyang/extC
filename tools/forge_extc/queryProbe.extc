@@ -1,0 +1,155 @@
+// Generate a direct C oracle and an extC client. Probe-only wrappers are
+// inserted *after* the SDK header, so internal calls and static inline code
+// require neither a dynamic symbol nor any production instrumentation.
+use bindChain as chain
+use bindProbe as probe
+use bindUtil as b
+use config
+use std::text::string
+use std::text::ops
+
+fn literal(data:slice<u8>)->slice<u8> {
+    var text=string::from("\"")
+    for c in data {
+        text.push(92)
+        text.push(48+c/64)
+        text.push(48+(c/8)%8)
+        text.push(48+c%8)
+    }
+    text.push(34)
+    return text.snapshot()
+}
+fn text(data:slice<u8>)->bool {
+    if data.len()>8192 {return false}
+    for c in data {if c<32 && c!=9 && c!=10 && c!=13 || c==127 {return false}}
+    return true
+}
+fn wrap(out:mut ref string,result:slice<u8>,name:slice<u8>,args:slice<slice<u8>>)->slice<u8> {
+    var params=b::words()
+    var values=b::words()
+    for i in 0..args.len() {
+        params.push(f"{args[i]} @a{i}".snapshot())
+        values.push(f"@a{i}".snapshot())
+    }
+    let list=if args.len()==0 {"void"} else {b::join(params.values(),", ")}
+    out.append(f"static {result} @forgeWatch_{name}({list}) {{\n")
+    let input=b::join(values.values(),", ")
+    return f"{name}({input})".snapshot()
+}
+fn watch(p:ref chain::path,sample:slice<u8>,keys:slice<slice<u8>>)->slice<u8> {
+    let o=p.owner
+    var w=string::from("#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <stdint.h>\n")
+    w.append("static void @forgeObserved(const char *@s) { fprintf(stderr, \"%s\\n\", @s); }\n")
+    w.append("static const void *@forgeOwner, *@forgePrev;\nstatic int @forgeFault = -1, @forgeCall;\n")
+    w.append("void extcProbeSelect(int32_t @path) { @forgeFault = @path; }\n")
+    w.append("void extcProbeFinish(void) {\n    if (@forgeOwner || (@forgeFault >= 0 && @forgeCall != @forgeFault + 1)) exit(97);\n}\n")
+    let ty=f"{o.ctype} *"
+    let init=wrap(ref w,ty.view(),o.acquire,o.args)
+    w.append("    if (@forgeOwner || @forgeCall) exit(92);\n")
+    if o.inputs>0 {
+        let data=literal(sample)
+        if o.inputs==1 {w.append(f"    if (!@a0 || strcmp(@a0, {data})) exit(93);\n")}
+        else {w.append(f"    if (!@a0 || @a1 != {sample.len()} || memcmp(@a0, {data}, @a1)) exit(93);\n")}
+        if o.inputs==3 {w.append("    if (@a2) exit(93);\n")}
+    }
+    w.append("    if (@forgeCall++ == @forgeFault) return NULL;\n")
+    w.append(f"    @forgeObserved(\"{o.acquire}\");\n    {ty}@v = {init};\n    @forgeOwner = @forgePrev = @v;\n    return @v;\n}}\n")
+    var macros=f"#define {o.acquire} @forgeWatch_{o.acquire}\n"
+    var done=b::words()
+    for i in 0..p.steps.len() {
+        let st=p.steps[i]
+        if b::has(done.values(),st.symbol) {continue}
+        done.push(st.symbol)
+        let call=wrap(ref w,st.ctype,st.symbol,st.args)
+        w.append("    if (!@forgeOwner || !@a0 || @a0 != @forgePrev) exit(94);\n")
+        if st.key {
+            w.append("    switch (@forgeCall) {\n")
+            var k:i64=0
+            for j in 0..p.steps.len() {
+                let other=p.steps[j]
+                if other.symbol==st.symbol {
+                    let data=literal(keys[k])
+                    w.append(f"    case {j+1}: if (!@a1 || strcmp(@a1, {data})) exit(95); break;\n")
+                }
+                if other.key {k+=1}
+            }
+            w.append("    default: exit(95);\n    }\n")
+        }
+        let view=i+1<p.steps.len()
+        if view {w.append("    if (@forgeCall++ == @forgeFault) return NULL;\n")}
+        w.append(f"    @forgeObserved(\"{st.symbol}\");\n    {st.ctype} @v = {call};\n")
+        if view {w.append("    @forgePrev = @v;\n")}
+        w.append("    return @v;\n}\n")
+        macros.append(f"#define {st.symbol} @forgeWatch_{st.symbol}\n")
+    }
+    let args=[o.dropArg]
+    let drop=wrap(ref w,"void",o.drop,args[..])
+    w.append(f"    if (!@a0 || @a0 != @forgeOwner) exit(96);\n    {drop};\n    @forgeOwner = NULL;\n    @forgeObserved(\"{o.drop}\");\n}}\n")
+    w.append(f"{macros}#define {o.drop} @forgeWatch_{o.drop}\n")
+    return b::queryC(ref w)
+}
+
+fn build(header:slice<u8>,module:slice<u8>,p:ref chain::path,sample:slice<u8>,keys:slice<slice<u8>>)->?probe::witnesses {
+    let o=p.owner
+    var names=b::words()
+    if !text(sample) {b::fail("expected a text sample of at most 8192 bytes") return none}
+    if o.inputs>0 {names.push(config::quote(sample))}
+    var n:i64=0
+    for st in p.steps {if st.key {n+=1}}
+    if n!=keys.len() {b::fail(f"expected {n} --key arguments for this operation") return none}
+    for key in keys {
+        if !text(key) {b::fail("expected a text key of at most 8192 bytes") return none}
+        names.push(config::quote(key))
+    }
+    let data=literal(sample)
+    let init=match o.inputs {
+        0=>"",1=>data,2=>f"{data}, {sample.len()}".snapshot(),_=>f"{data}, {sample.len()}, 0".snapshot()
+    }
+    var src=f"#include <{header}>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n/* forge:observer */\n"
+    src.append("int main(int @argc, char **@argv) {\n    if (@argc != 2) return 90;\n    int @fail = -1;\n")
+    var paths=b::list<probe::path>()
+    let params=b::join(names.values(),", ")
+    // Null paths skip exactly one operation in the C oracle. The replay must
+    // reach that operation and handle a synthetic null from its wrapper.
+    for j in 0..p.steps.len()+1 {
+        let fail=j-1
+        let id=if fail<0 {"success"} else {f"null{fail}".snapshot()}
+        var body=b::words()
+        var trace:string
+        if fail!=0 {
+            trace.append(f"{o.acquire}\n")
+            for i in 0..p.steps.len() {
+                if i+1==fail {break}
+                trace.append(f"{p.steps[i].symbol}\n")
+            }
+            trace.append(f"{o.drop}\n")
+        }
+        src.append(f"    if (!strcmp(@argv[1], \"{id}\")) @fail = {fail};\n")
+        body.push(f"extcProbeSelect({fail})".snapshot())
+        body.push(f"let result = {module}::query({params})".snapshot())
+        body.push("extcProbeFinish()")
+        if fail<0 {body.push("println(result ?? return 3)")}
+        else {body.push("if let some(_) = result { return 4 }")}
+        paths.push(probe::path{key:id,trace:trace.snapshot(),body:body.values()})
+    }
+    src.append(f"    if (!@fail) return 0;\n    {o.ctype} *@p0 = {o.acquire}({init});\n    if (!@p0) return 2;\n    int @rc = 0;\n")
+    var k:i64=0
+    for i in 0..p.steps.len() {
+        let st=p.steps[i]
+        var arg=f"@p{i}"
+        if st.key {
+            let value=literal(keys[k])
+            arg.append(f", {value}")
+            k+=1
+        }
+        let call=f"{st.symbol}({arg})"
+        if i+1<p.steps.len() {
+            src.append(f"    if (@fail == {i+1}) goto @release;\n    {st.ctype} @p{i+1} = {call};\n    if (!@p{i+1}) {{ @rc = 3; goto @release; }}\n")
+        } else if p.result=="bool" {src.append(f"    puts({call} ? \"true\" : \"false\");\n")}
+        else if p.result=="size" || p.result.startsWith("u") {src.append(f"    printf(\"%llu\\n\", (unsigned long long){call});\n")}
+        else {src.append(f"    printf(\"%lld\\n\", (long long){call});\n")}
+    }
+    if p.steps.len()>1 {src.append("@release:\n")}
+    src.append(f"    {o.drop}(@p0);\n    return @rc;\n}}\n")
+    return some(probe::witnesses{native:b::queryC(ref src),watch:watch(p,sample,keys),linker:"",inlineWatch:true,paths:paths.values()})
+}

@@ -1,0 +1,79 @@
+// Compact JSON for content identities. Preserve the previous sorted-key,
+// ASCII escaped encoding so existing catalog locks and review IDs can replay.
+use bindUtil as b
+use config
+use pkgtypes as t
+use std::text::rune
+use std::text::string
+
+fn hex4(out:mut ref string,v:i64) {
+    let digits="0123456789abcdef"
+    out.append("\\u")
+    for i in [12,8,4,0] {out.push(digits[(v>>i)&15])}
+}
+fn ascii(s:slice<u8>)->slice<u8> {
+    var out=string::withCap(s.len())
+    var i:i64=0
+    var mark:i64=0
+    while i<s.len() {
+        if s[i]<127 {i+=1 continue}
+        out.append(s[mark..i])
+        if let some(d)=rune::decode(s,i) {
+            let cp=i64(u32(d.value))
+            if cp<65536 {hex4(ref out,cp)}
+            else {hex4(ref out,55296+((cp-65536)>>10)) hex4(ref out,56320+(cp&1023))}
+            i+=d.width
+        } else {hex4(ref out,65533) i+=1}
+        mark=i
+    }
+    if mark==0 {return s}
+    out.append(s[mark..])
+    return out.snapshot()
+}
+fn quote(s:slice<u8>)->slice<u8> {return ascii(config::quote(s))}
+fn text(s:slice<u8>)->slice<u8> {return if s=="" {"null"} else {config::quote(s)}}
+fn array(items:slice<slice<u8>>)->slice<u8> {
+    var out=string::from("[")
+    for item in items {
+        if out.len()>1 {out.push(44)}
+        out.append(config::quote(item))
+    }
+    out.push(93)
+    return out.snapshot()
+}
+fn object(v:ref b::index<slice<u8>>)->slice<u8> {
+    var out=string::from("{")
+    for k in b::sorted(v.keys.values()) {
+        if out.len()>1 {out.push(44)}
+        out.append(config::quote(k))
+        out.push(58)
+        out.append(v.get(k) ?? "null")
+    }
+    out.push(125)
+    return out.snapshot()
+}
+fn canonical(doc:config::node)->slice<u8> {
+    if doc.kind==0 || doc.kind==6 {return "null"}
+    if doc.kind==3 {return config::quote(doc.value)}
+    if doc.kind==1 {
+        var out=string::from("{")
+        for k in t::keys(doc) {
+            if out.len()>1 {out.push(44)}
+            out.append(config::quote(k))
+            out.push(58)
+            out.append(canonical(doc.get(k)))
+        }
+        out.push(125)
+        return out.snapshot()
+    }
+    if doc.kind==2 {
+        var out=string::from("[")
+        for row in doc {
+            if out.len()>1 {out.push(44)}
+            out.append(canonical(row))
+        }
+        out.push(93)
+        return out.snapshot()
+    }
+    return doc.value
+}

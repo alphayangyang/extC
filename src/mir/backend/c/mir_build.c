@@ -53,7 +53,7 @@ static void initializer(Buf *out, MirModule *m, const char **types,
         bufPuts(out, record->count ? "{" : "{0");
         for (size_t j = 0; j < record->count; j++) {
             MirTypeId field = record->fields[j].type;
-            bufPrintf(out, "%s.m%zu=", j ? "," : "", j);
+            bufPrintf(out, "%s.%s=", j ? "," : "", MC_MEMBER(record, j));
             initializer(out, m, types, field, bytes, tail);
             bytes += mirPackedWidth(m, field);
         }
@@ -114,7 +114,7 @@ static void transfer(Buf *out, MirModule *m, MirTypeId id, const char *expr, siz
     } else if (record) {
         if (!record->count) bufPuts(out, "*p++ = 0; ");
         for (size_t k = 0; k < record->count; k++)
-            transfer(out, m, record->fields[k].type, arenaPrintf(m->arena, "%s.m%zu", expr, k), depth + 1);
+            transfer(out, m, record->fields[k].type, arenaPrintf(m->arena, "%s.%s", expr, MC_MEMBER(record, k)), depth + 1);
     } else if (t->kind == MT_ARRAY) {
         if (mirPackedWidth(m, t->element) == 1 && mirType(m, t->element)->kind == MT_BUILTIN) {
             bufPrintf(out, "memcpy(p, %s.data, %lld); ",
@@ -245,7 +245,7 @@ static void snapshotPart(Buf *out, MirModule *m, MirTypeId id, const char *expr,
                      "offset += (uint32_t)part->len; } ");
     } else if (r) {
         for (size_t j = 0; j < r->count; ++j)
-            snapshotPart(out, m, r->fields[j].type, arenaPrintf(m->arena, "%s.m%zu", expr, j),
+            snapshotPart(out, m, r->fields[j].type, arenaPrintf(m->arena, "%s.%s", expr, MC_MEMBER(r, j)),
                          depth+1, tracked, path, line);
     } else if (t->kind == MT_ARRAY) {
         bufPrintf(out, "for (size_t j%zu=0; j%zu<%lld; ++j%zu) { ", depth, depth, (long long)t->length, depth);

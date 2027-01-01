@@ -1,12 +1,13 @@
 /**
  * @file check_stmt.c
  * @brief Statement checking: declarations, assignments, control flow, `match`, and the
- *        statement-level desugarings (`par`, element-chain fusion, `?` and `??` hoisting).
+ *        statement-level desugarings (`par` and element-chain fusion).
  *
  * Each statement is checked here for what it does to the depth bookkeeping and to the set of
  * narrowing facts; the expressions inside it are handed to the expression checker.
  */
 
+#include "semantic.h"
 #include "check_internal.h"
 #include "lexer.h"
 #include "constfold.h"
@@ -18,49 +19,12 @@
 
 static bool stopsHere(Stmt *s);
 
-/**
- * @brief Rewrite a bare constructor name in place into a qualified variant construction.
- *
- * Only `success` / `failure` / `some` / `none` are recognized, and the expected type must be the
- * matching `result` or `option` instance; a user-defined function with the same name keeps the name as
- * written. `none` is the only one whose parentheses may be omitted. The node is rewritten in place, so
- * later checking and code generation both take the ordinary variant-construction path.
- *
- * @param c     Checker.
- * @param e     Expression to rewrite; left untouched when it is not of that shape.
- * @param want  Expected type; decides whether the name is a known constructor.
- */
+/** @brief Complete only a contextually identified constructor. The original
+ * argument nodes retain their source order and transfer semantics. */
 void desugarBareCtor(Checker *c, Expr *e, Type *want) {
-    if (!e) return;
-
-    const char *nm = NULL;
-    const char *proto = NULL;
-    size_t nargs = 0;
-    bool noParens = false;
-
-    if (e->kind == EX_CALL && e->u.call.callee->kind == EX_IDENT) {
-        nm = e->u.call.callee->u.ident.name;
-    } else if (e->kind == EX_IDENT) {
-        /* A constructor without a payload may omit the parentheses, as enum variants already may. */
-        nm = e->u.ident.name;
-        noParens = true;
-    } else return;
-
-    bool generated = want && want->kind == TY_ENUM && want->edef && want->edef->generated;
-    if (generated) {
-        if (!findVariant(want->edef, nm) || lookup(c, nm)) return;
-    }
-    else if (strcmp(nm, "success") == 0 || strcmp(nm, "failure") == 0) { proto = "result"; nargs = 2; }
-    else if (strcmp(nm, "some")    == 0 || strcmp(nm, "none")    == 0) { proto = "option"; nargs = 1; }
-    else return;
-    if (!generated && noParens && strcmp(nm, "none") != 0) return;   /* `none` is the only variant without parentheses */
-
-    /* A user-defined function of the same name wins: the short form is only used where unambiguous. */
-    if (findFunc(c, nm)) return;
-    /* The return type is not the matching container: the name is left as written and reported as
-     * undefined. */
-    if (!generated && !isProtoType(want, proto, nargs)) return;
-
+    const char *nm = ckBareCtorName(c, e, want);
+    if (!nm) return;
+    bool noParens = e->kind == EX_IDENT;
     /* Union: take `args` out before changing the kind, or the new field would overwrite it. */
     Vec args;
     if (noParens) vecInit(&args, c->arena, sizeof(void *));
@@ -225,6 +189,48 @@ static bool forRetargetToIterator(Checker *c, Stmt *block) {
     return true;
 }
 
+/** @brief Read-only permissions belong to the inferred type. A later copy
+ * of a let binding cannot recover the initializer's write access. */
+Type *ckInferredLetType(TypeTable *tt, Type *init) {
+    if (!init || !init->mut) return init;
+    if (init->kind == TY_REF) {
+        Type *ro = ttRef(tt, init->inner);
+        ro->nullable = init->nullable;
+        return ro;
+    }
+    if (init->kind == TY_GENERIC && ttIsViewType(init)) return ttViewReadonly(tt, init);
+    return init;
+}
+
+/** @brief Recognize the two declarations and the comparison of a sequential range. */
+bool ckRangeBlock(Stmt *block) {
+    if (!block || block->kind != ST_BLOCK || block->u.block.stmts.len != 3) return false;
+    Stmt *decl = *(Stmt **)vecAt(&block->u.block.stmts, 0);
+    Stmt *hiDecl = *(Stmt **)vecAt(&block->u.block.stmts, 1);
+    Stmt *loop = *(Stmt **)vecAt(&block->u.block.stmts, 2);
+    if (block->parLoop || !decl || !hiDecl || !loop) return false;
+    if (decl->kind != ST_VAR || !decl->u.var.init || decl->u.var.ann) return false;
+    if (hiDecl->kind != ST_VAR || !hiDecl->u.var.name || hiDecl->u.var.ann) return false;
+    if (strcmp(hiDecl->u.var.name, "__extc_hi") != 0) return false;
+    if (loop->kind != ST_WHILE || !loop->u.whiles.cond) return false;
+    Expr *cond = loop->u.whiles.cond;
+    if (cond->kind != EX_BIN || !cond->u.bin.op || strcmp(cond->u.bin.op, "<") != 0) return false;
+    if (!cond->u.bin.left || cond->u.bin.left->kind != EX_IDENT) return false;
+    if (!cond->u.bin.right || cond->u.bin.right->kind != EX_IDENT) return false;
+    if (!decl->u.var.name || !cond->u.bin.left->u.ident.name ||
+        !cond->u.bin.right->u.ident.name) return false;
+    if (strcmp(cond->u.bin.left->u.ident.name, decl->u.var.name) != 0) return false;
+    if (strcmp(cond->u.bin.right->u.ident.name, "__extc_hi") != 0) return false;
+    return true;
+}
+
+/** @brief Share the lossless widening rule with contextual callback inference. */
+Type *ckRangeIndexType(Type *lo, Type *hi) {
+    if (!lo || !hi) return NULL;
+    if (ttIsInteger(lo) && ttIsInteger(hi) && !ttEquals(lo, hi) && ttCanWiden(lo, hi)) return hi;
+    return lo;
+}
+
 /**
  * @brief Widen the loop variable of a range loop to the type of its upper bound (`i` becomes `i64` in
  *        `for i in 0..n` when `n: i64`).
@@ -248,27 +254,11 @@ static bool forRetargetToIterator(Checker *c, Stmt *block) {
  * @param block  Block statement; returns immediately when it is not the outer block of a range loop.
  */
 static void widenRangeForVar(Checker *c, Stmt *block) {
-    if (!block || block->kind != ST_BLOCK || block->u.block.stmts.len != 3) return;
+    if (!ckRangeBlock(block)) return;
     Stmt *decl = *(Stmt **)vecAt(&block->u.block.stmts, 0);
     Stmt *hiDecl = *(Stmt **)vecAt(&block->u.block.stmts, 1);
-    Stmt *loop = *(Stmt **)vecAt(&block->u.block.stmts, 2);
-    if (!decl || !hiDecl || !loop) return;
-    if (decl->kind != ST_VAR || !decl->u.var.init || decl->u.var.ann) return;
-    if (hiDecl->kind != ST_VAR || !hiDecl->u.var.name || hiDecl->u.var.ann) return;
-    if (strcmp(hiDecl->u.var.name, "__extc_hi") != 0) return;
-    if (loop->kind != ST_WHILE || !loop->u.whiles.cond) return;
-    Expr *cond = loop->u.whiles.cond;
-    if (cond->kind != EX_BIN || !cond->u.bin.op || strcmp(cond->u.bin.op, "<") != 0) return;
-    if (!cond->u.bin.left || cond->u.bin.left->kind != EX_IDENT) return;
-    if (!cond->u.bin.right || cond->u.bin.right->kind != EX_IDENT) return;
-    if (!decl->u.var.name || !cond->u.bin.left->u.ident.name ||
-        !cond->u.bin.right->u.ident.name) return;
-    if (strcmp(cond->u.bin.left->u.ident.name, decl->u.var.name) != 0) return;
-    if (strcmp(cond->u.bin.right->u.ident.name, "__extc_hi") != 0) return;
-
-    Type *lo = decl->type, *hi = hiDecl->type;
-    if (!lo || !hi || !ttIsInteger(lo) || !ttIsInteger(hi)) return;
-    if (ttEquals(lo, hi) || !ttCanWiden(lo, hi)) return;
+    Type *hi = ckRangeIndexType(decl->type, hiDecl->type);
+    if (!hi || hi == decl->type) return;
     Sym *sym = lookup(c, decl->u.var.name);
     if (!sym) return;
     decl->type = hi;
@@ -412,13 +402,14 @@ static bool parIsScalarCopyable(Type *t) {
  *
  * @param w     Scan context.
  * @param line  Source line.
+ * @param span  Range of the rejected operation.
  * @param note  Supplementary note explaining "why" (may be NULL).
  * @param msg   Main diagnostic text.
  */
-static void parFail(ParLower *w, int line, const char *note, const char *msg) {
+static void parFail(ParLower *w, int line, SourceSpan span, const char *note, const char *msg) {
     if (w->failed) return;
     w->failed = true;
-    ckError(w->c, line, note, "%s", msg);
+    ckErrorAt(w->c, line, span, note, "%s", msg);
 }
 
 /**
@@ -573,7 +564,7 @@ static bool parIndexInjective(ParLower *w, Expr *e) {
         else if (b && b->kind == EX_IDENT && b->u.ident.name &&
                  !strcmp(b->u.ident.name, w->loopVar)) stride = a;
         if (!stride || !parFlattenConstOk(w, stride)) continue;
-        if (w->c->ctx->mirTransfers && w->stride && !parSameExpr(w->stride, stride)) return false;
+        if (w->stride && !parSameExpr(w->stride, stride)) return false;
         w->stride = stride;
         return true;
     }
@@ -640,7 +631,7 @@ static void parScanTarget(ParLower *w, Expr *t) {
     if (t->kind == EX_IDENT && t->u.ident.name && parHasName(&w->locals, t->u.ident.name))
         return;
     if (t->kind != EX_INDEX) {
-        parFail(w, t->line,
+        parFail(w, t->line, t->span,
                 "Shared data is written only through the one output view the loop declared;"
                 " a local `var` is private and can be written freely.",
                 "this par loop may write only its own output slot");
@@ -649,7 +640,7 @@ static void parScanTarget(ParLower *w, Expr *t) {
     Expr *obj = t->u.index.obj;
     Expr *idx = t->u.index.index;
     if (!obj || obj->kind != EX_IDENT || !obj->u.ident.name) {
-        parFail(w, t->line, NULL, "this par loop may write only its own output slot");
+        parFail(w, t->line, t->span, NULL, "this par loop may write only its own output slot");
         return;
     }
     const char *name = obj->u.ident.name;
@@ -658,14 +649,14 @@ static void parScanTarget(ParLower *w, Expr *t) {
         return;
     }
     if (!parNameIsView(w, name)) {
-        parFail(w, t->line,
+        parFail(w, t->line, t->span,
                 "A par loop shares only read-only views and writes only its output view's own"
                 " slot; writing a captured scalar or another name is not one of those shapes.",
                 "this par loop may write only its own output slot");
         return;
     }
     if (w->outName && strcmp(w->outName, name) != 0) {
-        parFail(w, t->line,
+        parFail(w, t->line, t->span,
                 "One loop has exactly one output view; a separate write names a different"
                 " view, which makes the slot each worker owns ambiguous.",
                 "this par loop may write only its own output slot");
@@ -680,7 +671,7 @@ static void parScanTarget(ParLower *w, Expr *t) {
          * (`out[r * cols + c]`). Only integer constants, `par` loop variables, `+ - *`, and unary `-`
          * are accepted. */
         if (!parIndexOverLoops(w, idx, false) || !parIndexInjective(w, idx)) {
-            parFail(w, t->line,
+            parFail(w, t->line, t->span,
                     "A folded two-dimensional loop writes `out[r * K + c]` with `K` at least the"
                     " inner loop's iteration count (the inner upper bound is the usual choice):"
                     " anything else lets two outer iterations land in the same slot.",
@@ -688,18 +679,16 @@ static void parScanTarget(ParLower *w, Expr *t) {
             return;
         }
         parPushItem(w, idx, 1);
-        if (w->c->ctx->mirTransfers) {
-            Arena *a = w->c->arena;
-            Expr *row = exprBinNew(a, "*", exprIdent(a, "__extc_plo", t->line),
-                                   exprIdent(a, "__extc_stride", t->line), t->line);
-            Expr *base = exprBinNew(a, "+", row, exprIdent(a, "__extc_first", t->line), t->line);
-            exprIndexRetarget(t, exprBinNew(a, "-", idx, base, t->line));
-        }
+        Arena *a = w->c->arena;
+        Expr *row = exprBinNew(a, "*", exprIdent(a, "__extc_plo", t->line),
+                               exprIdent(a, "__extc_stride", t->line), t->line);
+        Expr *base = exprBinNew(a, "+", row, exprIdent(a, "__extc_first", t->line), t->line);
+        exprIndexRetarget(t, exprBinNew(a, "-", idx, base, t->line));
         return;
     }
     if (!idx || idx->kind != EX_IDENT || !idx->u.ident.name ||
         strcmp(idx->u.ident.name, w->loopVar) != 0) {
-        parFail(w, t->line,
+        parFail(w, t->line, t->span,
                 "The slot a worker owns is decided by the loop index, so the subscript has to"
                 " be the loop variable itself.",
                 "this par loop may write only its own output slot");
@@ -720,25 +709,36 @@ static void parScanTarget(ParLower *w, Expr *t) {
  */
 static void parScanExpr(ParLower *w, Expr *e) {
     if (!e || w->failed) return;
+    /* This scan precedes checking the worker. Only a known slice has
+     * an intrinsic length projection. Visit its receiver just like a
+     * field read, including the write-only output restriction. */
+    if (e->kind == EX_METHOD && !e->u.method.args.len && !strcmp(e->u.method.name, "len")) {
+        Expr *recv = e->u.method.recv;
+        if (recv->kind == EX_IDENT && !parHasName(&w->locals, recv->u.ident.name) &&
+            parNameIsView(w, recv->u.ident.name)) {
+            parPushItem(w, recv, 1);
+            return;
+        }
+    }
     switch (e->kind) {
     case EX_CALL:
     case EX_METHOD:
     case EX_ASSOC:
     case EX_GENCALL:
     case EX_EXT:
-        parFail(w, e->line,
+        parFail(w, e->line, e->span,
                 "A worker runs on another thread; the first version keeps the body to scalar"
                 " arithmetic and view reads so no call can touch shared state.",
                 "cannot call a function inside a par loop");
         return;
     case EX_NEW:
-        parFail(w, e->line,
+        parFail(w, e->line, e->span,
                 "A worker's allocations would have to outlive the loop, and the worker's arena"
                 " is private to the thread; the first version keeps allocation outside.",
                 "cannot allocate inside a par loop");
         return;
     case EX_SLICE:
-        parFail(w, e->line,
+        parFail(w, e->line, e->span,
                 "A sub-view of shared data would make the slot a worker owns impossible to"
                 " decide; index the view directly instead.",
                 "cannot take a slice inside a par loop");
@@ -752,7 +752,7 @@ static void parScanExpr(ParLower *w, Expr *e) {
     case EX_LAMBDA:
     case EX_MATCH:
     case EX_NULL:
-        parFail(w, e->line, NULL, "cannot build a value inside a par loop");
+        parFail(w, e->line, e->span, NULL, "cannot build a value inside a par loop");
         return;
     case EX_CONV:
         /* A scalar conversion is pure (it may carry a truncation check, whose only failure is a
@@ -764,7 +764,7 @@ static void parScanExpr(ParLower *w, Expr *e) {
         if (!name || strcmp(name, w->loopVar) == 0) return;
         if (parHasName(&w->locals, name)) return;
         if (w->outName && strcmp(w->outName, name) == 0) {
-            parFail(w, e->line,
+            parFail(w, e->line, e->span,
                     "One iteration must not see another's half-written value, so the output"
                     " view is write-only inside the loop.",
                     "the output view of a par loop aliases a read-only view");
@@ -780,7 +780,7 @@ static void parScanExpr(ParLower *w, Expr *e) {
             parAddScalar(w, name);
             return;
         }
-        parFail(w, e->line,
+        parFail(w, e->line, e->span,
                 "Only read-only views and builtin scalars have a capture story: views are"
                 " shared by pointer, scalars are copied by value; other values would hide"
                 " writes from the caller.",
@@ -826,7 +826,7 @@ static void parScanExpr(ParLower *w, Expr *e) {
 static bool parFoldInner(ParLower *w, Stmt *blk) {
     if (!blk || blk->kind != ST_BLOCK || !blk->parLoop) return true;
     if (w->foldDepth >= 1) {
-        parFail(w, blk->line,
+        parFail(w, blk->line, blk->span,
                 "A worker is one range loop nesting: `par r in .. { par c in .. { … } }`.",
                 "cannot nest `par` more than two levels");
         return false;
@@ -865,7 +865,7 @@ static void parScanStmt(ParLower *w, Stmt *s) {
         parAddLocal(w, s->u.var.name);
         if (s->u.var.init && s->u.var.init->kind == EX_IDENT &&
             parNameIsView(w, s->u.var.init->u.ident.name)) {
-            parFail(w, s->line,
+            parFail(w, s->line, s->span,
                     "Reading the view directly gives the loop its value; a local view would"
                     " need the same disjointness proof the slot rule avoids.",
                     "cannot bind a view to a local inside a par loop");
@@ -915,7 +915,7 @@ static void parScanStmt(ParLower *w, Stmt *s) {
     case ST_BREAK:
     case ST_CONTINUE:
         if (w->loopDepth > 0) return;
-        parFail(w, s->line,
+        parFail(w, s->line, s->span,
                 "A worker takes exactly the slots it is handed; leaving the loop early would"
                 " let the join see a different iteration set.",
                 "cannot escape a par loop");
@@ -924,7 +924,7 @@ static void parScanStmt(ParLower *w, Stmt *s) {
     case ST_YIELD:
     case ST_DOMAIN:
     case ST_NURSERY:
-        parFail(w, s->line,
+        parFail(w, s->line, s->span,
                 "A worker takes exactly the slots it is handed; leaving the loop early would"
                 " let the join see a different iteration set.",
                 "cannot escape a par loop");
@@ -1064,7 +1064,7 @@ static FuncDef *parMakeWorker(ParLower *w, Stmt *decl, Stmt *hiDecl, Stmt *loop)
         Sym *sym = lookup(c, sn);
         *(Param **)vecPush(&wf->params) = parParam(c, sn, sym->type, line);
     }
-    if (w->fullOut && c->ctx->mirTransfers) {
+    if (w->fullOut) {
         const char *dims[] = {"__extc_stride", "__extc_first", "__extc_after"};
         for (size_t j = 0; j < 3; j++)
             *(Param **)vecPush(&wf->params) = parParam(c, dims[j], c->tI64, line);
@@ -1085,7 +1085,7 @@ static FuncDef *parMakeWorker(ParLower *w, Stmt *decl, Stmt *hiDecl, Stmt *loop)
     *(Stmt **)vecPush(&body->u.block.stmts) = ret;
     wf->body = body;
     wf->ret  = c->tI32;
-    /* MIR partitions whole rows, classic codegen passes the original view. */
+    /* A worker receives complete rows of its output partition. */
     if (w->fullOut) planSetParFullOut(wf, true);
 
     *(FuncDef **)vecPush(&c->m->funcs) = wf;   /* the main check loop calls checkFunc on it afterwards */
@@ -1169,7 +1169,7 @@ static void parLower(Checker *c, Stmt *block) {
                 "this par loop may write only its own output slot");
         return;
     }
-    if (w.fullOut && c->ctx->mirTransfers &&
+    if (w.fullOut &&
         (!parIndexOverLoops(&w, w.stride, true) || !parIndexOverLoops(&w, w.innerLo, true) ||
          !parIndexOverLoops(&w, w.innerHi, true))) {
         ckError(c, w.outLine, NULL, "parallel rows need invariant scalar bounds and stride");
@@ -1177,9 +1177,8 @@ static void parLower(Checker *c, Stmt *block) {
     }
     FuncDef *wf = parMakeWorker(&w, decl, hiDecl, loop);
 
-    /* Keep both endpoints in MIR. Classic codegen expects a placeholder and a span. */
     Expr *call = exprCallNew(c->arena, exprIdent(c->arena, wf->name, block->line), block->line);
-    *(Expr **)vecPush(&call->u.call.args) = c->ctx->mirTransfers ? loInit : parIntLit(c, 0, block->line);
+    *(Expr **)vecPush(&call->u.call.args) = loInit;
     for (size_t i = 0; i < w.captures.len; i++) {
         const char *cn = *(const char **)vecAt(&w.captures, i);
         Sym *sym = lookup(c, cn);
@@ -1191,7 +1190,7 @@ static void parLower(Checker *c, Stmt *block) {
         *(Expr **)vecPush(&call->u.call.args) = parCheckedIdent(c, sn, sym, block->line);
     }
     /* MIR keeps both endpoints and the checked row geometry. */
-    if (w.fullOut && c->ctx->mirTransfers) {
+    if (w.fullOut) {
         Expr *dims[] = {w.stride, w.innerLo, w.innerHi};
         for (size_t j = 0; j < 3; j++) {
             Expr *dim = exprClone(c->arena, dims[j]);
@@ -1200,12 +1199,7 @@ static void parLower(Checker *c, Stmt *block) {
         }
     }
     *(Expr **)vecPush(&call->u.call.args) = parCheckedIdent(c, w.outName, outSym, block->line);
-    Expr *end = hiInit;
-    if (!c->ctx->mirTransfers) {
-        end = exprBinNew(c->arena, "-", hiInit, loInit, block->line);
-        end->type = c->tI64;
-    }
-    *(Expr **)vecPush(&call->u.call.args) = end;
+    *(Expr **)vecPush(&call->u.call.args) = hiInit;
     *(Expr **)vecPush(&call->u.call.args) = parIntLit(c, -1, block->line);
 
     planSetParWorker(call, wf);
@@ -1215,7 +1209,6 @@ static void parLower(Checker *c, Stmt *block) {
      * `checkExpr`'s bookkeeping). */
     planSetCallee(call, wf);
     planSetIsParWorker(wf, true);
-    planSetParTlsArena(wf, true);
     planSetUsed(wf, true);
     /* Code generation emits the worker only when the body that holds its call site is emitted: a
      * `par` loop in a function nobody calls would otherwise leave a static function behind that
@@ -1297,7 +1290,7 @@ void parWorkerAudit(Checker *c, FuncDef *f) {
             ckError(c, e->line, NULL, "cannot call a function inside a par loop");
             continue;
         case EX_NEW:
-            ckError(c, e->line, NULL, "cannot allocate inside a par loop");
+            ckErrorAt(c, e->line, e->span, NULL, "cannot allocate inside a par loop");
             continue;
         case EX_SLICE:
             ckError(c, e->line, NULL, "cannot take a slice inside a par loop");
@@ -1695,7 +1688,9 @@ static void fuseSubstExpr(Checker *c, Expr *e, const char *tmp, const char *var,
         && strcmp(e->u.index.obj->u.ident.name, tmp) == 0
         && e->u.index.index && e->u.index.index->kind == EX_IDENT
         && strcmp(e->u.index.index->u.ident.name, var) == 0) {
-        *e = *exprClone(c->arena, rhs);
+        Expr *copy = exprClone(c->arena, rhs);
+        if (e->argLabel) exprAtUse(copy, e);
+        *e = *copy;
         return;
     }
     switch (e->kind) {
@@ -2132,6 +2127,16 @@ static bool fuseTryReduceContainer(Checker *c, Stmt *block, size_t i) {
     return true;
 }
 
+/** @brief Reduction fusion can erase the call before normal argument
+ * checking. Only consume a label that matches the declared parameter. */
+static bool fuseReductionArgument(Checker *c, Expr *call, Expr *arg, const char *tmp) {
+    if (!arg || arg->kind != EX_IDENT || strcmp(arg->u.ident.name, tmp)) return false;
+    if (!arg->argLabel) return true;
+    if (call->kind != EX_CALL || call->u.call.callee->kind != EX_IDENT) return false;
+    FuncDef *f = findFunc(c, call->u.call.callee->u.ident.name);
+    return f && f->params.len == 1 && !strcmp((*(Param **)vecAt(&f->params, 0))->name, arg->argLabel);
+}
+
 /**
  * @brief Fold `let m = seq::max(tmp) ?? fb` / `seq::min` into the loop that writes the temporary
  *        view.
@@ -2224,7 +2229,7 @@ static bool fuseTryReduceExtremumCall(Checker *c, Stmt *block, size_t i) {
     if (strcmp(fn, "max") == 0) isMax = true;
     else if (strcmp(fn, "min") == 0) isMax = false;
     else return false;
-    if (!arg || arg->kind != EX_IDENT || strcmp(arg->u.ident.name, tmp) != 0) return false;
+    if (!fuseReductionArgument(c, opt, arg, tmp)) return false;
     if (!fusePureExpr(fb) || fuseMentions(fb, tmp)) return false;
     const char *mname = bind->u.var.name;
     if (!mname || strcmp(mname, tmp) == 0 || strcmp(mname, aVar) == 0) return false;
@@ -2401,7 +2406,7 @@ static bool fuseTryReduceSumCall(Checker *c, Stmt *block, size_t i) {
     } else {
         return false;
     }
-    if (!sumArg || sumArg->kind != EX_IDENT || strcmp(sumArg->u.ident.name, tmp) != 0) return false;
+    if (!fuseReductionArgument(c, opt, sumArg, tmp)) return false;
     bool zero = false;
     if (fb->kind == EX_INT && fb->u.ival == 0) zero = true;
     if (fb->kind == EX_FLOAT && fb->u.fval == 0.0) zero = true;
@@ -3001,70 +3006,11 @@ static bool rangeForBlockShape(Stmt *block) {
     return a && b && d && a->kind == ST_VAR && b->kind == ST_VAR && d->kind == ST_WHILE;
 }
 
-/** @brief State of the hoisting pass: inserted statements, guards, sequence number, line. */
-typedef struct { Checker *c; Vec *pre; Vec *guards; int *seq; int line; } TryHoist;
-/** @brief Hoist the `?`s of one expression slot (defined below). */
-static void tryHoistExpr(TryHoist *h, Expr **slot);
-/** @brief Hoist the `?`s of one statement; returns the new statement count (defined below). */
-static size_t tryHoistStmt(Checker *c, Stmt *s, Vec *pre, Vec *guards);
-
-/**
- * @brief Hoist the nested `e?`s of `stmts[*pi]` into declarations inserted in front of it.
- *
- * Both the temporary declarations and the guards of `x ?? break` / `x ?? continue` are inserted, in
- * that order. After the insertion `*pi` points at the original statement (now moved back). The outer
- * block of a range loop / `par` block has the fixed shape `[declaration, declaration, while]` and the
- * checker recognizes it by position, so those two kinds of block are skipped as a whole.
- *
- * @param c      Checker.
- * @param stmts  The statement table being walked.
- * @param pi     Current index (changed to the original statement's new position after insertion).
- */
-void checkHoistStatementTrys(Checker *c, Vec *stmts, size_t *pi) {
-    /* MIR keeps propagation at its original evaluation point. */
-    if (c->ctx->mirTransfers) return;
-    Stmt *s = *(Stmt **)vecAt(stmts, *pi);
-    if (!s) return;
-    Vec pre;
-    vecInit(&pre, c->arena, sizeof(Stmt *));
-    Vec guards;
-    vecInit(&guards, c->arena, sizeof(Stmt *));
-    if (tryHoistStmt(c, s, &pre, &guards) == 0) return;
-    size_t n = pre.len + guards.len;
-    for (size_t k = 0; k < n; k++) (void)vecPush(stmts);
-    size_t len = stmts->len;
-    memmove((Stmt **)vecAt(stmts, *pi + n), (Stmt **)vecAt(stmts, *pi),
-            (len - *pi - n) * sizeof(Stmt *));
-    for (size_t k = 0; k < pre.len; k++)
-        *(Stmt **)vecAt(stmts, *pi + k) = *(Stmt **)vecAt(&pre, k);
-    for (size_t k = 0; k < guards.len; k++)
-        *(Stmt **)vecAt(stmts, *pi + pre.len + k) = *(Stmt **)vecAt(&guards, k);
-    /* The front-inserted declarations must be **checked first**: the loop's next iteration does not
-     * visit them again (`*pi` jumps straight to the original statement). A declaration is an
-     * ordinary `var x = e?`, so it takes the existing expansion path. */
-    size_t first = *pi;
-    *pi += n;
-    for (size_t k = first; k < *pi; k++) checkStmt(c, *(Stmt **)vecAt(stmts, k));
-}
-
-/**
- * @brief Check a `match` arm's body, hoisting nested `e?`s first.
- *
- * An arm body is a block, but it is checked statement by statement right here rather than through
- * `checkBlockBody`, because the arm's scope and its payload bindings are set up around the loop.
- * So the hoisting pass has to be run explicitly: without it a `?` inside the arm reaches
- * `checkExpr` unhoisted and is rejected as "this position may be skipped", even though an arm body
- * is evaluated exactly once (the reason the rejection exists is that a *skipped* position would
- * change when and how often the expression runs -- that does not happen here).
- *
- * @param c    Checker.
- * @param arm  Match arm whose body statements are checked.
- */
+/** @brief Check a match arm inside the scope that owns its payload bindings. */
 static void checkMatchArmBody(Checker *c, MatchArm *arm) {
     Vec *stmts = &arm->body->u.block.stmts;
     bool savedDead = c->narrowDead;
     for (size_t k = 0; k < stmts->len; k++) {
-        checkHoistStatementTrys(c, stmts, &k);
         Stmt *current = *(Stmt **)vecAt(stmts, k);
         checkStmt(c, current);
         if (c->narrowLoop && stopsHere(current)) c->narrowDead = true;
@@ -3100,7 +3046,7 @@ static void checkMatchArmBody(Checker *c, MatchArm *arm) {
  */
 bool checkMatchHead(Checker *c, Expr *scrutinee, Vec *arms, int line, TypeDef **definition) {
     *definition = NULL;
-    Type *st = checkMatchSubject(c, scrutinee);
+    Type *st = checkValue(c, scrutinee);
     Type *sb = ttBase(st);
     if (ttIsError(st)) return false;
     if (!arms->len) {
@@ -3115,7 +3061,7 @@ bool checkMatchHead(Checker *c, Expr *scrutinee, Vec *arms, int line, TypeDef **
         }
     }
 
-    if (c->ctx->mirTransfers && st->kind == TY_PARAM && c->curFunc) {
+    if (st->kind == TY_PARAM && c->curFunc) {
         for (size_t i = 0; i < arms->len; i++) {
             MatchArm *arm = *(MatchArm **)vecAt(arms, i);
             if (arm->binds.len) {
@@ -3128,11 +3074,11 @@ bool checkMatchHead(Checker *c, Expr *scrutinee, Vec *arms, int line, TypeDef **
         *(OpCheck **)vecPush(&c->opChecks) = check;
         return true;
     }
-    if (c->ctx->mirTransfers && st == sb && (st->scalarBase || ttIsInteger(st) || ttIs(st, "bool") || byteSubject(st) || byteEquality(st)))
+    if (st == sb && (st->scalarBase || ttIsInteger(st) || ttIs(st, "bool") || byteSubject(st) || byteEquality(st)))
         return ckMatchInstance(c, scrutinee, arms, st, line);
     if (!sb || sb->kind != TY_ENUM || !sb->edef) {
         ckError(c, line,
-                c->ctx->mirTransfers ? "Use an enum, integer, bool or slice<u8>. For strings use .view()." : "Use an enum.",
+                "Use an enum, integer, bool or slice<u8>. For strings use .view().",
                 "cannot `match` on a value of type `%s`", typeStr(c, st));
         return false;
     }
@@ -3295,203 +3241,13 @@ _Bool checkMatchArmBinds(Checker *c, Type *sb, TypeDef *td, Expr *scrutinee, Mat
         bs->patternBinding = true;
         bs->ownedPayload = scrutinee->prefix == PREFIX_MOVE;
         if (!bs->ownedPayload && bt && typeCopyBlocker(c->tt, ttBase(bt))) bs->aliasLine = arm->line;
+        if (c->ctx->editor && k<arm->editorBinds.len)
+            editorBinding(c->ctx,bs,*(SourceSpan *)vecAt(&arm->editorBinds,k),EC_PATTERN,NULL,arm->body);
         if (bt && typeContainsRef(c->tt, bt))
             anSetRefDepth(bs, targetDepth(c, scrutinee));
         *(const char **)vecAt(&arm->binds, k) = bs->cname;
     }
     return 1;
-}
-
-/* ---------------------------------------------------------- `?` in value position
- *
- * `e?` expands to "evaluate once, test for none, `return` on failure"; C has no statement
- * expressions, so a value-position `e?` is accepted only where the whole statement can be rewritten
- * (`let x = e?` / `x = e?` / `return e?` / a statement-level `f()?`). A nested use such as
- * `f(g()? + 1)` is rejected with "only the four positions".
- *
- * This pass hoists a **nested** `e?` into a temporary declaration inserted before the statement: the
- * temporary's initialiser is the `e?` itself, so it takes the existing expansion path (neither type
- * checking nor code generation changes), and the statement is then checked as an ordinary value
- * position that sees a plain temporary. The semantics are preserved as long as the hoist does not
- * change when or how often the expression is evaluated:
- *   - the right side of `&&` / `||` is excluded (not evaluated when short-circuiting);
- *   - the right side of `??` is excluded (not evaluated when the left side has a value);
- *   - lambda bodies are excluded (both lifetime and evaluation point are not at the statement level);
- *   - a `while` condition is excluded (hoisting would evaluate it once, while a condition is
- *     evaluated every iteration).
- * An `if` condition is fine: the temporary declaration is inserted before the `if` and is evaluated
- * once per execution of the block, as before.
- */
-
-/**
- * @brief Context of value-position `?` hoisting.
- *
- * `pre` collects the temporary declarations to insert before the statement; `guards` collects the
- * `if preludeIsNone(...) { break }` / `{ continue }` statements that implement `x ?? break` and
- * `x ?? continue`; `seq` numbers the temporary names (increasing left to right within one statement,
- * keeping evaluation order equal to the source); `line` supplies the line for the generated
- * declarations and identifiers.
- */
-
-/**
- * @brief Recursively hoist the `e?`s found in sub-positions of an expression into temporary
- *        declarations.
- *
- * Walks left to right in evaluation order; on `e?` it builds `var __extc_tq<N> = e?`, collects it in
- * `h->pre`, and replaces the position with a reference to the temporary.
- *
- * @param h     Hoisting context.
- * @param slot  Expression slot (rewritten in place).
- */
-static void tryHoistExpr(TryHoist *h, Expr **slot) {
-    Expr *e = *slot;
-    if (!e) return;
-    if (e->kind == EX_COALESCE && e->u.coalesce.fallback &&
-        e->u.coalesce.fallback->kind == EX_IDENT &&
-        e->u.coalesce.fallback->u.ident.name &&
-        (strcmp(e->u.coalesce.fallback->u.ident.name, "__extc_break") == 0 ||
-         strcmp(e->u.coalesce.fallback->u.ident.name, "__extc_continue") == 0)) {
-        /* `x ?? break`: evaluate once, test for none, jump. The guard uses `preludeIsNone` (the
-         * prelude's generic function, which only asks "is there a value"); reading the value uses
-         * `!` (the guard proved there is one, so it does not trap). */
-        const bool isBreak =
-            strcmp(e->u.coalesce.fallback->u.ident.name, "__extc_break") == 0;
-        char buf[64];
-        snprintf(buf, sizeof buf, "__extc_tg%d", (*h->seq)++);
-        const char *name = arenaStrndup(h->c->arena, buf, strlen(buf));
-        *(Stmt **)vecPush(h->pre) =
-            stmtVarNew(h->c->arena, name, NULL, e->u.coalesce.main, false, h->line);
-        Expr *cond = exprCallNew(h->c->arena,
-                                 exprIdent(h->c->arena, "preludeIsNone", h->line), h->line);
-        *(Expr **)vecPush(&cond->u.call.args) = exprIdent(h->c->arena, name, h->line);
-        Stmt *jump = stmtNew(h->c->arena, isBreak ? ST_BREAK : ST_CONTINUE, h->line);
-        Vec body;
-        vecInit(&body, h->c->arena, sizeof(Stmt *));
-        *(Stmt **)vecPush(&body) = jump;
-        Stmt *blk = stmtNew(h->c->arena, ST_BLOCK, h->line);
-        stmtBlockSetStmts(blk, &body);
-        *(Stmt **)vecPush(h->guards) = stmtIfNew(h->c->arena, cond, blk, NULL, h->line);
-        *slot = exprSignNew(h->c->arena, exprIdent(h->c->arena, name, h->line), h->line);
-        return;
-    }
-    if (e->kind == EX_TRY) {
-        char buf[64];
-        snprintf(buf, sizeof buf, "__extc_tq%d", (*h->seq)++);
-        const char *name = arenaStrndup(h->c->arena, buf, strlen(buf));
-        *(Stmt **)vecPush(h->pre) = stmtVarNew(h->c->arena, name, NULL, e, true, h->line);
-        *slot = exprIdent(h->c->arena, name, h->line);
-        return;
-    }
-    switch (e->kind) {
-    case EX_BIN:
-        tryHoistExpr(h, &e->u.bin.left);
-        /* The right side of a short-circuit operator may not be evaluated at all, so hoisting it
-         * would change how often it runs. */
-        if (strcmp(e->u.bin.op, "&&") != 0 && strcmp(e->u.bin.op, "||") != 0)
-            tryHoistExpr(h, &e->u.bin.right);
-        return;
-    case EX_COALESCE:
-        /* The fallback is evaluated only when the left side is `none`. */
-        tryHoistExpr(h, &e->u.coalesce.main);
-        return;
-    case EX_MATCH:
-        /* Only the subject is hoisted. An arm value runs at most once and only when that arm
-         * is the one that matched, so hoisting it would change how often it runs. */
-        tryHoistExpr(h, &e->u.match_.scrutinee);
-        return;
-    case EX_UN:    tryHoistExpr(h, &e->u.un.operand); return;
-    case EX_SIGN:  tryHoistExpr(h, &e->u.sign.operand); return;
-    case EX_REF:   tryHoistExpr(h, &e->u.ref.operand); return;
-    case EX_DEREF: tryHoistExpr(h, &e->u.deref.operand); return;
-    case EX_CONV:
-        tryHoistExpr(h, &e->u.conv.operand);
-        return;
-    case EX_FIELD:
-        tryHoistExpr(h, &e->u.field.obj);
-        return;
-    case EX_INDEX:
-        tryHoistExpr(h, &e->u.index.obj);
-        tryHoistExpr(h, &e->u.index.index);
-        return;
-    case EX_SLICE:
-        tryHoistExpr(h, &e->u.slice.obj);
-        tryHoistExpr(h, &e->u.slice.lo);
-        tryHoistExpr(h, &e->u.slice.hi);
-        return;
-    case EX_CALL: {
-        Vec *args = &e->u.call.args;
-        for (size_t i = 0; i < args->len; i++) tryHoistExpr(h, (Expr **)vecAt(args, i));
-        return;
-    }
-    case EX_METHOD: {
-        tryHoistExpr(h, &e->u.method.recv);
-        Vec *args = &e->u.method.args;
-        for (size_t i = 0; i < args->len; i++) tryHoistExpr(h, (Expr **)vecAt(args, i));
-        return;
-    }
-    case EX_ASSOC: {
-        Vec *args = &e->u.assoc.args;
-        for (size_t i = 0; i < args->len; i++) tryHoistExpr(h, (Expr **)vecAt(args, i));
-        return;
-    }
-    default:
-        /* Other shapes (lambdas, struct literals, whatever is nested inside a `match`, ...) are not
-         * hoisted: either their evaluation point differs, or they cannot contain a value-position
-         * `?` in the first place. */
-        return;
-    }
-}
-
-/**
- * @brief Hoist the nested `e?`s in a statement's value positions, collecting them as front-inserted
- *        declarations.
- *
- * Exactly the four positions whose statement root is `e?` are **not** hoisted (`let x = e?` /
- * `x = e?` / `return e?` / a statement-level `f()?` have their own expansion paths). A `while`
- * condition is not hoisted either (hoisting would evaluate it once).
- *
- * @param c       Checker.
- * @param s       Statement.
- * @param pre     Table collecting the front-inserted declarations.
- * @param guards  Table collecting the `x ?? break` / `x ?? continue` guards.
- * @return        Number of declarations collected.
- */
-static size_t tryHoistStmt(Checker *c, Stmt *s, Vec *pre, Vec *guards) {
-    int seq = 0;
-    TryHoist h = { c, pre, guards, &seq, s->line };
-    switch (s->kind) {
-    case ST_VAR:
-        if (s->u.var.init && s->u.var.init->kind != EX_TRY) tryHoistExpr(&h, &s->u.var.init);
-        break;
-    case ST_ASSIGN:
-        if (s->u.assign.value && s->u.assign.value->kind != EX_TRY) tryHoistExpr(&h, &s->u.assign.value);
-        break;
-    case ST_EXPR:
-        if (s->u.expr.expr && s->u.expr.expr->kind != EX_TRY) tryHoistExpr(&h, &s->u.expr.expr);
-        break;
-    case ST_RETURN:
-        if (s->u.ret.value && s->u.ret.value->kind != EX_TRY) tryHoistExpr(&h, &s->u.ret.value);
-        break;
-    case ST_TRAP:
-        tryHoistExpr(&h, &s->u.trap_.explanation);
-        break;
-    case ST_DROP:
-        /* The target is a place by construction; hoisting it would turn the name into a
-         * temporary and the hook would run on the copy. */
-        break;
-    case ST_IF:
-        tryHoistExpr(&h, &s->u.ifs.cond);
-        break;
-    case ST_MATCH:
-        /* A scrutinee is evaluated exactly once, before any arm runs: hoisting it in front of the
-         * `match` keeps the evaluation count and the order. `if let` / `while let` desugar into a
-         * `match`, so this covers their scrutinees too. */
-        tryHoistExpr(&h, &s->u.match.scrutinee);
-        break;
-    default:
-        break;
-    }
-    return pre->len;
 }
 
 /**
@@ -3539,16 +3295,6 @@ static bool bufferReceiver(Type *receiver) {
  * them makes an already handed out view stale, which is the same class of bug whether the old
  * bytes are freed or merely abandoned.
  *
- * Why the checker names them at all: the pin that makes this a runtime error needs ownership
- * accounting that only arrives with `buf<T>`. Until then the in-block case — the one that a
- * sanitizer can actually catch today — is rejected statically, which is cheaper than a trap and
- * catches the mistake at the source line.
- *
- * Only receivers whose storage can be handed back are tracked (see `liveViewsStmtPost`): a type
- * with a `@drop` hook, which is how a library container says that growth hands the old block
- * back to the allocator, so reading through an old view is a use after free. A type that keeps
- * the old storage alive instead leaves its views valid, so it must not be rejected here.
- *
  * @param n  Method name; NULL is not a growth call.
  * @param receiver  Static receiver type where available.
  * @return   `true` when calling it may invalidate views of the receiver.
@@ -3564,345 +3310,6 @@ bool ckGrowMethodName(const char *n, Type *receiver) {
         if (strcmp(n, names[i]) == 0) return true;
     return false;
 }
-
-/** What a scan is looking for; exactly one of the two is set. */
-typedef struct {
-    const char *viewName;   /* hit on a use of this identifier */
-    const char *ownerName;  /* hit on a growth call on this receiver */
-    int         line;       /* line of the growth call that was found */
-    Checker    *c;          /* resolver for call targets; this scan runs before the statement
-                             * is checked, so `planCallee` is not filled in yet */
-} ScanHit;
-
-/**
- * @brief Scan an expression for a hit; defined after the walk callbacks it uses.
- *
- * @param h  What to look for.
- * @param e  Expression to scan.
- * @return   `true` when a hit was found.
- */
-static bool scanExpr(ScanHit *h, Expr *e);
-
-/**
- * @brief Visit one expression child, returning false to stop the walk.
- *
- * `astWalkExprChildren` stops when a callback returns false, so the polarity is inverted here:
- * a hit has to come back as "stop".
- *
- * @param ctx  The `ScanHit` being filled in.
- * @param e    Child expression; NULL is a no-op.
- * @return     `false` when the scan found what it was looking for.
- */
-static bool scanExprVisit(void *ctx, Expr *e) {
-    return scanExpr((ScanHit *)ctx, e) ? false : true;
-}
-
-/**
- * @brief Detect a hit on `e` itself, then descend into its children.
- *
- * @param h  What to look for; also receives the line of a growth call.
- * @param e  Expression to scan; NULL is a no-op.
- * @return   `true` when a hit was found.
- */
-static bool scanExpr(ScanHit *h, Expr *e) {
-    if (!e) return false;
-    if (h->viewName && e->kind == EX_IDENT && e->u.ident.name &&
-        strcmp(e->u.ident.name, h->viewName) == 0)
-        return true;
-    if (h->ownerName && e->kind == EX_METHOD &&
-        e->u.method.recv && e->u.method.recv->kind == EX_IDENT &&
-        e->u.method.recv->u.ident.name &&
-        strcmp(e->u.method.recv->u.ident.name, h->ownerName) == 0) {
-        Sym *owner = h->c ? lookup(h->c, h->ownerName) : NULL;
-        if (ckGrowMethodName(e->u.method.name, owner ? owner->type : NULL)) {
-            h->line = e->line;
-            return true;
-        }
-    }
-    /* Growth hidden inside a call: `grow(ref v)` moves `v`'s storage without a growing
-     * method at this site, so the hit has to come from the callee's body. */
-    if (h->ownerName && h->c && e->kind == EX_CALL) {
-        /* This scan runs *before* the statement is checked, so the call has no resolved
-         * target yet (`planCallee` is empty); the name is resolved here instead. */
-        FuncDef *calleeF = (e->u.call.callee && e->u.call.callee->kind == EX_IDENT)
-                         ? findFunc(h->c, e->u.call.callee->u.ident.name) : NULL;
-        if (!calleeF || !ckCalleeMayGrow(calleeF)) return false;
-        for (size_t a = 0; a < e->u.call.args.len; a++) {
-            Expr *arg = *(Expr **)vecAt(&e->u.call.args, a);
-            if (arg && arg->kind == EX_REF) arg = arg->u.ref.operand;
-            if (arg && arg->kind == EX_IDENT && arg->u.ident.name &&
-                strcmp(arg->u.ident.name, h->ownerName) == 0) {
-                h->line = e->line;
-                return true;
-            }
-        }
-    }
-    AstVisit v = { scanExprVisit, NULL, h };
-    return !astWalkExprChildren(e, &v);
-}
-
-/**
- * @brief Scan a statement and everything below it for a hit; defined after its callbacks.
- *
- * @param h  What to look for.
- * @param s  Statement to scan.
- * @return   `true` when a hit was found.
- */
-static bool scanStmt(ScanHit *h, Stmt *s);
-
-/**
- * @brief Statement half of the scan: visit one nested statement, returning false to stop.
- *
- * @param ctx  The `ScanHit` being filled in.
- * @param s    Child statement; NULL is a no-op.
- * @return     `false` when the scan found what it was looking for.
- */
-static bool scanStmtVisit(void *ctx, Stmt *s) {
-    return scanStmt((ScanHit *)ctx, s) ? false : true;
-}
-
-/**
- * @brief Scan a statement and everything below it for a hit.
- *
- * Two walks, because `astWalkStmtChildren` visits one level: the first visits the expressions the
- * statement itself owns, the second descends into its child statements.
- *
- * @param h  What to look for; also receives the line of a growth call.
- * @param s  Statement to scan; NULL is a no-op.
- * @return   `true` when a hit was found.
- */
-static bool scanStmt(ScanHit *h, Stmt *s) {
-    if (!s) return false;
-    AstVisit exprs = { scanExprVisit, NULL, h };
-    if (!astWalkStmtChildren(s, &exprs)) return true;
-    AstVisit nested = { NULL, scanStmtVisit, h };
-    return !astWalkStmtChildren(s, &nested);
-}
-
-/**
- * @brief Name of the container a freshly bound view borrows from.
- *
- * Only the shapes that hand out a view of an existing container without copying are recognized:
- * a `view()`/`viewMut()` method call (older spellings) or `asSlice()`/`asMutSlice()` (what the
- * containers in the standard library name today), and a range slice `a[lo..hi]`. `snapshot()`
- * copies, and a `new T[n]` buffer has no container to grow, so neither is tracked.
- *
- * @param init  Initializer of a `var`/`let`; may be NULL.
- * @return      The receiver's name, or NULL when this is not a borrow of a named container.
- */
-static const char *borrowOwner(Expr *init) {
-    if (!init) return NULL;
-    if (init->kind == EX_METHOD && init->u.method.recv &&
-        init->u.method.recv->kind == EX_IDENT &&
-        (strcmp(init->u.method.name, "view") == 0 || strcmp(init->u.method.name, "viewMut") == 0 ||
-         strcmp(init->u.method.name, "asSlice") == 0 || strcmp(init->u.method.name, "asMutSlice") == 0))
-        return init->u.method.recv->u.ident.name;
-    if (init->kind == EX_SLICE && init->u.slice.obj && init->u.slice.obj->kind == EX_IDENT)
-        return init->u.slice.obj->u.ident.name;
-    return NULL;
-}
-
-/** A hard ceiling on tracked borrows per block: past this the check gives up rather than
- *  growing without bound on a machine-generated file. 4096 views in one block is far past any
- *  hand-written function, and the table only holds two pointers per entry. */
-#define LIVE_VIEW_MAX 4096
-
-/**
- * @brief Append one tracked view, growing the table on the arena.
- *
- * A block can hold more borrows than any fixed table would fit, so the storage is taken
- * from the checker's arena and grows by doubling; it dies with the compilation and needs
- * no free.
- *
- * @param c      Checker, for the arena.
- * @param lv     The table.
- * @param owner  Container being borrowed from.
- * @param view   Name of the borrow.
- */
-static void liveViewsPush(Checker *c, LiveViews *lv, const char *owner, const char *view) {
-    if (lv->len >= LIVE_VIEW_MAX) return;
-    for (size_t i = 0; i < lv->len; ++i)
-        if (!strcmp(lv->items[i].owner, owner) && !strcmp(lv->items[i].view, view)) return;
-    if (lv->len == lv->cap) {
-        size_t ncap = lv->cap ? lv->cap * 2 : 8;
-        if (ncap > LIVE_VIEW_MAX) ncap = LIVE_VIEW_MAX;
-        LiveView *n = (LiveView *)arenaAlloc(c->arena, sizeof(LiveView) * ncap);
-        for (size_t i = 0; i < lv->len; i++) n[i] = lv->items[i];
-        lv->items = n;
-        lv->cap = ncap;
-    }
-    lv->items[lv->len].owner = owner;
-    lv->items[lv->len].view = view;
-    lv->len++;
-}
-
-/**
- * @brief Report growth of a container that a still-used view of this block borrows from.
- *
- * Called before the statement is checked, with the statement list and the index so that the
- * "is the view used again?" question can look ahead. A view that is never touched after the
- * growth is harmless, so it is not reported; the entry is dropped once reported, which keeps a
- * second growth in the same block from repeating the same diagnostic.
- *
- * @param c      Checker.
- * @param lv     Views bound so far in this block.
- * @param stmts  The block's statements.
- * @param i      Index of the statement about to be checked.
- */
-void liveViewsStmtPre(Checker *c, LiveViews *lv, Vec *stmts, size_t i) {
-    if (c->ctx->mirTransfers) return; /* MIR follows backing sites, including stored descriptors. */
-    Stmt *stmt = *(Stmt **)vecAt(stmts, i);
-    /* `drop x` while a view of it is alive would hand the storage back under that view: the same
-     * use after free the growth case rejects, reached through the destructor instead. */
-    if (stmt && stmt->kind == ST_DROP && stmt->u.drop_.target &&
-        stmt->u.drop_.target->kind == EX_IDENT) {
-        const char *dropped = stmt->u.drop_.target->u.ident.name;
-        for (size_t v = 0; v < lv->len; v++) {
-            if (strcmp(lv->items[v].owner, dropped) != 0) continue;
-            bool usedAfter = false;
-            for (size_t j = i; j < stmts->len && !usedAfter; j++) {
-                ScanHit use = { lv->items[v].view, NULL, 0, c };
-                usedAfter = scanStmt(&use, *(Stmt **)vecAt(stmts, j));
-            }
-            if (!usedAfter) continue;
-            ckError(c, stmt->line,
-                    "drop the container before borrowing from it, or finish with the view first",
-                    "`%s` is dropped while `%s` still views it", dropped, lv->items[v].view);
-            break;
-        }
-    }
-    for (size_t v = 0; v < lv->len; v++) {
-        ScanHit hit = { NULL, lv->items[v].owner, 0, c };
-        if (!scanStmt(&hit, stmt)) continue;
-        bool usedAfter = false;
-        for (size_t j = i; j < stmts->len && !usedAfter; j++) {
-            ScanHit use = { lv->items[v].view, NULL, 0, c };
-            usedAfter = scanStmt(&use, *(Stmt **)vecAt(stmts, j));
-        }
-        if (!usedAfter) continue;
-        ckError(c, hit.line,
-                "a view is only good until the container moves its storage: copy what you need"
-                " (`snapshot()`) or finish with the view before growing",
-                "`%s` changes the storage that `%s` views", lv->items[v].owner, lv->items[v].view);
-        for (size_t k = v + 1; k < lv->len; k++) lv->items[k - 1] = lv->items[k];
-        lv->len--;
-        v--;
-    }
-}
-
-/** @brief Sources of borrows found inside a value that is about to be stored. */
-typedef struct {
-    const char *names[LIVE_VIEW_MAX];  /* owner names, in discovery order */
-    size_t len;                        /* how many are recorded */
-} BorrowSrcs;
-
-/** @brief Keep each source once, including across nested aliases. */
-static void borrowSrcsAdd(BorrowSrcs *acc, const char *name) {
-    if (!name || acc->len >= LIVE_VIEW_MAX) return;
-    for (size_t i = 0; i < acc->len; i++)
-        if (strcmp(acc->names[i], name) == 0) return;
-    acc->names[acc->len++] = name;
-}
-
-/** @brief Record every borrow source inside `e`; defined below. */
-static void borrowSrcsExpr(BorrowSrcs *acc, Expr *e);
-
-/** @brief Walk-callback shim: recurse into one child expression. */
-static bool borrowSrcsVisit(void *ctx, Expr *e) {
-    borrowSrcsExpr((BorrowSrcs *)ctx, e);
-    return true;
-}
-
-/**
- * @brief Record the receiver of a view-producing call or slice anywhere inside `e`.
- *
- * @param acc  Accumulator of owner names (deduplicated, bounded by `LIVE_VIEW_MAX`).
- * @param e    Expression to scan.
- */
-static void borrowSrcsExpr(BorrowSrcs *acc, Expr *e) {
-    if (!e || acc->len >= LIVE_VIEW_MAX) return;
-    borrowSrcsAdd(acc, borrowOwner(e));
-    AstVisit v = { borrowSrcsVisit, NULL, acc };
-    astWalkExprChildren(e, &v);
-}
-
-/** @brief Methods that keep what they are given (the counterpart of `ckGrowMethodName`). */
-static bool storeMethodName(const char *n, Type *receiver) {
-    static const char *const names[] = { "push", "append", "insert", "set", "put", "add" };
-    if (!n) return false;
-    if (!strcmp(n, "insertAt")) return bufferReceiver(receiver);
-    for (size_t i = 0; i < sizeof names / sizeof names[0]; i++)
-        if (strcmp(n, names[i]) == 0) return true;
-    return false;
-}
-
-/** @brief Extend borrows the outer descriptor only for the call. Keep owners of
- * views held inside the copied elements, including through named aggregates
- * and named subslices. Follow each distinct owner once, even in a cycle. */
-static void elementBorrowSrcs(Checker *c, LiveViews *lv, BorrowSrcs *srcs, Expr *arg) {
-    Type *src = arg ? ttBase(tsub(c, arg->type)) : NULL;
-    Type *item = ttIsViewType(src) ? *(Type **)vecAt(&src->targs, 0) : NULL;
-    if (item && !ttHasParam(item) && !typeContainsRef(c->tt, item)) return;
-    Expr *root = arg;
-    while (root && root->kind == EX_SLICE) root = root->u.slice.obj;
-    if (!borrowOwner(root)) borrowSrcsExpr(srcs, arg);
-    for (size_t j = 0; j < lv->len; ++j) {
-        ScanHit use = { lv->items[j].view, NULL, 0, c };
-        if (scanExpr(&use, arg)) borrowSrcsAdd(srcs, lv->items[j].owner);
-    }
-    for (size_t k = 0; k < srcs->len; ++k)
-        for (size_t j = 0; j < lv->len; ++j)
-            if (!strcmp(lv->items[j].view, srcs->names[k])) borrowSrcsAdd(srcs, lv->items[j].owner);
-}
-
-/**
- * @brief Register a view that a statement hands to a container instead of binding it.
- *
- * `box.push(v.view())` keeps the pointer just as well as `var s = v.view()` does, but there is no
- * name to look for afterwards: the view is reachable through `box`. Recording `box` as the name
- * means the growth check asks the right question ("is anything that can read that view still
- * alive"), which is the conservative direction.
- *
- * @param c   Checker.
- * @param lv  Live-view table.
- * @param s   Statement to inspect.
- */
-static void liveViewsNoteStored(Checker *c, LiveViews *lv, Stmt *s) {
-    if (!s || s->kind != ST_EXPR || lv->len >= LIVE_VIEW_MAX) return;
-    Expr *e = s->u.expr.expr;
-    if (!e || e->kind != EX_METHOD || !e->u.method.recv || e->u.method.recv->kind != EX_IDENT) return;
-    const char *method = e->u.method.name;
-    Type *receiver = e->u.method.recv->type;
-    bool extend = method && !strcmp(method, "extend") && bufferReceiver(receiver);
-    if (!extend && !storeMethodName(method, receiver)) return;
-    const char *into = e->u.method.recv->u.ident.name;
-    for (size_t a = 0; a < e->u.method.args.len && lv->len < LIVE_VIEW_MAX; a++) {
-        Expr *arg = *(Expr **)vecAt(&e->u.method.args, a);
-        BorrowSrcs srcs;
-        srcs.len = 0;
-        if (extend) elementBorrowSrcs(c, lv, &srcs, arg);
-        else borrowSrcsExpr(&srcs, arg);
-        for (size_t k = 0; k < srcs.len && lv->len < LIVE_VIEW_MAX; k++) {
-            Sym *ksym = lookup(c, srcs.names[k]);
-            Type *kty = ksym ? tsub(c, ksym->type) : NULL;
-            StructDef *ksd = kty ? structOf(ttBase(kty)) : NULL;
-            if (!ksd || !ckStorageCanMove(c, kty)) continue;
-            liveViewsPush(c, lv, srcs.names[k], into);
-        }
-    }
-}
-
-/**
- * @brief Remember a view bound by the statement that was just checked.
- *
- * A view reaches the block in two shapes: bound to a name (`var s = v.view()`), or handed
- * straight to something that keeps it (`var h = { s: v.view() }`, `box.push(v.view())`). Both
- * leave a pointer that outlives the growth, so both are recorded.
- *
- * @param c   Checker; this function does not read it.
- * @param lv  Views of the enclosing block.
- * @param s   The statement that was just checked.
- */
 
 /**
  * @brief Whether storage of this type can be handed back while a view of it is still live.
@@ -4027,199 +3434,28 @@ bool ckHoldsMovingViewOf(Checker *c, Expr *e, const char **varName) {
     return true;
 }
 
-/**
- * @brief Remember the views a statement leaves behind, and reject the ones it stores.
- *
- * A view reaches the block in three shapes: bound to a name (`var s = v.view()`), handed to a
- * container (`box.push(v.view())`), or assigned to a field (`b.s = b.v.view()`). The first two can
- * be watched until the block ends; the third can be read from anywhere, so it is rejected while
- * both the view and its source are still visible here.
- *
- * @param c   Checker.
- * @param lv  Views of the enclosing block.
- * @param s   The statement that was just checked.
- */
-void liveViewsStmtPost(Checker *c, LiveViews *lv, Stmt *s) {
-    if (c->ctx->mirTransfers) return; /* MIR follows backing sites, including stored descriptors. */
-    /* A view stored into a field or an element is unreachable from this table: both live inside
-     * another object, which can be read in a later block or in another function, where the growth
-     * is invisible. Reject the store. An element matters as much as a field -- `a[0] = v.view()`
-     * puts the same dangling pointer where nothing here can see it. */
-    if (s && s->kind == ST_ASSIGN && s->u.assign.target &&
-        (s->u.assign.target->kind == EX_FIELD || s->u.assign.target->kind == EX_INDEX) &&
-        s->u.assign.target->type && ttIsViewType(ttBase(s->u.assign.target->type))) {
-        const char *owner = NULL;
-        if (valueHoldsMovingView(c, s->u.assign.value, &owner)) {
-            ckError(c, s->line,
-                    "keep the view local, or take a copy (`snapshot()`) if it has to outlive the statement",
-                    "this %s would hold a view of `%s`, whose storage moves when it grows",
-                    s->u.assign.target->kind == EX_INDEX ? "element" : "field", owner);
-            return;
-        }
-    }
-    if (!s || s->kind != ST_VAR || lv->len >= LIVE_VIEW_MAX) { liveViewsNoteStored(c, lv, s); return; }
-    const char *owner = borrowOwner(s->u.var.init);
-    if (!owner) {
-        /* A view does not have to be bound directly: `var h = { s: v.view() }` keeps the same
-         * pointer, and the block's growth invalidates it just as surely. Nothing here decides
-         * *where* the value went -- recording the owner is enough, because the only question the
-         * growth check asks is "is a view of this container still reachable". */
-        BorrowSrcs srcs;
-        srcs.len = 0;
-        borrowSrcsExpr(&srcs, s->u.var.init);
-        for (size_t k = 0; k < srcs.len && lv->len < LIVE_VIEW_MAX; k++) {
-            Sym *ksym = lookup(c, srcs.names[k]);
-            Type *kty = ksym ? tsub(c, ksym->type) : NULL;
-            StructDef *ksd = kty ? structOf(ttBase(kty)) : NULL;
-            if (!ksd || !ckStorageCanMove(c, kty)) continue;
-            liveViewsPush(c, lv, srcs.names[k], s->u.var.name);
-        }
+/** @brief Expand the single parser marker after checking the input. This
+ * runs before ordinary call binding, so labels, callback inference and
+ * defaults see precisely the same argument list as a written call. */
+static void expandPipeline(Checker *c, Type *input, Expr *tail) {
+    if (!tail) return;
+    Vec *args = tail->kind == EX_CALL ? &tail->u.call.args :
+                tail->kind == EX_GENCALL ? &tail->u.gencall.args :
+                tail->kind == EX_ASSOC ? &tail->u.assoc.args : NULL;
+    if (!args || !args->len) return;
+    Expr *marker = *(Expr **)vecAt(args, 0);
+    if (!marker->pipeSpread) return;
+    if (!ttIsTuple(input)) {
+        if (marker->explicitSpread) ckError(c, marker->line, NULL, "explicit expansion requires a tuple");
         return;
     }
-    /* The gate is whether the type can hand its storage back, not the type's name: a container
-     * whose block is returned on growth makes an old view a use after free, while an arena-backed
-     * container keeps the old block alive and only yields a stale snapshot. */
-    Sym *osym = lookup(c, owner);
-    Type *oty = osym ? tsub(c, osym->type) : NULL;
-    StructDef *osd = oty ? structOf(ttBase(oty)) : NULL;
-    /* A type with a `@drop` hook owns storage that can be handed back before the block ends,
-     * which is how a library container says "my storage does not outlive the block". */
-    if (!osd || !ckStorageCanMove(c, oty)) return;
-    liveViewsPush(c, lv, owner, s->u.var.name);
-}
-
-/**
- * @brief Check a block body in a fresh scope; the block's bindings leave scope when it ends.
- *
- * A block that reclaims its own storage is a place boundary: suspending inside it is forbidden (rule
- * 3), and `c->placeBoundaryDepth` makes `ST_YIELD` see that.
- *
- * @param c      Checker.
- * @param block  Block statement to check.
- */
-/* ---- an abandoned handle coroutine ----
- *
- * A `var h: coroutine<T>` keeps its frame in the task's own arena, and the task (with the zone
- * and pools it owns) only ends when somebody drives it to completion and drops it. When nothing
- * outside the declaring block can reach the handle, the block itself can end the task: the
- * checker proves "every later use is a drive call on the handle, or there is none" and codegen
- * ends it on exit.
- *
- * The proof is deliberately one-sided. A shape the scan cannot prove keeps leaking (it stays a
- * pinned red line in tests/zone/handle_abandon.extc); it never ends a task someone may still use.
- */
-/** @brief One handle's use count inside the block that declares it. */
-/**
- * @brief One handle's use count inside the block that declares it.
- *
- * `name` is the variable name, `nUse` counts occurrences that appear anywhere except as a drive
- * receiver, and `nDrive` counts the receiver of `next` / `value` / `send`.
- */
-typedef struct { const char *name; int nUse; int nDrive; } CoroHandleScan;
-
-/** @brief Walk one child expression of the handle scan (defined below the scan itself). */
-static bool coroScanChildExpr(void *ctx, Expr *e);
-
-/** @brief Whether this method name drives a handle coroutine. */
-static bool coroDriveName(const char *m) {
-    return m && (strcmp(m, "next") == 0 || strcmp(m, "value") == 0 || strcmp(m, "send") == 0);
-}
-
-/**
- * @brief Count how the handle appears in one expression: driven, or handed anywhere else.
- *
- * A drive call (`h.next()`, `h.value()`, `h.send(x)`) counts in `drives` and does **not** look at
- * the receiver as a use; any other occurrence of the name counts in `uses`.
- *
- * @param hs  The scan in progress.
- * @param e   Expression to walk; NULL returns immediately.
- */
-static void coroScanExpr(CoroHandleScan *hs, Expr *e) {
-    if (!e) return;
-    if (e->kind == EX_IDENT) {
-        if (e->u.ident.name && strcmp(e->u.ident.name, hs->name) == 0) hs->nUse++;
-        return;
-    }
-    if (e->kind == EX_METHOD && e->u.method.recv && e->u.method.recv->kind == EX_IDENT &&
-        e->u.method.recv->u.ident.name && strcmp(e->u.method.recv->u.ident.name, hs->name) == 0 &&
-        coroDriveName(e->u.method.name)) {
-        hs->nDrive++;                       /* the handle is only being driven here */
-        for (size_t i = 0; i < e->u.method.args.len; i++)
-            coroScanExpr(hs, *(Expr **)vecAt(&e->u.method.args, i));
-        return;
-    }
-    {
-        AstVisit v;
-        v.expr = coroScanChildExpr;
-        v.stmt = NULL;
-        v.ctx  = hs;
-        astWalkExprChildren(e, &v);
-    }
-}
-
-/**
- * @brief Walk one child expression; keeps the walk going.
- *
- * @param ctx  The `CoroHandleScan *` in progress.
- * @param e    Child expression.
- * @return     Always `true`, so the walk visits every child.
- */
-static bool coroScanChildExpr(void *ctx, Expr *e) { coroScanExpr((CoroHandleScan *)ctx, e); return true; }
-
-/** @brief Walk one child statement of the handle scan (defined below the scan itself). */
-static bool coroScanChildStmt(void *ctx, Stmt *s);
-/**
- * @brief Scan every expression under one statement for uses of the handle.
- *
- * @param hs  The scan in progress.
- * @param s   Statement to walk; NULL returns immediately.
- */
-static void coroScanStmt(CoroHandleScan *hs, Stmt *s) {
-    if (!s) return;
-    AstVisit v;
-    v.expr = coroScanChildExpr;
-    v.stmt = coroScanChildStmt;
-    v.ctx  = hs;
-    astWalkStmtChildren(s, &v);
-}
-/**
- * @brief Walk one child statement; keeps the walk going.
- *
- * @param ctx  The `CoroHandleScan *` in progress.
- * @param s    Child statement.
- * @return     Always `true`, so the walk visits every child.
- */
-static bool coroScanChildStmt(void *ctx, Stmt *s) { coroScanStmt((CoroHandleScan *)ctx, s); return true; }
-
-/**
- * @brief Mark a handle local whose task may be ended when its block is left.
- *
- * A `var` counts when its initializer is a boxed coroutine call (the handle form) and every later
- * use in the same block is a drive call on that handle (or there is no later use at all: a handle
- * nobody reads is unreachable by construction). Copies, arguments, returns and stores all
- * disqualify it: the task then has an owner this block cannot see.
- *
- * @param c      The checker (unused beyond symmetry with the other block passes).
- * @param block  The block whose statements are being checked.
- */
-static void noteOwnedCoroHandles(Checker *c, Stmt *block) {
-    (void)c;
-    size_t n = block->u.block.stmts.len;
-    for (size_t i = 0; i + 1 < n; i++) {
-        Stmt *s = *(Stmt **)vecAt(&block->u.block.stmts, i);
-        if (!s || s->kind != ST_VAR || !s->u.var.init || !s->u.var.name) continue;
-        if (!planBoxedCoro(s->u.var.init)) continue;      /* only the boxed handle form */
-        CoroHandleScan hs;
-        hs.name = s->u.var.name;
-        hs.nUse = 0;
-        hs.nDrive = 0;
-        for (size_t j = i + 1; j < n; j++) coroScanStmt(&hs, *(Stmt **)vecAt(&block->u.block.stmts, j));
-        /* nDrive may be zero: a handle that is never read is unreachable, and ending it at block
-         * exit is what keeps a loop-local abandoned handle from leaking one task per iteration
-         * (tests/zone/task_root_break*.extc). nUse is still the disqualifier: copies, arguments,
-         * returns and stores give the task an owner this block cannot see. */
-        if (hs.nUse == 0) planSetCoroOwned(s, true);
-    }
+    Vec expanded;
+    vecInit(&expanded, c->arena, sizeof(Expr *));
+    for (size_t i = 0; i < input->targs.len; ++i)
+        *(Expr **)vecPush(&expanded) = exprPipelineSlot(c->arena, marker, i + 1);
+    for (size_t i = 1; i < args->len; ++i)
+        *(Expr **)vecPush(&expanded) = *(Expr **)vecAt(args, i);
+    *args = expanded;
 }
 
 /**
@@ -4239,30 +3475,17 @@ static Type *checkScope(Checker *c, Stmt *block, Expr *tail, Type *want, bool lo
     struct IntegerFact *integerMark = c->integerFacts;
     const size_t forBind = block->forDesugar ? forDesugarBindIndex(block) : (size_t)-1;
     if (!fuseOff()) fuseElementChains(c, block);
-    const bool boundary = stmtNeedsPlaceBoundary(block, c->curFunc && planIsCoro(c->curFunc));
-    if (boundary) c->placeBoundaryDepth++;
 
     pushScope(c);
     const size_t moveMark = c->moveLog.len;
-    /* Views bound in this block, so that growing the container underneath a live one is rejected
-     * here instead of turning into a stale read at run time. See `growMethodName`. */
-    LiveViews live;
-    live.items = NULL;
-    live.len = 0;
-    live.cap = 0;
-    const bool fixedShape = block->parLoop || rangeForBlockShape(block);
     for (size_t i = 0; i < block->u.block.stmts.len; i++) {
-        /* A fixed-shape block (range loop / `par` outer block) is recognized by position, so no
-         * statement may be inserted into it. */
-        if (!fixedShape) checkHoistStatementTrys(c, &block->u.block.stmts, &i);
         if (forBind != (size_t)-1 && i == forBind) forRetargetToIterator(c, block);
         Stmt **slot = (Stmt **)vecAt(&block->u.block.stmts, i);
         Stmt *lowered = arrayAssignLower(c, *slot);
         if (lowered) *slot = lowered;
-        liveViewsStmtPre(c, &live, &block->u.block.stmts, i);
         checkStmt(c, *slot);
+        if ((*slot)->pipeInput) expandPipeline(c, (*slot)->type, tail);
         if (c->narrowLoop && stopsHere(*slot)) c->narrowDead = true;
-        liveViewsStmtPost(c, &live, *slot);
         /* A range loop's outer block is `[loop variable, __extc_hi, while]`: once both of them have
          * been checked and the `while` has not, widen the loop variable so that uses in the body get
          * the widened type (see widenRangeForVar). A `par` block is desugared at the same point:
@@ -4279,7 +3502,6 @@ static Type *checkScope(Checker *c, Stmt *block, Expr *tail, Type *want, bool lo
         if (want && result->kind != TY_NEVER && !checkAssignable(c, want, result, tail, "block result"))
             result = ttError(c->tt);
     }
-    noteOwnedCoroHandles(c, block);
     if (loopBody) ckNarrowEdge(c, true);
     c->narrowDead = savedDead;
     popScope(c);
@@ -4295,7 +3517,6 @@ static Type *checkScope(Checker *c, Stmt *block, Expr *tail, Type *want, bool lo
         c->moveLog.len--;
     }
 
-    if (boundary) c->placeBoundaryDepth--;
     c->integerFacts = integerMark;
     return result;
 }
@@ -4352,6 +3573,11 @@ static void checkBlockBody(Checker *c, Stmt *block) {
 Type *checkValueBlock(Checker *c, Stmt *block, Expr *tail, Type *want) {
     Type *value = checkScope(c, block, tail, want, false);
     return stopsHere(block) ? c->tt->tNever : value;
+}
+
+/** @brief Use the same continuation rules for closure bodies and value blocks. */
+bool ckFallsThrough(Stmt *body) {
+    return !stopsHere(body);
 }
 
 /**
@@ -4429,413 +3655,6 @@ static bool assignTargetWritableAt(const Expr *e, bool asBase) {
  */
 static bool assignTargetWritable(const Expr *e) {
     return assignTargetWritableAt(e, false);
-}
-
-/* ------------------------------------------------- acyclicity: classifying reference-slot stores
- *
- * `computeFnAcyclic` (`check_top.c`) has to decide whether the heap-reference graph a function builds
- * has a back edge, and whether references live only in counted heap slots. The decision needs two
- * facts that are available **only while the scope is still alive**:
- *   - an upper bound on the layer of the host object (the host of `(*cur).f` is the pointee, so its
- *     `Sym.refDepth` is needed);
- *   - a lower bound on the layer of the value (`ref <local>` takes that binding's block depth; through
- *     a reference binding it takes `Sym.minPointee`).
- * The classification therefore happens here and is recorded in the statement's result slot
- * (`anSetStoreRefKind`); the later pass only closes the graph over calls. Criteria version 1 (its four
- * rules) and the `SR_*` encoding live in `check_internal.h`.
- */
-
-/**
- * @brief Project the layer **upper bound** of the host object the base expression names (deeper =
- *        younger).
- *
- * Only the "host is a heap object" branch is handled: the base is either a reference binding (the
- * object it points to is the host) or one dereference. A return of -1 means the base is not a
- * reference (the host is a stack local, a parameter, or a global, which criterion (iv) covers and the
- * later syntactic scan decides) or the layer is unknown (conservative).
- *
- * `anRefDepth` (`Sym.refDepth` is an upper bound on "the pointee") is used as the **upper** bound: the
- * layer criterion asks "how young may the host be", and a younger upper bound is the conservative
- * direction (the value has to be strictly younger to pass).
- *
- * @param c    Checker (scope still alive).
- * @param obj  Base expression of the projection.
- * @return     Upper bound of the host layer; -1 when it is not a heap host or is unknown.
- */
-static int acyclicHostUpper(Checker *c, Expr *obj) {
-    if (!obj) return -1;
-    switch (obj->kind) {
-    case EX_DEREF: {
-        /* The host of `(*p).f` is the object `p` points to: the layer upper bound is `p`'s refDepth.
-         * Whether `p` is a parameter or a local does not matter on this branch -- a store through a
-         * reference always lands in the pointee. */
-        Expr *o = obj->u.deref.operand;
-        if (o && o->kind == EX_IDENT) {
-            Sym *sy = lookup(c, o->u.ident.name);
-            if (sy && sy->type && tsub(c, sy->type)->kind == TY_REF) return anRefDepth(sy);
-        }
-        return -1;
-    }
-    case EX_IDENT: {
-        Sym *sy = lookup(c, obj->u.ident.name);
-        if (!sy || !sy->type) return -1;
-        /* Reference binding as the base (`p.f = v`): the host is the object it points to. */
-        if (tsub(c, sy->type)->kind == TY_REF) return anRefDepth(sy);
-        return -1;                       /* ordinary binding as base: its home is on the stack */
-    }
-    case EX_FIELD: return acyclicHostUpper(c, obj->u.field.obj);
-    case EX_INDEX: return acyclicHostUpper(c, obj->u.index.obj);
-    case EX_SLICE: return acyclicHostUpper(c, obj->u.slice.obj);
-    default:       return -1;
-    }
-}
-
-/**
- * @brief Layer upper bound of the host object of the reference slot inside a store target.
- *
- * The host of `EX_DEREF` is the pointee itself; a field, element, or slice is resolved through its
- * base.
- *
- * @param c  Checker (scope still alive).
- * @param t  Store target expression.
- * @return   Upper bound of the host layer; -1 when the host is not a heap object or is unknown.
- */
-static int acyclicStoreHostUpper(Checker *c, Expr *t) {
-    if (!t) return -1;
-    switch (t->kind) {
-    case EX_DEREF: return acyclicHostUpper(c, t);
-    case EX_FIELD: return acyclicHostUpper(c, t->u.field.obj);
-    case EX_INDEX: return acyclicHostUpper(c, t->u.index.obj);
-    case EX_SLICE: return acyclicHostUpper(c, t->u.slice.obj);
-    default:       return -1;    /* EX_IDENT: retargets a slot of this frame, not a heap slot */
-    }
-}
-
-/**
- * @brief The **host binding** of a store target (the same base chain as `acyclicHostUpper`).
- *
- * For `(*cur).f = v` the host is the object `cur` points to, and `cur` is the binding wanted here:
- * the allocation sites it may point to form the "candidate region" set (see `CycleMerge`). The same
- * holds for `p.f = v` where `p` is a reference binding.
- *
- * @param c    Checker (scope still alive).
- * @param obj  Base expression of the projection.
- * @return     The reference binding; NULL when the host is not a heap object or is unknown.
- */
-static Sym *acyclicHostSym(Checker *c, Expr *obj) {
-    if (!obj) return NULL;
-    switch (obj->kind) {
-    case EX_DEREF: {
-        Expr *o = obj->u.deref.operand;
-        if (o && o->kind == EX_IDENT) {
-            Sym *sy = lookup(c, o->u.ident.name);
-            if (sy && sy->type && tsub(c, sy->type)->kind == TY_REF) return sy;
-        }
-        return NULL;
-    }
-    case EX_IDENT: {
-        Sym *sy = lookup(c, obj->u.ident.name);
-        if (!sy || !sy->type) return NULL;
-        return (tsub(c, sy->type)->kind == TY_REF) ? sy : NULL;
-    }
-    case EX_FIELD: return acyclicHostSym(c, obj->u.field.obj);
-    case EX_INDEX: return acyclicHostSym(c, obj->u.index.obj);
-    case EX_SLICE: return acyclicHostSym(c, obj->u.slice.obj);
-    default:       return NULL;
-    }
-}
-
-/**
- * @brief Host binding of a store target (`(*cur).next` -> `cur`; `p.f` -> `p`).
- *
- * @param c  Checker.
- * @param t  Store target expression.
- * @return   The host binding; NULL when the host is not a heap object reached through a named
- *           reference.
- */
-static Sym *acyclicStoreHostSym(Checker *c, Expr *t) {
-    if (!t) return NULL;
-    switch (t->kind) {
-    case EX_DEREF: return acyclicHostSym(c, t);
-    case EX_FIELD: return acyclicHostSym(c, t->u.field.obj);
-    case EX_INDEX: return acyclicHostSym(c, t->u.index.obj);
-    case EX_SLICE: return acyclicHostSym(c, t->u.slice.obj);
-    default:       return NULL;
-    }
-}
-
-/**
- * @brief **Lower bound** on the layer of the value written into a reference slot (smaller = lives at
- *        least that long).
- *
- * Layer criterion (iii) decides "the value is younger than the host", so the value side needs a
- * **lower** bound: using a too-large upper bound there would pass exactly the unsound direction. Only
- * shapes the later layer solver cannot raise answer with a number -- a direct allocation site (already
- * admitted by (i)) and `ref <local>` (that binding's block depth; the solver never moves a local slot).
- * A value read through a reference binding or a field always answers -1, because `Sym.minPointee` may
- * be raised by the later solver and cannot serve as a lower bound.
- *
- * @param c  Checker (scope still alive).
- * @param v  The value being stored.
- * @return   Lower bound of the layer; -1 when unknown.
- */
-static int acyclicValueLower(Checker *c, Expr *v) {
-    if (!v) return -1;
-    switch (v->kind) {
-    case EX_NEW: case EX_GENCALL: {
-        int a = planArenaLevel(v);
-        return a == ARENA_HOME ? 0 : (a > 0 ? a : -1);
-    }
-    case EX_REF: {
-        /* `ref x` points at the storage of x itself: when x is a local its depth *is* its block depth
-         * (exact and stable). */
-        Expr *o = v->u.ref.operand;
-        if (!o || o->kind != EX_IDENT) return -1;
-        Sym *sy = lookup(c, o->u.ident.name);
-        if (!sy || !sy->type) return -1;
-        if (tsub(c, sy->type)->kind == TY_REF) return -1;   /* `ref *p`: reached through a reference, answer -1 */
-        return slotDepth(c, o);
-    }
-    case EX_SIGN: return acyclicValueLower(c, v->u.sign.operand);
-    case EX_TRY:  return acyclicValueLower(c, v->u.try_.operand);
-    case EX_CONV: return acyclicValueLower(c, v->u.conv.operand);
-    case EX_COALESCE: {
-        int a = acyclicValueLower(c, v->u.coalesce.main);
-        int b = acyclicValueLower(c, v->u.coalesce.fallback);
-        if (a < 0 || b < 0) return -1;
-        return a < b ? a : b;       /* both branches may be the result => take the longer-lived one */
-    }
-    case EX_MATCH: {
-        int r = -1;
-        for (size_t i = 0; i < v->u.match_.arms.len; i++) {
-            Expr *av = matchArmValue(*(MatchArm **)vecAt(&v->u.match_.arms, i));
-            if (!av) return -1;
-            int a = acyclicValueLower(c, av);
-            if (a < 0) return -1;
-            if (r < 0 || a < r) r = a;   /* every arm may be the result => the longer-lived one */
-        }
-        return r;
-    }
-    default: return -1;
-    }
-}
-
-/**
- * @brief Classify one store into a reference slot; of `old` and `now` the **more conservative** one
- *        wins.
- *
- * The same site can be checked several times (the driver runs multiple rounds), so a classification
- * may be written repeatedly: any round saying "does not hold" makes the result "does not hold", and
- * when both are call sources the "inspect the callee" one is kept (it demands more).
- *
- * @param old  Classification recorded so far (`SR_NONE` = not recorded yet).
- * @param now  This round's classification.
- * @return     The merged classification.
- */
-static int acyclicMergeKind(int old, int now) {
-    if (old == SR_NONE) return now;
-    if (old == SR_BAD || now == SR_BAD) return SR_BAD;
-    if (old == now) return old;
-    if (old == SR_LOCAL || now == SR_LOCAL) return SR_LOCAL;
-    if (old == SR_CALL || now == SR_CALL) return SR_CALL;
-    /* (v) is a **type** fact, so it never disagrees with itself between rounds; when one round
-     * also offered a value-provenance reason, keeping (v) is the weaker requirement but still a
-     * proof ("the types cannot close a cycle"), and keeping the provenance code would demand a
-     * callee's verdict, which this store does not need. */
-    if (old == SR_TYPE || now == SR_TYPE) return SR_TYPE;
-    return SR_NULL;   /* both static reasons hold: leave a "may pass" code */
-}
-
-/**
- * @brief The **type of the host object** a reference slot belongs to (the pointee of the base
- *        binding of `(*cur).f` or `p.f`).
- *
- * The store-rule companion of `acyclicHostUpper`: that one answers "how young may the host be"
- * (a layer bound), this one answers "what is the host, as a type" so the type graph can be asked
- * whether the written type can reach it. Only the heap-host branch answers: a slot of a stack
- * aggregate belongs to no heap object, and criterion (iv) already rejects those.
- *
- * @param c    Checker (scope still alive).
- * @param obj  Base expression of the projection.
- * @return     The host object type; NULL when the host is not a heap object or is unknown.
- */
-static Type *acyclicHostType(Checker *c, Expr *obj) {
-    if (!obj) return NULL;
-    switch (obj->kind) {
-    case EX_DEREF: {
-        Expr *o = obj->u.deref.operand;
-        if (o && o->kind == EX_IDENT) {
-            Sym *sy = lookup(c, o->u.ident.name);
-            if (sy && sy->type) {
-                Type *bt = tsub(c, sy->type);
-                if (bt->kind == TY_REF) return bt->inner;
-            }
-        }
-        return NULL;
-    }
-    case EX_IDENT: {
-        Sym *sy = lookup(c, obj->u.ident.name);
-        if (!sy || !sy->type) return NULL;
-        Type *bt = tsub(c, sy->type);
-        return bt->kind == TY_REF ? bt->inner : NULL;
-    }
-    case EX_FIELD: return acyclicHostType(c, obj->u.field.obj);
-    case EX_INDEX: return acyclicHostType(c, obj->u.index.obj);
-    case EX_SLICE: return acyclicHostType(c, obj->u.slice.obj);
-    default:       return NULL;
-    }
-}
-
-/**
- * @brief The host object type of a store target (`(*cur).next` -> the type `cur` points at).
- *
- * @param c  Checker.
- * @param t  Store target expression.
- * @return   The host type; NULL when it is not a heap object or is unknown.
- */
-static Type *acyclicStoreHostType(Checker *c, Expr *t) {
-    if (!t) return NULL;
-    switch (t->kind) {
-    case EX_DEREF: return acyclicHostType(c, t);
-    case EX_FIELD: return acyclicHostType(c, t->u.field.obj);
-    case EX_INDEX: return acyclicHostType(c, t->u.index.obj);
-    case EX_SLICE: return acyclicHostType(c, t->u.slice.obj);
-    default:       return NULL;   /* EX_IDENT: retargets a slot of this frame, not a heap slot */
-    }
-}
-
-/**
- * @brief Criterion (v): can this store close a reference cycle, judged by the **types** alone?
- *
- * `(*host).f = value` adds exactly one object-graph edge, from the host object to the object the
- * value points at. Every new cycle must use that edge, so a cycle exists only if the written type
- * can reach the host type in the type graph (`planTypeGraphSlotMayReach`). When it cannot, the
- * store is acyclic **regardless of where the value came from** -- a factory result, a loop
- * variable, a value read back out of a field -- which is the case the provenance rules
- * ((i)(ii)(iii)(i')) cannot see and the reason whole units stayed on the sweep tier.
- *
- * The judgement is a proof in the "no cycle" direction only, and the type graph answers "may
- * reach" for anything it cannot see through (`any`, `dyn`, `fn`, type parameters, the
- * synthesized concurrency markers), so a wrong answer can only be "keep the sweep tier".
- *
- * @param c       Checker (scope still alive).
- * @param slot    Static type of the destination slot (an upper bound for the value).
- * @param target  Store target expression.
- * @return        true when the store provably cannot close a cycle.
- */
-static bool acyclicTypeProvesNoCycle(Checker *c, Type *slot, Expr *target) {
-    if (!slot) return false;
-    if (mentionsParam(slot)) return false;                /* a generic body: no bound */
-    Type *host = acyclicStoreHostType(c, target);
-    if (!host) return false;                              /* no heap host / unknown type */
-    return !planTypeGraphSlotMayReach(slot, host);
-}
-
-/**
- * @brief Record the classification of one "write into a reference slot"
- *        (criteria (i)(ii)(iii)(i')(v)).
- *
- * Only writes whose **host is a heap object** are handled: a reference slot on the stack
- * (retargeting a reference local or parameter, a field of a local aggregate) is not this pass's
- * business -- the later syntactic scan rejects those under criterion (iv). **Typing is required**:
- * when the target type holds no reference the function returns at once, so an integer assignment
- * such as `i = i + 1` is never counted.
- *
- * @param c       Checker (scope still alive).
- * @param s       Assignment statement (the classification is recorded in its result slot).
- * @param target  Store target.
- * @param value   The value written.
- */
-static void noteAcyclicStore(Checker *c, Stmt *s, Expr *target, Expr *value) {
-    if (!s || !target || !value) return;
-    Type *tt = target->type ? tsub(c, target->type) : NULL;
-    if (!tt) return;
-    /* Does the slot hold a **counted** reference? A type mentioning a type parameter counts as
-     * "possibly holds a reference" too (a generic body is not marked either way); a view handle does
-     * not count (see `typeHoldsCountedRef`). */
-    if (!typeHoldsCountedRef(c->tt, tt) && !mentionsParam(tt)) return;
-    int host = acyclicStoreHostUpper(c, target);
-    if (host < 0) return;                  /* slot on the stack: the column of criterion (iv) */
-    int kind;
-    if (value->kind == EX_NULL) {
-        kind = SR_NULL;
-    } else if (value->kind == EX_NEW || value->kind == EX_GENCALL) {
-        kind = SR_FRESH;
-    } else if (exprIsCallKind(value)) {
-            /* (i'): the later pass decides whether the callee is acyclic and whether its result is
-             * provably fresh. An unrecognized callee lands in this branch too; the later pass treats
-             * "cannot resolve" as "does not hold". */
-        kind = SR_CALL;
-    } else {
-        int vl = acyclicValueLower(c, value);
-        if (vl >= 0 && vl > host) kind = SR_LAYER;
-        else if (acyclicTypeProvesNoCycle(c, tt, target)) kind = SR_TYPE;
-        else                      kind = SR_BAD;
-    }
-    if (kind == SR_TYPE || kind == SR_BAD) {
-        /* `EXTC_DBG_TYGRAPH=1`: one line per store the type graph was asked about, naming the
-         * slot type, the host type and the verdict. The acceptance lines are the evidence that
-         * criterion (v) is *firing* rather than merely failing to reject; the rejection lines say
-         * which type pair made the unit stay on the sweep tier. */
-        if (dbgOn("EXTC_DBG_TYGRAPH")) {
-            Type *hostT = acyclicStoreHostType(c, target);
-            fprintf(stderr, "[tygraph] line %d kind=%s slot=%s host=%s mayCycle=%d\n", s->line,
-                    kind == SR_TYPE ? "type-acyclic" : "rejected",
-                    tt->name ? tt->name : "?",
-                    (hostT && hostT->name) ? hostT->name : "?",
-                    (hostT && !planTypeGraphSlotMayReach(tt, hostT)) ? 0 : 1);
-        }
-    }
-    anSetStoreRefKind(s, acyclicMergeKind(anStoreRefKind(s), kind));
-    /* A loop is possible: this write is neither null, nor a fresh allocation, nor a strictly younger
-     * layer => the cycle may span regions. Record it (the allocation sites the host may point to are
-     * collected on the spot, while the scope is still open) and, after the global level solve, merge
-     * these candidate regions into the shallowest one (see `CycleMerge` / `applyCycleMerges`). */
-    if (kind == SR_BAD) {
-        Sym *base = acyclicStoreHostSym(c, target);
-        if (base) noteCycleMerge(c, base, value, s->line);
-    }
-}
-
-/**
- * @brief Record a **reference local inside a nested block**: the criterion (iv) rejection.
- *
- * The event path only counts edges from counted rc slots to objects. A reference binding at the top
- * level of a function body disappears with the frame, so its object lives at most one call longer
- * (bounded); a binding in a **nested block** (loop body, branch, bare block) is rebuilt each iteration
- * and emits no `dec` on block exit, so an object it solely owns becomes garbage nobody accounts for
- * and the peak grows linearly with the number of iterations (the `blind_localhold` shape).
- *
- * The rejection applies only when the initializer **produces a holder by itself**: `new`, a call
- * result, a struct or array literal, or another binding. Reading an existing slot
- * (`let cur = head.next`) does not count -- that object still has a counted holder.
- *
- * @param c  Checker (scope still alive; `scopes.len` is the block depth).
- * @param s  Declaration statement.
- */
-static void noteAcyclicNestedLocal(Checker *c, Stmt *s) {
-    if (!s || !s->type || s->u.var.isGlobal) return;
-    if (!typeHoldsCountedRef(c->tt, tsub(c, s->type)) && !mentionsParam(s->type)) return;
-    if (c->scopes.len <= 1) return;           /* top level of the function body: bounded */
-    Expr *ini = s->u.var.init;
-    if (!ini) return;                         /* declared as an empty reference: no reference to drop */
-    switch (ini->kind) {
-    case EX_NEW: case EX_GENCALL: case EX_CALL: case EX_METHOD: case EX_ASSOC:
-    case EX_MATCH:
-    case EX_STRUCTLIT: case EX_ARRAYLIT: case EX_ENUMVAL: case EX_IDENT:
-    case EX_LAMBDA: case EX_DYN:
-        anSetStoreRefKind(s, SR_LOCAL);
-        break;
-    case EX_REF: {
-        /* `ref *p` borrows the pointee (which may be the only holder of this frame's reference
-         * binding); `ref x` is merely the address of a local and produces no heap object. */
-        Expr *o = ini->u.ref.operand;
-        if (o && o->kind == EX_DEREF) anSetStoreRefKind(s, SR_LOCAL);
-        break;
-    }
-    default:
-        break;                                /* reading an existing slot: the object still has a counted holder */
-    }
 }
 
 /**
@@ -4933,14 +3752,10 @@ static void checkStmtInner(Checker *c, Stmt *s);
 /**
  * @brief Check one statement and apply the depth and narrowing consequences it brings.
  *
- * The statement's effect counter is cleared on entry, then the statement is dispatched by kind: a
+ * A statement is dispatched by kind. A
  * declaration resolves its annotation and registers the binding, an assignment goes through the write
  * entry point, `if` / `while` record the facts their conditions prove and check their branches,
  * `match` opens one scope per arm, and blocks and domain blocks each take their own scope path.
- *
- * The effect counter is per statement: `??` may promote its subject into a temporary only when
- * nothing before it in the same statement has an effect, because that temporary is evaluated at the
- * top of the statement.
  *
  * @param c  Checker.
  * @param s  Statement to check.
@@ -4948,7 +3763,7 @@ static void checkStmtInner(Checker *c, Stmt *s);
 void checkStmt(Checker *c, Stmt *s) {
     /* A chain of else-if clauses grows the walk without opening blocks.
      * Reserve the outer function block in the 256-level syntax budget. */
-    if (c->ctx->mirTransfers && c->stmtDepth + 1 >= CHECK_STMT_DEPTH) {
+    if (c->stmtDepth + 1 >= CHECK_STMT_DEPTH) {
         ckErrorAt(c, s->line, s->span, NULL, "nesting too deep in a block (the compiler's limit is %d levels)", CHECK_STMT_DEPTH);
         return;
     }
@@ -4966,7 +3781,6 @@ static void checkStmtInner(Checker *c, Stmt *s) {
         ckError(c, s->line, NULL, "compile-time control requires a concrete function instance");
         return;
     }
-    c->stmtFx = 0;      /* per-statement effect counter starts at zero */
     switch (s->kind) {
         case ST_VAR: {
             /* Annotations are resolved here: the parser builds only unresolved type names. */
@@ -5011,7 +3825,7 @@ static void checkStmtInner(Checker *c, Stmt *s) {
             if (!s->u.var.init) {
                 /* The annotation mentions `T`, so whether a zero value exists cannot be decided now:
                  * the check is deferred to instantiation. */
-                bool delayed = c->ctx->mirTransfers && c->curFunc && s->u.var.mut && !s->u.var.isGlobal;
+                bool delayed = c->curFunc && s->u.var.mut && !s->u.var.isGlobal;
                 /* MIR checks concrete layouts and paths to each read. */
                 if (!delayed) ckDerivedUse(c, s->u.var.ann, NULL, s->line, DERIVE_ZERO);
                 if (!delayed && s->u.var.ann && mentionsParam(s->u.var.ann))
@@ -5036,6 +3850,7 @@ static void checkStmtInner(Checker *c, Stmt *s) {
                 s->type = s->u.var.ann ? s->u.var.ann : ttError(c->tt);
                 Sym *sym = declare(c, s->u.var.name, s->type, s->u.var.mut,
                                    !s->u.var.mut, s->line, c->scopes.len);
+                if (c->ctx->editor) editorBinding(c->ctx,sym,s->span,EC_LOCAL,NULL,s);
                 pMarkGlobal(s, sym);
                 /* No references are live before the first write to a reserved slot.
                  * Actual zero values also start at depth 0. Using slot depth would reject
@@ -5112,7 +3927,7 @@ static void checkStmtInner(Checker *c, Stmt *s) {
                     allocInit = strcmp(gn, "alloc") == 0;
                 }
             }
-            if (!s->u.var.mut && allocInit) {
+            if (!s->pipeInput && !s->u.var.mut && allocInit) {
                 ckWarn(c, s->line,
                        "`let` is about the **name**, not the object: it promises you will not"
                        " write through this name. A fresh allocation has no other name, so"
@@ -5128,21 +3943,13 @@ static void checkStmtInner(Checker *c, Stmt *s) {
             /* `let x = e?` is one of the positions that allows `?`: with an annotation the annotation
              * decides whether to dereference, and without one the initializer is a value position. */
             Type *it;
-            /* A binding **takes** a `@noCopy` value instead of copying it: the annotation
-             * promises the state has one name, and a transfer keeps that promise while a copy
-             * would break it. `moveOkHere` turns the copy rejection in `rejectNoCopy` into a
-             * transfer, with `moveIntoName` naming the destination. */
-            const bool savedMoveOk = c->moveOkHere;
-            const char *savedMoveInto = c->moveIntoName;
-            c->moveOkHere = true;
-            c->moveIntoName = s->u.var.name;
             if (s->u.var.init->kind == EX_TRY) it = checkTryInner(c, s->u.var.init);
             else if (s->u.var.ann) {
                 it = checkInto(c, s->u.var.ann, s->u.var.init);
                 /* The annotated form is the one people write once they know the type, so it has to
                  * report the same "two names, one plate" copy as the unannotated form; without the
                  * call here `var d: string = c` aliases silently while `var d = c` warns. */
-                warnSharedCopy(c, s->u.var.init, it);
+                if (!s->pipeInput && !s->macroInput) warnSharedCopy(c, s->u.var.init, it);
             }
             /* Without an annotation the natural type is kept, so a reference stays a reference; write
              * `let v = *p` to copy the value. Dereferencing here would make a reference returned by a
@@ -5152,19 +3959,10 @@ static void checkStmtInner(Checker *c, Stmt *s) {
                 /* An unannotated binding (`var b = a`) goes through `checkExpr` rather than
                  * `checkInto`, so "copying a container that shares storage" has to be checked
                  * separately here; otherwise `var b = a` would produce no warning at all. */
-                warnSharedCopy(c, s->u.var.init, it);
-                /* No annotation means `checkExpr`, which never rejects a copy, so the transfer is
-                 * recorded here for the plain-name case. A field or an element of a view is not a
-                 * transferable name: taking it out would leave the aggregate and the new binding
-                 * owning one plate, and the second destructor hands it back twice. */
-                if (!c->ctx->mirTransfers && !ckMoveNoCopyInto(c, s->u.var.init, s->u.var.name) &&
-                    s->u.var.init->kind != EX_IDENT)
-                    ckRejectNoCopyCopy(c, s->u.var.init, it);
+                if (!s->pipeInput && !s->macroInput) warnSharedCopy(c, s->u.var.init, it);
             }
-            c->moveOkHere = savedMoveOk;
-            c->moveIntoName = savedMoveInto;
 
-            if (c->ctx->mirTransfers && it && it->kind == TY_VOID) {
+            if (it && it->kind == TY_VOID) {
                 ckError(c, s->line, "A block produces a value only with an undiscarded final expression.",
                         "cannot bind an expression of type `void`");
                 it = ttError(c->tt);
@@ -5173,24 +3971,14 @@ static void checkStmtInner(Checker *c, Stmt *s) {
              * borrow of the stream, not a reference the user asked for. */
             rejectStreamBorrow(c, s->u.var.init);
 
-            /* Decided after the initializer is checked: `checkExpr` first fixes the home depth from the
-             * arguments, and this call then overrides it with the depth at which the value is really
-             * stored. */
-            markCallHomeIfEscaping(c, s->u.var.init, (int)c->scopes.len);
-
-            /* Downgrade the type inferred for `let` to read-only: `let p = ref x` yields `p: ref T`
-             * rather than `mut ref T`, and `let s = a[..]` yields `s: slice<T>`. The permission lives in
-             * the type and propagates with every copy, so `var q = p` cannot wash a writable reference
-             * back in. */
-            if (!s->u.var.mut && !s->u.var.ann) {
-                if (it && it->kind == TY_REF && it->mut) {
-                    Type *ro = ttRef(c->tt, it->inner);
-                    it = ro;
-                } else if (it && it->kind == TY_GENERIC && it->mut && ttIsViewType(it)) {
-                    it = ttViewReadonly(c->tt, it);
-                }
-            }
+            if (!s->pipeInput && !s->u.var.mut && !s->u.var.ann) it = ckInferredLetType(c->tt, it);
             Type *declT = s->u.var.ann ? s->u.var.ann : it;
+            if (s->unpackArity && !ttIsError(declT) &&
+                (!ttIsTuple(declT) || declT->targs.len != s->unpackArity)) {
+                ckErrorAt(c, s->line, s->span, NULL, "expected a tuple of %zu elements, found `%s`",
+                          s->unpackArity, typeStr(c, declT));
+                declT = ttError(c->tt);
+            }
 
             /* `let b: buf<T> = new T[n]`: the annotation names the **owning** form of the buffer, so
              * the initializer builds that value instead of a `slice<T>` view. The rule is the
@@ -5218,10 +4006,8 @@ static void checkStmtInner(Checker *c, Stmt *s) {
                         planSetCallee(init, ctor);
                         planSetAssocOwner(init, bt);
                         planSetNewAsBuffer(init, true);
-                        Vec args;
-                        vecInit(&args, c->arena, sizeof(Expr *));
-                        *(Expr **)vecPush(&args) = count;
-                        ckNewAsBufferCall(c, init, ctor, bt, &args);
+                        planSetUsed(ctor, true);
+                        ckNoteInstUse(ctor, bt);
                         it = bt;
                     }
                 }
@@ -5236,13 +4022,14 @@ static void checkStmtInner(Checker *c, Stmt *s) {
             Sym *sym = declare(c, s->u.var.name, s->type, s->u.var.mut,
                                !s->u.var.mut, s->line, c->scopes.len);
             planSetCName(s, sym->cname, RKIND_STMT);
+            if (c->ctx->editor && !s->unpackArity && !s->unpackDiscard)
+                editorBinding(c->ctx,sym,s->span,EC_LOCAL,s->u.var.init,s);
             if (!s->u.var.isGlobal) ckRememberInteger(c, sym, s->u.var.init);
             /* Record where a view's storage lives: only storage this frame owns may be indexed
              * for a reference, because a container may grow and move the plate behind a view.
              * A plain `let`/`var` of a view type keeps the flag false. */
             sym->frameStore = s->type && ttIsViewType(s->type) &&
                               exprIsFrameStorage(c, s->u.var.init);
-            noteAcyclicNestedLocal(c, s);   /* criterion (iv): reference-typed local in a nested block */
             /* Stage one of the `slice` migration (`-Wowned-view`): `new T[n]` allocates storage the
              * block owns, so holding it as a bare view loses the fact that it is the owner and that
              * nothing may grow it. The annotation that keeps that fact is `buf<T>`. Off by default:
@@ -5258,49 +4045,12 @@ static void checkStmtInner(Checker *c, Stmt *s) {
             /* A local whose type has an `@drop` hook makes that hook reachable: code generation
              * emits the call at the end of the block, and reachability pruning must not delete it. */
             markDropHooksUsed(c, s->type, 0);
-            /* Legacy implicitly clones a place. The declaration check owns
-             * signature diagnostics, and MIR handles explicit transfers. */
-            if (!c->ctx->mirTransfers && s->type && s->u.var.init && isPlace(s->u.var.init)) {
-                Type *vbase = ttBase(s->type);
-                StructDef *vsd = structOf(vbase);
-                if (vsd && vsd->legacyValueCopy && vsd->cloneMethod && vsd->cloneMethod->params.len == 1) {
-                    planSetUsed(vsd->cloneMethod, true);
-                    ckNoteInstUse(vsd->cloneMethod, vbase);
-                    planSetVarClone(s, true);
-                }
-            }
-            /* Record where this binding's value comes from (its initializer). Promotion walks the
-             * chain back: after `var n = new node`, `head = n` follows `n` to the `new` site and raises
-             * it to `head`'s level. A declaration without an initializer records NULL. */
+            /* Track the initializer as the origin of this binding. */
             noteOrigin(c, sym, s->u.var.init);
             if (sym && !sym->addressed) sym->heldSrc = s->u.var.init;
-                        /* A call as the initializer records a "pool site" (`poolSite`); the final
-                         * promotion replay uses it. `makesPool` is not asked here: that closure can be
-                         * computed only after all function bodies are checked. */
-                        /* Not recognized by shape: `vector<i32>::new()` is `EX_GENCALL` at parse time
-                         * and the checker rewrites it **in place** to `EX_ASSOC`/`EX_CALL`, so
-                         * recognizing by kind would miss it. Recording the original expression suffices;
-                         * it is needed only by the final replay, when the shape is settled. */
-            if (sym && !sym->addressed && s->u.var.init && s->u.var.init->kind != EX_NULL)
-            {
-                sym->poolSite = s->u.var.init;
-                if (dbgOn("EXTC_DBG_ZONE"))
-                    fprintf(stderr, "[decl] %s kind=%d poolSite=%p\n", sym->name ? sym->name : "-",
-                            (int)s->u.var.init->kind, (void *)sym->poolSite);
-            }
                 /* A binding that holds a reference: the depth of its pointee is computed from the
                  * initializer -- in `var cur: ?ref node = head`, `head` is a parameter, so the cursor has
                  * depth 0 and may be returned. */
-                /* A call as the initializer (`let t = make()`) needs separate bookkeeping: the layer the
-                 * references in its result land at is known only at the call site, because `arenaArg` is
-                 * chosen there, while the field table filled in below covers only struct literals.
-                 * Without this, field `t.p` would have no entry, `targetDepth(t)` would fall back to
-                 * `anRefDepth(sym)` and answer 0, and storing `t` into a shallower `b` would look safe
-                 * until the block exit frees the node.
-                 *
-                 * Rule: when the callee has a home arena it allocates in the arena passed by this call,
-                 * which is the level `markCallHomeIfEscaping` fixed from `at` above, so the result depth
-                 * is `at`. Here `at` is `c->scopes.len`, the level the binding sits at. */
             /* `global` storage lives outside any frame (code generation emits a block-scope `static`):
              * depth 0 with `outOfFrame` set, so "may a view cross a `yield`" answers itself. The
              * initializer must be a constant: a static-storage object is initialized once at program
@@ -5326,7 +4076,7 @@ static void checkStmtInner(Checker *c, Stmt *s) {
                  * call (`Type::fn(...)`) reaches the same arena through the hidden argument but
                  * builds its result through it, so a constructor result stays escapable:
                  * lifting for it rejected `return buf<T>::withCap(n)` from a generic body
-                 * (tests/stl/buf.extc). */
+                 * (buf case). */
                 if (exprIsCallKind(ini) && ini->kind != EX_ASSOC &&
                     planCallee(ini) && anNeedsHome(planCallee(ini)) && (int)c->scopes.len > d)
                     d = (int)c->scopes.len;      /* the callee has a home arena: use mine */
@@ -5335,31 +4085,14 @@ static void checkStmtInner(Checker *c, Stmt *s) {
                  * apply: its depth is **certainly** 0, not "not decided yet". This is what lets the
                  * `.data` of a view binding keep being used after being handed to an unsigned C
                  * function. */
-                /* The conclusion goes into the plan-side table: the scope is still alive right now,
-                 * while `coroCheckDeferred` runs only after the function body has been checked. */
                 bool oo = exprOutOfFrame(c, ini);
-                planSetVarInitOutOfFrame(s, oo);
                 if (oo) {
                     sym->outOfFrame = true;
                     anSetRefDepth(sym, 0);
                 } else {
                     anSetRefDepth(sym, d);
                 }
-                /* Reference binding: **the shallowest place it may point to** plus the alias source.
-                 *
-                 * The depth wanted for a destination `(*cur).f` is "the pointee that may live longest"
-                 * (a parameter contributes 0, a `new` in the frame contributes 1, min = 0), not the DFA's
-                 * max. A **copy** such as `var head = a` must also keep `a` as an alias (the source in
-                 * the field table): `head` and `a` share the pointee while `a` is retargeted later
-                 * (`a = p`), and the source flattened into `origin` is the one at copy time, which
-                 * cannot reach the later site. At `return head`, `promoteFieldsAt` asks along that
-                 * source what `a` currently points to, so the `new` in the loop is raised to home too.
-                 *
-                 * Zero values and literals, and **fresh allocations**, do not count: `var cur = null`
-                 * points at no caller storage, and letting it pull the min down to 0 would make the
-                 * destination of `(*cur).f = v` demand home for nothing; the source of
-                 * `var p = new node` is already covered by `origin`, and recording one more would only
-                 * add a needless requirement to retargets such as `cur = p`. */
+                /* A reference binding carries its initial source and minimum pointee depth. */
                 if (sym && tsub(c, s->type)->kind == TY_REF) {
                     Expr *ini = s->u.var.init;
                     ExprKind ik = ini->kind;
@@ -5382,12 +4115,7 @@ static void checkStmtInner(Checker *c, Stmt *s) {
                             alias = src && src->type && src->type->kind == TY_REF;
                         }
                         if (!alias) sym->minPointee = dd;
-                        /* Record the **source** only; leave `otherDepth` and the depth accounting
-                         * alone, since those two are depth upper bounds read by `targetDepth`, and
-                         * treating a declaration as a field write would add one layer to ordinary shapes
-                         * (`head = p` would then be wrongly rejected). The source is **not flattened**:
-                         * `var head = a` has to keep `a` as an alias so that promotion reaches the new
-                         * site after `a` is retargeted (`a = p`). */
+                        /* Preserve the alias itself for subsequent retargeting. */
                         sym->initSrc = ini;
                         sym->initSrcDepth = dd;
                         if (sym->initMinReq == 0 && dd > 0) sym->initMinReq = dd;
@@ -5404,22 +4132,28 @@ static void checkStmtInner(Checker *c, Stmt *s) {
              * it and a read falls back to the conservative answer -- the cost is a possible wrong
              * rejection, never a missed one. */
             if (s->u.var.init && s->u.var.init->kind == EX_STRUCTLIT && sym) {
+                bool complete = true;
                 for (size_t fi = 0; fi < s->u.var.init->u.lit.inits.len; fi++) {
                     FieldInit *fip = *(FieldInit **)vecAt(&s->u.var.init->u.lit.inits, fi);
+                    /* Inherited fields can carry the base's borrows. Keep the
+                     * conservative fallback for every unlisted field. */
+                    if (fip->update) { complete = false; break; }
                     c->curStoreVal = fip->value;          /* which value wrote this field */
                     noteFieldDepthWrite(c, sym, fip->name, targetDepth(c, fip->value));
                 }
                 c->curStoreVal = NULL;
-                /* The struct literal's field table is complete: every written field has an entry, and
-                 * an omitted field is either a nullable reference whose zero value is empty (depth 0) or
-                 * has no zero value and was already rejected when zero-filling. No field can hold an
-                 * unrecorded value. */
-                sym->fieldsComplete = true;
+                /* With no base, omitted fields have only their checked defaults. */
+                sym->fieldsComplete = complete;
             }
             return;
         }
 
         case ST_ASSIGN: {
+            if (s->u.assign.target->pipeUse) {
+                ckErrorAt(c, s->line, s->u.assign.target->span, "Pass `ref x` and write through the reference.",
+                          "cannot assign to a pipeline placeholder");
+                return;
+            }
             ckInvalidateInteger(c, s->u.assign.target);
             Expr *rhsOp = s->u.assign.value;
             if (rhsOp && rhsOp->prefix == PREFIX_SWAP_UPDATE) ckInvalidateInteger(c, rhsOp->u.un.operand);
@@ -5429,14 +4163,6 @@ static void checkStmtInner(Checker *c, Stmt *s) {
                 bool projections = s->u.assign.target->kind == EX_INDEX || s->u.assign.target->kind == EX_FIELD;
                 if (!dst || !src || (dst == src && !projections)) {
                     ckError(c, s->line, NULL, "take assignment requires provably disjoint positions");
-                    return;
-                }
-            }
-            if (!c->ctx->mirTransfers && rhsOp && rhsOp->prefix == PREFIX_SWAP_UPDATE &&
-                s->u.assign.target->kind == EX_IDENT) {
-                Sym *slot = lookup(c, s->u.assign.target->u.ident.name);
-                if (slot && (slot->movedLine || slot->droppedLine)) {
-                    ckError(c, s->line, NULL, "swap requires two live positions");
                     return;
                 }
             }
@@ -5726,18 +4452,8 @@ static void checkStmtInner(Checker *c, Stmt *s) {
                      * The cap is `c->scopes.len`: nothing in this frame lives past the current scope,
                      * which is the shallowest layer this store can demand. Only the number used for
                      * bookkeeping is capped; the `at0` passed to `checkEscape` below stays as it is. */
-                    /* Try promotion first: can every `new` in this value live to layer `at0`? If not,
-                     * the depth check below handles it. This must run before `checkEscape`, which reads
-                     * the value's depth. */
-                    promoteInto(c, v, at0);
                     checkAssignable(c, tt_, vt0, v, "assignment");
-                    /* When the destination is reached through a named reference (`(*cur).next = v`),
-                     * this `at0` reads an `anRefDepth` written in lexical order by the body walk: a later
-                     * `cur = p` has not been walked yet, so lexical order would change the answer. The
-                     * decision is therefore deferred until after the DFA and re-judged by "the
-                     * shallowest pointee" (see `recheckPendingRefStores`); other shapes still report on
-                     * the spot. */
-                    checkEscapeDefer(c, v, at0, s->line, "this reference", s->u.assign.target);
+                    checkEscape(c, v, at0, s->line, "this reference");
                     /* Retargeting carries the pointee depth along (`cur = cur.next`). */
                     if (s->u.assign.target->kind == EX_IDENT) {
                         Sym *slot0 = lookup(c, s->u.assign.target->u.ident.name);
@@ -5752,15 +4468,8 @@ static void checkStmtInner(Checker *c, Stmt *s) {
                                 slot0->minPointee = nd;
                             anSetRefDepth(slot0, nd);
                         }
-                        /* Carry the source along too: after `mid = n` the source of `mid` is `n`, so the
-                         * intermediate bindings in the promotion walk do not break the chain.
-                         *
-                         * Recorded only on this branch (a reference-typed target receiving a reference);
-                         * a slot whose address was taken is skipped because an alias may modify it.
-                         * Cycles such as `a = b  b = a` are stopped by the step limit of
-                         * `promoteInto`. */
+                        /* An assignment through a reference also changes the recorded origin. */
                         if (slot0) noteOrigin(c, slot0, v);
-                        if (slot0 && !slot0->addressed && v && v->kind != EX_NULL) slot0->poolSite = v;
                     }
                     /* A retarget on an element or a field (`a[0] = ref local`) has to be recorded too:
                      * otherwise `var a: [2]?ref node` has upper bound 0 after zero initialization, still 0
@@ -5769,19 +4478,11 @@ static void checkStmtInner(Checker *c, Stmt *s) {
                      * where inner references land. */
                     {
                         Sym *rootA = placeRoot(c, s->u.assign.target);
-                        /* `(*a).next = b`: `placeRoot` cannot walk past a dereference, so the slot has
-                         * to hang on `a`; otherwise the promotion for `return a` cannot reach the object
-                         * `b` points to (the cycle stays at block level => dangling on return). */
+                        /* A slot reached through a dereference belongs to the pointee. */
                         if (!rootA) rootA = destDerefSym(c, s->u.assign.target);
                         if (rootA && rootA->type && typeContainsRef(c->tt, rootA->type)) {
                             int dA = targetDepth(c, v);
-                            /* Recorded per field. When no address was taken an entry is overwritten
-                             * rather than merged, so the root's effective depth really does drop after
-                             * `h.p = null`; always taking the maximum would cause a wrong rejection. The
-                             * key is the **whole path** (`bx.mid.next` is recorded as `mid.next`, an
-                             * element as `[0]`): taking only the last segment would leave the source of a
-                             * two-level projection unmatched to the slot, and the `new` at
-                             * `return bx.mid.next` would never be promoted. */
+                            /* Keep the source for the updated field. */
                             const char *fn_ =
                                 (s->u.assign.target->kind == EX_FIELD ||
                                  s->u.assign.target->kind == EX_INDEX)
@@ -5798,7 +4499,6 @@ static void checkStmtInner(Checker *c, Stmt *s) {
                      * "this value really is the caller's" can stop it. Missing this call would produce a
                      * dangling reference. */
                     checkStoreEscape(c, v, s->u.assign.target, s->line);
-                    noteAcyclicStore(c, s, s->u.assign.target, v);
                     return;
                 }
 
@@ -5817,20 +4517,7 @@ static void checkStmtInner(Checker *c, Stmt *s) {
             Type *vt = checkMaybeTry(c, s->u.assign.value);
             ckNarrowWrite(c, tgt0);
 
-            /* Feed the destination depth to the `new` sites in the value first. Order matters: the
-             * two blocks below record `targetDepth(value)` into the target's depth table, and a late
-             * promotion would record the old number and cause a wrong rejection afterwards. */
-            int atDst = storeLayer(c, s->u.assign.target);
-            /* This binding now holds this value, so the source follows the value: `originOf` flattens
-             * the binding chain to its root expression, so `h = g` makes the source of `h` the root of
-             * `g` (the struct literal that produces the allocation), which the promotion walk has to
-             * reach. Without the update a declare-then-fill binding would stay unreachable: the walk
-             * stops at the empty declaration, the allocation stays in the block arena, and it is freed
-             * before the struct holding it is returned.
-             *
-             * Updated only for a direct assignment to the binding itself; `*q = v` and `s.f = v` write
-             * what the binding already points at, and a binding whose address was taken is skipped (an
-             * alias may modify it). */
+            /* Preserve the origin on direct assignments to unaliased bindings. */
             {
                 Sym *dst = (s->u.assign.target->kind == EX_IDENT)
                            ? identBindOf(s->u.assign.target) : NULL;
@@ -5843,20 +4530,12 @@ static void checkStmtInner(Checker *c, Stmt *s) {
                     dst->heldSrc = s->u.assign.value;
                 }
             }
-            /* One store: publication, promotion, the escape set, and the field table all go through
-             * `noteStore`. */
-            noteStore(c, s->u.assign.value, s->u.assign.target, atDst, s->line);
+            noteStore(c, s->u.assign.value, s->u.assign.target);
             if (requireMutable(c, s->u.assign.target, s->line, "write")) return;
             /* A value stored into a field or an element may not be deeper than the target. */
             checkStoreEscape(c, s->u.assign.value, s->u.assign.target, s->line);
             if (ttIsError(tt_)) return;
             checkAssignable(c, tt_, vt, s->u.assign.value, "assignment");
-            /* Storing into a `@value` place builds an independent value, so a place on the right is
-             * cloned (the same rule as a by-value argument). The old value of the place is dropped by
-             * the generator before the new one is stored, so the assignment is a drop-and-build pair
-             * rather than a bit copy that leaks the storage it replaced. */
-            if (ckValueCopyNeedsClone(c, tt_, s->u.assign.value)) planSetArgClone(s->u.assign.value, true);
-            noteAcyclicStore(c, s, s->u.assign.target, s->u.assign.value);
             return;
         }
 
@@ -5906,9 +4585,6 @@ static void checkStmtInner(Checker *c, Stmt *s) {
         case ST_WHILE: {
             ++c->integerLoop;
             ckNarrowBeginLoop(c, s->line);
-            /* A `while` condition may not be hoisted: a hoisted prefix is evaluated once before the
-             * loop instead of once per iteration. */
-            c->noHoist++;
             /* The condition is its own **place**: pushing a scope makes allocations inside it one layer
              * deeper, and it records whether the condition brought new allocation sites, which code
              * generation uses to decide whether it needs its own arena freed each iteration. Otherwise
@@ -5919,7 +4595,6 @@ static void checkStmtInner(Checker *c, Stmt *s) {
             expectBool(c, checkValue(c, s->u.whiles.cond), s->u.whiles.cond);
             popScope(c);
             planSetCondAllocs(s, (c->allocSites != sitesBefore));
-            c->noHoist--;
 
             /* A loop condition narrows the same way: the binding is known non-null inside the body.
              * Assigning to it cancels the proof and the next round compares again, as in
@@ -5989,16 +4664,8 @@ static void checkStmtInner(Checker *c, Stmt *s) {
                 checkExpr(c, s->u.yield_.value);
                 return;
             }
-            /* Rule 3: a suspension may not fall inside a block that reclaims its own storage, because
-             * that block's arena is freed before this coroutine resumes. */
-            if (c->placeBoundaryDepth > 0) {
-                ckError(c, s->line,
-                        "A suspension may not sit inside a block that creates a pool: the pool's"
-                        " place is released when the block exits, before the coroutine resumes."
-                        " Move the pool out of that block, or move the `yield` out of it"
-                        "",
-                        "`yield` inside a reclaimed block");
-            }
+            /* Block arenas in a coroutine live in its activation. MIR checks
+             * the lifetime of borrowed inputs and retains suspended roots. */
             Type *got = checkExpr(c, s->u.yield_.value);
             if (planYieldType(cf) && got && !ttIsError(got))
                 checkAssignable(c, planYieldType(cf), got, s->u.yield_.value, "the yielded value");
@@ -6057,7 +4724,7 @@ static void checkStmtInner(Checker *c, Stmt *s) {
              * and each gets its own sentence: a non-name (no place to kill), a type without a hook
              * (the statement would do nothing), and a name that has already given its value away. */
             Expr *tgt = s->u.drop_.target;
-            if (!tgt || tgt->kind != EX_IDENT) {
+            if (!tgt || tgt->kind != EX_IDENT || tgt->pipeUse) {
                 ckError(c, s->line,
                         "`drop` names a binding, not an expression: there is nothing left to mark"
                         " dead afterwards",
@@ -6070,48 +4737,11 @@ static void checkStmtInner(Checker *c, Stmt *s) {
                         tgt->u.ident.name);
                 return;
             }
-            if (sym->lentLine) {
-                ckError(c, s->line,
-                        "a task was given a read-only view of this value and reads it until the"
-                        " nursery block ends; dropping it now would free the bytes under the task.",
-                        "cannot drop `%s`: it is lent to a nursery", tgt->u.ident.name);
-                return;
-            }
-            if (c->ctx->mirTransfers) {
-                /* Path-dependent validity belongs to MIR. A subsequent whole
-                 * assignment can reactivate this binding on just one edge. */
-                markDropHooksUsed(c, sym->type, 0);
-                tgt->type = sym->type;
-                planSetBinding(tgt, sym->cname, sym->moduleSlot, sym->blockSlot);
-                return;
-            }
-            if (sym->droppedLine) {
-                ckError(c, s->line,
-                        "the hook already ran for this place; a plain assignment gives it a new"
-                        " value, and that value gets dropped when the block ends",
-                        "`%s` was already dropped", tgt->u.ident.name);
-                return;
-            }
-            if (sym->movedLine) {
-                ckError(c, s->line,
-                        "a move took the value out of this place, so there is nothing to drop here",
-                        "`%s` was moved into `%s`", tgt->u.ident.name,
-                        sym->movedInto ? sym->movedInto : "another binding");
-                return;
-            }
-            if (!typeHasDrop(c, sym->type, 0)) {
-                ckError(c, s->line,
-                        "`drop` is the explicit form of what the end of a block does: with no `@drop`"
-                        " method there is nothing to run",
-                        "`%s` has no `@drop` method", tgt->u.ident.name);
-                return;
-            }
+            /* Path-dependent validity belongs to MIR. A subsequent whole
+             * assignment can reactivate this binding on just one edge. */
             markDropHooksUsed(c, sym->type, 0);
-            /* Codegen needs the type to know which hooks to run, and the C name to print: the target
-             * is not passed through `checkExpr`, so both are attached here. */
             tgt->type = sym->type;
             planSetBinding(tgt, sym->cname, sym->moduleSlot, sym->blockSlot);
-            sym->droppedLine = s->line;
             return;
         }
         case ST_TRAP: {
@@ -6122,7 +4752,7 @@ static void checkStmtInner(Checker *c, Stmt *s) {
              * `ttIs(t, "slice<u8>")` is always false): a view of `u8` or a reference to `u8`. `mut` is a
              * permission and does not change what can be printed. */
             Type *t = checkExpr(c, s->u.trap_.explanation);
-            if (c->ctx->mirTransfers && t && t->kind == TY_REF) {
+            if (t && t->kind == TY_REF) {
                 ckError(c, s->line, "Convert C strings to a bounded byte slice first.",
                         "`trap` requires a string or slice<u8>, not a raw reference");
                 return;
@@ -6138,30 +4768,16 @@ static void checkStmtInner(Checker *c, Stmt *s) {
                 }
             }
             if (!isText) {
-                ckError(c, s->line, c->ctx->mirTransfers ?
-                        "Use a string literal or a byte slice with a known length." :
-                        "`trap` stops the program and prints its message, so the message has to be"
-                        " text: a string literal, a `slice<u8>`, or a `ref u8`.",
+                ckError(c, s->line, "Use a string literal or a byte slice with a known length.",
                         "`trap` needs a message of text, found `%s`", typeStr(c, t));
             }
             return;
         }
         case ST_RETURN: {
-            /* Leaving a nursery through `return` would run the function's epilogue -- and leave
-             * the block -- before the tasks it started have been joined. v1 refuses it instead of
-             * cancelling (cancellation is a later milestone). */
-            if (!c->ctx->mirTransfers && c->nurseryDepth > 0) {
-                ckError(c, s->line,
-                        "Every task started in a `nursery` block is joined when the block ends."
-                        " A `return` would leave before that, with threads still running and"
-                        " their owner's frames gone.",
-                        "cannot leave a nursery early");
-                return;
-            }
             Type *want = c->curFunc ? c->curFunc->ret : NULL;
             if (!s->u.ret.value) {
                 /* A bare exit from main has the same status as falling through. */
-                if (c->ctx->mirTransfers && want && ttIs(want, "i32") &&
+                if (want && ttIs(want, "i32") &&
                     !c->curFunc->owner && !strcmp(c->curFunc->name, "main")) return;
                 /* A coroutine ends by running out or by a bare `return`, both meaning "no more values",
                  * i.e. the state machine's completed state (code generation stores a sentinel).
@@ -6195,11 +4811,20 @@ static void checkStmtInner(Checker *c, Stmt *s) {
                 /* A lambda may omit its result type: the first `return <value>` decides it. Filling it
                  * in here lets the rest of the body and every later `return` be checked against the real
                  * type. */
-                if (c->curFunc && anLamInferRet(c->curFunc) && got && !ttIsError(got)) {
+                if (c->curFunc && anLamInferRet(c->curFunc)) {
+                    /* A deferred generic method has no known type here. Do
+                     * not turn an untyped value return into a void closure. */
+                    if (!got || ttIsError(got)) {
+                        if (!c->ctx->hasError)
+                            ckErrorAt(c, s->line, s->span, "Write an explicit result type after `->`.",
+                                      "cannot infer the result type of this lambda");
+                        got = ckReportedError(c);
+                    }
                     c->curFunc->ret = got;
                     anSetLamInferRet(c->curFunc, false);
                     return;
                 }
+                if (got && got->kind == TY_VOID) return;
                 ckError(c, s->line, NULL, "`%s` does not return a value",
                         c->curFunc ? c->curFunc->name : "this function");
                 return;
@@ -6214,18 +4839,8 @@ static void checkStmtInner(Checker *c, Stmt *s) {
             if (s->u.ret.value->kind == EX_TRY) {
                 Type *vt = checkTryInner(c, s->u.ret.value);
                 Type *wb = ttBase(want);
-                /* This branch skips the `checkEscape` below, so `promoteInto` does not run and the
-                 * allocation handed out by `e?` would not be recorded as escaping the frame; the pass
-                 * after the body would drop the site back to block level. The payload's references end up
-                 * owned by the caller, so it is published at layer 0. */
-                noteReturnPublish(c, s->u.ret.value, s->line);
-                promoteInto(c, s->u.ret.value, 0);
-                if (c->ctx->mirTransfers && want && want->kind == TY_REF)
+                if (want && want->kind == TY_REF)
                     checkAssignable(c, want, vt, s->u.ret.value, "return value");
-                /* One more fact: the `makesPool` closure has not been computed yet and its flag is
-                 * false, so promotion of pool sites cannot land; the replay after the closure raises it
-                 * once more from this fact. */
-                recordLvlFact(c, s->u.ret.value, 0);
                 /* `option<T>` and `result<T, E>` are **enum instances** (a `TY_ENUM` with type
                  * arguments) and `TY_GENERIC` is always false for them, so `TY_ENUM` has to be accepted
                  * here as well; otherwise the payload would not be compared at all and `return o?` from
@@ -6239,42 +4854,10 @@ static void checkStmtInner(Checker *c, Stmt *s) {
             }
 
             adoptContextType(s->u.ret.value, want);
-            /* Returning a plain local **moves** it: the state goes to the caller and the local dies
-             * at the end of the frame anyway, so a copy would be a second name for one state. Fields
-             * and elements keep being rejected -- taking one out would leave the aggregate
-             * half-owned. */
-            bool savedMoveOk = c->moveOkHere;
-            const char *savedMoveInto = c->moveIntoName;
-            const bool savedMoveIsReturn = c->moveIsReturn;
-            c->moveOkHere = true;
-            c->moveIntoName = "the caller";
-            c->moveIsReturn = true;
             Type *vt = checkTerminalExpr(c, s->u.ret.value, want);   /* a reference is wanted: do not dereference */
-            c->moveOkHere = savedMoveOk;
-            c->moveIntoName = savedMoveInto;
-            c->moveIsReturn = savedMoveIsReturn;
             if (vt && vt->kind == TY_NEVER) return;
             warnSharedReturn(c, s->u.ret.value, vt);
-            markCallHomeIfEscaping(c, s->u.ret.value, 0);    /* it is handed out: use the home arena */
             checkAssignable(c, want, vt, s->u.ret.value, "return value");
-            /* The caller receives a value that owns its storage, so returning a place of an
-             * `@value` type builds the caller's copy through `clone` instead of handing out the
-             * local's storage.
-             *
-             * A **bare local** is the exception: it dies with the frame, so the value is moved, not
-             * copied -- the same rule `@noCopy` follows above (the code generator skips that local's
-             * drop, because the caller owns the value now). A field, an element, `*p` or a parameter
-             * keeps the storage this frame does not own and is cloned. */
-            bool retMoves = false;
-            if (s->u.ret.value && s->u.ret.value->kind == EX_IDENT) {
-                Sym *rs = lookup(c, s->u.ret.value->u.ident.name);
-                retMoves = rs && rs->depth >= 1;
-            }
-            if (!retMoves && ckValueCopyNeedsClone(c, want, s->u.ret.value)) planSetRetClone(s, true);
-            /* A field, an element or `*p` cannot be taken out of the frame: the caller would own what the
-             * frame still owns, and both would free it. A bare local is moved above. */
-            if (s->u.ret.value && s->u.ret.value->kind != EX_IDENT)
-                ckOwningArgMoveOnly(c, want, s->u.ret.value, "return value");
             /* A returned reference must point at a parameter or at static data, i.e. depth 0. */
             if (dbgOn("EXTC_DBG_RET3"))
                 fprintf(stderr, "[ret3] %-8s line=%d kind=%d d=%d mentionsParam=%d\n",
@@ -6283,7 +4866,6 @@ static void checkStmtInner(Checker *c, Stmt *s) {
                         mentionsParam(s->u.ret.value->type)?1:0);
             /* The returned value is handed to the caller, so it is published at layer 0: a return value
              * is supposed to outlive this frame. */
-            noteReturnPublish(c, s->u.ret.value, s->line);
             noteReturnBorrow(c, s->u.ret.value);
             /* The depth model cannot see that a container's heap storage belongs to this frame, so
              * a view of it would be answered depth 0 and accepted; this check resolves the view to
@@ -6295,7 +4877,7 @@ static void checkStmtInner(Checker *c, Stmt *s) {
             Expr *result = s->u.ret.value;
             bool dispatched = result && result->kind == EX_METHOD && result->dynTrait;
             if (!ckReturnViewOfFrame(c, result, s->line) &&
-                !(c->ctx->mirTransfers && (c->activeLambda || dispatched)))
+                !(c->activeLambda || dispatched))
                 checkEscape(c, s->u.ret.value, 0, s->line, "this return value");
             return;
         }
@@ -6303,16 +4885,6 @@ static void checkStmtInner(Checker *c, Stmt *s) {
         case ST_BREAK:
         case ST_CONTINUE:
             ckNarrowEdge(c, s->kind == ST_CONTINUE);
-            /* A loop opened **inside** the nursery is fine (depth > 0); one outside it would make
-             * this statement jump out of the block before the tasks have been joined. */
-            if (!c->ctx->mirTransfers && c->nurseryDepth > 0 && c->nurseryLoopDepth == 0) {
-                ckError(c, s->line,
-                        "Every task started in a `nursery` block is joined when the block ends."
-                        " This loop is outside the nursery, so the jump would leave the block with"
-                        " those tasks still running.",
-                        "cannot leave a nursery early");
-                return;
-            }
             return;
         case ST_MATCH: {
             /* The value of `match e { variant => ... }` is the exhaustiveness check: with `if`/`else`
@@ -6321,11 +4893,6 @@ static void checkStmtInner(Checker *c, Stmt *s) {
             TypeDef *td = NULL;
             bool validMatch = checkMatchHead(c, s->u.match.scrutinee, &s->u.match.arms, s->line, &td);
             if (!validMatch) return;
-            /* The arms compare the subject once per variant, so a scrutinee that is not cheap
-             * to repeat must be evaluated into a temporary (same rule as the value-position
-             * match, EX_MATCH). */
-            if (!repeatablePure(s->u.match.scrutinee))
-                planSetNeedTemp(s->u.match.scrutinee, true);
             Type *sb = ttBase(s->u.match.scrutinee->type);
 
             /* Each arm's body opens its own scope, where the arm's payload bindings

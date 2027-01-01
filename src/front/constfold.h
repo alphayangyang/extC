@@ -138,11 +138,13 @@ bool cxLiteralFitsInt(uint64_t value, int bits, bool isSigned);
  */
 CxFold cxFoldExpr(const CxFoldEnv *env, Expr *e);
 
-/** @brief Apply the written builtin integer annotation before a named value is reused. */
-bool cxDeclaredWord(const GlobalDef *g, CxFold f, CxFoldValue *out);
-/** @brief Private lookup key for a local length waiting on module resolution. */
-const char *cxLengthKey(Arena *a, const Ctx *ctx, const GlobalDef *g);
+/** @brief Closed boolean arguments share the integer fold environment. */
+typedef bool (*CxFlagLookup)(void *ctx, Expr *id, bool *out);
+/** @brief Fold a closed expression without evaluating host procedures. */
+bool cxFoldBoolean(const CxFoldEnv *env, CxFlagLookup name, Expr *e, bool *out);
 
+/** @brief Apply the written builtin integer annotation before a named value is reused. */
+bool cxDeclaredWord(const GlobalDef *g, const Type *ann, CxFold f, CxFoldValue *out);
 /** @brief Evaluate a checked numeric or boolean initializer, returning NULL on success. */
 const char *cxStaticNumber(const CxFoldEnv *env, Expr *e, long double *out);
 

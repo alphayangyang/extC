@@ -13,6 +13,26 @@
  * 7. For an unknown host, storeRefUnknown records a pin by slot address. If registration fails, disable
  * sweep in the target region because the root set may be incomplete. */
 
+/* Legacy and standalone collector probes use the C allocator. MIR already
+ * supplies these names with its selected implementation. */
+#ifndef EXTC_RT_STORAGE
+#ifdef EXTC_CUSTOM_STORAGE
+#error "EXTC_CUSTOM_STORAGE requires MIR storage support"
+#endif
+#define extc_rt_malloc malloc
+#define extc_rt_calloc calloc
+#define extc_rt_realloc realloc
+#define extc_rt_free free
+#ifdef _WIN32
+#include <malloc.h>
+#define extc_rt_aligned_alloc(alignment, bytes) _aligned_malloc((bytes), (alignment))
+#define extc_rt_aligned_free(p, bytes, alignment) _aligned_free(p)
+#else
+#define extc_rt_aligned_alloc aligned_alloc
+#define extc_rt_aligned_free(p, bytes, alignment) free(p)
+#endif
+#endif
+
 /* ---- Diagnostics switch: declared here because the managed-byte ledger is maintained in the slab and free paths, which are emitted before the budget section [rt:trace] ----
  * Never on in a delivered build: compile the generated C with -DEXTC_RC_TRACE=1. Every counter it adds is file-level, so a
  * unit that runs several regions reports the sum. */

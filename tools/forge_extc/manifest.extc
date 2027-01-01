@@ -1,0 +1,163 @@
+// A deliberately small, closed TOML grammar. An unrecognised key, value,
+// character or duplicate declines the whole request, never just one field.
+use host
+use options
+use process
+use std::text::string
+use std::text::utf8
+
+struct config {
+    name:slice<u8>
+    entry:slice<u8>
+    out:slice<u8>
+    tests:slice<u8>
+    bench:slice<u8>
+    identity:slice<u8>
+}
+
+struct cursor {
+    bytes:slice<u8>
+    at:i64
+}
+
+fn peek(c:ref cursor)->u8 {
+    if c.at>=c.bytes.len() {return 0}
+    return c.bytes[c.at]
+}
+
+fn consume(c:mut ref cursor,b:u8)->bool {
+    if peek(c)!=b {return false}
+    c.at+=1
+    return true
+}
+
+fn space(c:mut ref cursor) {
+    while consume(c,32) || consume(c,9) {}
+}
+
+fn endLine(c:mut ref cursor)->bool {
+    space(c)
+    if consume(c,35) {
+        while peek(c)!=0 && peek(c)!=10 && peek(c)!=13 {c.at+=1}
+    }
+    if peek(c)==0 {return true}
+    consume(c,13)
+    return consume(c,10)
+}
+
+fn blank(c:mut ref cursor)->bool {
+    space(c)
+    while peek(c)==35 || peek(c)==10 || peek(c)==13 {
+        if !endLine(c) {return false}
+        space(c)
+    }
+    return true
+}
+
+fn word(c:mut ref cursor)->slice<u8> {
+    let start=c.at
+    while peek(c)>=97 && peek(c)<=122 {c.at+=1}
+    return c.bytes[start..c.at]
+}
+
+fn text(c:mut ref cursor)->slice<u8> {
+    let q=peek(c)
+    if q!=34 && q!=39 {return ""}
+    c.at+=1
+    let start=c.at
+    while peek(c)!=q {
+        if peek(c)==0 || peek(c)==10 || peek(c)==13 || peek(c)==92 {return ""}
+        c.at+=1
+    }
+    c.at+=1
+    return c.bytes[start..c.at-1]
+}
+
+fn entries(c:mut ref cursor)->slice<u8> {
+    var paths=string::withCap(128)
+    if !consume(c,91) || !blank(c) {return ""}
+    while peek(c)!=93 {
+        let path=text(c)
+        if path.len()==0 {return ""}
+        options::push(ref paths,path)
+        if !blank(c) {return ""}
+        if !consume(c,44) {break}
+        if !blank(c) {return ""}
+    }
+    if !consume(c,93) {return ""}
+    return paths.snapshot()
+}
+
+fn parse(bytes:slice<u8>,lock:bool,cfg:mut ref config)->bool {
+    if !utf8::valid(bytes) {return false}
+    for b in bytes {
+        if b==127 || b<32 && b!=9 && b!=10 && b!=13 {return false}
+    }
+    var c:cursor={bytes:bytes}
+    var section:slice<u8>=""
+    var seen:[5]bool
+    var version=false
+    var packages=false
+    while c.at<bytes.len() {
+        if !blank(ref c) {return false}
+        if c.at==bytes.len() {break}
+        if !lock && consume(ref c,91) {
+            space(ref c)
+            section=word(ref c)
+            let index=match section {
+                "project"=>0,"build"=>1,"test"=>2,"bench"=>3,"dependencies"=>4,_=>5
+            }
+            if index==5 || seen[index] {return false}
+            seen[index]=true
+            space(ref c)
+            if !consume(ref c,93) || !endLine(ref c) {return false}
+            continue
+        }
+        let key=word(ref c)
+        space(ref c)
+        if !consume(ref c,61) {return false}
+        space(ref c)
+        if lock {
+            if key=="version" && !version && consume(ref c,49) {version=true}
+            else if key=="package" && !packages && consume(ref c,91) && blank(ref c) && consume(ref c,93) {packages=true}
+            else {return false}
+        } else if section=="test" && key=="entries" && cfg.tests=="" {
+            cfg.tests=entries(ref c)
+            if cfg.tests.len()==0 {return false}
+        } else if section=="bench" && key=="entries" && cfg.bench=="" {
+            cfg.bench=entries(ref c)
+            if cfg.bench.len()==0 {return false}
+        } else {
+            let value=text(ref c)
+            if value.len()==0 {return false}
+            if section=="project" && key=="name" && cfg.name=="" {cfg.name=value}
+            else if section=="build" && key=="entry" && cfg.entry=="" {cfg.entry=value}
+            else if section=="build" && key=="out" && cfg.out=="" {cfg.out=value}
+            else {return false}
+        }
+        if !endLine(ref c) {return false}
+    }
+    return !lock || version
+}
+
+fn load(root:slice<u8>,locked:bool,cfg:mut ref config)->bool {
+    var identity=string::withCap(196)
+    for name in ["/packages.toml","/extc.lock","/extc.native.lock"] {
+        let path=host::join(root,name)
+        let kind=process::kind(path)
+        if kind==0 && name!="/packages.toml" {
+            if locked && name=="/extc.lock" {return false}
+            options::push(ref identity,"absent")
+            continue
+        }
+        if kind!=1 {return false}
+        if let some(data)=host::load(path,0) {
+            if name=="/extc.native.lock" {
+                if data!="{\"version\": 1, \"packages\": {}}\n" {return false}
+            } else if !parse(data,name=="/extc.lock",cfg) {return false}
+            options::push(ref identity,host::digest(data,0))
+        } else {return false}
+    }
+    cfg.identity=host::digest(identity.view(),0)
+    return true
+}

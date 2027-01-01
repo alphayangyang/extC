@@ -1,0 +1,21 @@
+use std::forge
+
+fn bindings(b: mut ref forge::bindings) {
+    b.library("zstd", "zstd.h")
+    b.owner("encoder", "ZSTD_CCtx", "ZSTD_freeCCtx", dropResult:"size")
+    b.owner("decoder", "ZSTD_DCtx", "ZSTD_freeDCtx", dropResult:"size")
+    b.call("newEncoder", "ZSTD_createCCtx", result:"encoder")
+    b.call("newDecoder", "ZSTD_createDCtx", result:"decoder")
+    let written = "count:ZSTD_isError"
+    let compress = "output:out input:bytes level:i32"
+    let decompress = "output:out input:bytes"
+    b.call("compress", "ZSTD_compressCCtx", compress, result:written, receiver:"encoder")
+    b.call("decompress", "ZSTD_decompressDCtx", decompress, result:written, receiver:"decoder")
+    b.call("compress", "ZSTD_compress", compress, result:written)
+    b.call("decompress", "ZSTD_decompress", decompress, result:written)
+    b.call("version", "ZSTD_versionNumber", result:"u32")
+    b.call("compressBound", "ZSTD_compressBound", "length:size", result:"size")
+    for op in ["minCLevel", "maxCLevel", "defaultCLevel"] {
+        b.call(op, f"ZSTD_{op}", result:"i32")
+    }
+}

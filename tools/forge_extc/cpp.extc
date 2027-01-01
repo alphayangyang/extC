@@ -1,0 +1,111 @@
+use contract
+use signature
+use std::text::string
+
+fn release(out:mut ref string,p:ref contract::plan,r:ref contract::rule) {
+    let name=r.owner
+    let child=r.name!="-"
+    let args=if child {", void* p"} else {""}
+    let init=if child {", held(p)"} else {""}
+    let moving=if child {", held(std::exchange(other.held,nullptr))"} else {""}
+    out.append(f"class {name} final {{\n    void* handle;\n")
+    if child {out.append(f"    void* held;\n    friend class {r.name};\n")}
+    for c in p.rules {
+        if c.mode=="owner" && c.name==name {out.append(f"    friend class {c.owner};\n")}
+    }
+    out.append(f"    explicit {name}(void* h{args}) noexcept : handle(h){init} {{}}\n")
+    out.append("    resource_error release_raw() noexcept {\n        if (!handle) return {};\n")
+    if r.result=="void" {
+        out.append(f"        detail::{r.symbol}(std::exchange(handle,nullptr));\n")
+    } else {
+        out.append(f"        const auto code = detail::{r.symbol}(std::exchange(handle,nullptr));\n")
+        if child {
+            let parent=p.rules[contract::lookup(p,r.name)]
+            out.append(f"        const auto second = detail::{parent.symbol}(std::exchange(held,nullptr));\n")
+            out.append(f"        if (code != {r.ok}) return {{1,code}};\n")
+            out.append(f"        if (second != {parent.ok}) return {{1,second}};\n")
+        } else {out.append(f"        if (code != {r.ok}) return {{1,code}};\n")}
+    }
+    out.append("        return {};\n    }\npublic:\n")
+    out.append(f"    {name}(const {name}&) = delete;\n    {name}& operator=(const {name}&) = delete;\n")
+    out.append(f"    {name}({name}&& other) noexcept : handle(std::exchange(other.handle,nullptr)){moving} {{}}\n")
+    out.append(f"    {name}& operator=({name}&& other) noexcept {{\n        if (this != &other) {{\n")
+    out.append("            release_raw();\n            handle = std::exchange(other.handle,nullptr);\n")
+    if child {out.append("            held = std::exchange(other.held,nullptr);\n")}
+    out.append("        }\n        return *this;\n    }\n")
+    out.append(f"    ~{name}() noexcept {{ release_raw(); }}\n")
+    out.append("    bool isOpen() const noexcept { return handle != nullptr; }\n")
+    out.append("    void close() { if (auto e = release_raw(); e.fault) throw e; }\n")
+    if child {
+        out.append(f"    {r.name} finish() {{\n")
+        out.append("        if (!handle) throw resource_error{6,0};\n")
+        out.append(f"        auto code = detail::{r.symbol}(std::exchange(handle,nullptr));\n")
+        out.append(f"        {r.name} result(std::exchange(held,nullptr));\n")
+        out.append(f"        if (code != {r.ok}) throw resource_error{{1,code}};\n")
+        out.append("        return result;\n    }\n")
+    }
+}
+
+fn body(out:mut ref string,p:ref contract::plan,c:ref contract::rule,sig:ref signature::parts) {
+    let recv=contract::receiver(p,c)
+    out.append(f"inline {sig.output} {recv}::{c.name}({sig.params}) {{\n")
+    if !sig.constructor {out.append("    if (!handle) throw resource_error{6,0};\n")}
+    let invoke=f"detail::{c.symbol}({sig.invoke})"
+    if !contract::direct(c) {out.append("    std::int64_t value = 0;\n")}
+    if contract::opening(c) {
+        if c.mode=="acquire" {out.append("    std::int32_t fault = 0;\n")}
+        out.append(f"    auto* h = {invoke};\n")
+        if c.mode=="acquire" {out.append("    if (fault) throw resource_error{fault,value};\n")}
+        out.append("    if (!h) throw resource_error{4,0};\n")
+        if sig.child {out.append(f"    return {c.owner}(h,std::exchange(handle,nullptr));\n")}
+        else {out.append(f"    return {c.owner}(h);\n")}
+    } else if c.mode=="direct" {
+        out.append(f"    return {invoke};\n")
+    } else {
+        out.append(f"    if (auto fault = {invoke}) throw resource_error{{fault,value}};\n")
+        if c.result=="branch" {out.append(f"    return value == {c.ok};\n")}
+        else if sig.output!="void" {out.append(f"    return static_cast<{sig.output}>(value);\n")}
+    }
+    out.append("}\n")
+}
+
+fn emit(p:ref contract::plan)->string {
+    // Fill each slot when declaring the foreign symbol. Owner slots
+    // are skipped in subsequent passes, which preserve interface order.
+    var sigs:mut slice<signature::parts> = new signature::parts[p.rules.len()]
+    var out=string::withCap(8192)
+    out.append("#pragma once\n#include <cstdint>\n#include <utility>\n#include <string_view>\n#include <span>\n")
+    out.append(f"namespace forge_{p.package} {{\n")
+    out.append("struct resource_error { std::int32_t fault; std::int64_t code; };\nnamespace detail {\nextern \"C\" {\n")
+    for j in 0..p.rules.len() {
+        let c=p.rules[j]
+        if c.mode=="owner" {
+            let ret=if c.result=="void" {"void"} else {"std::int32_t"}
+            out.append(f"{ret} {c.symbol}(void*);\n")
+        } else {
+            let sig=signature::lower(p,ref c,false)
+            sigs[j]=sig
+            out.append(f"{sig.checked} {c.symbol}({sig.raw});\n")
+        }
+    }
+    out.append("}\n}\n")
+    for r in p.rules {if r.mode=="owner" {out.append(f"class {r.owner};\n")}}
+    for r in p.rules {
+        if r.mode!="owner" {continue}
+        release(ref out,p,ref r)
+        for j in 0..p.rules.len() {
+            let c=p.rules[j]
+            if c.mode=="owner" || contract::receiver(p,ref c)!=r.owner {continue}
+            let sig=sigs[j]
+            let prefix=if sig.constructor {"static "} else {""}
+            out.append(f"    {prefix}{sig.output} {c.name}({sig.params});\n")
+        }
+        out.append("};\n")
+    }
+    for j in 0..p.rules.len() {
+        let c=p.rules[j]
+        if c.mode!="owner" {body(ref out,p,ref c,ref sigs[j])}
+    }
+    out.append("}\n")
+    return out
+}

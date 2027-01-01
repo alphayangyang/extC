@@ -1,0 +1,60 @@
+/* Error-preserving text input. Each console call saves its cursor before
+ * the result leaves this module, including on EOF and IO failure. */
+use std::text::string
+use std::io
+
+impl io::reader {
+    /** @brief Read one line without LF or CRLF. Blank lines are some(empty).
+     * EOF before the first byte returns none. A lone CR at EOF is data. */
+    fn tryReadLine(self: mut ref io::reader) -> result<?string, io::ioError> {
+        if self.eof()? { return success(none) }
+        var line: string
+        line.readLineFrom(self)?
+        return success(some(take line))
+    }
+
+    /** @brief Skip leading whitespace and read a token. EOF before the
+     * token returns none. A trailing whitespace byte stays unread. */
+    fn tryReadToken(self: mut ref io::reader) -> result<?string, io::ioError> {
+        var word: string
+        if word.readTokenFrom(self)? == 0 { return success(none) }
+        return success(some(take word))
+    }
+
+    /** @brief Read all remaining bytes. EOF yields an empty string. */
+    fn tryReadAll(self: mut ref io::reader) -> result<string, io::ioError> {
+        var bytes: string
+        bytes.readAllFrom(self)?
+        return success(take bytes)
+    }
+}
+
+/** @brief Read a line from stdin. Propagate read errors separately from EOF. */
+fn readLine() -> result<?string, io::ioError> {
+    var r = io::inSync()
+    let done = r.tryReadLine()
+    r.save()
+    return done
+}
+
+/** @brief Read a token from stdin, sharing its cursor with other input calls. */
+fn readToken() -> result<?string, io::ioError> {
+    var r = io::inSync()
+    let done = r.tryReadToken()
+    r.save()
+    return done
+}
+
+/** @brief Read the remaining bytes on stdin. Preserve read errors. */
+fn readAll() -> result<string, io::ioError> {
+    var r = io::inSync()
+    let done = r.tryReadAll()
+    r.save()
+    return done
+}
+
+impl io::stdinStream {
+    fn tryReadLine(self: ref io::stdinStream) -> result<?string, io::ioError> { return readLine() }
+    fn tryReadToken(self: ref io::stdinStream) -> result<?string, io::ioError> { return readToken() }
+    fn tryReadAll(self: ref io::stdinStream) -> result<string, io::ioError> { return readAll() }
+}

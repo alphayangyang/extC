@@ -101,7 +101,7 @@ bool extcDbgOn(void) { return dbgEnabled(); }
  */
 void extcDbgHit(const char *kind, const char *what, const char *file, int line) {
     if (!dbgEnabled()) return;
-    /* The `[assert]` / `[fallback]` prefix is what the gates and `check.sh` look
+    /* The `[assert]` / `[fallback]` prefix is what the diagnostic checks look
      * for: a red section comes from this compiler **aborting here**, not from some
      * string appearing in the output. Reaching a fallback is itself the signal. */
     fprintf(stderr, "[%s] %s:%d: %s\n", kind ? kind : "dbg", file ? file : "?", line, what ? what : "?");

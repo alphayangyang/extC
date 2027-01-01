@@ -1,0 +1,39 @@
+// Dependency-free manifests have exactly one source lock and no native state.
+// Unsupported inputs decline before writing. Never repair a locked build.
+use host
+use manifest
+use process
+use create
+
+fn run(cmd:slice<u8>,args:slice<slice<u8>>)->?i32 {
+    var locked=false
+    var dir:slice<u8>=""
+    var i:i64=0
+    while i<args.len() {
+        let arg=args[i]
+        i+=1
+        if arg=="--locked" {locked=true continue}
+        if arg=="--offline" {continue}
+        if dir!="" {return none}
+        if arg=="--project" {
+            if i==args.len() {return none}
+            dir=args[i]
+            i+=1
+        } else {dir=arg}
+        if dir.len()==0 || dir[0]==45 {return none}
+    }
+    if dir=="" {dir="."}
+    let root=process::real(dir)
+    if root=="" {return none}
+    var cfg:manifest::config={name:"",entry:"",out:"",tests:"",bench:"",identity:""}
+    if !manifest::load(root,locked || cmd=="vendor",ref cfg) {return none}
+    if !locked && cmd!="vendor" {
+        let path=host::join(root,"/extc.lock")
+        let data=create::content("/extc.lock","",false)
+        if host::digest(path,1)!=host::digest(data,0) && !host::projectFile(path,data) {
+            return some(process::error("cannot write extc.lock"))
+        }
+    }
+    println(f"{cmd} {root}")
+    return some(0)
+}

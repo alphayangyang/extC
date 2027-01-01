@@ -483,4 +483,3 @@ fn cellGen(c: shared<u8>) -> i64 {
         return g;
     }
 }
-

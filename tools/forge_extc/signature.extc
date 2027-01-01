@@ -1,0 +1,99 @@
+// One ordered traversal for the adapter declaration, public API and actuals.
+use contract
+use std::text::string
+
+struct parts {
+    raw:slice<u8>
+    params:slice<u8>
+    invoke:slice<u8>
+    checked:slice<u8>
+    output:slice<u8>
+    constructor:bool
+    child:bool
+}
+
+fn ty(tag:slice<u8>,rust:bool)->slice<u8> {
+    if rust {
+        return match tag {
+            "out"=>"&mut [u8]", "bytes"=>"&[u8]", "copy-blob"=>"&[u8]",
+            "text"=>"&str", "cstr"=>"&str", "size"=>"u64", "u32"=>"u32",
+            "f64"=>"f64", "f32"=>"f32", "int"=>"i32", "index"=>"i32", "i32"=>"i32",
+            "count"=>"i64", "copy-cstr"=>"i64", "copy-bytes"=>"i64",
+            "branch"=>"bool", _=>"()"
+        }
+    }
+    return match tag {
+        "out"=>"std::span<std::uint8_t>", "bytes"=>"std::span<const std::uint8_t>",
+        "copy-blob"=>"std::span<const std::uint8_t>", "cstr"=>"std::string_view",
+        "text"=>"std::string_view", "size"=>"std::uint64_t", "u32"=>"std::uint32_t",
+        "f32"=>"float", "f64"=>"double", "int"=>"std::int32_t", "index"=>"std::int32_t",
+        "i32"=>"std::int32_t", "count"=>"std::int64_t", "copy-cstr"=>"std::int64_t",
+        "copy-bytes"=>"std::int64_t", "branch"=>"bool", _=>"void"
+    }
+}
+
+fn add(out:mut ref string,text:slice<u8>) {
+    if out.len()>0 {out.append(", ")}
+    out.append(text)
+}
+
+fn pair(raw:mut ref string,actual:mut ref string,rust:bool,kind:slice<u8>,value:slice<u8>) {
+    if rust {add(raw,f"p{raw.len()}: {kind}")}
+    else {add(raw,kind)}
+    add(actual,value)
+}
+
+fn lower(p:ref contract::plan,c:ref contract::rule,rust:bool)->parts {
+    let opening=contract::opening(c)
+    let child=opening && contract::receiver(p,c)!=c.owner
+    let constructor=opening && !child
+    let rawPtr=if rust {"*mut c_void"} else {"void*"}
+    var raw=string::withCap(192)
+    var params=string::withCap(128)
+    var invoke=string::withCap(160)
+    if rust && !constructor {add(ref params,"&mut self")}
+    var n:i64=0
+    for arg in c.args {
+        if arg=="self" || arg=="parent" || arg=="held" {
+            let field=if arg=="held" {"held"} else {"handle"}
+            let value=if rust {f"self.{field}"} else {f"{field}"}
+            pair(ref raw,ref invoke,rust,rawPtr,value)
+            continue
+        }
+        let name=f"a{n}"
+        n+=1
+        let t=ty(arg,rust)
+        if rust {add(ref params,f"{name}: {t}")}
+        else {add(ref params,f"{t} {name}")}
+        if !contract::buffer(arg) {
+            pair(ref raw,ref invoke,rust,t,name)
+            continue
+        }
+        let out=arg=="out"
+        if rust {
+            let ptr=if out {"*mut u8"} else {"*const u8"}
+            let get=if out {"as_mut_ptr"} else {"as_ptr"}
+            pair(ref raw,ref invoke,true,ptr,f"{name}.{get}()")
+            pair(ref raw,ref invoke,true,"i64",f"{name}.len() as i64")
+        } else {
+            let ptr=if out {"std::uint8_t*"} else {"const std::uint8_t*"}
+            let data=if arg=="cstr" || arg=="text" {f"reinterpret_cast<const std::uint8_t*>({name}.data())"} else {f"{name}.data()"}
+            pair(ref raw,ref invoke,false,ptr,data)
+            pair(ref raw,ref invoke,false,"std::int64_t",f"static_cast<std::int64_t>({name}.size())")
+        }
+    }
+    let int32=ty("i32",rust)
+    if !contract::direct(c) {
+        if opening {
+            if rust {pair(ref raw,ref invoke,true,"*mut i32","&mut fault")}
+            else {pair(ref raw,ref invoke,false,"std::int32_t*","&fault")}
+        }
+        if rust {pair(ref raw,ref invoke,true,"*mut i64","&mut value")}
+        else {pair(ref raw,ref invoke,false,"std::int64_t*","&value")}
+    }
+    let result=ty(c.result,rust)
+    let abi=if opening {rawPtr} else if contract::direct(c) {result} else {int32}
+    let output=if opening {c.owner} else {result}
+    return parts{raw:raw.snapshot(),params:params.snapshot(),invoke:invoke.snapshot(),checked:abi,
+                 output:output,constructor:constructor,child:child}
+}

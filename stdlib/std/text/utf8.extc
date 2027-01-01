@@ -10,13 +10,13 @@ fn validPrefix(s: slice<u8>) -> i64 {
     var i: i64 = 0
     /* 成块跳过纯 ASCII 前缀。遇到高位为 1 的块，从块首继续逐标量检查，
      * 保留错误的精确位置，混合文本也只多看一个块。 */
-    while s.len - i >= 32 {
+    while s.len() - i >= 32 {
         var bits: u8 = 0
         for b in s[i..i + 32] { bits = bits | b }
         if bits >= 0x80 { break }
         i += 32
     }
-    while i < s.len {
+    while i < s.len() {
         if let some(d) = rune::decode(s, i) {
             i += d.width
         } else {
@@ -27,16 +27,16 @@ fn validPrefix(s: slice<u8>) -> i64 {
 }
 
 /** @brief 检查整个输入的 UTF-8 编码，不保留对输入的引用。 */
-fn valid(s: slice<u8>) -> bool { return validPrefix(s) == s.len }
+fn valid(s: slice<u8>) -> bool { return validPrefix(s) == s.len() }
 
 /** @brief 复制后验证并保存快照。传入只读视图时，调用者仍可能持有可写别名。 */
 fn from(s: slice<u8>) -> ?utf8 {
-    if s.len == 0 {
+    if s.len() == 0 {
         let empty: slice<u8> = ""
         return some(utf8(empty))
     }
-    var data = new u8[s.len]
-    copyInto<u8>(data, s, s.len)
+    var data = new u8[s.len()]
+    copyInto<u8>(data, s, s.len())
     if !valid(data) { return none }
     return some(utf8(data))
 }
@@ -51,18 +51,18 @@ fn fromRune(value: rune::rune) -> utf8 {
 @private
 @inline
 fn boundary(s: slice<u8>, off: i64) -> bool {
-    return off >= 0 && off <= s.len && (off == s.len || (s[off] & 0xc0) != 0x80)
+    return off >= 0 && off <= s.len() && (off == s.len() || (s[off] & 0xc0) != 0x80)
 }
 
 /* 已验证的不可变文本从边界起跳过 n 个标量。每步只读首字节，
  * 绝不将 n 加到字节下标上。负数或超出剩余标量数时返回 none。 */
 @private
 fn skip(s: slice<u8>, at: i64, n: i64) -> ?i64 {
-    if n < 0 || n > s.len - at { return none }
+    if n < 0 || n > s.len() - at { return none }
     var i = at
     var left = n
     while left > 0 {
-        if i == s.len { return none }
+        if i == s.len() { return none }
         let first = s[i]
         if first < 0x80 { i += 1 }
         else if first < 0xe0 { i += 2 }
@@ -111,7 +111,27 @@ impl utf8 {
 
     /** @brief 返回字节长度，时间为常数。 */
     @inline
-    fn byteLen(self: ref utf8) -> i64 { return self.bytes().len }
+    fn byteLen(self: ref utf8) -> i64 { return self.bytes().len() }
+
+    /** @brief 在字节预算内借出最长完整前缀。最多向前查三个续字节。 */
+    @inline
+    fn prefixBytes(self: ref utf8, limit: i64) -> utf8 {
+        let s = self.bytes()
+        var end = s.len().min(limit.max(0))
+        while !boundary(s, end) { end -= 1 }
+        return utf8(s[..end])
+    }
+
+    /** @brief 统计 UTF-16 码元数。四字节标量需要一对代理码元。 */
+    fn utf16Len(self: ref utf8) -> i64 {
+        var units: i64 = 0
+        for b in self.bytes() {
+            // Valid UTF-8 has one leading byte per scalar.
+            if (b & 0xc0) != 0x80 { units += 1 }
+            if b >= 0xf0 { units += 1 }
+        }
+        return units
+    }
 
     /** @brief 判断字节下标能否作为标量起点或文本末尾。 */
     @inline
@@ -124,7 +144,7 @@ impl utf8 {
         let s = self.bytes()
         var i: i64 = 0
         var n: i64 = 0
-        while i < s.len {
+        while i < s.len() {
             /* 仅续字节以 10 开头。每个标量恰有一个非续字节。 */
             n += match s[i] & 0xc0 { 0x80 => 0, _ => 1 }
             i += 1
@@ -185,4 +205,74 @@ impl utf8 {
     }
 
     use ==
+}
+
+/* Decode errors name the first unit of the offending scalar. */
+type utf16Error = | surrogate(i64) | shortBuffer(i64) | tooLarge
+
+/** @brief Convert native UTF-16 units to UTF-8 bytes, preserving U+0000 and the BOM.
+ * Returns the bytes written. An error leaves only complete prior scalars in out. */
+fn decodeUtf16(units: slice<u16>, out: mut slice<u8>) -> result<i64, utf16Error> {
+    var at: i64 = 0
+    var n: i64 = 0
+    while at < units.len() {
+        let first = at
+        var x = u32(units[at])
+        at += 1
+        if x < 128 {
+            if n == out.len() { return failure(utf16Error.shortBuffer(first)) }
+            out[n] = u8(x)
+            n += 1
+            continue
+        }
+        if x >= 0xd800 && x <= 0xdbff {
+            if at == units.len() { return failure(utf16Error.surrogate(first)) }
+            let low = u32(units[at])
+            if low < 0xdc00 || low > 0xdfff { return failure(utf16Error.surrogate(first)) }
+            x = 0x10000 + (x - 0xd800) * 1024 + (low - 0xdc00)
+            at += 1
+        }
+        let ch = rune::tryFrom(x) ?? return failure(utf16Error.surrogate(first))
+        let used = rune::encode(ch, out[n..]) ?? return failure(utf16Error.shortBuffer(first))
+        n += used
+    }
+    return success(n)
+}
+
+/** @brief Convert to independent immutable UTF-8 storage in one pass. */
+fn fromUtf16(units: slice<u16>) -> result<utf8, utf16Error> {
+    if units.len() == 0 {
+        let empty: slice<u8> = ""
+        return success(utf8(empty))
+    }
+    // A BMP unit takes up to three bytes, a pair only four in total.
+    if units.len() > i64(9223372036854775807) / 3 { return failure(utf16Error.tooLarge) }
+    var data = new u8[units.len() * 3]
+    let n = decodeUtf16(units, data)?
+    return success(utf8(data[..n]))
+}
+
+impl utf8 {
+    /** @brief Write UTF-16 units without a terminator. On short output the error
+     * names the UTF-8 byte offset of the next scalar. Never splits a pair. */
+    fn toUtf16(self: ref utf8, out: mut slice<u16>) -> result<i64, utf16Error> {
+        var n: i64 = 0
+        var offset: i64 = 0
+        for ch in *self {
+            let x = u32(ch)
+            if x < 0x10000 {
+                if n == out.len() { return failure(utf16Error.shortBuffer(offset)) }
+                out[n] = u16(x)
+                n += 1
+            } else {
+                if out.len() - n < 2 { return failure(utf16Error.shortBuffer(offset)) }
+                let v = x - 0x10000
+                out[n] = u16(0xd800 + (v >> 10))
+                out[n + 1] = u16(0xdc00 + (v & 1023))
+                n += 2
+            }
+            offset += ch.width()
+        }
+        return success(n)
+    }
 }

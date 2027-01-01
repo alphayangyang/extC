@@ -1,0 +1,287 @@
+// Only ordinary, directly declared C functions may use attached documentation
+// as evidence. The text can select an ABI shape, never supply generated code.
+use bindOwners as o
+use bindTree as tree
+use bindUtil as b
+use pkgtypes as t
+use std::text::ops
+use std::text::rune
+use std::text::string
+
+struct declaration {
+    name:slice<u8>
+    result:slice<u8>
+    args:slice<slice<u8>>
+    doc:slice<u8>
+    lower:slice<u8>
+    line:i64
+    reverse:slice<slice<u8>>
+    fn cite(self:ref declaration)->o::evidence {return {symbol:self.name,text:self.doc,line:self.line}}
+}
+
+// Normalize separators before checking phrases: a non-breaking space in
+// "not owned" or "main thread" must not turn a veto into positive evidence.
+fn separators(raw:slice<u8>)->slice<u8> {
+    var out=string::withCap(raw.len())
+    var i:i64=0
+    while i<raw.len() {
+        let c=rune::decode(raw,i) ?? {out.append("�") i+=1 continue}
+        let v=u32(c.value)
+        if v>=10 && v<=13 || v>=28 && v<=30 || v==0x85 || v==0x2028 || v==0x2029 {
+            out.push(10)
+        } else if v==31 || v==0xa0 || v==0x1680 || v>=0x2000 && v<=0x200a ||
+                  v==0x202f || v==0x205f || v==0x3000 {out.push(32)}
+        else {out.append(raw[i..i+c.width])}
+        i+=c.width
+    }
+    return out.snapshot()
+}
+
+fn clean(raw:slice<u8>)->slice<u8> {
+    var text=string::withCap(raw.len())
+    for row in separators(raw).pieces("\n") {
+        var line=row.trimStart()
+        if line.startsWith("///!") {line=line[4..]}
+        else if line.startsWith("///") || line.startsWith("//!") {line=line[3..]}
+        else {while line.startsWith("*") {line=line[1..]}}
+        for word in line.words(" \t\r\n") {
+            if text.len()>0 {text.push(32)}
+            text.append(word)
+        }
+    }
+    return text.snapshot()
+}
+fn wordEnd(text:slice<u8>,start:i64)->i64 {
+    var i=start
+    while i<text.len() && b::part(text[i]) {i+=1}
+    return i
+}
+fn choice(text:slice<u8>,choices:slice<u8>)->bool {
+    for opt in choices.pieces("|") {
+        if opt.endsWith("*") {
+            if text.startsWith(opt[..opt.len()-1]) {return true}
+        } else if text.startsWith(opt) && (text.len()==opt.len() || !b::part(text[opt.len()])) {return true}
+    }
+    return false
+}
+fn contains(text:slice<u8>,choices:slice<u8>)->bool {
+    var i:i64=0
+    while i<text.len() {
+        if !b::part(text[i]) {i+=1 continue}
+        if choice(text[i..],choices) {return true}
+        i=wordEnd(text,i)
+    }
+    return false
+}
+fn veto(text:slice<u8>)->bool {
+    if contains(text,"borrow*|shared|retain*|singleton|floating|cached|reference-count*|reference count*|not owned|owned by|belongs to|do not|don't|mustn't|transfer-none|transfer none|ownership|does not|must not|should not|never|only after|only before|conditionally|sometimes|unless|only if|until|require|requires|must first|before calling|after calling|callback|asynchronous*|thread-affine|thread affine|main thread|deprecated") {return true}
+    var i:i64=0
+    while i<text.len() {
+        if !b::part(text[i]) {i+=1 continue}
+        let tail=text[i..]
+        if tail.startsWith("cannot ") || tail.startsWith("can't ") {
+            let after=tail.after(" ") ?? ""
+            if choice(after.stripPrefix("be ") ?? after,"free*|releas*|destroy*") {return true}
+        }
+        if tail.startsWith("not ") {
+            var after=tail[4..]
+            if choice(after,"a|an|to") {after=after.after(" ") ?? ""}
+            if choice(after,"free*|releas*|allocat*|creat*|destroy*|new") {return true}
+        }
+        i=wordEnd(text,i)
+    }
+    return false
+}
+fn ambiguous(text:slice<u8>)->bool {
+    var i:i64=0
+    while i<text.len() {
+        let from=text.findFrom(i,"() ") ?? return false
+        i=from+3
+        let tail=text[i..]
+        if tail.startsWith("or ") || tail.startsWith("and ") {
+            let after=tail.after(" ") ?? ""
+            let end=wordEnd(after,0)
+            if end>0 && after[end..].trimStart().startsWith("(") {return true}
+        }
+    }
+    return false
+}
+fn related(doc:slice<u8>,text:slice<u8>,reverse:bool)->slice<slice<u8>> {
+    var found=b::words()
+    var i:i64=0
+    while i<text.len() {
+        if !b::part(text[i]) {i+=1 continue}
+        let start=i
+        i=wordEnd(text,start)
+        let verb=text[start..i]
+        if i==text.len() || text[i]!=32 {continue}
+        var pos=i+1
+        if reverse {
+            if !choice(verb,"free|frees|destroy|destroys|release|releases") {continue}
+            let article=wordEnd(text,pos)
+            if !choice(text[pos..article],"a|an|the") || article>=text.len() || text[article]!=32 {continue}
+            pos=article+1
+            var k=pos
+            var ok=false
+            while k<text.len() && k-pos<=80 {
+                if k>pos && (text[k..].startsWith(" allocated ") || text[k..].startsWith(" created ")) {
+                    pos=wordEnd(text,k+1)+1
+                    if text[pos..].startsWith("earlier ") {pos+=8}
+                    ok=true
+                    break
+                }
+                if !b::part(text[k]) && text[k]!=45 && text[k]!=32 {break}
+                k+=1
+            }
+            if !ok {continue}
+        } else {
+            if !choice(verb,"free|destroy|release") {continue}
+            if text[pos..].startsWith("it ") {pos+=3}
+            else if text[pos..].startsWith("the result ") {pos+=11}
+            else if text[pos..].startsWith("the returned ") {
+                pos+=13
+                let end=wordEnd(text,pos)
+                if pos==end || end>=text.len() || text[end]!=32 {continue}
+                pos=end+1
+            } else {continue}
+        }
+        let prep=wordEnd(text,pos)
+        if prep>=text.len() || text[prep]!=32 {continue}
+        let label=text[pos..prep]
+        if !choice(label,"with|using|via") && !(reverse && label=="by") {continue}
+        pos=prep+1
+        let end=wordEnd(text,pos)
+        if end==pos {continue}
+        let last=text[end..].trimStart().stripPrefix("(") ?? continue
+        if last.trimStart().startsWith(")") {found.push(doc[pos..end])}
+    }
+    return found.values()
+}
+
+fn declarations(h:ref tree::header,source:slice<u8>,held:mut ref b::index<slice<u8>>)->b::index<declaration> {
+    var result=b::table<declaration>()
+    for name in h.direct {
+        let entry=h.item(name)
+        if entry.kind!="function" {continue}
+        let node=entry.node
+        let pos=node.get("loc").get("offset").value.toI64() ?? -1
+        if pos<0 || pos>source.len()-name.len() || source[pos..pos+name.len()]!=name || !o::ordinary(name,node) {
+            held.put(name,"need one direct, ordinary, non-deprecated prototype")
+            continue
+        }
+        let (ret,args)=tree::splitArgs(tree::ctype(node))
+        let params=tree::params(node)
+        if params.len()==0 && args!="void" {held.put(name,"missing explicit parameter list") continue}
+        var count:i64=0
+        var left=pos
+        var right=pos
+        for n in tree::inner(node) {
+            if n.str("kind")!="FullComment" {continue}
+            count+=1
+            let bounds=n.get("range")
+            let end=bounds.get("end")
+            left=bounds.get("begin").get("offset").value.toI64() ?? -1
+            right=(end.get("offset").value.toI64() ?? -1)+(end.get("tokLen").value.toI64() ?? 0)
+        }
+        if count>1 {held.put(name,"ambiguous documentation blocks") continue}
+        if count==1 && (left<0 || right<=left || right>pos) {held.put(name,"cannot associate comment with prototype") continue}
+        let doc=clean(source[left..right])
+        let lower=doc.lowerAscii().snapshot()
+        result.put(name,declaration{name:name,result:ret,args:params,doc:doc,lower:lower,
+            line:source[..left].count("\n")+1,reverse:related(doc,lower,true)})
+    }
+    return result
+}
+fn number(s:slice<u8>)->?i64 {
+    let digits=s.stripPrefix("-") ?? s
+    if digits.len()==0 || digits.len()>10 {return none}
+    for digit in digits {if !b::digit(digit) {return none}}
+    return s.toI64()
+}
+fn constructor(d:declaration)->?slice<slice<u8>> {
+    if d.args.len()==0 {return some(o::emptyArgs())}
+    if d.args.len()!=1 || d.args[0]!="int" {return none}
+    var samples=b::words()
+    let text=d.lower
+    var i:i64=0
+    while i<text.len() {
+        let start=text.findFrom(i,"null if ") ?? break
+        i=start+8
+        if start>0 && b::part(text[start-1]) {continue}
+        let marker="invalid (i.e. outside the range ["
+        let begin=text.findFrom(i,marker) ?? continue
+        if begin-i>100 || text[i..begin].contains(".") || b::part(text[begin-1]) {continue}
+        let range=text[begin+marker.len()..].before("])") ?? continue
+        let lo=number(range.before(",") ?? "") ?? continue
+        let hi=number((range.after(",") ?? "").trimStart()) ?? continue
+        if samples.n>0 || lo<= -2147483648 || lo>hi || hi>=2147483648 {return none}
+        let mid=if lo+hi<0 {(lo+hi-1)/2} else {(lo+hi)/2}
+        for n in [lo,mid,hi] {t::unique(ref samples,f"{n}".snapshot())}
+    }
+    if samples.n==0 {return none}
+    return some(samples.values())
+}
+fn method(d:declaration)->?o::method {
+    let text=d.lower
+    if d.args.len()==0 || veto(text) || contains(text,"free*|destroy*|release*|consume*|invalidat*|after|before|only|must") {return none}
+    var kind:slice<u8>=""
+    var samples=o::emptyArgs()
+    if d.args.len()==1 {
+        if d.result=="void" && contains(text,"reset the state of|resets the state of") {kind="void"}
+        if d.result=="int" && contains(text,"return the number of|returns the number of|return the count of|returns the count of|return the size of|returns the size of") {kind="i32"}
+    } else if d.args.len()==2 && d.args[1]=="size_t" && d.result=="size_t" && contains(text,"returns a worst-case upper bound") {
+        kind="size"
+        var values=b::words()
+        values.push("0")
+        values.push("64")
+        samples=values.values()
+    }
+    if kind=="" {return none}
+    return some(o::method{symbol:d.name,result:kind,samples:samples,ptr:d.args[0],cite:d.cite()})
+}
+
+fn discover(h:ref tree::header,source:slice<u8>,only:slice<slice<u8>>,pairs:ref b::index<slice<u8>>)->o::discovery {
+    var held=b::table<slice<u8>>()
+    let decls=declarations(h,source,ref held)
+    var owners=b::list<o::owner>()
+    for d in decls.values.values() {
+        let name=d.name
+        held.put(name,"unsupported argument, result or call precondition")
+        let ty=d.result.stripSuffix(" *") ?? continue
+        if !b::ident(ty.stripPrefix("struct ") ?? ty) {continue}
+        let info=h.types.get(ty) ?? continue
+        if info.tag!="struct" {continue}
+        let explicit=pairs.has(name)
+        if veto(d.lower) || ambiguous(d.lower) || !explicit && !contains(d.lower,"allocate a new|allocates a new|create a new|creates a new|return a new|returns a new|newly created") {
+            held.put(name,"missing unambiguous new allocation or conflicting lifetime language")
+            continue
+        }
+        held.put(name,"constructor needs a documented input domain and defined failure behavior")
+        let samples=constructor(d) ?? continue
+        var targets=b::words()
+        for k in related(d.doc,d.lower,false) {t::unique(ref targets,k)}
+        for release in decls.values.values() {if b::has(release.reverse,name) {t::unique(ref targets,release.name)}}
+        if let some(drop)=pairs.get(name) {t::unique(ref targets,drop)}
+        if targets.n!=1 {
+            held.put(name,if targets.n==0 {"no explicit documented release relation"} else {"ambiguous release"})
+            continue
+        }
+        held.put(name,"release documentation or signature conflicts with the proposed pair")
+        let drop=decls.get(targets.data[0]) ?? continue
+        if drop.result!="void" || drop.args.len()!=1 || drop.args[0]!=d.result || veto(drop.lower) ||
+           drop.reverse.len()>1 || drop.reverse.len()==1 && drop.reverse[0]!=name ||
+           !explicit && !contains(drop.lower,"free|frees|destroy|destroys|release|releases") {continue}
+        var citations=b::list<o::evidence>()
+        if d.doc!="" {citations.push(d.cite())}
+        if drop.doc!="" {citations.push(drop.cite())}
+        if explicit {citations.push(o::evidence{symbol:name,text:f"Explicit --pair {name}={drop.name}".snapshot()})}
+        owners.push(o::owner{ctype:ty,name:o::camel(ty),acquire:name,drop:drop.name,samples:samples,
+            citations:citations.values(),methods:new o::method[0]})
+    }
+    var methods=b::list<o::method>()
+    for name in only {
+        let d=decls.get(name) ?? continue
+        if let some(m)=method(d) {methods.push(m)}
+    }
+    return o::select(owners.values(),methods.values(),held,only,pairs,"")
+}

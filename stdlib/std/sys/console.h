@@ -28,8 +28,8 @@ static inline void extc_cout_put(const uint8_t *p, int64_t n) {
 
 #ifdef EXTC_COUT_F64
 static inline void extc_cout_f64(double v) {
-    char b[32];
-    int n = snprintf(b, sizeof b, "%g", v);
-    if (n > 0 && (size_t)n < sizeof b) extc_cout_put((const uint8_t *)b, n);
+    char b[64];
+    ExtcDisplay text = extc_display_f64(b, v);
+    if (text.len > 0) extc_cout_put(text.data, text.len);
 }
 #endif

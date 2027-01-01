@@ -172,18 +172,23 @@ struct map<K, V> {
 
     fn new() -> map<K, V> { return map<K, V>::withCap(16) }
 
+    /** @brief An empty map has no root or storage until the first insertion. */
+    @empty
+    fn vacant() -> map<K, V> { return { root: i32(-1), freeHead: i32(-1) } }
+
     fn len(self: ref map<K, V>) -> i64 { return self.n }
     fn nodeCount(self: ref map<K, V>) -> i64 { return self.nnodes }
     fn capacity(self: ref map<K, V>) -> i64 { return self.ncap }
     /* 这张表**当下**在它自己池里占的字节（四处存储 + 两块草稿）。
      * 判据：`growStores` 把旧块当场还了 ⇒ 这个数只随当前 `ncap` 走，与长过多少次无关；
-     * 旧块若还留着，它会**大一整代**（见 tests/map/run.sh 的精确字节账）。 */
+     * 旧块若还留着，它会**大一整代**（见 映射回归测试 的精确字节账）。 */
     /* 这张表当下握着的字节：七块平坦存储 + 两块草稿，按块的 size class 报（不是请求字节）。 */
     /* 判据：`growStores` / `shrink` 把旧块当场还了 ⇒ 这个数只随当前 `ncap` 走。 */
     fn bytesOf(self: ref map<K, V>) -> i64 {
         return self.keys.bytesOf() + self.vals.bytesOf() + self.kids.bytesOf() + self.kn_.bytesOf() + self.kc.bytesOf() + self.kl.bytesOf() + self.kx.bytesOf() + self.path.bytesOf() + self.side.bytesOf()
     }
     fn height(self: ref map<K, V>) -> i64 {
+        if self.nnodes == 0 { return 0 }
         var h: i64 = 1
         var id: i32 = self.root
         while !self.leafOf(id) { id = self.kd(id, 0)  h = h + 1 }
@@ -195,7 +200,7 @@ struct map<K, V> {
      * 这一族（连同节点内查找 `childSlot` / `lowerIn`）都标了 `@inline`：它们只有一条访存，
      * 却在下降/分裂/合并的每一步都被调到。**不标的话 GCC 不肯内联** —— 每个内联点都会带进一份
      * 边界检查和一个带 `file:line` 常量的 `extc_trap` 调用，内联器按体积算不划算 ⇒ 这些访问器
-     * 全变成独立函数，`bench/stl` 的 map 因此慢 10.5%（实测，DEVLOG 第十一段续七）。
+     * 全变成独立函数，map 因此慢 10.5%。
      * 强制内联之后它们从 profile 里消失，GCC 也能跨过它们优化。
      * 注意：不是所有小函数都值得 —— `hashMap` 那 6 个小访问器加了只值 ~1%（噪声），别加。 */
 @inline
@@ -259,7 +264,8 @@ struct map<K, V> {
     @private fn moveEntries(self: mut ref map<K, V>, want: i64) {
         var nk = block<K>::withCap(want * 17)
         var nv = block<V>::withCap(want * 17)
-        var id = self.firstLeaf(self.root)
+        var id = i32(-1)
+        if self.nnodes != 0 { id = self.firstLeaf(self.root) }
         while id >= i32(0) {
             var j: i64 = 0
             while j < self.bn(id) {
@@ -348,6 +354,7 @@ struct map<K, V> {
     }
 
     fn contains(self: ref map<K, V>, k: K) -> bool {
+        if self.n == 0 { return false }
         let id = self.leafFor(k)
         let i = lowerIn(self, id, k)
         if i >= self.bn(id) { return false }
@@ -361,6 +368,7 @@ struct map<K, V> {
     fn [](self: ref map<K, V>, k: K) -> ?V { return self.get(k) }
 
     fn get(self: ref map<K, V>, k: K) -> ?V {
+        if self.n == 0 { return none }
         let id = self.leafFor(k)
         let i = lowerIn(self, id, k)
         if i >= self.bn(id) { return none }
@@ -371,6 +379,7 @@ struct map<K, V> {
     /* Rank of the first key not less than `k` -- the count of keys strictly less than `k`.
      * Descending adds whole subtrees, so this is O(log n) rather than a walk. */
     fn lowerBound(self: ref map<K, V>, k: K) -> i64 {
+        if self.n == 0 { return 0 }
         var rank: i64 = 0
         var id: i32 = self.root
         while !self.leafOf(id) {
@@ -396,6 +405,7 @@ struct map<K, V> {
     /* The i-th smallest entry, encoded as `leafId * 16 + position` (16 = ORDER, and a leaf never
      * holds more). Passing two numbers would mean a tuple type the language does not have. */
     fn rankAt(self: ref map<K, V>, i: i64) -> i64 {
+        if i < 0 || i >= self.n { trap("map: rank out of range") }
         var id: i32 = self.root
         var want: i64 = i
         while !self.leafOf(id) {
@@ -443,6 +453,14 @@ struct map<K, V> {
 
     /* ---------------------------------------------------------------- insert */
     fn put(self: mut ref map<K, V>, take k: K, take v: V) -> bool {
+        // Default construction and take leave no allocated nodes. Bootstrap
+        // through the same column growth path as a split, only on first write.
+        if self.nnodes == 0 {
+            self.freeHead = i32(-1)
+            self.path.growTo(SCRATCH)
+            self.side.growTo(SCRATCH)
+            self.root = self.newNode(true)
+        }
         /* Descend to the leaf, recording the path: a split has to be pushed back up it. */
         var id: i32 = self.root
         self.depth = 0
@@ -679,6 +697,7 @@ struct map<K, V> {
 
     /* ---------------------------------------------------------------- remove */
     fn remove(self: mut ref map<K, V>, k: K) -> bool {
+        if self.n == 0 { return false }
         var id: i32 = self.root
         self.depth = 0
         while !self.leafOf(id) {
@@ -772,6 +791,7 @@ struct map<K, V> {
      * the seven stores to exactly that size. Order, capacity and every entry stay where they were.
      * 新旧两代只在 move 的那一行同时在手（一块一块 `adopt`），所以这一下真的是 RSS。 */
     fn shrinkToFit(self: mut ref map<K, V>) {
+        if self.nnodes == 0 { return }
         var order:   mut slice<i32> = new i32[self.nnodes]   /* live nodes in BFS order = new ids */
         var old2new: mut slice<i32> = new i32[self.nnodes]
         var i: i64 = 0
@@ -874,6 +894,7 @@ struct map<K, V> {
     }
 
     fn clear(self: mut ref map<K, V>) {
+        if self.nnodes == 0 { return }
         self.discardEntries()
         self.freeHead = i32(-1)
         self.nnodes = 0
@@ -904,6 +925,10 @@ struct set<T> {
     }
 
     fn new() -> set<T> { return set<T>::withCap(16) }
+
+    /** @brief An unallocated ordered set, ready for insertion. */
+    @empty
+    fn vacant() -> set<T> { return { m: map<T, u8>::vacant() } }
 
     fn len(self: ref set<T>) -> i64 { return self.m.len() }
     /* **深拷贝**：集合拥有自己的 map，赋值是转移；要副本写 `clone()`。 */
@@ -943,6 +968,89 @@ struct set<T> {
 
     /* The i-th smallest element, i in [0, len). Walking `i` from 0 to len-1 is the ordered walk. */
     fn at(self: ref set<T>, i: i64) -> T { return self.m.keyAt(i) }
+
+    /** @brief 按升序写入只属于本集合的键。目标须能放下本集合，过短时不写入。 */
+    fn differenceInto(self: ref set<T>, other: ref set<T>, dst: mut slice<T>) -> ?i64 {
+        if dst.len() < self.len() { return none }
+        return some(mergeKeys(self, other, dst, true, false, false))
+    }
+
+    /** @brief 输出交集。按较小集合长度预留，过短时不写入。 */
+    fn intersectionInto(self: ref set<T>, other: ref set<T>, dst: mut slice<T>) -> ?i64 {
+        if dst.len() < self.len().min(other.len()) { return none }
+        return some(mergeKeys(self, other, dst, false, true, false))
+    }
+
+    /** @brief 输出并集。按两个集合长度之和预留，等价键取左侧。 */
+    fn unionInto(self: ref set<T>, other: ref set<T>, dst: mut slice<T>) -> ?i64 {
+        if dst.len() < self.len() || dst.len() - self.len() < other.len() { return none }
+        return some(mergeKeys(self, other, dst, true, true, true))
+    }
+
+    /** @brief 输出恰好属于一个集合的键。按两个集合长度之和预留。 */
+    fn symmetricDifferenceInto(self: ref set<T>, other: ref set<T>, dst: mut slice<T>) -> ?i64 {
+        if dst.len() < self.len() || dst.len() - self.len() < other.len() { return none }
+        return some(mergeKeys(self, other, dst, true, false, true))
+    }
+}
+
+// Both leaf chains advance monotonically. Specialize the selected regions
+// of the merge at each call. Compare keys using only the tree ordering.
+@private
+fn mergeKeys<T>(a: ref set<T>, b: ref set<T>, dst: mut slice<T>,
+                comptime onlyA: bool, comptime both: bool, comptime onlyB: bool) -> i64 {
+    comptime if !onlyB {
+        if a.len() == 0 { return 0 }
+    }
+    var left: i32 = -1
+    var right: i32 = -1
+    if a.len() > 0 { left = a.m.firstLeaf(a.m.root) }
+    if b.len() > 0 { right = b.m.firstLeaf(b.m.root) }
+    var j: i64 = 0
+    var written: i64 = 0
+    while left >= 0 {
+        for i in 0..a.m.bn(left) {
+            let key = a.m.kn(left, i)
+            // Keep differenceInto's original comparison order, right < left first.
+            while right >= 0 {
+                if j == b.m.bn(right) {
+                    right = b.m.nx(right)
+                    j = 0
+                } else {
+                    if !(b.m.kn(right, j) < key) { break }
+                    comptime if onlyB {
+                        dst[written] = b.m.kn(right, j)
+                        written += 1
+                    }
+                    j += 1
+                }
+            }
+            if right < 0 || key < b.m.kn(right, j) {
+                comptime if onlyA {
+                    dst[written] = key
+                    written += 1
+                }
+            } else {
+                comptime if both {
+                    dst[written] = key
+                    written += 1
+                }
+                comptime if onlyB { j += 1 }
+            }
+        }
+        left = a.m.nx(left)
+    }
+    comptime if onlyB {
+        while right >= 0 {
+            for k in j..b.m.bn(right) {
+                dst[written] = b.m.kn(right, k)
+                written += 1
+            }
+            right = b.m.nx(right)
+            j = 0
+        }
+    }
+    return written
 }
 
 /* ---------------------------------------------------------------------------------------

@@ -205,6 +205,9 @@ size_t vecLen(const Vec *v);
  */
 #define EXTC_MAX_DIAGS 20
 
+/* Shared source identity for diagnostics, editor metadata and the parse cache. */
+#define PRELUDE_PATH "<extc prelude>"
+
 /* The containing context identifies the file. Zero length means no AST origin. */
 typedef struct { uint32_t begin, end; } SourceSpan;
 
@@ -220,61 +223,24 @@ typedef struct Diag {
     struct DiagLabel *related; /* optional source label, never another error */
 } Diag;
 
-/* ---------------------------------------------------------------- contract
- * The compile-time SLA contract is a **command-line** obligation: a memory budget, a
- * pause budget and the live set the two are promised against. These two structs are data
- * only -- the solver that judges a contract and the synthesizer that turns it into runtime
- * knobs live in contract.c, because the driver and the code generator both have to carry
- * the numbers and neither needs the arithmetic.
- *
- * Every field is an integer so the structs can sit in Ctx: this header is the bottom layer
- * and cannot reach up to the solver's header. The unit of each field is named in it.
- */
-
-/** @brief The calibrated constants a contract is judged with, in exact integers. */
-typedef struct {
-    long long B;        /*!< bytes the runtime keeps for one slab: 1 << EXTC_RC_SLAB_BITS */
-    long long kn;       /*!< kappa_M numerator: live-set multiplier of the heap model */
-    long long kd;       /*!< kappa_M denominator */
-    long long gn;       /*!< g numerator: garbage a collected slot produces */
-    long long gd;       /*!< g denominator */
-    long long K;        /*!< EXTC_RC_MARK_EVERY: allocations between two marking windows */
-    long long tauT;     /*!< picoseconds one popped slot costs (tau_t) */
-    long long Ws;       /*!< EXTC_RC_SWEEP_BUDGET: words one sweep step may free */
-    long long W64;      /*!< slots per bitmap word (64) */
-    long long tauS;     /*!< picoseconds one swept word costs (tau_s) */
-    long long c0;       /*!< fixed per-step cost, picoseconds */
-    long long bCap;     /*!< largest batch the runtime accepts (EXTC_RC_MARK_BATCH_MAX) */
-    long long ctNum;    /*!< c_t numerator, in nanoseconds per byte */
-    long long ctDen;    /*!< c_t denominator */
-    long long csfNum;   /*!< c_sF numerator, in nanoseconds per byte */
-    long long csfDen;   /*!< c_sF denominator */
-} ContractCalib;
-
-/** @brief What the command line said about the contract; all-zero means "no contract". */
-typedef struct {
-    bool               active;     /*!< at least one `--contract-*` budget was given */
-    bool               haveMem;    /*!< `--contract-mem` was given */
-    bool               havePause;  /*!< `--contract-pause` was given */
-    bool               haveLive;   /*!< `--contract-live` was given */
-    bool               enforce;    /*!< `--contract-enforce`: hard round cap in the runtime */
-    bool               explain;    /*!< `--explain-contract`: full derivation on stderr */
-    unsigned long long memBytes;   /*!< M_max in bytes */
-    unsigned long long pausePs;    /*!< P_max in picoseconds */
-    long long          liveBytes;  /*!< L in bytes */
-} ContractSpec;
-
 typedef struct {
     Arena      *arena;
     const char *path;
     const char *src;
     size_t      srcLen;
+    const char *sdkId; /* stable graph identity, independent of installation path */
+    const char *sdkFacts;
+    size_t sdkSize;
+    const char *sdkMir;
+    size_t sdkMirSize;
+    Buf *sdkLowered;
+    Buf *sdkCapture; /* publication only */
+    const struct ExtcRequest *editor; /* opt-in editor observer */
     size_t *lineStarts, lineCount;
 
     bool hasError;
     /* Warning channel: diagnostics that do not change the exit code. */
     int  warnCount;
-    bool mirTransfers; /* enable explicit transfer syntax on the MIR path */
     bool noWarn;      /* `-w`: do not print any warning */
     bool warnOwnedView; /* `-Wowned-view`: warn when `new T[n]` is held as a bare view */
     bool noNarrowArith; /* `-Wno-narrow-arith`: silence the widened-narrow-arithmetic warning */
@@ -282,20 +248,6 @@ typedef struct {
      * only in the library exists so user code cannot hide C in an extC program; the compiler
      * fixtures need the diagnostics exercised, and this is their door. */
     bool allowC;
-    /* Group-certificate prototype (experiments, off by default): -1 = the prototype's runtime text
-     * is not emitted at all, 0/1/2 = emit it in baseline / metadata / skipping mode. Not a language
-     * feature. */
-    int rcGroup;
-    /* The compile-time SLA contract (`--contract-mem` / `--contract-pause` /
-     * `--contract-live`). `contract.active` false is the whole zero-regression guarantee:
-     * nothing in the generator reads either struct unless a contract was asked for, so the
-     * generated C of a build without contract flags is unchanged byte for byte. */
-    ContractSpec  contract;
-    ContractCalib contractCalib;
-    /* Value-level comptime: on the second emission the entry body becomes a runner that
-     * evaluates every recorded site and writes its bytes out. The product is emitted with
-     * this false, so a program that never calls a `@comptime` function pays nothing. */
-    bool ctRunner;
     Diag diags[EXTC_MAX_DIAGS];   /* recorded in the order they were found */
     int  diagCount;               /* how many slots of `diags` are live */
     bool diagOverflow;            /* a diagnostic was dropped because the cap was reached */
@@ -319,6 +271,14 @@ typedef struct DiagLabel {
  * @param on  `true` emits JSON, `false` (the default) keeps the text form.
  */
 void ctxSetDiagJson(bool on);
+
+typedef enum { DIAG_CHECK, DIAG_COMPTIME, DIAG_EMIT, DIAG_DONE } DiagPhase;
+/** @brief Record diagnostics for an optional, single JSON response. */
+void ctxBeginReport(Arena *arena, bool quiet);
+/** @brief Advance after the preceding stage completed successfully. */
+void ctxDiagPhase(DiagPhase phase);
+/** @brief Detach the request and return its JSON or NULL when disabled. */
+const char *ctxFinishReport(bool ok);
 typedef struct {
     const char *name;
     bool ambiguous;

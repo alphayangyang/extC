@@ -1,0 +1,171 @@
+// Native object and link actions. The preprocessor signs the exact bytes later
+// compiled. Only generated code with ordinary system headers may skip that probe.
+use config
+use host
+use jobdeps as deps
+use jobutil as u
+use options
+use process
+use std::text::ops
+use std::text::string
+
+fn pair(arg:slice<u8>)->bool {
+    return arg=="-I" || arg=="-D" || arg=="-U" || arg=="-isystem"
+}
+fn preprocessor(arg:slice<u8>)->bool {
+    return arg.startsWith("-I") || arg.startsWith("-D") || arg.startsWith("-U") || arg.startsWith("-isystem")
+}
+fn simple(j:ref u::job,flags:slice<u8>)->bool {
+    if !j.system.startsWith("Linux/") || j.contracts || host::env("CPATH")!="" || host::env("C_INCLUDE_PATH")!="" {return false}
+    for arg in process::unpack(flags) {if preprocessor(arg) {return false}}
+    return true
+}
+
+struct preprocessed {
+    path:slice<u8>
+    flags:slice<u8>
+}
+
+fn preprocess(j:ref u::job,path:slice<u8>,flags:slice<u8>,slot:slice<u8>,result:mut ref preprocessed)->i32 {
+    if slot=="0" && host::digest(j.source,1)!=j.generated {return u::fail("generated C changed during compilation")}
+    let suffix=if j.language=="c++" {".ii"} else {".i"}
+    let out=f"{j.work}/native-{slot}{suffix}".snapshot()
+    let dep=f"{j.work}/headers-{slot}.d"
+    if !process::clear(out) || !process::clear(dep.view()) {return u::fail("cannot prepare preprocessor files")}
+    var cmd=string::from(process::command(j.opts.cc,flags))
+    if j.language!="" {cmd.append(f"-x\0{j.language}\0")}
+    cmd.append(f"-E\0-MD\0-MF\0{dep}\0-MT\0unit\0{path}\0-o\0{out}\0")
+    let code=u::command(j,cmd.view(),"")
+    if code!=0 {return code}
+    var filtered=string::withCap(flags.len())
+    var skip=false
+    for flag in process::unpack(flags) {
+        if skip {skip=false}
+        else if pair(flag) {skip=true}
+        else if !preprocessor(flag) {options::push(ref filtered,flag)}
+    }
+    result.path=out
+    result.flags=filtered.snapshot()
+    return 0
+}
+
+fn object(j:mut ref u::job,path:slice<u8>,flags:slice<u8>,slot:i64,out:mut ref u::artifact)->i32 {
+    let generated=if slot==0 {j.generated} else {""}
+    let stage=f"object:{slot}"
+    let id=host::digest(f"compile\0{j.context}\0{path}\0{generated}\0{flags}",0)
+    let obj=f"{j.work}/native-{slot}.o".snapshot()
+    let shortcut=slot==0 && simple(j,flags)
+    if shortcut && !j.opts.fresh {
+        let old=u::load(j.base,id)
+        if deps::valid(j.base,old) {
+            let token=old.str("o")
+            if let some(bytes)=u::get(j.base,token) {
+                *out={path:obj,token:token,data:bytes}
+                u::note(j,stage.view(),"hit","dependencies unchanged","")
+                return 0
+            }
+        }
+    }
+    var pp:preprocessed={path:"",flags:""}
+    let code=preprocess(j,path,flags,f"{slot}",ref pp)
+    if code!=0 {return code}
+    let sum=host::digest(pp.path,1)
+    if sum=="" {return u::fail("missing preprocessor output")}
+    let identity=host::digest(f"preprocessed\0{j.context}\0{sum}\0{flags}",0)
+    var token:slice<u8>=""
+    if !j.opts.fresh {token=u::load(j.base,identity).str("o")}
+    if let some(data)=u::get(j.base,token) {
+        *out={path:obj,token:token,data:data}
+        u::note(j,stage.view(),"hit","preprocessed bytes match","")
+    } else {
+        if !process::clear(obj) {return u::fail("cannot prepare object file")}
+        let cmd=f"{j.opts.cc}\0{pp.flags}-c\0{pp.path}\0-o\0{obj}\0"
+        let status=u::command(j,cmd.view(),"")
+        if status!=0 {return status}
+        let data=host::load(obj,0) ?? return u::fail("missing object file")
+        token=u::put(j.base,data)
+        if token=="" || !u::save(j.base,identity,f"{{\"o\":\"{token}\"}}") {return u::fail("cannot save object")}
+        *out={path:obj,token:token,data:data}
+        u::note(j,stage.view(),"built","new preprocessed input","")
+    }
+    if shortcut {
+        let inputs=deps::headers(j,"0",path)
+        if inputs!="" {
+            let dep=u::put(j.base,inputs)
+            if dep!="" {u::save(j.base,id,f"{{\"o\":\"{token}\",\"deps\":\"{dep}\"}}")}
+        }
+    }
+    return 0
+}
+
+fn saveLink(j:ref u::job,log:slice<u8>,objects:slice<u::artifact>,flags:slice<u8>,
+            libraries:slice<slice<u8>>,key:slice<u8>,token:slice<u8>) {
+    var files=string::from(u::packed(libraries))
+    var dirs=string::withCap(128)
+    for arg in process::unpack(flags) {
+        if arg.startsWith("-L") {options::push(ref dirs,host::absolute(j.root,arg[2..]))}
+    }
+    let search=host::env("LIBRARY_PATH")
+    if search!="" {
+        for item in search.pieces(":") {options::push(ref dirs,host::absolute(j.root,item))}
+    }
+    for line in log.pieces("\n") {
+        if line=="" {continue}
+        let candidate=host::absolute(j.root,line)
+        if !host::exists(candidate,1) {continue}
+        var object=false
+        for obj in objects {if candidate==obj.path {object=true break}}
+        if !object {options::push(ref files,candidate)}
+    }
+    if files.len()==0 {return}
+    let inputs=deps::snapshot(process::unpack(files.view()),process::unpack(dirs.view()),"")
+    if inputs=="" {return}
+    let ptr=u::put(j.base,inputs)
+    if ptr!="" {u::save(j.base,key,f"{{\"bin\":\"{token}\",\"deps\":\"{ptr}\"}}")}
+}
+
+fn link(j:mut ref u::job,objects:slice<u::artifact>,flags:slice<u8>,libraries:slice<slice<u8>>,
+        nativeIdentity:slice<u8>,out:mut ref u::artifact)->i32 {
+    var ids=string::withCap(objects.len()*64)
+    for obj in objects {ids.append(obj.token)}
+    let key=host::digest(f"link\0{j.context}\0{ids}\0{nativeIdentity}\0{flags}",0)
+    if !j.opts.fresh {
+        let old=u::load(j.base,key)
+        if deps::valid(j.base,old) {
+            let token=old.str("bin")
+            if let some(data)=u::get(j.base,token) {
+                *out={path:j.exe,token:token,data:data}
+                u::note(j,"link","hit","object and library inputs match","")
+                return 0
+            }
+        }
+    }
+    var argv=string::withCap(256)
+    options::push(ref argv,j.opts.cc)
+    for obj in objects {
+        if !u::install(obj.path,obj.data,false) {return u::fail("cannot stage native object")}
+        options::push(ref argv,obj.path)
+    }
+    argv.append(flags)
+    var trace:slice<u8>=""
+    if j.system.startsWith("Linux/") {
+        trace=host::join(j.work,"/link.trace")
+        if !process::clear(trace) {return u::fail("cannot prepare link trace")}
+        options::push(ref argv,"-Wl,-t")
+    }
+    options::push(ref argv,"-o")
+    options::push(ref argv,j.exe)
+    if !process::clear(j.exe) {return u::fail("cannot prepare linker output")}
+    let code=u::command(j,argv.view(),trace)
+    if code!=0 {return code}
+    let data=host::load(j.exe,0) ?? return u::fail("missing linker output")
+    let token=u::put(j.base,data)
+    if token=="" {return u::fail("cannot save linker output")}
+    if trace!="" {
+        let log=host::load(trace,0) ?? ""
+        saveLink(j,log,objects,flags,libraries,key,token)
+    }
+    *out={path:j.exe,token:token,data:data}
+    u::note(j,"link","built","new objects or library inputs","")
+    return 0
+}

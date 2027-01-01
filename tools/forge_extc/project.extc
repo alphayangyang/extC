@@ -1,0 +1,267 @@
+// Preflight the entire invocation before creating a work directory or running
+// its first target. Projects outside this subset retain the full resolver.
+use build
+use host
+use manifest
+use options
+use process
+use std::text::string
+use std::io
+
+struct request {
+    cmd:slice<u8>
+    root:slice<u8>
+    cache:slice<u8>
+    out:slice<u8>
+    flags:slice<u8>
+    program:slice<u8>
+    repeat:i64
+    locked:bool
+}
+
+struct target {
+    entry:slice<u8>
+    name:slice<u8>
+    out:slice<u8>
+}
+
+fn parse(args:slice<slice<u8>>,r:mut ref request)->bool {
+    var i:i64=3
+    var dir:slice<u8>=""
+    var opt:slice<u8>=""
+    var quiet=false
+    var narrow=false
+    var program=string::withCap(128)
+    while i<args.len() {
+        let arg=args[i]
+        i+=1
+        if arg=="--" {
+            if r.cmd=="check" || r.cmd=="build" {return false}
+            for a in args[i..] {options::push(ref program,a)}
+            break
+        }
+        if arg=="--offline" {continue}
+        if arg=="--locked" {r.locked=true continue}
+        if arg=="-w" {quiet=true continue}
+        if arg=="-Wno-narrow-arith" {narrow=true continue}
+        var key=arg
+        var value:slice<u8>=""
+        if arg=="--repeat" || arg=="--project" || arg=="-o" || arg=="-O" {
+            if i>=args.len() {return false}
+            value=args[i]
+            i+=1
+        } else if arg.len()>10 && arg[..10]=="--project=" {key="--project" value=arg[10..]}
+        else if arg.len()>9 && arg[..9]=="--repeat=" {key="--repeat" value=arg[9..]}
+        else if arg.len()==3 && arg[..2]=="-O" {key="-O" value=arg[2..]}
+        else if arg.len()!=0 && arg[0]!=45 {key="--project" value=arg}
+        else {return false}
+        if value.len()==0 || value[0]==45 {return false}
+        if key=="--project" {
+            if dir!="" {return false}
+            dir=value
+        } else if key=="--repeat" {
+            r.repeat=options::number(value)
+            if r.repeat<1 || r.repeat>10000 {return false}
+        } else if key=="-O" {
+            if value.len()!=1 || value[0]<48 || value[0]>51 {return false}
+            opt=host::join("-O",value)
+        } else if key=="-o" {
+            if r.cmd!="build" || r.out!="" {return false}
+            r.out=host::absolute(host::location(0),value)
+        }
+    }
+    if dir=="" {dir="."}
+    r.root=process::real(dir)
+    if process::kind(r.root)!=2 {return false}
+    let base=host::location(1)
+    r.cache=host::join(r.root,"/build/.forge")
+    if base!="" {r.cache=host::absolute(host::location(0),base)}
+    var flags=string::withCap(128)
+    let src=host::join(r.root,"/src")
+    if process::kind(src)<0 {return false}
+    if process::kind(src)==2 {options::push(ref flags,"-I") options::push(ref flags,src)}
+    if opt!="" {options::push(ref flags,opt)}
+    if quiet {options::push(ref flags,"-w")}
+    if narrow {options::push(ref flags,"-Wno-narrow-arith")}
+    r.flags=flags.snapshot()
+    r.program=program.snapshot()
+    return true
+}
+
+// Refuse to interpret symlinks, aliases and parent traversals in this subset.
+// Missing directories may be created for outputs once all targets are known.
+fn local(root:slice<u8>,part:slice<u8>,write:bool)->slice<u8> {
+    if part.len()==0 || part[0]==47 {return ""}
+    let base=host::join(root,"/")
+    var start:i64=0
+    while start<part.len() {
+        var i=start
+        while i<part.len() && part[i]!=47 {i+=1}
+        let component=part[start..i]
+        if component=="" || component=="." || component==".." {return ""}
+        let path=host::join(base,part[..i])
+        let kind=process::kind(path)
+        if i==part.len() {
+            if kind==1 || write && kind==0 {return path}
+            return ""
+        }
+        if kind!=2 && !(write && kind==0) {return ""}
+        start=i+1
+    }
+    return ""
+}
+
+fn discover(root:slice<u8>,dir:slice<u8>)->slice<u8> {
+    var result=string::withCap(128)
+    let path=host::join(root,dir)
+    if process::kind(path)!=2 {return ""}
+    for file in process::unpack(process::list(path)) {
+        if !options::source(file) {continue}
+        if dir!="" {
+            result.append(dir[1..])
+            result.append("/")
+        }
+        options::push(ref result,file)
+    }
+    return result.snapshot()
+}
+
+fn relative(part:slice<u8>)->slice<u8> {
+    if part.len()==0 || part[0]==47 {return ""}
+    return host::absolute("/",part)[1..]
+}
+
+fn entries(r:ref request,cfg:ref manifest::config)->slice<slice<u8>> {
+    if r.cmd=="test" {
+        if cfg.tests!="" {return process::unpack(cfg.tests)}
+        return process::unpack(discover(r.root,"/tests"))
+    }
+    if r.cmd=="bench" {
+        if cfg.bench!="" {return process::unpack(cfg.bench)}
+        return process::unpack(discover(r.root,"/bench"))
+    }
+    if cfg.entry!="" {return process::unpack(process::command(cfg.entry,""))}
+    for part in ["src/main.extc","main.extc"] {
+        if host::exists(host::absolute(r.root,part),1) {
+            return process::unpack(process::command(part,""))
+        }
+    }
+    return process::unpack(discover(r.root,""))
+}
+
+fn stem(path:slice<u8>)->slice<u8> {
+    var i=path.len()
+    while i>0 && path[i-1]!=47 {i-=1}
+    let file=path[i..]
+    var j=file.len()
+    while j>1 {
+        j-=1
+        if file[j]==46 && j+1<file.len() {return file[..j]}
+    }
+    return file
+}
+
+fn permitted(path:slice<u8>,cache:slice<u8>)->bool {
+    if path=="" || path==cache || path.len()>cache.len() && path[..cache.len()]==cache && path[cache.len()]==47 {
+        return false
+    }
+    for suffix in [".c",".h",".toml",".lock",".link",".extc",".extabi"] {
+        if path.len()>=suffix.len() && path[path.len()-suffix.len()..]==suffix {return false}
+    }
+    return true
+}
+
+fn resolve(r:ref request,cfg:ref manifest::config)->slice<target> {
+    let files=entries(r,cfg)
+    let many=r.cmd=="test" || r.cmd=="bench"
+    var empty:mut slice<target> = new target[0]
+    if files.len()==0 || !many && files.len()!=1 {return empty}
+    var jobs:mut slice<target> = new target[files.len()]
+    for i in 0..files.len() {
+        let part=relative(files[i])
+        let entry=local(r.root,part,false)
+        if entry=="" {return empty}
+        var name=cfg.name
+        var out=cfg.out
+        if many {
+            if !options::source(part) || part.len()<=5 || part[part.len()-6]==47 {return empty}
+            name=part[..part.len()-5]
+            out=host::join(host::join(host::join("build/",r.cmd),"/"),name)
+        } else {
+            if name=="" {name=stem(part)}
+            for b in name {if b==47 || b==92 {return empty}}
+            if out=="" {out=host::join("build/",name)}
+        }
+        var path=local(r.root,relative(out),true)
+        if !permitted(path,r.cache) || host::sameFile(path,entry) {return empty}
+        if r.out!="" {
+            if r.out.len()<2 {return empty}
+            path=local("",r.out[1..],true)
+            if !permitted(path,r.cache) || host::sameFile(path,entry) {return empty}
+        }
+        for prev in jobs[..i] {
+            if path==prev.out || entry==prev.entry {return empty}
+        }
+        jobs[i]={name:name,entry:entry,out:path}
+    }
+    return jobs
+}
+
+fn report(name:slice<u8>,code:i32,i:i64,count:i64,elapsed:i64) {
+    var msg=string::withCap(name.len()+64)
+    if code==0 && count==0 {msg.append("ok ")}
+    msg.append(name)
+    if code!=0 {
+        msg.append(": failed (")
+        msg.appendI64(i64(code))
+        msg.append(")")
+    } else if count>0 {
+        msg.append(" [")
+        msg.appendI64(i)
+        msg.append("/")
+        msg.appendI64(count)
+        msg.append("] ")
+        let micros=(elapsed+500)/1000
+        msg.appendI64(micros/1000)
+        msg.append(".")
+        if micros%1000<100 {msg.append("0")}
+        if micros%1000<10 {msg.append("0")}
+        msg.appendI64(micros%1000)
+        msg.append(" ms")
+    }
+    io::stderr.println(msg.view())
+}
+
+fn execute(r:ref request,t:ref target)->i32 {
+    if r.cmd=="build" || r.cmd=="check" {return 0}
+    let argv=process::command(t.out,r.program)
+    var count:i64=1
+    if r.cmd=="bench" {count=r.repeat}
+    for i in 0..count {
+        let start=process::now()
+        let code=process::exec(r.root,argv,"","",0)
+        if r.cmd=="bench" {report(t.name,code,i+1,count,process::now()-start)}
+        else if r.cmd=="test" {report(t.name,code,0,0,0)}
+        if code!=0 {return process::status(code)}
+    }
+    return 0
+}
+
+fn trySimple(args:slice<slice<u8>>)->?i32 {
+    var r:request={cmd:args[2],root:"",cache:"",out:"",flags:"",program:"",repeat:1}
+    var cfg:manifest::config={name:"",entry:"",out:"",tests:"",bench:"",identity:""}
+    if !parse(args,ref r) || !manifest::load(r.root,r.locked,ref cfg) {return none}
+    let jobs=resolve(ref r,ref cfg)
+    if jobs.len()==0 {return none}
+    let compiler=args[1]
+    let base=host::join(r.cache,"/selfhost")
+    if host::location(5)!="1" && process::kind(base)==0 &&
+       process::kind(host::join(r.cache,"/jobs"))==2 {return none}
+    for job in jobs {
+        let code=build::compile(compiler,r.root,base,r.flags,cfg.identity,job.entry,job.out,r.cmd=="check")
+        if code!=0 {return some(code)}
+        let result=execute(ref r,ref job)
+        if result!=0 {return some(result)}
+    }
+    return some(0)
+}

@@ -26,9 +26,6 @@
 #include "results.h"
 #include "constfold.h"
 #include "primitive.h"
-/* The type graph's entry point takes the unit's type table, so the plan's published view names
- * it. `types.h` is the layer immediately below the plan (its own header already includes
- * `ast.h`), so this is a downward include, not a new edge upward. */
 #include "types.h"
 
 /* Ordered keys use the same increasing order for every signedness.
@@ -166,239 +163,6 @@ bool planInstUsed (const FuncDef *m, const char *recvName);
  */
 size_t planInstUseCount (void);
 
-
-/**
- * @brief Will there be any `dec` in this function's dynamic execution range (`false` = none, so
- * the `+1` of `initRef` can be dropped)?
- *
- * The default is `false` (unknown => count as usual); only the check side's call-graph fixpoint
- * sets it to `true`.
- *
- * @param f  The function definition.
- * @return   `true` when the `+1` can be dropped.
- */
-bool planRcNoDec(const FuncDef *f);
-
-/**
- * @brief Record the conclusion above.
- *
- * @param f  The function definition; NULL ignores this write.
- * @param v  The conclusion.
- */
-void planSetRcNoDec(FuncDef *f, bool v);
-
-/**
- * @brief "The heap reference graph this function builds has no back edges, and references live
- * only in counted rc slots".
- *
- * This is the static precondition of the criterion: when it holds, the event band (counting) is
- * complete and needs no sweep. It answers true only when criteria (i)(ii)(iii) (acyclic) and (iv)
- * (references land only in counted heap slots) both hold; the default is `false` (not computed /
- * does not hold => keep sweeping).
- *
- * @param f  The function definition.
- * @return   `true` when it holds; `false` when there is no record.
- */
-bool planFnAcyclic(FuncDef *f);
-
-/**
- * @brief Record that "the heap reference graph this function builds has no back edges"
- * (criteria (i)(ii)(iii)).
- *
- * @param f  The function definition; NULL ignores this write.
- * @param v  The conclusion.
- */
-void planSetFnAcyclic(FuncDef *f, bool v);
-
-/**
- * @brief "References in this function live only in counted rc slots" (criterion (iv)).
- *
- * Separate from `planSetFnAcyclic` because the closures over the call graph differ ((i') requires
- * the callees to be acyclic as a whole, (iv) looks only at the callees' (iv)).
- *
- * @param f  The function definition.
- * @return   `true` when it holds; `false` when there is no record.
- */
-bool planFnRefsCounted(FuncDef *f);
-
-/**
- * @brief Record that "references in this function live only in counted rc slots" (criterion
- * (iv)).
- *
- * @param f  The function definition; NULL ignores this write.
- * @param v  The conclusion.
- */
-void planSetFnRefsCounted(FuncDef *f, bool v);
-
-/**
- * @brief "No live reference is dropped in this function": criteria (a) each ref field is written at
- * most once per object, (b) ref-typed locals and parameters are not reassigned, (c) no
- * reference-dropping operation (container delete/replace, `@overwrite` reusing the same cell,
- * free-class builtins, and callees that transitively violate (a)/(b)/(c)).
- *
- * The conjunction holds for the whole unit (`unitReclaimIdle` in codegen.c) => reclaim has nothing
- * to do => emit no rc runtime. The default is `false` (not computed / does not hold => emit as
- * usual), which is the safe direction.
- *
- * @param f  The function definition.
- * @return   `true` when it holds; `false` when there is no record.
- */
-bool planFnReclaimIdle(FuncDef *f);
-
-/**
- * @brief Record that "no live reference is dropped in this function" (criteria (a)(b)(c), as
- * above).
- *
- * @param f  The function definition; NULL ignores this write.
- * @param v  The conclusion.
- */
-void planSetFnReclaimIdle(FuncDef *f, bool v);
-
-/**
- * @brief The "may form a cycle" group number of an allocation site; 0 means it belongs to no
- * cross-site possible cycle.
- *
- * Written by `applyCycleMerges` in check_escape.c (the site union-find) and read by the shard
- * selection in codegen.c.
- *
- * @param e  The allocation-site expression.
- * @return   The group number (from 1); 0 when there is no record or it belongs to no cross-site
- *           cycle.
- */
-int planSiteCycleGroup(const Expr *e);
-
-/**
- * @brief Record an allocation site's "may form a cycle" group number (as above).
- *
- * @param e  The allocation-site expression; NULL ignores this write.
- * @param g  The group number (from 1).
- */
-void planSetSiteCycleGroup(Expr *e, int g);
-
-/**
- * @brief Does the unit this function belongs to have a **cross-site** possible cycle (when it does,
- * that unit refuses sharding)?
- *
- * Written by `applyCycleMerges` in check_escape.c and read by `scanUnitReclaim` in codegen.c.
- *
- * @param f  The function definition.
- * @return   `true` when a cross-site possible cycle exists; `false` when there is no record.
- */
-bool planFnCrossSiteCycle(const FuncDef *f);
-
-/**
- * @brief Record that "the unit this function belongs to has a cross-site possible cycle" (as
- * above).
- *
- * @param f  The function definition; NULL ignores this write.
- * @param v  The conclusion.
- */
-void planSetFnCrossSiteCycle(FuncDef *f, bool v);
-
-/**
- * @brief The classification of "write into a reference slot" at an assignment site (`SR_*`; see
- * check_stmt.c).
- *
- * The checker records it while the scope is still alive, and `computeFnAcyclic` in check_top.c
- * reads it after the body has been checked.
- *
- * @param s  The assignment statement.
- * @return   The classification; `0` when there is no record.
- */
-int anStoreRefKind(const Stmt *s);
-
-/**
- * @brief Record the reference-slot store classification of an assignment site.
- *
- * @param s  The assignment statement; NULL ignores this write.
- * @param v  The `SR_*` classification.
- */
-void anSetStoreRefKind(Stmt *s, int v);
-
-/**
- * @brief The reason string for this function being rejected (`reason=` of `EXTC_DBG_ACYCLIC=1`).
- *
- * @param f  The function definition.
- * @return   The reason string; NULL when it was judged true or not computed yet.
- */
-const char *anAcyclicWhy(const FuncDef *f);
-
-/**
- * @brief Record the reason string for this function being rejected.
- *
- * @param f    The function definition; NULL ignores this write.
- * @param why  The reason string (a constant string in the arena).
- */
-void anSetAcyclicWhy(FuncDef *f, const char *why);
-
-/* ---- The type graph: type-level reachability and acyclicity (Feature #2, part A) --------
- *
- * Storage is `src/plan/tygraph.c`; the queries below are the whole read port. The graph's nodes
- * are the unit's types and its edge `A -> B` says "a value of type A can hold a managed reference
- * to an object of type B". Its consumer in the checker is the reference-slot store rule
- * (`noteAcyclicStore` in `check_stmt.c`): a store adds exactly one object-graph edge, so when the
- * written type cannot reach the host type the store cannot close a cycle, whatever the value's
- * provenance. The code generator reads `planTypeGraphAcyclic` for the per-region specialization
- * (`cg/215-type-regions.inc`).
- *
- * Every query answers "may" on anything it cannot see through: `any`, `dyn`, `fn` pointers,
- * type parameters, unresolved/error types and the synthesized concurrency markers are opaque
- * cyclic sinks that may reach anything. */
-
-/**
- * @brief Record the unit's type table; call once, before any body is checked.
- *
- * @param tt  The type table of this compilation.
- */
-void planTypeGraphInit(TypeTable *tt);
-
-/**
- * @brief Tell whether a value of type `from` can reach an object of type `to`.
- *
- * Conservative in every unknown direction: an opaque sink on the path answers true.
- *
- * @param from  Source type.
- * @param to    Target type.
- * @return      true when a path may exist.
- */
-bool planTypeGraphMayReach(Type *from, Type *to);
-
-/**
- * @brief Can a store into a slot of type `slot` close a reference cycle in an object of type
- *        `host`?
- *
- * The store adds the single edge `host -> X` for each type the slot can hold; a cycle appears
- * only when some `X` reaches `host` again.
- *
- * @param slot  Static type of the destination slot.
- * @param host  Type of the object that owns the slot.
- * @return      true when the store may close a cycle (also the answer for anything unknown).
- */
-bool planTypeGraphSlotMayReach(Type *slot, Type *host);
-
-/**
- * @brief Is this type type-acyclic (it can neither reach itself nor reach an opaque sink)?
- *
- * @param t  Type.
- * @return   true when no reference cycle can involve this type.
- */
-bool planTypeGraphAcyclic(Type *t);
-
-/**
- * @brief Is this type an opaque cyclic sink (the conservative reading of "unknown")?
- *
- * @param t  Type.
- * @return   true when the analysis must assume it can reach anything.
- */
-bool planTypeGraphOpaque(Type *t);
-
-/**
- * @brief Has the type graph been initialised for this compilation?
- *
- * @return true after `planTypeGraphInit`.
- */
-bool planTypeGraphReady(void);
-
 /**
  * @brief Get the C name used when emitting a binding or a variable statement.
  *
@@ -529,26 +293,6 @@ const char *anLamSig(const StructDef *sd);
  * @param sig  The signature string the user wrote.
  */
 void        anSetLamSig(StructDef *sd, const char *sig);
-
-/**
- * @brief Tell whether this struct has a method that creates a pool.
- *
- * This is the struct-level summary: when one method creates a pool, its associated functions (the
- * constructor family) may create pools too, and pool hierarchy and hidden zone-parameter decisions
- * have to take this layer into account.
- *
- * @param sd  The struct definition.
- * @return    true when a method creates a pool; false when there is no record.
- */
-bool        anMakesPoolAny(const StructDef *sd);
-
-/**
- * @brief Record whether this struct has a method that creates a pool.
- *
- * @param sd  The struct definition; NULL ignores this write.
- * @param v   Whether a method creates a pool.
- */
-void        anSetMakesPoolAny(StructDef *sd, bool v);
 
 /* ---- the effect closure's state ----------------------------------------------------
  *
@@ -769,25 +513,6 @@ bool     anAddrFromLocal(const FuncDef *f);
 void anSetAddrFromLocal(FuncDef *f, bool v);
 
 /**
- * @brief Get the number code generation's prelude assigns to this coroutine.
- *
- * The `kind` field of the handle and the scheduling domain's task table both use this number to
- * dispatch to the matching `$step` / `$next`.
- *
- * @param f  The coroutine function definition.
- * @return   The number; 0 when there is no record.
- */
-int      planCoroKind(const FuncDef *f);
-
-/**
- * @brief Record the number code generation's prelude assigns to this coroutine.
- *
- * @param f  The coroutine function definition; NULL ignores this write.
- * @param v  The number.
- */
-void planSetCoroKind(FuncDef *f, int v);
-
-/**
  * @brief Tell whether this function's body is named from outside by a `dyn` vtable thunk.
  *
  * Such a reference is invisible to the trimming rule "emit only what some name mentions", so it
@@ -805,45 +530,6 @@ bool     planDynTable(const FuncDef *f);
  * @param v  Whether a `dyn` vtable names it.
  */
 void planSetDynTable(FuncDef *f, bool v);
-
-/**
- * @brief Get the number of `@overwrite` reuse sites in this function body.
- *
- * When emitting C, the count decides whether hidden storage has to be prepared for the reuse sites
- * and passed along. Only the checker writes it.
- *
- * @param f  The function definition.
- * @return   The number of sites; 0 when there is no record.
- */
-int      planOwSites(const FuncDef *f);
-
-/**
- * @brief Record the number of `@overwrite` reuse sites in this function body.
- *
- * @param f  The function definition; NULL ignores this write.
- * @param v  The number of sites.
- */
-void planSetOwSites(FuncDef *f, int v);
-
-/**
- * @brief Tell whether the storage of `@overwrite` reuse sites lives in this function's own frame.
- *
- * True means each call has its own storage (for `main`, or for a function that recurses into
- * itself); false means the storage is held by the call site's frame and passed in as an opaque
- * hidden parameter.
- *
- * @param f  The function definition.
- * @return   true when the storage lives in this function's frame; false when there is no record.
- */
-bool     planOwLocal(const FuncDef *f);
-
-/**
- * @brief Record whether the storage of `@overwrite` reuse sites lives in this function's own frame.
- *
- * @param f  The function definition; NULL ignores this write.
- * @param v  Whether the storage lives in this function's frame.
- */
-void planSetOwLocal(FuncDef *f, bool v);
 
 /**
  * @brief Get a coroutine declaration's return type (the one not yet substituted with type
@@ -867,24 +553,6 @@ Type    *planCoroRetProto(const FuncDef *f);
 void     planSetCoroRetProto(FuncDef *f, Type *t);
 
 /**
- * @brief Tell whether this expression needs one dereference layer when emitted.
- *
- * The value's type is `ref T` while its position needs a `T`, so the generated C writes `*(...)`.
- *
- * @param e  The expression.
- * @return   true when a dereference is needed; false when there is no record.
- */
-bool     planDeref(const Expr *e);
-
-/**
- * @brief Record whether this expression needs one dereference layer when emitted.
- *
- * @param e  The expression; NULL ignores this write.
- * @param v  Whether a dereference is needed.
- */
-void planSetDeref(Expr *e, bool v);
-
-/**
  * @brief Tell whether this coroutine call has to be boxed into a handle for storage.
  *
  * True means the coroutine's value is stored somewhere that outlives the current C scope: the
@@ -905,25 +573,6 @@ bool     planBoxedCoro(const Expr *e);
 void planSetBoxedCoro(Expr *e, bool v);
 
 /**
- * @brief Tell whether this function is started as a task by `ext`.
- *
- * When emitting C, only such a coroutine gets the adapter the scheduling domain needs, plus the
- * forward declarations of `$step` / `$next`.
- *
- * @param f  The function definition.
- * @return   true when it is an `ext` target; false when there is no record.
- */
-bool     planIsExtTarget(const FuncDef *f);
-
-/**
- * @brief Record whether this function is started as a task by `ext`.
- *
- * @param f  The function definition; NULL ignores this write.
- * @param v  Whether it is an `ext` target.
- */
-void planSetIsExtTarget(FuncDef *f, bool v);
-
-/**
  * @brief Tell whether this function is used as a worker by `parallel::run`.
  *
  * The language layer has no function pointers, so when emitting C only such a function gets a
@@ -941,26 +590,6 @@ bool     planIsParWorker(const FuncDef *f);
  * @param v  Whether it is used as a worker.
  */
 void planSetIsParWorker(FuncDef *f, bool v);
-
-/**
- * @brief Tell whether `new` inside this function has to use a thread-local arena.
- *
- * A worker's signature is fixed and its allocations cannot escape, so thread-local is safe; the
- * frame arena, by contrast, belongs to the main thread, and two workers using it at once would be a
- * data race. Every function on this call chain records the flag.
- *
- * @param f  The function definition.
- * @return   true when the thread-local arena is used; false when there is no record.
- */
-bool     planParTlsArena(const FuncDef *f);
-
-/**
- * @brief Record whether `new` inside this function has to use a thread-local arena.
- *
- * @param f  The function definition; NULL ignores this write.
- * @param v  Whether the thread-local arena is used.
- */
-void planSetParTlsArena(FuncDef *f, bool v);
 
 /**
  * @brief Tell whether the output view this worker receives is the whole one (rather than the
@@ -1004,25 +633,7 @@ FuncDef *planParOwner(const FuncDef *f);
  */
 void     planSetParOwner(FuncDef *f, FuncDef *owner);
 
-/* ---- per-function analysis facts ---------------------------------------------------
- *
- * These facts are stored in node slots. `funcInstance` shallow-copies with `*in = *tmpl`, and slots
- * do not travel with the copy, so `planInheritFuncFacts` must inherit them onto the instance
- * immediately after the copy. */
-
-/**
- * @brief Carry a template function's per-function analysis facts onto a newly materialised
- * instance.
- *
- * The instance is a shallow copy of the template (`*in = *tmpl`), and result slots are indexed by
- * node pointer, so the copy does not bring them along; this function must therefore be called
- * right after the copy to merge the template's analysis block and written-bit masks into the
- * instance's slot.
- *
- * @param in    The instance created by the shallow copy.
- * @param tmpl  The template function.
- */
-void planInheritFuncFacts(FuncDef *in, const FuncDef *tmpl);
+/* Per-function analysis facts. */
 
 /**
  * @brief Tell whether this function is an associated function.
@@ -1106,45 +717,6 @@ bool anNeedsHome(const FuncDef *f);
 void anSetNeedsHome(FuncDef *f, bool v);
 
 /**
- * @brief Get the memo state of "does this function allocate".
- *
- * 0 means not computed, 1 that it allocates (it has `new` directly, or a callee allocates), 2 that
- * it does not, and 3 that it is being computed -- on a cycle it is treated as allocating, which is
- * the conservative direction.
- *
- * @param f  The function definition.
- * @return   The state value; 0 when there is no record.
- */
-int  anAllocState(const FuncDef *f);
-
-/**
- * @brief Record the memo state of "does this function allocate".
- *
- * @param f  The function definition; NULL ignores this write.
- * @param v  The state value: 0 not computed, 1 yes, 2 no, 3 being computed.
- */
-void anSetAllocState(FuncDef *f, int v);
-
-/**
- * @brief Get the memo state of "does this function print".
- *
- * 0 means not computed, 1 that it prints (it has `print` / `println` directly, or a callee prints),
- * 2 that it does not, and 3 that it is being computed -- on a cycle it is treated as printing.
- *
- * @param f  The function definition.
- * @return   The state value; 0 when there is no record.
- */
-int  anMayPrintState(const FuncDef *f);
-
-/**
- * @brief Record the memo state of "does this function print".
- *
- * @param f  The function definition; NULL ignores this write.
- * @param v  The state value: 0 not computed, 1 yes, 2 no, 3 being computed.
- */
-void anSetMayPrintState(FuncDef *f, int v);
-
-/**
  * @brief Get the number of fresh local names recorded while collecting this function's effects.
  *
  * "Fresh" means the object the name was bound to at the time was produced by `new`; storing such a
@@ -1162,31 +734,6 @@ int  anFreshCount(const FuncDef *f);
  * @param v  The number of names.
  */
 void anSetFreshCount(FuncDef *f, int v);
-
-/**
- * @brief Get the list of allocation sites recorded for a function.
- *
- * The list holds every expression in the body that may allocate: `new`, plus calls that may
- * allocate storage. The allocation-placement stage decides the arena level per site from it; this
- * is the checker's own working state, and later stages do not read it. A generic instance does not
- * collect its own list and points at its template's directly.
- *
- * @param f  The function definition.
- * @return   The allocation-site vector; an empty vector when `f` is NULL or there is no record.
- */
-Vec  anArenaSites(const FuncDef *f);
-
-/**
- * @brief Record a function's list of pending arena sites.
- *
- * The list holds both allocation-point expressions and call sites whose arena argument is not
- * decided yet; it is handed to a pass after the analysis finishes so that the level can be decided
- * per site. An instantiated function copies the same list over from its template.
- *
- * @param f  The target function.
- * @param v  The site vector, with `Expr *` elements.
- */
-void anSetArenaSites(FuncDef *f, Vec v);
 
 /**
  * @brief Get the number of parameter symbols registered for a function.
@@ -1220,25 +767,6 @@ void **anParamSyms(FuncDef *f);
  * `planConvCheck` / `planNeedOp` are read by code generation (to know that there are still
  * deferred operators to re-resolve, and that a narrowing conversion needs a runtime check); the
  * remaining `anXxx` fields are the checker's own state. */
-
-/**
- * @brief Get the shallowest level a value must live to.
- *
- * `-1` means no constraint has landed on this node yet; the smaller the number, the longer the
- * required lifetime.
- *
- * @param node  The node to look up.
- * @return      The recorded level; 0 when this field has never been written.
- */
-int  anMinAt(const void *node);
-
-/**
- * @brief Record the shallowest level a value must live to.
- *
- * @param node  The target node.
- * @param v     The level; `-1` means no constraint yet.
- */
-void anSetMinAt(void *node, int v);
 
 /**
  * @brief Tell whether a value's storage is reused round after round (an `@overwrite` initialiser).
@@ -1322,9 +850,10 @@ bool planNeedOp(const Expr *e);
  * resolution for expressions. A spelling alone grants no contract. */
 typedef enum {
     OUTPUT_NONE, OUTPUT_PRINT, OUTPUT_LINE, OUTPUT_FLUSH, OUTPUT_BYTES,
-    OUTPUT_FLUSH_COUT, OUTPUT_COUT, OUTPUT_CERR, OUTPUT_ENDL,
+    OUTPUT_FLUSH_COUT,
     OUTPUT_STRING_FROM, OUTPUT_STRING_APPEND, OUTPUT_STRING_VIEW,
-    OUTPUT_STDOUT_PRINT, OUTPUT_STDOUT_LINE
+    OUTPUT_STDOUT_PRINT, OUTPUT_STDOUT_LINE,
+    OUTPUT_STRING_WRITE, OUTPUT_STRING_PARTS
 } PlanOutput;
 /** @brief Read the loader's output contract for a declaration, defaulting to OUTPUT_NONE. */
 PlanOutput planDeclaredOutput(const FuncDef *f);
@@ -1371,22 +900,6 @@ typedef enum {
 } PlanPadKind;
 
 /**
- * @brief Get the domain expression an `ext` task is handed to.
- *
- * @param e  The `ext` call node.
- * @return   The domain expression; NULL when there is no record.
- */
-Expr     *planExtDom(const Expr *e);
-
-/**
- * @brief Record the domain expression an `ext` task is handed to.
- *
- * @param e  The `ext` call node.
- * @param v  The domain expression.
- */
-void planSetExtDom(Expr *e, Expr *v);
-
-/**
  * @brief Get the field definition a field-access node resolves to.
  *
  * An `fn` value stored in a table field goes through this same slot, so a call site can obtain the
@@ -1424,22 +937,6 @@ Type     *planAssocOwner(const Expr *e);
 void planSetAssocOwner(Expr *e, Type *t);
 
 /**
- * @brief Tell whether a `dyn` method call's receiver is reached through a reference.
- *
- * @param e  The method-call node.
- * @return   `true` when the receiver arrives through a reference; `false` when there is no record.
- */
-bool     planDynRecvViaRef(const Expr *e);
-
-/**
- * @brief Record whether a `dyn` method call's receiver is reached through a reference.
- *
- * @param e  The method-call node.
- * @param v  `true` when it arrives through a reference.
- */
-void planSetDynRecvViaRef(Expr *e, bool v);
-
-/**
  * @brief Tell whether a call is made through a function value rather than a named declaration.
  *
  * @param e  The call node.
@@ -1456,31 +953,16 @@ bool     planCallViaFn(const Expr *e);
 void planSetCallViaFn(Expr *e, bool v);
 
 /**
- * @brief Record that a lambda literal is used as a bare `fn(...)` function pointer.
+ * @brief Record a conversion from a capture-free closure to a function pointer.
  *
- * A lambda that captures nothing has an empty environment, so its value is the code pointer and
- * nothing else -- exactly what a `fn(...)` type is. The checker accepts that conversion where a
- * `fn` value is expected and records the decision here; code generation then emits the function
- * itself instead of the (empty) environment literal.
+ * This decision belongs to one expression. MIR evaluates a stored closure
+ * or projection before supplying the statically known code pointer. Other
+ * uses of the same binding keep the original closure type.
  *
- * @param e  The `EX_LAMBDA` node.
- * @param v  `true` when the literal's value is the code pointer.
+ * @param e  Expression supplying the closure.
+ * @param v  Whether the context expects the code pointer here.
  */
 void planSetLamFnPtr(Expr *e, bool v);
-/**
- * @brief Record that a `var` holds a handle coroutine nothing outside its block can reach.
- *
- * @param node  The `var` statement; NULL ignores this write.
- * @param v     Whether the task can be ended at block exit.
- */
-void planSetCoroOwned(void *node, bool v);
-/**
- * @brief Whether codegen should end this `var`'s task when its block is left.
- *
- * @param node  The `var` statement.
- * @return      `true` when nothing can reach the handle after the block ends.
- */
-bool planCoroOwned(const void *node);
 /**
  * @brief Record that a compound assignment is a call of the type's `fn +=` hook.
  *
@@ -1539,60 +1021,16 @@ void planSetNewAsBuffer(Expr *e, bool v);
  */
 bool planNewAsBuffer(const Expr *e);
 
-/**
- * @brief Is this declaration's initializer a copy that must go through `clone`?
- *
- * @param s  The declaration statement.
- * @return   true when codegen must emit the `clone` call instead of a field copy.
- */
-bool planVarClone(const Stmt *s);
+/** @brief Does this move require a proof that all address uses are temporary? */
+bool planMoveBorrowCheck(const Expr *e);
+/** @brief Defer a move's borrow check until specialized call contracts are available. */
+void planRequireMoveBorrowCheck(Expr *e);
 
 /**
- * @brief Record that a declaration's initializer must be copied with `clone`.
+ * @brief Check whether this use supplies a bare function pointer.
  *
- * @param s  The declaration statement.
- * @param v  true when the type is `@value` and the initializer is a place.
- */
-void planSetVarClone(Stmt *s, bool v);
-
-/**
- * @brief Is this argument (or struct-literal field initializer) a copy that must be built by
- *        `clone`?
- *
- * @param e  The argument / field initializer expression.
- * @return   true when codegen must pass `Type_clone(&(e))` instead of the expression itself.
- */
-bool planArgClone(const Expr *e);
-
-/**
- * @brief Record that a by-value argument or field initializer is a `@value` copy.
- *
- * @param e  The argument / field initializer expression.
- * @param v  true when the target type is `@value` and this expression is a place.
- */
-void planSetArgClone(Expr *e, bool v);
-
-/**
- * @brief Is this `return` value a copy that must be built by `clone`?
- *
- * @param s  The `return` statement.
- * @return   true when codegen must return `Type_clone(&(e))`.
- */
-bool planRetClone(const Stmt *s);
-
-/**
- * @brief Record that a `return` value is a `@value` copy.
- *
- * @param s  The `return` statement.
- * @param v  true when the return type is `@value` and the value is a place.
- */
-void planSetRetClone(Stmt *s, bool v);
-
-/**
- * @brief Get whether a lambda literal is used as a bare `fn(...)` function pointer.
- *
- * @param e  The `EX_LAMBDA` node.
- * @return   `true` when the checker accepted the conversion for this literal.
+ * @param e  Expression supplying the closure.
+ * @return   True for a checked conversion at this expression.
  */
 bool planLamFnPtr(const Expr *e);
 
@@ -1738,25 +1176,6 @@ int  anLexicalLevel(const void *node);
  */
 void anSetLexicalLevel(void *node, int v);
 
-/**
- * @brief Look up the level a value was last published to.
- *
- * `-1` means it was never seen being published; `0` is also a real answer, meaning it was
- * published outside this frame.
- *
- * @param node  The value node to look up.
- * @return      The publication level; -1 when there is no record.
- */
-int  anStoredAt(const void *node);
-
-/**
- * @brief Record the level a value is published to.
- *
- * @param node  The target value node.
- * @param v     The publication level.
- */
-void anSetStoredAt(void *node, int v);
-
 /* ---- call-site markers for builtin forms -------------------------------------------
  *
  * A builtin form has no callee pointer to recognise it by, so the checker marks the **call node**
@@ -1777,43 +1196,6 @@ FuncDef *planParWorker(const Expr *e);
  * @param wf  The worker function.
  */
 void     planSetParWorker(Expr *e, FuncDef *wf);
-
-/**
- * @brief Tell whether this call is the builtin form that builds a domain.
- *
- * Such a form has no callee pointer to rely on, so it is recognised by a mark on the call node.
- *
- * @param e  The call node.
- * @return   `true` when it is; `false` when there is no record.
- */
-bool     planDomNew(const Expr *e);
-
-/**
- * @brief Mark this call as the builtin form that builds a domain.
- *
- * @param e  The call node.
- * @param v  `true` when it is.
- */
-void     planSetDomNew(Expr *e, bool v);
-
-/**
- * @brief Tell whether this call is the `extc_viewOf` builtin form, which has no function body.
- *
- * The declaration has no body and therefore no callee pointer to rely on, so the call is recognised
- * by a mark on the call node.
- *
- * @param e  The call node.
- * @return   `true` when it is; `false` when there is no record.
- */
-bool     planViewOf(const Expr *e);
-
-/**
- * @brief Mark this call as the `extc_viewOf` builtin form.
- *
- * @param e  The call node.
- * @param v  `true` when it is.
- */
-void     planSetViewOf(Expr *e, bool v);
 
 /* ---- impl / trait / module facts ---------------------------------------------------
  *
@@ -1854,42 +1236,6 @@ Type     *planImplTarget(const ImplDef *im);
 void      planSetImplTarget(ImplDef *im, Type *t);
 
 /**
- * @brief Tell whether a trait is used by a `dyn` form.
- *
- * Only when it is is its vtable generated.
- *
- * @param tr  The target trait.
- * @return    `true` when it is used; `false` when there is no record.
- */
-bool      planUsedDyn(const TraitDef *tr);
-
-/**
- * @brief Record that a trait is used by a `dyn` form.
- *
- * @param tr  The target trait.
- * @param v   `true` when it is used.
- */
-void      planSetUsedDyn(TraitDef *tr, bool v);
-
-/**
- * @brief Tell whether a `dyn` form appears in a module.
- *
- * The dyn runtime is generated only when one does.
- *
- * @param m  The target module.
- * @return   `true` when one appears; `false` when there is no record.
- */
-bool      planUsesDyn(const Module *m);
-
-/**
- * @brief Record that a `dyn` form appears in a module.
- *
- * @param m  The target module.
- * @param v  `true` when one appears.
- */
-void      planSetUsesDyn(Module *m, bool v);
-
-/**
  * @brief Get the template a function instance was generated from.
  *
  * @param f  The target function.
@@ -1917,48 +1263,6 @@ const char *planInstName(const FuncDef *f);
  * @return   The recorded level; 0 when there is no record.
  */
 int  planArenaLevel(const Expr *e);
-/**
- * @brief Get the arena argument a call passes down.
- *
- * `-1` means the caller's own home arena, `>= 1` that block level, and `0` the current block.
- *
- * @param e  The call node.
- * @return   The recorded argument; 0 when there is no record.
- */
-int  planArenaArg(const Expr *e);
-/**
- * @brief Get the zone level recorded for a pool site.
- *
- * ZONE_HOME means "use the home zone the caller received" (library functions are transparent about
- * place and pass the choice to the caller); k >= 1 means the zone of the block at level k. When the
- * site has no record, 0 is returned.
- *
- * @param e  The expression to query (the call site that creates the pool).
- * @return   The recorded zone level; 0 when there is no record.
- */
-int  planZoneLevel(const Expr *e);
-/**
- * @brief Tell whether a function receives the caller's home arena as a hidden parameter.
- *
- * The answer rests on "the body really reads the home arena it was given, or passes the home arena
- * down to a callee", and its value is only final once the summary closure has run.
- *
- * @param f  The function to query.
- * @return   true when the hidden home arena parameter is needed; false when there is no record.
- */
-bool planUsesHome(const FuncDef *f);
-
-/**
- * @brief Tell whether a function body allocates storage itself.
- *
- * When false the body allocates nothing, so code generation declares neither an arena array for it
- * nor a release call.
- *
- * @param f  The function to query.
- * @return   true when it may allocate; false when there is no record.
- */
-bool planMayUseArena(const FuncDef *f);
-
 /**
  * @brief Tell whether a function creates a pool, either directly or through a callee.
  *
@@ -1996,25 +1300,7 @@ int planRetBorrowField(const FuncDef *f);
  * @return   true when the condition allocates; false when there is no record.
  */
 bool planCondAllocs(const Stmt *s);
-/**
- * @brief Record whether a declaration's initialiser points at storage outside the frame.
- *
- * Storage outside the frame covers globals, `global` declarations, the results of
- * `effects Ret=0`, and string literals; this result is written while the scope is still alive so it
- * can be asked about after the function body has been checked.
- *
- * @param s  The variable declaration statement.
- * @param v  true when the initialiser points outside the frame.
- */
-void planSetVarInitOutOfFrame(Stmt *s, bool v);
 
-/**
- * @brief Read back whether a declaration's initialiser points at storage outside the frame.
- *
- * @param s  The variable declaration statement to query.
- * @return   true when the initialiser points outside the frame; false when there is no record.
- */
-bool planVarInitOutOfFrame(const Stmt *s);
 /**
  * @brief Get the step statement of a desugared `for`.
  *
@@ -2026,17 +1312,6 @@ bool planVarInitOutOfFrame(const Stmt *s);
  *           step.
  */
 Stmt *planForStep(const Stmt *s);
-/**
- * @brief Tell whether an expression must first evaluate some part into a temporary.
- *
- * The expression (or its arguments, or its element count) appears more than once in the generated
- * C, or has to be evaluated only once outside a loop, so it is recorded as true and code generation
- * emits a temporary declaration first.
- *
- * @param e  The expression to query.
- * @return   true when a temporary is needed; false when there is no record.
- */
-bool planNeedTemp(const Expr *e);
 
 /* ---- coroutine family -------------------------------------------------------------- */
 
@@ -2049,23 +1324,6 @@ bool planNeedTemp(const Expr *e);
  * @return   true when it is a coroutine; false when there is no record.
  */
 bool   planIsCoro(const FuncDef *f);
-/**
- * @brief Record that a function body holds a spawn.
- *
- * A unit that starts a task is the one case where `--check-only` also runs the emission-time
- * task gates, so this fact has to be reachable without rescanning the tree.
- *
- * @param f  The function whose body holds the spawn.
- * @param v  true when the body holds at least one spawn call.
- */
-void   planSetFuncSpawns(FuncDef *f, bool v);
-/**
- * @brief Tell whether a function body holds a spawn.
- *
- * @param f  The function to query.
- * @return   true when the body holds at least one spawn; false when there is no record.
- */
-bool   planFuncSpawns(const FuncDef *f);
 /**
  * @brief Get the type of the value a coroutine `yield`s.
  *
@@ -2087,16 +1345,6 @@ Type  *planYieldType(const FuncDef *f);
  */
 Type  *planCoroFrameType(const FuncDef *f);
 /**
- * @brief Tell whether a coroutine needs a place (zone) of its own.
- *
- * A coroutine that creates a pool, or whose frame was ever boxed into a handle, always has a task,
- * and its place is held by the task; when it does not, the step function is driven directly.
- *
- * @param f  The function to query.
- * @return   true when it needs its own zone; false when there is no record.
- */
-bool   planCoroNeedsZone(const FuncDef *f);
-/**
  * @brief Get the protocol number of a synthesised protocol method.
  *
  * A protocol method has no body and is expanded inline at the call site by code generation; the
@@ -2107,36 +1355,8 @@ bool   planCoroNeedsZone(const FuncDef *f);
  * @return   The protocol number; 0 for an ordinary function.
  */
 int planCoroProto(const FuncDef *f);
-/**
- * @brief Get the protocol number of a synthesised `task` method (`join` is 1).
- *
- * @param f  The function to query.
- * @return   The protocol number; 0 for an ordinary function.
- */
-int planTaskProto(const FuncDef *f);
-/**
- * @brief Get the protocol number of a synthesised `chan` method
- *        (withCap/send/recv/tryRecv/close/fd are 1..6).
- *
- * @param f  The function to query.
- * @return   The protocol number; 0 for an ordinary function.
- */
-int planChanProto(const FuncDef *f);
-/**
- * @brief Get the protocol number of a synthesised `cell` method
- *        (new/publish/snapshot/generation are 1..4).
- *
- * @param f  The function to query.
- * @return   The protocol number; 0 for an ordinary function.
- */
-int planCellProto(const FuncDef *f);
-/**
- * @brief Get the protocol number of a synthesised `snap` method (len/at/release are 1..3).
- *
- * @param f  The function to query.
- * @return   The protocol number; 0 for an ordinary function.
- */
-int planSnapProto(const FuncDef *f);
+/** @brief Find the trusted method selected by resolution, or zero. */
+ProviderId planProvider(const FuncDef *f);
 /**
  * @brief Tell whether a block task's captured names have been filled in as its parameters.
  *
@@ -2148,16 +1368,6 @@ int planSnapProto(const FuncDef *f);
  * @return   True when the checker has filled the captures in.
  */
 bool planTaskBlockLowered(const FuncDef *f);
-/**
- * @brief Tell whether a coroutine's frame is ever converted into a handle at an assignment.
- *
- * A boxed coroutine always gets a task, so it counts as needing a zone of its own; this fact is
- * written wherever the conversion happens.
- *
- * @param f  The function to query.
- * @return   true when the frame was ever boxed into a handle; false when there is no record.
- */
-bool   planCoroBoxed(const FuncDef *f);
 
 /* ---- setters (written by the checker) ----------------------------------------------
  *
@@ -2173,58 +1383,6 @@ bool   planCoroBoxed(const FuncDef *f);
  *           level k.
  */
 void planSetArenaLevel(Expr *e, int v);
-
-/**
- * @brief Record the zone level a pool site should use.
- *
- * Only ever lowered: one node may be checked more than once, and a smaller level means a longer
- * lifetime, so the smaller one wins.
- *
- * @param e  The pool-site expression.
- * @param v  The zone level: ZONE_HOME means "use the home zone the caller received", k >= 1 the
- *           zone of the block at level k.
- */
-void planSetZoneLevel(Expr *e, int v);
-
-/**
- * @brief Record the arena argument a call passes down.
- *
- * @param e  The call-site expression.
- * @param v  The arena argument: ARENA_HOME means the caller's own home arena, k >= 1 the arena of
- *           the block at level k.
- */
-void planSetArenaArg(Expr *e, int v);
-
-/**
- * @brief Record whether a call site's arena argument still waits for the final round.
- *
- * @param e  The call-site expression; NULL ignores this write.
- * @param v  true when it still waits for the final round.
- */
-void planSetArenaArgPending(Expr *e, bool v);
-
-/**
- * @brief Record that an expression needs a temporary.
- *
- * @param e  The expression.
- * @param v  true when a temporary is needed.
- */
-void planSetNeedTemp(Expr *e, bool v);
-/**
- * @brief Record whether a function receives the caller's home arena as a hidden parameter.
- *
- * @param f  The function.
- * @param v  true when the hidden home arena parameter is needed.
- */
-void planSetUsesHome(FuncDef *f, bool v);
-
-/**
- * @brief Record whether a function body allocates storage itself.
- *
- * @param f  The function.
- * @param v  true when it may allocate.
- */
-void planSetMayUseArena(FuncDef *f, bool v);
 
 /**
  * @brief Record whether a function creates a pool, either directly or through a callee.
@@ -2283,48 +1441,14 @@ void planSetYieldType(FuncDef *f, Type *v);
 void planSetCoroFrameType(FuncDef *f, Type *v);
 
 /**
- * @brief Record whether a coroutine needs a place (zone) of its own.
- *
- * @param f  The coroutine function.
- * @param v  true when it needs its own zone.
- */
-void planSetCoroNeedsZone(FuncDef *f, bool v);
-
-/**
  * @brief Record the protocol number of a synthesised protocol method.
  *
  * @param f  The synthesised protocol method.
  * @param v  The protocol number: next/value/send on the frame are 1/2/5, and on the handle 3/4/6.
  */
 void planSetCoroProto(FuncDef *f, int v);
-/**
- * @brief Record the protocol number of a synthesised `task` method.
- *
- * @param f  The synthesised protocol method.
- * @param v  The protocol number: `join` is 1.
- */
-void planSetTaskProto(FuncDef *f, int v);
-/**
- * @brief Record the protocol number of a synthesised `chan` method.
- *
- * @param f  The synthesised protocol method.
- * @param v  The protocol number: withCap/send/recv/tryRecv/close/fd are 1..6.
- */
-void planSetChanProto(FuncDef *f, int v);
-/**
- * @brief Record the protocol number of a synthesised `cell` method.
- *
- * @param f  The synthesised protocol method.
- * @param v  The protocol number: new/publish/snapshot/generation are 1..4.
- */
-void planSetCellProto(FuncDef *f, int v);
-/**
- * @brief Record the protocol number of a synthesised `snap` method.
- *
- * @param f  The synthesised protocol method.
- * @param v  The protocol number: len/at/release are 1..3.
- */
-void planSetSnapProto(FuncDef *f, int v);
+/** @brief Bind a prelude method at synthesis time. */
+void planSetProvider(FuncDef *f, ProviderId id);
 /**
  * @brief Record that a block task's captured names have been filled in as its parameters.
  *
@@ -2332,17 +1456,6 @@ void planSetSnapProto(FuncDef *f, int v);
  * @param v  True once the checker has filled the captures in.
  */
 void planSetTaskBlockLowered(FuncDef *f, bool v);
-/**
- * @brief Record whether a coroutine was ever boxed into a handle.
- *
- * This bit is written where a frame value is forced into a `coroutine<T>` handle; once set, the
- * coroutine always gets a task, even without an explicit spawn, and therefore counts as needing a
- * zone.
- *
- * @param f  The coroutine function definition; NULL ignores this write.
- * @param v  true when it was ever boxed into a handle.
- */
-void planSetCoroBoxed(FuncDef *f, bool v);
 /**
  * @brief Record the C name used when emitting an instance.
  *
@@ -2527,26 +1640,6 @@ int planCtCount(void);
 const CtSite *planCtAt(int id);
 
 /**
- * @brief Record a function whose body only build-time code reaches, and so is emitted just for the
- *        runner pass.
- *
- * A call made *inside* a `@comptime` function is not a site of its own: it runs as an ordinary call
- * while the runner evaluates the enclosing site. Its callee still has to exist in the runner's C
- * unit, while the product must not carry the body, so the two lists are kept apart.
- *
- * @param f  The callee; NULL ignores this call.
- */
-void planCtAddCallee(FuncDef *f);
-
-/**
- * @brief Tell whether a function is needed by the runner pass only.
- *
- * @param f  The function to ask about; NULL answers `false`.
- * @return   `true` when a site calls it, or a call inside build-time code names it.
- */
-bool planCtIsRunnerFn(const FuncDef *f);
-
-/**
  * @brief Store the bytes the runner produced for one site.
  *
  * @param id     Site id.
@@ -2602,27 +1695,5 @@ void planSetCtSite(Expr *e, int v);
  * @return   The site id, or -1 when it is an ordinary run-time call.
  */
 int planCtSite(const Expr *e);
-
-/**
- * @brief May this local be read at (or after) this statement?
- *
- * The reclamation runtime seeds a round from the frame's static root table, and that table is
- * lexical: a local with a reference slot is a root from its declaration to the end of its block.
- * This answers the narrower question the table needs, from a backward may-liveness over the
- * structured statement tree (arms unioned, loops at a fixpoint, a `return` replacing the live
- * set). It is a may analysis, so a false positive keeps one extra root and a false negative
- * would free a reachable object -- every construct the analysis does not model answers true.
- *
- * Written by the plan; read by code generation when it assembles a trigger point's root table.
- * A caller must also pin the roots whose read is not attributable to a statement (a drop hook, a
- * task handle, an overwritten slot), because those are storage facts, not control-flow facts.
- *
- * @param f      The function the root table belongs to; NULL answers true.
- * @param at     The statement whose trigger point is being emitted; NULL answers true.
- * @param cname  The C name owning the root-table entry; NULL answers true.
- * @return       true when the root must stay in the table; false when the local is dead there.
- */
-bool planRootLiveAt(const FuncDef *f, const Stmt *at, const char *cname);
-
 
 #endif /* EXTC_PLAN_H */

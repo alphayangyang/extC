@@ -195,7 +195,7 @@ bool typeSupportsOp(TypeTable *tt, Type *t, const char *op, Type *rhs) {
  * @param st  The type a call site names.
  * @return    The holder declaration, or NULL when the type's body itself carries the methods.
  */
-static StructDef *methodHolder(Type *st) {
+StructDef *methodHolder(Type *st) {
     if (!st) return NULL;
     if (st->mholder) return st->mholder;
     if (st->mut && st->inner) return st->inner->mholder;
