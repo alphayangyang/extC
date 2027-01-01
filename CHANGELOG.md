@@ -1,5 +1,48 @@
 # Changelog
 
+## 0.1.5-alpha
+
+### Upgrading from 0.1.0-alpha
+
+1. Install the compiler and its matching standard library in a new prefix.
+   Unset an older `EXTC_STD`. Check `extc -V` before rebuilding. Regenerate
+   generated C, module caches and host SDKs from source.
+2. Remove `--backend=legacy`, `EXTC_BACKEND=legacy` and single-backend
+   build targets. Compilation now always passes through typed MIR.
+   `--backend=readable-c` exports C from the checked program.
+3. Prefer `xs.len()` for slices. Import `use std::console::{println}`
+   for formatted console output. The prelude printer and the new formatter
+   have different display rules. When printing a nominal number, convert
+   explicitly to its representation where permitted, or implement `display`.
+   Printing through a fallible writer is unsuitable for infallible cleanup.
+4. Keep the project manifest and lock file under version control. With native
+   Forge installed, build once to resolve dependencies and review changes
+   to the lock. Use `extc build --locked --offline` with all inputs available.
+   Treat build-time code and foreign declarations as trusted inputs.
+
+### Highlights
+
+- [Pipelines](examples/pipeline.extc) and [lexical macros](examples/scoped-value.extc)
+  compose loops and scoped cleanup. Tuples, argument packs, contextual
+  closures and staged procedures support typed library code.
+- The standard library includes text and data processing, scoped tasks,
+  executor and process contracts, and explicit writer interfaces.
+- Native Forge supports dependency resolution, semantic queries and
+  C bindings. Header inspection cannot establish arbitrary pointer
+  lifetimes or ownership. Review the contracts before relying on them.
+- The compiler ships a C bootstrap. The optional `make std-sdk` target
+  produces host-specific artifacts. They have no stable binary ABI.
+- The MinGW runtime now uses matching aligned allocation and release
+  functions for GC slabs.
+
+### Limits
+
+The Windows archive contains the direct compiler and standard library.
+Bundled native Forge requires a supported POSIX host. Linux-only event
+APIs, optional system libraries and host-specific C flags remain platform
+dependent. Compiling output still requires a C toolchain. Collection
+plans do not guarantee a bound on process RSS or on wall-clock pauses.
+
 ## 0.1.0-alpha
 
 ### Migration
